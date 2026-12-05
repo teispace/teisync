@@ -419,6 +419,15 @@ pub enum DeviceRegistration {
     Revoked,
 }
 
+/// A registered device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredDevice {
+    /// Its signing key.
+    pub sign_key: [u8; 32],
+    /// When it was revoked (Unix milliseconds); `None` while active.
+    pub revoked_ms: Option<i64>,
+}
+
 /// A list of records the app's backend published for a stream (design §6.4): a ranked feed, a post's comments.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StoredWindow {

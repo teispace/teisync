@@ -247,9 +247,12 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let ns = NewSpace { id, kind: body.kind, mode, parent, created_ms: now_ms() as i64, members };
+    let ns = NewSpace { id, kind: body.kind, mode, parent, created_ms: now_ms() as i64, members: members.clone() };
     match a.store.create_space(tenant, ns).await {
-        Ok(()) => (StatusCode::CREATED, Json(serde_json::json!({ "id": id.to_string() }))).into_response(),
+        Ok(()) => {
+            a.gw.publish_members(tenant, id, &members).await;
+            (StatusCode::CREATED, Json(serde_json::json!({ "id": id.to_string() }))).into_response()
+        }
         Err(e) => store_fail(&e),
     }
 }
@@ -274,11 +277,15 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let result = async {
         let w = a.store.begin_write(tenant, space).await?;
-        w.commit(CommitBatch { members, ..CommitBatch::default() }).await
+        w.commit(CommitBatch { members: members.clone(), ..CommitBatch::default() }).await
     }
     .await;
     match result {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Removed members' open connections leave the space at once; added ones join it.
+            a.gw.publish_members(tenant, space, &members).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => store_fail(&e),
     }
 }

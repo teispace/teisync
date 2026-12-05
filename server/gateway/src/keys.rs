@@ -20,8 +20,8 @@ use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, ErrorKind, SpaceId};
-use teisync_server_core::{CoreError, MAX_KEY_EVENTS};
-use teisync_storage::{StoreError, SyncStore};
+use teisync_server_core::{CoreError, MAX_KEY_EVENTS, ROLE_ADMIN};
+use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
@@ -69,7 +69,12 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let Ok(space) = body.id.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
     match gw.server.create_private_space(p.tenant, p.account, space, &body.kind).await {
-        Ok(true) => StatusCode::CREATED.into_response(),
+        Ok(true) => {
+            // The creator's open connections follow the new space at once.
+            let me = Member { account: p.account, role: ROLE_ADMIN, state: MemberState::Active };
+            gw.publish_members(p.tenant, space, &[me]).await;
+            StatusCode::CREATED.into_response()
+        }
         Ok(false) => StatusCode::OK.into_response(),
         Err(e) => keys_refusal(&e),
     }

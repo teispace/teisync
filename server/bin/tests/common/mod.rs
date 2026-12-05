@@ -12,6 +12,12 @@ pub(crate) const FILES_SECRET: &str = "11111111111111111111111111111111111111111
 pub(crate) const ADMIN: &str = "an-admin-token-that-is-long-enough-1234";
 pub(crate) const TENANT: &str = "0193a1b2-0000-7000-8000-000000000001";
 
+/// A subject no earlier run used: the suites share one database and tenant on MySQL and Postgres, so a test that
+/// counts an account's spaces or devices names its own accounts.
+pub(crate) fn subject(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// A sign-in token for `sub`.
 pub(crate) fn token(sub: &str) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();

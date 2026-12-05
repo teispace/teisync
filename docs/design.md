@@ -433,6 +433,10 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
 
 - Nodes are stateless with no sticky sessions. Each socket has a bounded queue, and when it overflows the node
   falls back to sending a `Poke`.
+- **Access changes reach open connections.** Each connection follows its account's bus topic, which carries the
+  account's key events and signals: a membership change (admin API, key events, a new space) makes the account's
+  connections on every node join or leave the space's topic at once, and removing a device closes its connections
+  and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
@@ -821,4 +825,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
+| 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -41,6 +41,8 @@ pub struct KeyPosted {
     pub seqs: Vec<Seq>,
     /// Per account: the `KeyEvent`s for its connections (members, and accounts this post removed).
     pub deliveries: Vec<(AccountId, Vec<Incoming>)>,
+    /// The membership changes the post made (accounts added, re-roled or removed), for open connections.
+    pub members: Vec<Member>,
 }
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
@@ -248,6 +250,7 @@ impl<S: SyncStore> Server<S> {
             batch.events.push(ev);
         }
 
+        let changed = batch.members.clone();
         let recipients: Vec<Option<AccountId>> = batch.events.iter().map(|e| e.recipient).collect();
         let payloads: Vec<Vec<u8>> = batch.events.iter().map(|e| e.payload.clone()).collect();
         let seqs = match self.store.key_append(tenant, space, batch).await? {
@@ -283,7 +286,7 @@ impl<S: SyncStore> Server<S> {
                 (a, key_run(space, first, mine, last, false))
             })
             .collect();
-        Ok(KeyPosted { space, seqs, deliveries })
+        Ok(KeyPosted { space, seqs, deliveries, members: changed })
     }
 
     /// The key events after `after` for this session's account, closed by an empty event; a `KeyPoke` follows

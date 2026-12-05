@@ -203,6 +203,12 @@ impl<S: SyncStore> Server<S> {
                 "the server's schema is older than the app's".into(),
             ));
         }
+        // A removed device stays out, whatever token it holds.
+        let registered = self.store.device(tenant, account, *device).await?;
+        if registered.is_some_and(|d| d.revoked_ms.is_some()) {
+            return Err(CoreError::Refused(ErrorKind::Unauthorized, "this device was removed".into()));
+        }
+        let sign_key = registered.map(|d| SignPublic(d.sign_key));
         let memberships = self.store.account_spaces(tenant, account).await?;
         let mut spaces: Vec<SpaceId> = memberships.iter().map(|(s, _)| *s).collect();
         if let Some(p) = &self.config.personal_space {
@@ -223,7 +229,6 @@ impl<S: SyncStore> Server<S> {
                 }
             }
         }
-        let sign_key = self.store.device_key(tenant, account, *device).await?.map(SignPublic);
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
         let mut grants = Vec::with_capacity(spaces.len());
         for &space in &spaces {

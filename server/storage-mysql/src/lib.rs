@@ -24,7 +24,7 @@ use teisync_storage::{
     BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
     RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+    StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -781,6 +781,22 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("device key"))).transpose()
+    }
+
+    async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<(Vec<u8>, Option<i64>)> = c
+            .exec_first(
+                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+            )
+            .await
+            .my()?;
+        row.map(|(k, revoked_ms)| {
+            let sign_key = <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("device key"))?;
+            Ok(StoredDevice { sign_key, revoked_ms })
+        })
+        .transpose()
     }
 
     async fn window_put(

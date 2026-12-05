@@ -20,7 +20,7 @@ use teisync_storage::{
     BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
     RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+    StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -503,14 +503,27 @@ impl SyncStore for PgStore {
             Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
             Some(_) => DeviceRegistration::Registered,
             None => {
-                tx.execute(
-                    "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-                    &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
-                )
-                .await
-                .pg()?;
-                DeviceRegistration::Registered
+                let n = tx
+                    .execute(
+                        "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                        &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
+                    )
+                    .await
+                    .pg()?;
+                // A concurrent registration of the same device won: compare against its row (read committed sees
+                // it now), so two keys can't both be told "registered".
+                let won = n == 1
+                    || tx
+                        .query_one(
+                            "SELECT sign_key FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                            &[&tb, &ab, &db],
+                        )
+                        .await
+                        .pg()?
+                        .get::<_, Vec<u8>>(0)
+                        == sign_key;
+                if won { DeviceRegistration::Registered } else { DeviceRegistration::KeyChanged }
             }
         };
         tx.commit().await.pg()?;
@@ -741,6 +754,22 @@ impl SyncStore for PgStore {
         row.map(|r| {
             let k: Vec<u8> = r.get(0);
             <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))
+        })
+        .transpose()
+    }
+
+    async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        row.map(|r| {
+            let sign_key = <[u8; 32]>::try_from(get::<&[u8]>(&r, 0)?).map_err(|_| corrupt("device key"))?;
+            Ok(StoredDevice { sign_key, revoked_ms: get(&r, 1)? })
         })
         .transpose()
     }

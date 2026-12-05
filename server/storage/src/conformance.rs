@@ -402,9 +402,16 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.device_key(t, AccountId::new_random(), d1).await.unwrap(), None, "per account");
     assert_eq!(store.device_key(TenantId::new_random(), a, d1).await.unwrap(), None, "per tenant");
 
+    let active = crate::StoredDevice { sign_key: [11; 32], revoked_ms: None };
+    assert_eq!(store.device(t, a, d1).await.unwrap(), Some(active));
+    assert_eq!(store.device(t, a, DeviceId::new_random()).await.unwrap(), None, "never registered");
+    assert_eq!(store.device(TenantId::new_random(), a, d1).await.unwrap(), None, "per tenant");
+
     assert!(store.device_revoke(t, a, d1, NOW_MS).await.unwrap());
-    assert!(!store.device_revoke(t, a, d1, NOW_MS).await.unwrap());
+    assert!(!store.device_revoke(t, a, d1, NOW_MS + 5).await.unwrap());
     assert_eq!(store.device_key(t, a, d1).await.unwrap(), None);
+    let revoked = crate::StoredDevice { revoked_ms: Some(NOW_MS), ..active };
+    assert_eq!(store.device(t, a, d1).await.unwrap(), Some(revoked), "the first revocation's time stays");
     assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Revoked);
     assert_eq!(store.device_key(t, a, d2).await.unwrap(), Some([21; 32]));
 }

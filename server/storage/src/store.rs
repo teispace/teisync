@@ -11,7 +11,7 @@ use crate::error::StoreError;
 use crate::types::{
     BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage,
     KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, StoreCaps, StoredWindow,
+    SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -147,6 +147,15 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         device: DeviceId,
     ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
+
+    /// A registered device, revoked or not (`None`: never registered).
+    fn device(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<StoredDevice>, StoreError>> + Send;
+
     /// Publishes a window: the list of records stream `stream` shows under `key` (an account, a post, or `""` for
     /// everyone). Returns its new version.
     fn window_put(

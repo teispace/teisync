@@ -7,7 +7,9 @@
 //! A connection:
 //! 1. waits up to [`HELLO_TIMEOUT`] for `Hello`, authenticates its token and answers with `Welcome` and catch-up;
 //! 2. subscribes to each of the account's spaces on the bus, and to the account's own topic, which carries key
-//!    events for it (and joins a space's topic when a key event for a new space arrives);
+//!    events for it and signals: a membership change joins or leaves a space's topic at once (a removed member
+//!    gets nothing more from the space, not even what was already queued), and a removed device's connections
+//!    close. Lost account events re-read the account's spaces from storage;
 //! 3. answers pushes, pulls and pings; after a push, publishes the new changes (inline when small, else a poke);
 //! 4. forwards bus events to the device, and a poke after lost events;
 //! 5. closes with `Unauthorized` when the token expires.
@@ -18,8 +20,8 @@ mod files;
 mod http;
 mod keys;
 mod rest;
+mod signal;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,9 +35,9 @@ use std::collections::{BTreeMap, HashMap};
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing};
-use teisync_foundation::{Clock, ErrorKind, SpaceId, Value};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
 use teisync_server_core::{KeyPosted, Pushed, Server, Session};
-use teisync_storage::SyncStore;
+use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -63,11 +65,8 @@ impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
     }
 }
 
-/// Aborts the bus forwarders when the connection ends.
-struct Forwarders(Vec<JoinHandle<()>>);
-
 /// The bus topic a window's publishes are announced on.
-fn window_topic(tenant: teisync_foundation::TenantId, space: SpaceId, stream: &str) -> Topic {
+fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
 }
 
@@ -86,19 +85,34 @@ impl Drop for LiveWindows {
     }
 }
 
-impl Drop for Forwarders {
-    fn drop(&mut self) {
-        for h in &self.0 {
+/// A connection's bus subscriptions: one forwarder task per topic, tagged with its space (`None`: the account's
+/// topic). Dropping it aborts them all.
+struct Live {
+    tx: mpsc::Sender<(Option<SpaceId>, Delivery)>,
+    forwarders: HashMap<Option<SpaceId>, JoinHandle<()>>,
+}
+
+impl Live {
+    /// Whether the connection follows `space`.
+    fn follows(&self, space: SpaceId) -> bool {
+        self.forwarders.contains_key(&Some(space))
+    }
+
+    /// Stops following `space`; deliveries already queued for it are dropped on arrival.
+    fn leave(&mut self, session: &mut Session, space: SpaceId) {
+        if let Some(h) = self.forwarders.remove(&Some(space)) {
             h.abort();
         }
+        session.spaces.retain(|s| *s != space);
     }
 }
 
-/// The bus subscriptions of one connection.
-struct Subs<'a> {
-    set: &'a mut HashSet<SpaceId>,
-    tx: &'a mpsc::Sender<(Option<SpaceId>, Delivery)>,
-    forwarders: &'a mut Forwarders,
+impl Drop for Live {
+    fn drop(&mut self) {
+        for h in self.forwarders.values() {
+            h.abort();
+        }
+    }
 }
 
 /// One connection's state.
@@ -150,7 +164,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(p) => p,
             Err(e) => return conn.error(e.kind(), e.to_string()).await,
         };
-        let (session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
+        let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
             Err(e) => return conn.error(e.kind(), e.to_string()).await,
         };
@@ -161,15 +175,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // 2. Subscribe before sending catch-up, so nothing committed in between is missed: each space, and the
         //    account's own topic (key events for it).
         let (bus_tx, mut bus_rx) = mpsc::channel::<(Option<SpaceId>, Delivery)>(SEND_QUEUE);
-        let mut forwarders = Forwarders(Vec::new());
-        let mut subscribed = HashSet::new();
-        let topics = std::iter::once((None, Topic::account(session.tenant, session.account)))
-            .chain(session.spaces.iter().map(|s| (Some(*s), Topic::space(session.tenant, *s))));
-        for (space, topic) in topics {
-            if !self.forward(&topic, space, &bus_tx, &mut forwarders).await {
+        let mut live = Live { tx: bus_tx, forwarders: HashMap::new() };
+        let topics = std::iter::once(None).chain(session.spaces.iter().copied().map(Some));
+        for space in topics.collect::<Vec<_>>() {
+            if !self.forward(session.tenant, session.account, space, &mut live).await {
                 return conn.error(ErrorKind::Retry, "the server is busy").await;
             }
-            subscribed.extend(space);
         }
         if !conn.send(welcome).await {
             return;
@@ -199,11 +210,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 Some((tag, d)) = bus_rx.recv() => {
-                    let ok = if let Some(space) = tag {
-                        self.on_space_event(&mut conn, &session, space, d).await
-                    } else {
-                        let mut subs = Subs { set: &mut subscribed, tx: &bus_tx, forwarders: &mut forwarders };
-                        self.on_account_event(&mut conn, &session, d, &mut subs).await
+                    let ok = match tag {
+                        // Queued before the connection left the space: dropped.
+                        Some(space) if !live.follows(space) => true,
+                        Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
+                        None => self.on_account_event(&mut conn, &mut session, d, &mut live).await,
                     };
                     if !ok {
                         return;
@@ -228,33 +239,75 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// A delivery on the account's topic: key events for it. One for a space this connection doesn't follow yet
-    /// (the account was just added) subscribes to the space and pokes the device to pull it. A lost event pokes
-    /// every space's key log. `false` ends the connection.
-    async fn on_account_event(&self, conn: &mut Conn, session: &Session, d: Delivery, subs: &mut Subs<'_>) -> bool {
+    /// A delivery on the account's topic: a key event for it (sent on to the device) or a signal. A lost event
+    /// re-reads the account's spaces and pokes every space's key log. `false` ends the connection.
+    async fn on_account_event(&self, conn: &mut Conn, session: &mut Session, d: Delivery, live: &mut Live) -> bool {
         match d {
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => {
-                if let Some(space) = key_event_space(&p)
-                    && !subs.set.contains(&space)
-                {
-                    let topic = Topic::space(session.tenant, space);
-                    if self.forward(&topic, Some(space), subs.tx, subs.forwarders).await {
-                        subs.set.insert(space);
+            Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(&p) => {
+                match signal::Signal::decode(&p) {
+                    Some(signal::Signal::Joined(space)) => self.join(conn, session, space, live).await,
+                    // Fail closed: leaving needs no lookup.
+                    Some(signal::Signal::Left(space)) => {
+                        live.leave(session, space);
+                        true
                     }
-                    if let Ok(h) = self.server.store().space_head(session.tenant, space).await
-                        && !conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await
-                    {
-                        return false;
+                    Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
+                        conn.error(ErrorKind::Unauthorized, "this device was removed").await;
+                        false
                     }
-                }
-                conn.tx.send(p.to_vec()).await.is_ok()
-            }
-            Delivery::Event(_) | Delivery::Lagged { .. } => {
-                match self.server.key_pokes(session.tenant, session.account).await {
-                    Ok(pokes) => conn.send(pokes).await,
-                    Err(_) => true,
+                    Some(signal::Signal::DeviceRemoved(_)) | None => true,
                 }
             }
+            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.tx.send(p.to_vec()).await.is_ok(),
+            Delivery::Event(_) | Delivery::Lagged { .. } => self.resync(conn, session, live).await,
+        }
+    }
+
+    /// Follows `space` if the account is an active member of it now (signals are hints; storage decides), and
+    /// pokes the device to pull it. `false` ends the connection.
+    async fn join(&self, conn: &mut Conn, session: &mut Session, space: SpaceId, live: &mut Live) -> bool {
+        if live.follows(space) {
+            return true;
+        }
+        match self.server.store().membership(session.tenant, space, session.account).await {
+            Ok(Some(m)) if m.state == MemberState::Active => {}
+            Ok(_) => return true,
+            Err(_) => {
+                // Can't tell: a fresh connection will.
+                conn.error(ErrorKind::Retry, "reconnect").await;
+                return false;
+            }
+        }
+        if !self.forward(session.tenant, session.account, Some(space), live).await {
+            conn.error(ErrorKind::Retry, "the server is busy").await;
+            return false;
+        }
+        session.spaces.push(space);
+        match self.server.store().space_head(session.tenant, space).await {
+            Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
+            Err(_) => true,
+        }
+    }
+
+    /// After lost account events: follows exactly the spaces the account is an active member of, from storage,
+    /// and pokes every key log. When storage can't say, the connection ends (fail closed); the device reconnects.
+    async fn resync(&self, conn: &mut Conn, session: &mut Session, live: &mut Live) -> bool {
+        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
+            conn.error(ErrorKind::Retry, "reconnect").await;
+            return false;
+        };
+        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
+        for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
+            live.leave(session, gone);
+        }
+        for space in now {
+            if !self.join(conn, session, space, live).await {
+                return false;
+            }
+        }
+        match self.server.key_pokes(session.tenant, session.account).await {
+            Ok(pokes) => conn.send(pokes).await,
+            Err(_) => true,
         }
     }
 
@@ -339,7 +392,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.
     pub async fn publish_window(
         &self,
-        tenant: teisync_foundation::TenantId,
+        tenant: TenantId,
         stream: &str,
         key: &str,
         space: SpaceId,
@@ -354,31 +407,61 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         Ok(version)
     }
 
-    /// Subscribes to `topic` and forwards its deliveries, tagged with `space` (`None`: the account's topic).
-    async fn forward(
-        &self,
-        topic: &Topic,
-        space: Option<SpaceId>,
-        tx: &mpsc::Sender<(Option<SpaceId>, Delivery)>,
-        forwarders: &mut Forwarders,
-    ) -> bool {
-        let Ok(mut sub) = self.bus.subscribe(topic).await else { return false };
-        let tx = tx.clone();
-        forwarders.0.push(tokio::spawn(async move {
+    /// Subscribes to `space`'s topic (`None`: the account's) and forwards its deliveries, tagged with `space`.
+    async fn forward(&self, tenant: TenantId, account: AccountId, space: Option<SpaceId>, live: &mut Live) -> bool {
+        let topic = space.map_or_else(|| Topic::account(tenant, account), |s| Topic::space(tenant, s));
+        let Ok(mut sub) = self.bus.subscribe(&topic).await else { return false };
+        let tx = live.tx.clone();
+        let task = tokio::spawn(async move {
             while let Some(d) = sub.next().await {
                 if tx.send((space, d)).await.is_err() {
                     break;
                 }
             }
-        }));
+        });
+        if let Some(old) = live.forwarders.insert(space, task) {
+            old.abort();
+        }
         true
     }
 
+    /// Tells the open connections of each of `members` about its membership of `space`: an active member's
+    /// connections follow the space at once, anyone else's stop following it. Call it after any membership change
+    /// (the admin API, key events, a new space).
+    pub async fn publish_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
+        for m in members {
+            let sig = if m.state == MemberState::Active {
+                signal::Signal::Joined(space)
+            } else {
+                signal::Signal::Left(space)
+            };
+            self.signal(tenant, m.account, sig).await;
+        }
+    }
+
+    /// Closes the open connections of a removed device (after [`Server::revoke_device`]).
+    pub async fn publish_device_removed(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
+        self.signal(tenant, account, signal::Signal::DeviceRemoved(device)).await;
+    }
+
+    async fn signal(&self, tenant: TenantId, account: AccountId, sig: signal::Signal) {
+        let ev = BusEvent::change(Topic::account(tenant, account), teisync_foundation::Seq::ZERO, sig.encode());
+        // A lost signal is caught up by the next lost-event resync or handshake; the store refuses a removed
+        // member's pulls and pushes meanwhile.
+        let _ = self.bus.publish(ev).await;
+    }
+
     /// Sends each account's key events to its connections (after [`Server::post_keys`]).
-    pub async fn publish_keys(&self, tenant: teisync_foundation::TenantId, posted: KeyPosted) {
+    pub async fn publish_keys(&self, tenant: TenantId, posted: KeyPosted) {
+        // Key events first, so a removed member's connections get the removal before they leave the space.
+        self.publish_key_events(tenant, posted.deliveries).await;
+        self.publish_members(tenant, posted.space, &posted.members).await;
+    }
+
+    async fn publish_key_events(&self, tenant: TenantId, deliveries: Vec<(AccountId, Vec<Incoming>)>) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let mut codec = ServerCodec::new();
-        for (account, msgs) in posted.deliveries {
+        for (account, msgs) in deliveries {
             let topic = Topic::account(tenant, account);
             for m in msgs {
                 let seq = match &m {
@@ -397,7 +480,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 
     /// Tells every connection in the space about new changes: the changes themselves when small. Use it after
     /// [`Server::write_as_server`] too.
-    pub async fn publish(&self, tenant: teisync_foundation::TenantId, p: Pushed) {
+    pub async fn publish(&self, tenant: TenantId, p: Pushed) {
         let Some(first) = p.accepted.first().map(|(s, _)| *s) else { return };
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let topic = Topic::space(tenant, p.space);
@@ -409,13 +492,5 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         };
         // A lost publish only delays other devices until their next pull or ping.
         let _ = self.bus.publish(ev).await;
-    }
-}
-
-/// The space of an encoded `KeyEvent` frame.
-fn key_event_space(frame: &[u8]) -> Option<SpaceId> {
-    match decode_frame(frame).ok()?.body? {
-        teisync_proto::pb::frame::Body::KeyEvent(k) => SpaceId::from_slice(&k.space_id),
-        _ => None,
     }
 }

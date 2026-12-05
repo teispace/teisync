@@ -17,7 +17,7 @@ use teisync_storage::{
     BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
     RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+    StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -506,6 +506,25 @@ impl SyncStore for SqliteStore {
                 .db()?;
             key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into())))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
+        call(&self.reader, move |conn| {
+            let row: Option<(Vec<u8>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .db()?;
+            row.map(|(key, revoked_ms)| {
+                let sign_key = <[u8; 32]>::try_from(key.as_slice()).map_err(|_| corrupt("device key"))?;
+                Ok(StoredDevice { sign_key, revoked_ms })
+            })
+            .transpose()
         })
         .await
     }
