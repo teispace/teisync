@@ -3148,6 +3148,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "futures-util",
  "jsonwebtoken",
  "serde",
  "serde_json",
@@ -3167,6 +3168,7 @@ dependencies = [
  "teisync-telemetry",
  "teisync-wire",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing",
  "uuid",
 ]

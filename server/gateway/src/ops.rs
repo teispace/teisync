@@ -1,7 +1,8 @@
 //! Operations: health and readiness probes, Prometheus metrics, and per-request observability for every HTTP route.
 //!
 //! - `GET /healthz`: the process is up (200 `ok`).
-//! - `GET /readyz`: storage and the bus answer within [`READY_TIMEOUT`] (200 `ready`; 503 with what failed).
+//! - `GET /readyz`: storage and the bus answer within [`READY_TIMEOUT`] (200 `ready`; 503 with what failed, or
+//!   `draining` once shutdown has begun).
 //! - `GET /metrics`: the metrics in the OpenMetrics text format, on the separate metrics listener
 //!   ([`ops_router`]) so it is never exposed with the public API.
 //! - [`observe`], a middleware for every route: a request id (the client's `x-request-id` when it is sane, else a
@@ -47,6 +48,9 @@ async fn metrics_text() -> Response {
 }
 
 async fn ready<S: SyncStore, A: Authenticator, B: Bus>(State(gw): State<Arc<Gateway<S, A, B>>>) -> Response {
+    if !gw.drain.is_ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({ "draining": true }))).into_response();
+    }
     let store = tokio::time::timeout(READY_TIMEOUT, gw.server.store().ping());
     let bus = tokio::time::timeout(READY_TIMEOUT, gw.bus.ping());
     let (store, bus) = tokio::join!(store, bus);

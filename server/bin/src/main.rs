@@ -8,11 +8,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use axum::serve::Listener;
 use teisync_auth::TenantAuthenticator;
 use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus};
 use teisync_foundation::{Clock, SystemClock};
-use teisync_gateway::{Files, Gateway, devices_router, files_router, keys_router, observe, ops_router};
+use teisync_gateway::{
+    Files, Gateway, IdleListener, devices_router, files_router, keys_router, observe, ops_router, request_timeout,
+};
 use teisync_schema::Schema;
 use teisync_server_core::Server;
 use teisync_storage::SyncStore;
@@ -114,8 +117,12 @@ async fn serve<S: SyncStore, B: Bus>(
     let limits = config.limits.core()?;
     let core = teisync_server_core::Config { personal_space, limits, ..teisync_server_core::Config::default() };
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
-    let gw = Arc::new(Gateway { server, auth: auth.clone(), bus: Arc::new(bus), clock: clock.clone() });
+    let timeouts = config.timeouts.core();
+    let gw = Arc::new(Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts));
     let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone())).merge(keys_router(gw.clone()));
+    // File bytes go up and down outside the request timeout (a large file takes a while); the idle timeout
+    // still applies.
+    let mut objects = None;
     match &config.files {
         Some(config::Files::Fs { dir, public_url, secret }) => {
             let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
@@ -126,7 +133,8 @@ async fn serve<S: SyncStore, B: Bus>(
                 clock: clock.clone(),
                 limiter: gw.server.limiter().clone(),
             };
-            app = app.merge(files_router(Arc::new(files))).merge(fs_routes(fs));
+            app = app.merge(files_router(Arc::new(files)));
+            objects = Some(fs_routes(fs));
             info!(dir = %dir.display(), "files on the local disk");
         }
         Some(config::Files::S3 { bucket }) => {
@@ -158,14 +166,70 @@ async fn serve<S: SyncStore, B: Bus>(
             }
         });
     }
+    let mut app = app.layer(axum::middleware::from_fn_with_state(timeouts.request, request_timeout));
+    if let Some(objects) = objects {
+        app = app.merge(objects);
+    }
     let app = app.layer(axum::middleware::from_fn(observe));
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let listener = IdleListener::new(tokio::net::TcpListener::bind(config.listen).await?, timeouts.connection_idle);
     info!(addr = %listener.local_addr()?, "teisync-server listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("shutting down");
-        })
-        .await?;
+    serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers
+/// to notice, stop accepting, tell sync connections to reconnect elsewhere, and wait for them and in-flight
+/// requests up to the drain deadline.
+async fn serve_until_stopped<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(
+    listener: IdleListener<tokio::net::TcpListener>,
+    app: axum::Router,
+    gw: &Gateway<S, A, B>,
+    shutdown: &config::Shutdown,
+) -> Result<(), BoxError> {
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut http = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+    tokio::select! {
+        r = &mut http => return Ok(r??),
+        () = stop_signal() => {}
+    }
+    let (delay, drain) = (shutdown.delay(), shutdown.drain());
+    info!(delay_secs = delay.as_secs(), drain_secs = drain.as_secs(), open = gw.drain.open(), "shutting down");
+    gw.drain.not_ready();
+    tokio::time::sleep(delay).await;
+    let deadline = tokio::time::Instant::now() + drain;
+    let _ = stop_tx.send(());
+    gw.drain.start();
+    let closed = gw.drain.closed(drain).await;
+    let finished = tokio::time::timeout_at(deadline, &mut http).await.is_ok();
+    if closed && finished {
+        info!("stopped");
+    } else {
+        tracing::warn!(open = gw.drain.open(), requests_done = finished, "stopped at the drain deadline");
+        http.abort();
+    }
     Ok(())
+}
+
+/// SIGTERM (Unix) or Ctrl-C.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                return;
+            }
+            Err(e) => error!("can't listen for SIGTERM: {e}"),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

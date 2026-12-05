@@ -28,12 +28,14 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 sha2.workspace = true
 jsonwebtoken.workspace = true
 teisync.workspace = true
 teisync-schema.workspace = true
 teisync-storage-sqlite.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
 
 [lints]
 workspace = true

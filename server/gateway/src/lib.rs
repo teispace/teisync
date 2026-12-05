@@ -5,20 +5,22 @@
 //! serve any device; the bus carries new changes between nodes.
 //!
 //! A connection:
-//! 1. waits up to [`HELLO_TIMEOUT`] for `Hello`, authenticates its token and answers with `Welcome` and catch-up;
+//! 1. waits up to [`Timeouts::hello`] for `Hello`, authenticates its token and answers with `Welcome` and catch-up;
 //! 2. subscribes to each of the account's spaces on the bus, and to the account's own topic, which carries key
 //!    events for it and signals: a membership change joins or leaves a space's topic at once (a removed member
 //!    gets nothing more from the space, not even what was already queued), and a removed device's connections
 //!    close. Lost account events re-read the account's spaces from storage;
 //! 3. answers pushes, pulls and pings; after a push, publishes the new changes (inline when small, else a poke);
 //! 4. forwards bus events to the device, and a poke after lost events;
-//! 5. closes with `Unauthorized` when the token expires.
+//! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
+//!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
 
 mod devices;
 mod ephemeral;
 mod files;
 mod http;
 mod keys;
+mod lifecycle;
 mod ops;
 mod rest;
 mod signal;
@@ -31,6 +33,7 @@ pub use devices::devices_router;
 pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
 pub use http::router;
 pub use keys::keys_router;
+pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use ops::{READY_TIMEOUT, REQUEST_ID, observe, ops_router};
 use std::collections::{BTreeMap, HashMap};
 
@@ -47,8 +50,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument;
 
-/// How long a new connection may take to send `Hello`.
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
+const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
+
 /// Frames waiting to go to one device; a device that falls this far behind is disconnected.
 pub const SEND_QUEUE: usize = 256;
 
@@ -62,6 +66,24 @@ pub struct Gateway<S, A, B> {
     pub bus: Arc<B>,
     /// The wall clock.
     pub clock: Arc<dyn Clock>,
+    /// How long things may take.
+    pub timeouts: Timeouts,
+    /// Shutdown: readiness, and telling connections to go.
+    pub drain: Drain,
+}
+
+impl<S, A, B> Gateway<S, A, B> {
+    /// A gateway with the default timeouts.
+    pub fn new(server: Arc<Server<S>>, auth: Arc<A>, bus: Arc<B>, clock: Arc<dyn Clock>) -> Self {
+        Self { server, auth, bus, clock, timeouts: Timeouts::default(), drain: Drain::default() }
+    }
+
+    /// Replaces the timeouts.
+    #[must_use]
+    pub const fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
 }
 
 impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
@@ -256,13 +278,20 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             buckets: ConnBuckets::default(),
         };
 
+        // Held for the connection's life: shutdown reaches it, and the drain counts it.
+        let mut stop = self.drain.watch();
+
         // 1. Hello.
-        let first = match tokio::time::timeout(HELLO_TIMEOUT, rx.recv()).await {
-            Ok(Some(bytes)) => {
-                metrics().frame("in", bytes.len());
-                decode_frame(&bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ()))
-            }
-            Ok(None) | Err(_) => return,
+        let first = tokio::select! {
+            r = tokio::time::timeout(self.timeouts.hello, rx.recv()) => match r {
+                Ok(Some(bytes)) => {
+                    metrics().frame("in", bytes.len());
+                    decode_frame(&bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ()))
+                }
+                Ok(None) | Err(_) => return,
+            },
+            // Shutting down: not signed in yet, so the close code says it all.
+            Ok(_) = stop.wait_for(|d| *d) => return,
         };
         let start = Instant::now();
         let Ok(Some(ClientFrame::Hello { msg, auth_token, .. })) = first else {
@@ -315,10 +344,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // 3–5.
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
+        let mut idle_at = Instant::now() + self.timeouts.idle;
+        if *stop.borrow_and_update() {
+            return self.go_elsewhere(&mut conn).await;
+        }
         loop {
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
+                    idle_at = Instant::now() + self.timeouts.idle;
                     metrics().frame("in", bytes.len());
                     if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx, &mut eph).await {
                         return;
@@ -347,8 +381,26 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
                     return;
                 }
+                () = tokio::time::sleep_until(idle_at) => {
+                    conn.close("idle", ErrorKind::Retry, "nothing heard from the device").await;
+                    return;
+                }
+                Ok(()) = stop.changed() => {
+                    if *stop.borrow_and_update() {
+                        return self.go_elsewhere(&mut conn).await;
+                    }
+                }
             }
         }
+    }
+
+    /// The server is shutting down: asks the device to reconnect after a short, spread-out wait (to another node).
+    async fn go_elsewhere(&self, conn: &mut Conn) {
+        let (lo, hi) = RECONNECT_SPREAD_MS;
+        let wait = lo
+            + std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), next_id()) % (hi - lo);
+        conn.reason = "shutdown";
+        conn.reply_error(ErrorKind::Retry, "the server is restarting; connect again", None, wait).await;
     }
 
     /// A delivery on a space's topic; `false` ends the connection.

@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
@@ -43,6 +44,10 @@ pub(crate) struct Config {
     pub metrics: Metrics,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub timeouts: Timeouts,
+    #[serde(default)]
+    pub shutdown: Shutdown,
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
 }
@@ -214,6 +219,85 @@ impl Limits {
     }
 }
 
+/// How long things may take, in seconds.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+#[allow(clippy::struct_field_names)] // the unit belongs in the config key
+pub(crate) struct Timeouts {
+    /// From the WebSocket upgrade to `Hello`.
+    pub hello_secs: u64,
+    /// A sync connection with nothing from the device this long is closed (devices ping every 30 s).
+    pub idle_secs: u64,
+    /// An HTTP API request, body included (file bytes are exempt).
+    pub request_secs: u64,
+    /// A TCP connection with no bytes either way this long is closed.
+    pub connection_idle_secs: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        let d = teisync_gateway::Timeouts::default();
+        Self {
+            hello_secs: d.hello.as_secs(),
+            idle_secs: d.idle.as_secs(),
+            request_secs: d.request.as_secs(),
+            connection_idle_secs: d.connection_idle.as_secs(),
+        }
+    }
+}
+
+impl Timeouts {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.hello_secs == 0 || self.request_secs == 0 {
+            return Err(ConfigError::Invalid("timeouts must be at least 1 second".into()));
+        }
+        if self.idle_secs < 45 {
+            return Err(ConfigError::Invalid(
+                "timeouts.idle_secs must be at least 45 (devices ping every 30 s)".into(),
+            ));
+        }
+        if self.connection_idle_secs <= self.idle_secs {
+            return Err(ConfigError::Invalid("timeouts.connection_idle_secs must exceed idle_secs".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn core(&self) -> teisync_gateway::Timeouts {
+        teisync_gateway::Timeouts {
+            hello: Duration::from_secs(self.hello_secs),
+            idle: Duration::from_secs(self.idle_secs),
+            request: Duration::from_secs(self.request_secs),
+            connection_idle: Duration::from_secs(self.connection_idle_secs),
+        }
+    }
+}
+
+/// Graceful shutdown on SIGTERM or Ctrl-C.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Shutdown {
+    /// How long `/readyz` reports 503 before the server stops accepting, so load balancers stop sending first.
+    pub delay_secs: u64,
+    /// How long open connections and requests get to finish after that.
+    pub drain_secs: u64,
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self { delay_secs: 0, drain_secs: 25 }
+    }
+}
+
+impl Shutdown {
+    pub(crate) const fn delay(&self) -> Duration {
+        Duration::from_secs(self.delay_secs)
+    }
+
+    pub(crate) const fn drain(&self) -> Duration {
+        Duration::from_secs(self.drain_secs)
+    }
+}
+
 /// The metrics listener: `/metrics`, `/healthz` and `/readyz` on their own address, away from the public API.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -307,6 +391,7 @@ impl Config {
             return Err(ConfigError::Invalid(format!("log.level {:?} is not a valid filter", c.log.level)));
         }
         c.limits.core()?;
+        c.timeouts.check()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }

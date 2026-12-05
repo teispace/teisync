@@ -22,6 +22,8 @@ services:
   teisync:
     build: ..
     ports: ["8080:8080", "127.0.0.1:9464:9464"]
+    # Room for the graceful drain ([shutdown] drain_secs, 25 s by default).
+    stop_grace_period: 30s
     volumes: ["./teisync.toml:/etc/teisync/teisync.toml:ro"]
     depends_on:
       postgres: { condition: service_healthy }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use teisync_auth::Authenticator;
@@ -32,7 +32,10 @@ async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
 async fn pump<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>, mut socket: WebSocket) {
     let (in_tx, in_rx) = mpsc::channel(SEND_QUEUE);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
-    let conn = tokio::spawn(async move { gw.serve(in_rx, out_tx).await });
+    let conn = tokio::spawn({
+        let gw = gw.clone();
+        async move { gw.serve(in_rx, out_tx).await }
+    });
     loop {
         tokio::select! {
             out = out_rx.recv() => {
@@ -54,5 +57,7 @@ async fn pump<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>,
     }
     drop(in_tx);
     conn.abort();
-    let _ = socket.send(Message::Close(None)).await;
+    // 1012 "service restart" tells the device this node is going away, not that the device did wrong.
+    let close = gw.drain.is_draining().then(|| CloseFrame { code: close_code::RESTART, reason: "restarting".into() });
+    let _ = socket.send(Message::Close(close)).await;
 }

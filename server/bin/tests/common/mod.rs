@@ -68,6 +68,15 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Sends SIGTERM and waits up to `within` for the process to exit; its exit status, or `None` if still up.
+    #[cfg(unix)]
+    pub(crate) async fn terminate(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let pid = self.child.id().unwrap().to_string();
+        let sent = std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(within, self.child.wait()).await.ok().map(Result::unwrap)
+    }
+
     /// Stops the server and returns what it logged (when started with `logs`).
     pub(crate) async fn stop_and_logs(mut self) -> String {
         let _ = self.child.start_kill();

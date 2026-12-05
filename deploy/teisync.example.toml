@@ -47,6 +47,19 @@ listen = "0.0.0.0:9464"
 # [limits.subscribe]  # 10/50, 20/100, 1000/2000
 # [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
 
+[timeouts]
+# hello_secs = 10              # from the WebSocket upgrade to Hello
+# idle_secs = 90               # a sync connection with nothing from the device (devices ping every 30 s)
+# request_secs = 30            # an HTTP API request, body included (file bytes are exempt)
+# connection_idle_secs = 120   # a TCP connection with no bytes either way
+
+[shutdown]
+# On SIGTERM: /readyz answers 503 for delay_secs (so load balancers stop sending), then the server stops
+# accepting, tells devices to reconnect elsewhere (WebSocket close 1012) and waits up to drain_secs.
+# Give the orchestrator's stop timeout at least delay_secs + drain_secs.
+# delay_secs = 0
+# drain_secs = 25
+
 [admin]
 # Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
 # token = "..."
