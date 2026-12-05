@@ -46,8 +46,8 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *cons
     let _ = unsafe { &*ctx.cast::<mpsc::Sender<Event>>() }.send((status, bytes));
 }
 
-/// An engine behind the C ABI, closed on drop.
-struct Engine(*mut TsyncHandle);
+/// An engine behind the C ABI, closed on drop, and its device id.
+struct Engine(*mut TsyncHandle, Vec<u8>);
 
 impl Engine {
     fn open(req: &pb::OpenRequest) -> Self {
@@ -55,9 +55,10 @@ impl Engine {
         let mut handle = std::ptr::null_mut();
         let mut reply = TsyncBytes { data: std::ptr::null_mut(), len: 0, cap: 0 };
         let status = unsafe { tsync_v1_open(bytes.as_ptr(), bytes.len(), &raw mut handle, &raw mut reply) };
-        unsafe { tsync_v1_free_bytes(&raw mut reply) };
         assert_eq!(status, TsyncStatus::Ok);
-        Self(handle)
+        let opened = pb::OpenReply::decode(unsafe { std::slice::from_raw_parts(reply.data, reply.len) }).unwrap();
+        unsafe { tsync_v1_free_bytes(&raw mut reply) };
+        Self(handle, opened.device_id)
     }
 
     fn call<R: Message + Default>(&self, method: Method, req: &impl Message) -> Result<R, pb::Error> {
@@ -74,6 +75,18 @@ impl Engine {
             TsyncStatus::Error => Err(pb::Error::decode(out.as_slice()).unwrap()),
             s => panic!("{method:?} ended with {s:?}"),
         }
+    }
+
+    /// Starts a call without waiting for it (for two calls that wait on each other); its outcome arrives on the
+    /// receiver. The context is leaked (the test ends soon after).
+    fn begin(&self, method: Method, req: &impl Message) -> mpsc::Receiver<Event> {
+        let (tx, rx) = mpsc::channel::<Event>();
+        let ctx = Box::into_raw(Box::new(tx));
+        let bytes = req.encode_to_vec();
+        let id =
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.cast()) };
+        assert_ne!(id, 0);
+        rx
     }
 
     fn ok<R: Message + Default>(&self, method: Method, req: &impl Message) -> R {
@@ -366,4 +379,70 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
 
     drop((alice, bob));
     drop(server);
+}
+
+#[test]
+fn the_c_abi_links_a_new_device_and_revokes_one() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(common::start(SCHEMA));
+    let addr = server.addr.clone();
+    let open = |name: &str, root: Option<u8>| {
+        Engine::open(&pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: server.dir.join(format!("{name}.db")).display().to_string(),
+            token: token("carol"),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            account_root: root.map(|r| vec![r; 32]).unwrap_or_default(),
+            ..Default::default()
+        })
+    };
+    let (c1, c2) = (open("carol-1", Some(0xc1)), open("carol-2", Some(0xc1)));
+    for e in [&c1, &c2] {
+        let _: pb::StartReply = e.ok(Method::Start, &pb::StartRequest {});
+    }
+    eventually("both devices registered", || {
+        c1.ok::<pb::DevicesReply>(Method::Devices, &pb::DevicesRequest {}).devices.len() == 2
+    });
+
+    // A new device, with no keys yet, asks; the trusted one answers from the QR payload; both show the same code.
+    let new = open("carol-new", None);
+    let req = pb::LinkRequestRequest { token: token("carol"), url: String::new() };
+    let asked = new.ok::<pb::LinkRequestReply>(Method::LinkRequest, &req);
+    assert!(asked.payload.starts_with("teisync-link:1:") && asked.expires_ms > 0);
+    let listed = c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links;
+    assert_eq!(listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec![asked.id.as_str()]);
+    let shown = new.begin(Method::LinkCode, &pb::LinkCodeRequest { id: asked.id.clone() });
+    let begun =
+        c1.ok::<pb::LinkBeginReply>(Method::LinkBegin, &pb::LinkBeginRequest { request: asked.payload.clone() });
+    let (status, out) = shown.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(status, TsyncStatus::Ok);
+    assert_eq!(pb::LinkCodeReply::decode(out.as_slice()).unwrap().code, begun.code, "the codes match");
+    let finished = new.begin(Method::LinkFinish, &pb::LinkFinishRequest { id: asked.id.clone() });
+    let _: pb::LinkApproveReply = c1.ok(Method::LinkApprove, &pb::LinkApproveRequest { id: begun.id });
+    let (status, out) = finished.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(status, TsyncStatus::Ok);
+    assert_eq!(pb::LinkFinishReply::decode(out.as_slice()).unwrap().account_root, vec![0xc1; 32]);
+    let gone = new.call::<pb::LinkCodeReply>(Method::LinkCode, &pb::LinkCodeRequest { id: asked.id });
+    assert_eq!(gone.unwrap_err().code(), ErrorCode::NotFound, "the engine forgot the finished request");
+
+    // Another request is turned down, one more is cancelled.
+    let denied = new.ok::<pb::LinkRequestReply>(Method::LinkRequest, &req);
+    let _: pb::LinkDenyReply = c1.ok(Method::LinkDeny, &pb::LinkDenyRequest { id: denied.id.clone() });
+    let code = new.call::<pb::LinkCodeReply>(Method::LinkCode, &pb::LinkCodeRequest { id: denied.id });
+    assert_eq!(code.unwrap_err().code(), ErrorCode::NotFound);
+    let cancelled = new.ok::<pb::LinkRequestReply>(Method::LinkRequest, &req);
+    let _: pb::LinkCancelReply = new.ok(Method::LinkCancel, &pb::LinkCancelRequest { id: cancelled.id });
+    assert_eq!(c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links, vec![]);
+
+    // The second device is lost: the first revokes it, and the server lists it as revoked. Not itself, though.
+    let own = c1.call::<pb::RevokeDeviceReply>(Method::RevokeDevice, &pb::RevokeDeviceRequest { device: c1.1.clone() });
+    assert!(own.is_err());
+    let bad = c1.call::<pb::RevokeDeviceReply>(Method::RevokeDevice, &pb::RevokeDeviceRequest { device: vec![1] });
+    assert_eq!(bad.unwrap_err().code(), ErrorCode::Invalid);
+    let _: pb::RevokeDeviceReply = c1.ok(Method::RevokeDevice, &pb::RevokeDeviceRequest { device: c2.1.clone() });
+    let devices = c1.ok::<pb::DevicesReply>(Method::Devices, &pb::DevicesRequest {}).devices;
+    let revoked: Vec<_> = devices.iter().filter(|d| d.revoked_ms.is_some()).map(|d| d.device.clone()).collect();
+    assert_eq!(revoked, vec![c2.1.clone()]);
+    assert!(devices.iter().all(|d| d.created_ms > 0));
 }

@@ -20,10 +20,10 @@ use teisync_foundation::{
 };
 
 use crate::{
-    AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, FeedId,
-    KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, Member, MemberState, NewChange, NewKeyEvent,
-    NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, Rejection, SessionRotation,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
+    FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
+    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, Rejection,
+    SessionRotation, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -102,6 +102,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
+    device_links_step_once_and_lapse(&*store).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
     key_events_append_and_deliver(&*store).await;
@@ -348,6 +349,55 @@ pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     assert_eq!(p.changes, vec![]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 0);
     assert_eq!(store.spaces_page(t, None, 10).await.unwrap()[0].bytes, 0);
+}
+
+/// Device links: at most `max_open` per account, each step written once and in order, gone once lapsed.
+pub async fn device_links_step_once_and_lapse<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let link = |n: u8, expires_ms: i64| DeviceLink {
+        id: [n; 16],
+        public: [n; 32],
+        commitment: [n.wrapping_add(1); 32],
+        created_ms: now + i64::from(n),
+        expires_ms,
+        challenge: None,
+        reveal: None,
+        answer: None,
+    };
+    assert!(store.link_create(t, a, link(1, now + 1000), 2, now).await.unwrap());
+    assert!(store.link_create(t, a, link(2, now + 10), 2, now).await.unwrap());
+    assert!(!store.link_create(t, a, link(3, now + 1000), 2, now).await.unwrap(), "two open at most");
+    let e = store.link_create(t, a, link(1, now + 1000), 5, now).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "an id is used once");
+    // Another account, or another tenant, has its own.
+    assert!(store.link_create(t, AccountId::new_random(), link(3, now + 1000), 2, now).await.unwrap());
+    assert_eq!(store.links(TenantId::new_random(), a, now).await.unwrap(), vec![]);
+
+    let ids = |v: Vec<DeviceLink>| v.iter().map(|l| l.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.links(t, a, now).await.unwrap()), vec![1, 2]);
+    assert_eq!(ids(store.links(t, a, now + 20).await.unwrap()), vec![1], "a lapsed link is gone");
+    assert!(store.link(t, a, [2; 16], now + 20).await.unwrap().is_none());
+    // Creating clears lapsed links first, which makes room.
+    assert!(store.link_create(t, a, link(3, now + 1000), 2, now + 20).await.unwrap());
+
+    let id = [1; 16];
+    let step = |s, v: &[u8]| store.link_step(t, a, id, s, v.to_vec(), now);
+    assert!(!step(LinkStep::Reveal, &[7; 32]).await.unwrap(), "no reveal before the challenge");
+    assert!(step(LinkStep::Challenge, &[5; 32]).await.unwrap());
+    assert!(!step(LinkStep::Challenge, &[6; 32]).await.unwrap(), "written once");
+    assert!(!step(LinkStep::Answer, b"answer").await.unwrap(), "no answer before the reveal");
+    assert!(step(LinkStep::Reveal, &[7; 32]).await.unwrap());
+    assert!(step(LinkStep::Answer, b"answer").await.unwrap());
+    assert!(!step(LinkStep::Answer, b"another").await.unwrap());
+    let got = store.link(t, a, id, now).await.unwrap().unwrap();
+    assert_eq!((got.public, got.commitment, got.created_ms), ([1; 32], [2; 32], now + 1));
+    assert_eq!((got.challenge, got.reveal, got.answer), (Some([5; 32]), Some([7; 32]), Some(b"answer".to_vec())));
+    assert!(!store.link_step(t, a, [3; 16], LinkStep::Challenge, vec![1; 32], now + 2000).await.unwrap(), "lapsed");
+
+    assert!(store.link_delete(t, a, id).await.unwrap());
+    assert!(!store.link_delete(t, a, id).await.unwrap());
+    assert!(store.link(t, a, id, now).await.unwrap().is_none());
 }
 
 /// Members from creation and from commits.

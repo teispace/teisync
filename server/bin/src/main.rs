@@ -17,8 +17,8 @@ use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
-    Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, observe, ops_router,
-    request_timeout, sessions_router,
+    Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, links_router, observe,
+    ops_router, request_timeout, sessions_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -149,7 +149,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let gw = Arc::new(
         Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),
     );
-    let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone())).merge(keys_router(gw.clone()));
+    let mut app = sync_routes(&gw);
     if let Some(sessions) = sessions {
         info!(issuer = sessions.issuer(), "sessions on");
         app = app.merge(sessions_router(Arc::new(SessionApi {
@@ -227,6 +227,14 @@ async fn serve<S: SyncStore, B: Bus>(
     let listener = IdleListener::new(tokio::net::TcpListener::bind(config.listen).await?, timeouts.connection_idle);
     info!(addr = %listener.local_addr()?, "teisync-server listening");
     serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// The sync endpoint and the device, key and device-link APIs.
+fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Gateway<S, A, B>>) -> axum::Router {
+    teisync_gateway::router(gw.clone())
+        .merge(devices_router(gw.clone()))
+        .merge(keys_router(gw.clone()))
+        .merge(links_router(gw.clone()))
 }
 
 /// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers

@@ -534,6 +534,41 @@ The server keeps one envelope per account and method (`PUT`/`GET /v1/recovery/{m
 that the account's pinned identity signed the envelope, and can't open it. The SDK ships the recovery code:
 `Client::save_recovery(&code)` on a signed-in device and `teisync::recover(url, token, &code)` on a new one.
 
+**Link from a trusted device** is relayed live rather than stored. Both devices sign in as the account; the server
+relays and checks each step, and never sees a key (`/v1/links`, bearer token).
+
+1. The new device N makes a fresh X25519 box key and a 32-byte nonce, and opens a request: a random 16-byte id, its
+   public key and a commitment `H("teisync/v1/link-commit" ‖ id ‖ pub_N ‖ nonce_N)`. It shows the payload
+   `teisync-link:1:<id>:<pub_N>` as a QR code.
+2. A trusted device T (one holding the ARK) lists open requests or scans the QR code, and posts a nonce of its own.
+3. N reveals its nonce. The server checks it against the commitment, and so does T; a wrong one ends the request.
+4. Both show six digits from `H("teisync/v1/link-code" ‖ H(id ‖ pub_N ‖ nonce_N ‖ nonce_T))`, and the user confirms on
+   T that they match.
+5. T posts an answer: the ARK HPKE-sealed to `pub_N`, with the transcript hash as context, and signed by the AIK. The
+   server takes it only when the signature is the account's pinned identity's, for that request's transcript.
+6. N opens it and derives the account keys. It checks that the AIK they derive signed the answer, and ends the
+   request.
+
+Box keys made after a revocation (§7.3) reach N from another device of the account, once N announces itself.
+
+Each step is written once and in order. A request lapses after five minutes, an account has at most three open, and
+the request, the approval and every cancel go to the audit log (`device.link.request`, `.approve`, `.cancel`).
+Rust: `teisync::link_request` on N; `Client::link_requests`, `link_begin`, `link_approve` and `link_deny` on T.
+The C ABI, Swift and Kotlin have the same methods.
+
+*Threat model.* The adversary is the server, or anyone who can sign in as the account but doesn't hold the ARK.
+
+- **A key swap.** To get the ARK, a server in the middle has to swap in its own box key. Then the two devices see
+  different transcripts. N fixes its nonce (through the commitment) before it sees T's, and T's is fixed before N
+  reveals, so the swap matches the codes with probability 10⁻⁶ per request. A scanned QR code checks `pub_N`
+  directly.
+- **Approval needs the user.** Someone who signs in without the ARK can open requests, but a trusted device hands
+  the ARK over only after the user confirms the codes. The user must compare with the device in their hand, never
+  with digits read out by someone else.
+- **Denial of service.** A token holder can post a nonce first (write-once) and stall a request, or deny it.
+- **Who sees what.** The server sees public keys, nonces and the sealed answer, never a key. N's secrets stay in
+  memory and are gone when the request ends.
+
 ### 7.5 At rest and in transit
 
 - **Device database:** SQLite3 Multiple Ciphers (sqlite3mc) in SQLCipher-v4-compatible mode, with a raw 32-byte key
@@ -1140,4 +1175,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
 | 2026-12-05 | §4.2: a change counts once per counter field as the sum of all its contributions (a create's value, a second create, adds), whether it arrives recent or already folded | The simulator found devices holding different totals (#99) |
 | 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
+| 2026-12-05 | §7.4: link from a trusted device: commitment, six-digit code, ARK sealed to the new device and signed by the AIK; `/v1/links`; at most three open, five minutes, audited | Recovery from a trusted device (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

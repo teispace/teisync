@@ -32,6 +32,10 @@ public typealias Invitation = Teisync_Client_V1_Invitation
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
+/// An open request to link a new device to this account.
+public typealias PendingLink = Teisync_Client_V1_PendingLink
+/// One of this account's devices (`revokedMs` set once revoked).
+public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -704,6 +708,91 @@ public final class TeisyncClient: @unchecked Sendable {
         req.url = url ?? ""
         let reply: Teisync_Client_V1_RecoverReply = try await call(.recover, req)
         return reply.accountRoot
+    }
+
+    // MARK: Devices
+
+    /// Asks, on a new device, to link it to the account `token` signs in as, from a device that already holds the
+    /// account's keys. Returns the request's id, the payload to show as a QR code and when it lapses. Then call
+    /// `linkCode(id:)` and `linkFinish(id:)`. Throws `.notFound` when the account has no device yet and `.quota`
+    /// past three open requests.
+    public func linkRequest(token: String, url: String? = nil) async throws -> (id: String, payload: String, expiresMs: Int64) {
+        var req = Teisync_Client_V1_LinkRequestRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_LinkRequestReply = try await call(.linkRequest, req)
+        return (reply.id, reply.payload, reply.expiresMs)
+    }
+
+    /// Waits for a trusted device to begin answering and returns the six digits to show; the user checks the
+    /// trusted device shows the same. Throws `.notFound` when the request lapsed or was turned down.
+    public func linkCode(id: String) async throws -> String {
+        var req = Teisync_Client_V1_LinkCodeRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_LinkCodeReply = try await call(.linkCode, req)
+        return reply.code
+    }
+
+    /// Waits for the trusted device's approval and returns the account root key (32 bytes): keep it in the
+    /// Keychain and open the client again with it.
+    public func linkFinish(id: String) async throws -> Data {
+        var req = Teisync_Client_V1_LinkFinishRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_LinkFinishReply = try await call(.linkFinish, req)
+        return reply.accountRoot
+    }
+
+    /// Ends this device's link request.
+    public func linkCancel(id: String) async throws {
+        var req = Teisync_Client_V1_LinkCancelRequest()
+        req.id = id
+        let _: Teisync_Client_V1_LinkCancelReply = try await call(.linkCancel, req)
+    }
+
+    /// The open requests to link a new device to this account, oldest first.
+    public func linkRequests() async throws -> [PendingLink] {
+        let reply: Teisync_Client_V1_LinkRequestsReply =
+            try await call(.linkRequests, Teisync_Client_V1_LinkRequestsRequest())
+        return reply.links
+    }
+
+    /// Begins answering a link request (its id, or the payload scanned from the new device's QR code), waits for
+    /// the new device and returns the code to compare. Show it and ask whether the new device shows the same: then
+    /// `linkApprove(id:)`, else `linkDeny(id:)`. Throws `.conflict` when another device began answering first.
+    public func linkBegin(_ request: String) async throws -> (id: String, code: String) {
+        var req = Teisync_Client_V1_LinkBeginRequest()
+        req.request = request
+        let reply: Teisync_Client_V1_LinkBeginReply = try await call(.linkBegin, req)
+        return (reply.id, reply.code)
+    }
+
+    /// Hands the account's keys to the new device, sealed to it and signed by this account, after the user
+    /// confirmed the codes match.
+    public func linkApprove(id: String) async throws {
+        var req = Teisync_Client_V1_LinkApproveRequest()
+        req.id = id
+        let _: Teisync_Client_V1_LinkApproveReply = try await call(.linkApprove, req)
+    }
+
+    /// Turns a link request down: it ends, and the new device's wait fails.
+    public func linkDeny(id: String) async throws {
+        var req = Teisync_Client_V1_LinkDenyRequest()
+        req.id = id
+        let _: Teisync_Client_V1_LinkDenyReply = try await call(.linkDeny, req)
+    }
+
+    /// This account's devices as the server lists them, oldest first, revoked ones included.
+    public func devices() async throws -> [AccountDevice] {
+        let reply: Teisync_Client_V1_DevicesReply = try await call(.devices, Teisync_Client_V1_DevicesRequest())
+        return reply.devices
+    }
+
+    /// Revokes one of this account's devices (a lost phone) and moves the account's keys on: it can't read anything
+    /// written from now on, and history stays readable on the devices that remain. Not this device.
+    public func revokeDevice(_ device: Data) async throws {
+        var req = Teisync_Client_V1_RevokeDeviceRequest()
+        req.device = device
+        let _: Teisync_Client_V1_RevokeDeviceReply = try await call(.revokeDevice, req)
     }
 
     // MARK: Private spaces

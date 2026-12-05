@@ -18,11 +18,11 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch,
-    KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
+    KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member, MemberState, NewOutboxEvent,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0010_space_bytes.sql"),
     include_str!("migrations/0011_buckets.sql"),
     include_str!("migrations/0012_events.sql"),
+    include_str!("migrations/0013_device_links.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -222,6 +223,22 @@ fn space_from_at(r: &Row, s: SpaceId, at: usize) -> Result<SpaceInfo, StoreError
         created_ms: get(r, at + 6)?,
         bytes: u64::try_from(get::<i64>(r, at + 7)?).map_err(|_| corrupt("space bytes"))?,
     })
+}
+
+const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
+
+/// A device link from a row of [`LINK_COLUMNS`].
+fn link_from(r: &Row) -> Result<DeviceLink, StoreError> {
+    DeviceLink::from_columns(
+        get(r, 0)?,
+        get(r, 1)?,
+        get(r, 2)?,
+        get(r, 3)?,
+        get(r, 4)?,
+        get(r, 5)?,
+        get(r, 6)?,
+        get(r, 7)?,
+    )
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
@@ -873,6 +890,117 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(n > 0)
+    }
+
+    async fn link_create(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        link: DeviceLink,
+        max_open: u32,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+        tx.execute(
+            "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
+            &[&tb, &ab, &now_ms],
+        )
+        .await
+        .pg()?;
+        let open: i64 = tx
+            .query_one("SELECT COUNT(*) FROM device_links WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+            .await
+            .pg()?
+            .get(0);
+        if open >= i64::from(max_open) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[&tb, &ab, &&link.id[..], &&link.public[..], &&link.commitment[..], &link.created_ms, &link.expires_ms],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn links(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<DeviceLink>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {LINK_COLUMNS} FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND expires_ms > $3
+                     ORDER BY created_ms, link_id"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(link_from).collect()
+    }
+
+    async fn link(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> Result<Option<DeviceLink>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {LINK_COLUMNS} FROM device_links
+                     WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3 AND expires_ms > $4"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..], &now_ms],
+            )
+            .await
+            .pg()?
+            .as_ref()
+            .map(link_from)
+            .transpose()
+    }
+
+    async fn link_step(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                &format!(
+                    "UPDATE device_links SET {col} = $5
+                     WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3 AND expires_ms > $4 AND {col} IS NULL{after}"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..], &now_ms, &value],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn link_delete(&self, t: TenantId, a: AccountId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..]],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {

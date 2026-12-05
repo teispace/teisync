@@ -13,6 +13,7 @@ import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
+import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.GetReply
@@ -20,6 +21,11 @@ import com.teispace.teisync.proto.client.v1.HasKeyReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
+import com.teispace.teisync.proto.client.v1.LinkBeginReply
+import com.teispace.teisync.proto.client.v1.LinkCodeReply
+import com.teispace.teisync.proto.client.v1.LinkFinishReply
+import com.teispace.teisync.proto.client.v1.LinkRequestReply
+import com.teispace.teisync.proto.client.v1.LinkRequestsReply
 import com.teispace.teisync.proto.client.v1.ListReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
@@ -46,6 +52,7 @@ import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
+import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
@@ -56,6 +63,14 @@ import com.teispace.teisync.proto.client.v1.invitationsRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
+import com.teispace.teisync.proto.client.v1.linkApproveRequest
+import com.teispace.teisync.proto.client.v1.linkBeginRequest
+import com.teispace.teisync.proto.client.v1.linkCancelRequest
+import com.teispace.teisync.proto.client.v1.linkCodeRequest
+import com.teispace.teisync.proto.client.v1.linkDenyRequest
+import com.teispace.teisync.proto.client.v1.linkFinishRequest
+import com.teispace.teisync.proto.client.v1.linkRequestRequest
+import com.teispace.teisync.proto.client.v1.linkRequestsRequest
 import com.teispace.teisync.proto.client.v1.listRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
@@ -68,6 +83,7 @@ import com.teispace.teisync.proto.client.v1.queryRequest
 import com.teispace.teisync.proto.client.v1.recoverRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
+import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
@@ -117,6 +133,16 @@ public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
+/** An open request to link a new device to this account. */
+public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
+/** One of this account's devices (`hasRevokedMs()` once revoked). */
+public typealias AccountDevice = com.teispace.teisync.proto.client.v1.AccountDevice
+
+/** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
+public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
+
+/** A link request this device began answering: its [id] and the [code] to compare. */
+public data class LinkApproval(val id: String, val code: String)
 
 /** An account's card: [card] (encoded, to add the account to a space) and its [identity] key (to remove it). */
 public typealias AccountCard = AccountCardReply
@@ -454,6 +480,77 @@ public class TeisyncClient(
             this.url = url.orEmpty()
         }
         return RecoverReply.parseFrom(call(Method.METHOD_RECOVER, request)).accountRoot
+    }
+
+    // Devices
+
+    /**
+     * Asks, on a new device, to link it to the account [token] signs in as, from a device that already holds the
+     * account's keys. Then call [linkCode] and [linkFinish]. Throws `ERROR_CODE_NOT_FOUND` when the account has no
+     * device yet and `ERROR_CODE_QUOTA` past three open requests.
+     */
+    public suspend fun linkRequest(token: String, url: String? = null): LinkRequest {
+        val request = linkRequestRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        val reply = LinkRequestReply.parseFrom(call(Method.METHOD_LINK_REQUEST, request))
+        return LinkRequest(reply.id, reply.payload, reply.expiresMs)
+    }
+
+    /**
+     * Waits for a trusted device to begin answering and returns the six digits to show; the user checks the trusted
+     * device shows the same. Throws `ERROR_CODE_NOT_FOUND` when the request lapsed or was turned down.
+     */
+    public suspend fun linkCode(id: String): String =
+        LinkCodeReply.parseFrom(call(Method.METHOD_LINK_CODE, linkCodeRequest { this.id = id })).code
+
+    /**
+     * Waits for the trusted device's approval and returns the account root key (32 bytes): keep it in the Android
+     * Keystore and open the client again with it.
+     */
+    public suspend fun linkFinish(id: String): ByteString =
+        LinkFinishReply.parseFrom(call(Method.METHOD_LINK_FINISH, linkFinishRequest { this.id = id })).accountRoot
+
+    /** Ends this device's link request. */
+    public suspend fun linkCancel(id: String) {
+        call(Method.METHOD_LINK_CANCEL, linkCancelRequest { this.id = id })
+    }
+
+    /** The open requests to link a new device to this account, oldest first. */
+    public suspend fun linkRequests(): List<PendingLink> =
+        LinkRequestsReply.parseFrom(call(Method.METHOD_LINK_REQUESTS, linkRequestsRequest {})).linksList
+
+    /**
+     * Begins answering a link request (its id, or the payload scanned from the new device's QR code), waits for the
+     * new device and returns the code to compare. Show it and ask whether the new device shows the same: then
+     * [linkApprove], else [linkDeny]. Throws `ERROR_CODE_CONFLICT` when another device began answering first.
+     */
+    public suspend fun linkBegin(request: String): LinkApproval {
+        val reply = LinkBeginReply.parseFrom(call(Method.METHOD_LINK_BEGIN, linkBeginRequest { this.request = request }))
+        return LinkApproval(reply.id, reply.code)
+    }
+
+    /** Hands the account's keys to the new device, sealed to it and signed by this account, after the user confirmed the codes match. */
+    public suspend fun linkApprove(id: String) {
+        call(Method.METHOD_LINK_APPROVE, linkApproveRequest { this.id = id })
+    }
+
+    /** Turns a link request down: it ends, and the new device's wait fails. */
+    public suspend fun linkDeny(id: String) {
+        call(Method.METHOD_LINK_DENY, linkDenyRequest { this.id = id })
+    }
+
+    /** This account's devices as the server lists them, oldest first, revoked ones included. */
+    public suspend fun devices(): List<AccountDevice> =
+        DevicesReply.parseFrom(call(Method.METHOD_DEVICES, devicesRequest {})).devicesList
+
+    /**
+     * Revokes one of this account's devices (a lost phone) and moves the account's keys on: it can't read anything
+     * written from now on, and history stays readable on the devices that remain. Not this device.
+     */
+    public suspend fun revokeDevice(device: ByteString) {
+        call(Method.METHOD_REVOKE_DEVICE, revokeDeviceRequest { this.device = device })
     }
 
     // Outbox

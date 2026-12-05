@@ -3,8 +3,13 @@
 //! [`call_local`] runs the methods that only touch the database, on the engine's blocking pool; [`call_remote`]
 //! runs the ones that wait on the server (files, private spaces), on the runtime. [`remote`] says which is which.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use prost::Message;
-use teisync::{AccountId, Client, FileMode, RecordId, Schema, SpaceId, Store, TenantId, keys};
+use teisync::{
+    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SpaceId, Store, TenantId, keys,
+};
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
 
@@ -36,7 +41,57 @@ macro_rules! remote_methods {
             | Method::Invite
             | Method::Accept
             | Method::Decline
+            | Method::LinkRequest
+            | Method::LinkCode
+            | Method::LinkFinish
+            | Method::LinkCancel
+            | Method::LinkRequests
+            | Method::LinkBegin
+            | Method::LinkApprove
+            | Method::LinkDeny
+            | Method::Devices
+            | Method::RevokeDevice
     };
+}
+
+/// What the remote methods share across calls: OpenRequest.api_url, and the secrets of device links in progress
+/// (they never leave the engine).
+#[derive(Debug, Default)]
+pub(crate) struct Remote {
+    pub(crate) api_url: String,
+    requests: Mutex<HashMap<String, Arc<LinkRequest>>>,
+    approvals: Mutex<HashMap<String, Arc<LinkApproval>>>,
+}
+
+/// The most device links an engine keeps in progress on each side; the oldest goes first.
+const MAX_LINKS: usize = 8;
+
+impl Remote {
+    pub(crate) fn new(api_url: String) -> Self {
+        Self { api_url, ..Self::default() }
+    }
+
+    fn keep<T>(map: &Mutex<HashMap<String, Arc<T>>>, id: String, v: T) {
+        let mut m = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if m.len() >= MAX_LINKS
+            && let Some(k) = m.keys().next().cloned()
+        {
+            m.remove(&k);
+        }
+        m.insert(id, Arc::new(v));
+    }
+
+    fn get<T>(map: &Mutex<HashMap<String, Arc<T>>>, id: &str) -> Result<Arc<T>, Fail> {
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, "no such link in this engine"))
+    }
+
+    fn forget<T>(map: &Mutex<HashMap<String, Arc<T>>>, id: &str) {
+        map.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    }
 }
 
 /// The method behind `method` if it waits on the server, else `None`.
@@ -49,7 +104,8 @@ pub(crate) fn remote(method: u32) -> Option<Method> {
 
 /// Runs a method that waits on the server. `api_url` is OpenRequest.api_url (RECOVER's default).
 #[allow(clippy::too_many_lines)] // a dispatch table: one short arm per method
-pub(crate) async fn call_remote(client: &Client, api_url: &str, method: Method, req: &[u8]) -> Result<Vec<u8>, Fail> {
+pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method, req: &[u8]) -> Result<Vec<u8>, Fail> {
+    let api_url = remote.api_url.as_str();
     Ok(match method {
         Method::Fetch => {
             let value = convert::value(decode::<pb::FetchRequest>(req)?.value)?;
@@ -123,6 +179,90 @@ pub(crate) async fn call_remote(client: &Client, api_url: &str, method: Method, 
             }
             let keys = teisync::recover(url, &r.token, &code).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::LinkRequest => {
+            let r: pb::LinkRequestRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid("link_request needs a url (LinkRequestRequest.url or OpenRequest.api_url)"));
+            }
+            let request = teisync::link_request(url, &r.token).await.map_err(sdk)?;
+            let reply =
+                pb::LinkRequestReply { id: request.id(), payload: request.payload(), expires_ms: request.expires_ms() };
+            Remote::keep(&remote.requests, request.id(), request);
+            reply.encode_to_vec()
+        }
+        Method::LinkCode => {
+            let request = Remote::get(&remote.requests, &decode::<pb::LinkCodeRequest>(req)?.id)?;
+            pb::LinkCodeReply { code: request.code().await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::LinkFinish => {
+            let id = decode::<pb::LinkFinishRequest>(req)?.id;
+            let request = Remote::get(&remote.requests, &id)?;
+            let finished = request.finish().await;
+            if !matches!(&finished, Err(teisync::Error::NotConfigured(_))) {
+                Remote::forget(&remote.requests, &id);
+            }
+            let keys = finished.map_err(sdk)?;
+            pb::LinkFinishReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::LinkCancel => {
+            let id = decode::<pb::LinkCancelRequest>(req)?.id;
+            let request = Remote::get(&remote.requests, &id)?;
+            Remote::forget(&remote.requests, &id);
+            request.cancel().await.map_err(sdk)?;
+            pb::LinkCancelReply {}.encode_to_vec()
+        }
+        Method::LinkRequests => {
+            let links = client.link_requests().await.map_err(sdk)?;
+            let links = links
+                .into_iter()
+                .map(|l| pb::PendingLink {
+                    id: l.id,
+                    created_ms: l.created_ms,
+                    expires_ms: l.expires_ms,
+                    challenged: l.challenged,
+                })
+                .collect();
+            pb::LinkRequestsReply { links }.encode_to_vec()
+        }
+        Method::LinkBegin => {
+            let approval = client.link_begin(&decode::<pb::LinkBeginRequest>(req)?.request).await.map_err(sdk)?;
+            let reply = pb::LinkBeginReply { id: approval.id(), code: approval.code().to_owned() };
+            Remote::keep(&remote.approvals, approval.id(), approval);
+            reply.encode_to_vec()
+        }
+        Method::LinkApprove => {
+            let id = decode::<pb::LinkApproveRequest>(req)?.id;
+            let approval = Remote::get(&remote.approvals, &id)?;
+            client.link_approve(&approval).await.map_err(sdk)?;
+            Remote::forget(&remote.approvals, &id);
+            pb::LinkApproveReply {}.encode_to_vec()
+        }
+        Method::LinkDeny => {
+            let id = decode::<pb::LinkDenyRequest>(req)?.id;
+            Remote::forget(&remote.approvals, &id);
+            client.link_deny(&id).await.map_err(sdk)?;
+            pb::LinkDenyReply {}.encode_to_vec()
+        }
+        Method::Devices => {
+            let devices = client.devices().await.map_err(sdk)?;
+            let devices = devices
+                .into_iter()
+                .map(|d| pb::AccountDevice {
+                    device: d.device.as_bytes().to_vec(),
+                    created_ms: d.created_ms,
+                    revoked_ms: d.revoked_ms,
+                })
+                .collect();
+            pb::DevicesReply { devices }.encode_to_vec()
+        }
+        Method::RevokeDevice => {
+            let bytes = decode::<pb::RevokeDeviceRequest>(req)?.device;
+            let device = DeviceId::from_slice(&bytes)
+                .ok_or_else(|| invalid(format!("device has {} bytes, expected 16", bytes.len())))?;
+            client.revoke_device(device).await.map_err(sdk)?;
+            pb::RevokeDeviceReply {}.encode_to_vec()
         }
         Method::Invite => {
             let r: pb::InviteRequest = decode(req)?;

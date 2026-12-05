@@ -51,8 +51,8 @@ pub(crate) struct Engine {
     rt: Runtime,
     client: Client,
     schema: Arc<Schema>,
-    /// OpenRequest.api_url, for RECOVER's default.
-    api_url: Arc<str>,
+    /// OpenRequest.api_url and the device links in progress.
+    remote: Arc<methods::Remote>,
     registry: Arc<Registry>,
     next: AtomicU64,
 }
@@ -97,7 +97,7 @@ impl Engine {
         if let Some(ms) = req.window_ttl_ms {
             config = config.window_ttl(Duration::from_millis(ms));
         }
-        let api_url: Arc<str> = req.api_url.as_str().into();
+        let remote = Arc::new(methods::Remote::new(req.api_url.clone()));
         if !req.account_root.is_empty() {
             config = config.account_root(convert::array(&req.account_root, "account_root")?);
         }
@@ -118,7 +118,7 @@ impl Engine {
         };
         let client = opened.map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
         let device_id = client.read(|s| Ok(s.device_id())).map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
-        let engine = Self { rt, client, schema, api_url, registry: Arc::default(), next: AtomicU64::new(1) };
+        let engine = Self { rt, client, schema, remote, registry: Arc::default(), next: AtomicU64::new(1) };
         Ok((engine, pb::OpenReply { device_id: device_id.as_bytes().to_vec() }))
     }
 
@@ -132,14 +132,14 @@ impl Engine {
     pub(crate) fn call(&self, id: u64, method: u32, req: Vec<u8>, done: &mut Option<Completer>) {
         let registry = self.registry.clone();
         let client = self.client.clone();
-        let (schema, api_url) = (self.schema.clone(), self.api_url.clone());
+        let (schema, remote) = (self.schema.clone(), self.remote.clone());
         let mut tasks = self.registry.lock();
         let Some(done) = done.take() else { return };
         let handle = self.rt.spawn(async move {
             // Methods that wait on the network run on the runtime; the rest touch the database and run on the
             // blocking pool. Either way a panic is an INTERNAL error, not an unwind.
             let joined = match methods::remote(method) {
-                Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, &api_url, m, &req))
+                Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, &remote, m, &req))
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|_| Err(panicked()))),

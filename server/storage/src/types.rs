@@ -792,6 +792,79 @@ pub struct AuditRecord {
     pub entry: AuditEntry,
 }
 
+/// A request to link a new device from a trusted one (design §7.4). The server relays it and checks each step;
+/// it never sees a key. Each step is written once.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceLink {
+    /// Its id, made by the new device.
+    pub id: [u8; 16],
+    /// The new device's box public key.
+    pub public: [u8; 32],
+    /// The new device's commitment to its nonce.
+    pub commitment: [u8; 32],
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+    /// The trusted device's nonce.
+    pub challenge: Option<[u8; 32]>,
+    /// The new device's nonce, revealed after the challenge.
+    pub reveal: Option<[u8; 32]>,
+    /// The trusted device's signed answer (the root key sealed to the new device).
+    pub answer: Option<Vec<u8>>,
+}
+
+impl DeviceLink {
+    /// A link from its stored columns, in table order (for backends).
+    #[allow(clippy::too_many_arguments)] // one per column
+    pub fn from_columns(
+        id: &[u8],
+        public: &[u8],
+        commitment: &[u8],
+        created_ms: i64,
+        expires_ms: i64,
+        challenge: Option<&[u8]>,
+        reveal: Option<&[u8]>,
+        answer: Option<Vec<u8>>,
+    ) -> Result<Self, crate::StoreError> {
+        fn fixed<const N: usize>(b: &[u8], what: &str) -> Result<[u8; N], crate::StoreError> {
+            b.try_into().map_err(|_| crate::StoreError::Corrupt(format!("bad link {what}")))
+        }
+        Ok(Self {
+            id: fixed(id, "id")?,
+            public: fixed(public, "public key")?,
+            commitment: fixed(commitment, "commitment")?,
+            created_ms,
+            expires_ms,
+            challenge: challenge.map(|c| fixed(c, "challenge")).transpose()?,
+            reveal: reveal.map(|r| fixed(r, "reveal")).transpose()?,
+            answer,
+        })
+    }
+}
+
+impl LinkStep {
+    /// Its column, and the column that must be set before it (none for the first).
+    pub const fn columns(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Challenge => ("challenge", None),
+            Self::Reveal => ("reveal", Some("challenge")),
+            Self::Answer => ("answer", Some("reveal")),
+        }
+    }
+}
+
+/// A step of a [`DeviceLink`], each written once and in this order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinkStep {
+    /// The trusted device's nonce.
+    Challenge,
+    /// The new device's nonce.
+    Reveal,
+    /// The trusted device's answer.
+    Answer,
+}
+
 /// A refresh token to store: what the server keeps of a session (design: server-issued sessions).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NewSession {

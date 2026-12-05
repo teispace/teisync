@@ -8,10 +8,10 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange,
-    Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage,
+    KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
+    OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
+    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -191,6 +191,47 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         state: MemberState,
     ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces_in", self.0.account_spaces_in(t, a, state)).await
+    }
+
+    async fn link_create(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        link: DeviceLink,
+        max_open: u32,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("link_create", self.0.link_create(t, a, link, max_open, now_ms)).await
+    }
+
+    async fn links(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<DeviceLink>, StoreError> {
+        timed("links", self.0.links(t, a, now_ms)).await
+    }
+
+    async fn link(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> Result<Option<DeviceLink>, StoreError> {
+        timed("link", self.0.link(t, a, id, now_ms)).await
+    }
+
+    async fn link_step(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("link_step", self.0.link_step(t, a, id, step, value, now_ms)).await
+    }
+
+    async fn link_delete(&self, t: TenantId, a: AccountId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("link_delete", self.0.link_delete(t, a, id)).await
     }
 
     async fn recovery_set(
