@@ -1,0 +1,168 @@
+//! The server's configuration file (TOML). Secrets may come from the environment instead.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use base64::Engine;
+use serde::Deserialize;
+use teisync_auth::{KeySource, StaticKey, TenantConfig};
+use teisync_foundation::TenantId;
+
+/// Why the configuration can't be used.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConfigError {
+    #[error("reading {0}: {1}")]
+    Read(PathBuf, std::io::Error),
+    #[error("parsing the configuration: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// The whole file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Config {
+    /// Where to listen, such as `0.0.0.0:8080`.
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// The app's schema file (TOML or JSON); enables validation and materialised records.
+    pub schema: Option<PathBuf>,
+    pub storage: Storage,
+    #[serde(default)]
+    pub bus: Bus,
+    #[serde(default)]
+    pub admin: Admin,
+    #[serde(default, rename = "tenants")]
+    pub tenants: Vec<Tenant>,
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 8080))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Storage {
+    /// `postgres://…` or `sqlite:<path>`. `TEISYNC_DATABASE_URL` overrides it.
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_pool")]
+    pub max_connections: usize,
+}
+
+fn default_pool() -> usize {
+    16
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bus {
+    /// `redis://…` for Valkey; absent for a single node. `TEISYNC_BUS_URL` overrides it.
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Admin {
+    /// The bearer token for `/v1/admin`. `TEISYNC_ADMIN_TOKEN` overrides it; no token disables the admin API.
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_field_names)] // `tenant_claim` matches the auth config and the TOML key.
+pub(crate) struct Tenant {
+    pub id: String,
+    pub issuer: String,
+    pub audiences: Vec<String>,
+    pub jwks_url: Option<String>,
+    #[serde(default = "default_refresh")]
+    pub jwks_refresh_secs: u64,
+    /// Base64 (standard or URL-safe) Ed25519 public keys.
+    #[serde(default)]
+    pub ed25519_public_keys: Vec<String>,
+    #[serde(default)]
+    pub rs256_pem: Vec<String>,
+    #[serde(default)]
+    pub es256_pem: Vec<String>,
+    /// For local development only; refused unless `TEISYNC_ALLOW_DEV_SECRETS=1`.
+    pub hs256_dev_secret: Option<String>,
+    pub device_claim: Option<String>,
+    pub tenant_claim: Option<String>,
+    pub leeway_secs: Option<u64>,
+}
+
+fn default_refresh() -> u64 {
+    3600
+}
+
+impl Config {
+    pub(crate) fn load(path: &PathBuf) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.clone(), e))?;
+        let mut c: Self = toml::from_str(&text)?;
+        if let Ok(url) = std::env::var("TEISYNC_DATABASE_URL") {
+            c.storage.url = url;
+        }
+        if let Ok(url) = std::env::var("TEISYNC_BUS_URL") {
+            c.bus.url = Some(url);
+        }
+        if let Ok(t) = std::env::var("TEISYNC_ADMIN_TOKEN") {
+            c.admin.token = Some(t);
+        }
+        if c.storage.url.is_empty() {
+            return Err(ConfigError::Invalid("storage.url (or TEISYNC_DATABASE_URL) is required".into()));
+        }
+        if c.tenants.is_empty() {
+            return Err(ConfigError::Invalid("at least one [[tenants]] entry is required".into()));
+        }
+        if c.admin.token.as_ref().is_some_and(|t| t.len() < 32) {
+            return Err(ConfigError::Invalid("the admin token must be at least 32 characters".into()));
+        }
+        Ok(c)
+    }
+}
+
+impl Tenant {
+    pub(crate) fn tenant_id(&self) -> Result<TenantId, ConfigError> {
+        self.id.parse().map_err(|_| ConfigError::Invalid(format!("tenant id {:?} is not a UUID", self.id)))
+    }
+
+    pub(crate) fn auth(&self) -> Result<TenantConfig, ConfigError> {
+        let keys = if let Some(url) = &self.jwks_url {
+            KeySource::Jwks { url: url.clone(), refresh_secs: self.jwks_refresh_secs }
+        } else {
+            let mut keys = Vec::new();
+            for k in &self.ed25519_public_keys {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(k)
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(k))
+                    .map_err(|_| ConfigError::Invalid("an Ed25519 key is not base64".into()))?;
+                let public_key = <[u8; 32]>::try_from(raw.as_slice())
+                    .map_err(|_| ConfigError::Invalid("an Ed25519 key is not 32 bytes".into()))?;
+                keys.push(StaticKey::Ed25519 { kid: None, public_key });
+            }
+            keys.extend(self.rs256_pem.iter().map(|pem| StaticKey::Rs256Pem { kid: None, pem: pem.clone() }));
+            keys.extend(self.es256_pem.iter().map(|pem| StaticKey::Es256Pem { kid: None, pem: pem.clone() }));
+            if let Some(secret) = &self.hs256_dev_secret {
+                if std::env::var("TEISYNC_ALLOW_DEV_SECRETS").as_deref() != Ok("1") {
+                    return Err(ConfigError::Invalid(
+                        "hs256_dev_secret is for development; set TEISYNC_ALLOW_DEV_SECRETS=1 to use it".into(),
+                    ));
+                }
+                keys.push(StaticKey::Hs256DevOnly { kid: None, secret: secret.as_bytes().to_vec() });
+            }
+            if keys.is_empty() {
+                return Err(ConfigError::Invalid(format!("tenant {} has no keys and no jwks_url", self.id)));
+            }
+            KeySource::Static(keys)
+        };
+        let mut t = TenantConfig::new(self.tenant_id()?, &self.issuer, self.audiences.clone(), keys);
+        t.device_claim.clone_from(&self.device_claim);
+        t.tenant_claim.clone_from(&self.tenant_claim);
+        if let Some(l) = self.leeway_secs {
+            t.leeway_secs = l;
+        }
+        Ok(t)
+    }
+}

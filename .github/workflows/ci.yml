@@ -82,6 +82,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p teisync-bus --all-features
 
+  # The server image builds (not pushed).
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t teisync-server:ci .
+
   deny:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,30 @@
+# teisync-server configuration. Secrets can come from the environment instead:
+# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN.
+
+listen = "0.0.0.0:8080"
+# The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
+# schema = "/etc/teisync/schema.toml"
+
+[storage]
+# postgres://user:password@host/db or sqlite:/var/lib/teisync/data.db
+url = "postgres://teisync:teisync@postgres/teisync"
+max_connections = 16
+
+[bus]
+# Valkey/Redis pub/sub between server nodes. Leave out for a single node.
+url = "redis://valkey:6379"
+
+[admin]
+# Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
+# token = "..."
+
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://auth.example.com"
+audiences = ["teisync"]
+jwks_url = "https://auth.example.com/.well-known/jwks.json"
+# Or static keys instead of JWKS:
+# ed25519_public_keys = ["base64..."]
+# rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
+# For local development only (needs TEISYNC_ALLOW_DEV_SECRETS=1):
+# hs256_dev_secret = "at least thirty-two bytes of secret"

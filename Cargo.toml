@@ -22,8 +22,10 @@ teisync-store = { path = "crates/store", version = "0.1.0" }
 teisync = { path = "crates/sdk", version = "0.1.0" }
 teisync-auth = { path = "server/auth", version = "0.1.0" }
 teisync-bus = { path = "server/bus", version = "0.1.0" }
+teisync-gateway = { path = "server/gateway", version = "0.1.0" }
 teisync-server-core = { path = "server/core", version = "0.1.0" }
 teisync-storage = { path = "server/storage", version = "0.1.0" }
+teisync-storage-postgres = { path = "server/storage-postgres", version = "0.1.0" }
 teisync-storage-sqlite = { path = "server/storage-sqlite", version = "0.1.0" }
 teisync-wire = { path = "crates/wire", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
@@ -57,6 +59,8 @@ tokio-postgres = "0.7.19"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 zeroize = { version = "1.9.2", features = ["derive"] }
 toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
 zstd = { version = "0.14.5", default-features = false }
 
