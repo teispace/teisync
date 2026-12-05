@@ -25,9 +25,9 @@ use teisync_storage::{
     BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
     FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
     MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats,
-    outbox_error, plan_commit,
+    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
+    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
+    StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -42,11 +42,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0008_events.sql"),
     include_str!("migrations/0009_device_links.sql"),
     include_str!("migrations/0010_file_lifecycle.sql"),
+    include_str!("migrations/0011_series.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
-const SPACE_TABLES: [&str; 11] = [
+const SPACE_TABLES: [&str; 13] = [
     "changes",
+    "series",
+    "series_deleted",
     "dedupe",
     "device_seqs",
     "members",
@@ -2024,6 +2027,45 @@ impl SyncStore for MyStore {
         Ok(n)
     }
 
+    async fn series_chunks(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        series: SeriesKey,
+        after: Option<(u64, Seq)>,
+        limit: u32,
+    ) -> Result<Vec<SeriesChunkRow>, StoreError> {
+        let mut c = self.conn().await?;
+        let (seq, change) = after.map_or((-1, 0), |(n, ch)| (sql_u64(n), sql_u64(ch.0)));
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT seq, change_seq, bytes FROM series
+                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND parent = ? AND (seq, change_seq) > (?, ?)
+                 ORDER BY seq, change_seq LIMIT ?",
+                vec![
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    int(series.coll.0),
+                    b(series.parent.as_bytes()),
+                    int(seq),
+                    int(change),
+                    int(limit),
+                ],
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        rows.iter()
+            .map(|r| {
+                Ok(SeriesChunkRow {
+                    seq: get::<i64>(r, 0)? as u64,
+                    change: get_seq(r, 1)?,
+                    bytes: get::<i64>(r, 2)? as u64,
+                })
+            })
+            .collect()
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         let mut tx = self.write_tx().await?;
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
@@ -2050,6 +2092,9 @@ impl SyncStore for MyStore {
         )
         .await
         .my()?;
+        tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+            .await
+            .my()?;
         tx.exec_drop(
             "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
             (key.2, int(freed), key.0, key.1),
@@ -2125,6 +2170,7 @@ impl MyWrite {
 
         let mut at = head;
         let mut changes: Vec<[Value; 8]> = Vec::new();
+        let mut indexed: Vec<[Value; 7]> = Vec::new();
         let mut dedupe: Vec<[Value; 7]> = Vec::with_capacity(batch.entries.len());
         for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
             let rejected = match (e, seq) {
@@ -2140,6 +2186,17 @@ impl MyWrite {
                         u(ch.hlc.as_u64()),
                         b(&ch.body),
                     ]);
+                    if let Some((key, first)) = ch.series {
+                        indexed.push([
+                            tb.clone(),
+                            sb.clone(),
+                            int(key.coll.0),
+                            b(key.parent.as_bytes()),
+                            int(sql_u64(first)),
+                            u(seq.0),
+                            u(ch.body.len() as u64),
+                        ]);
+                    }
                     Value::NULL
                 }
                 (BatchEntry::Reject(r), _) => Value::from(r.code.as_str()),
@@ -2162,6 +2219,13 @@ impl MyWrite {
             "INSERT INTO changes (tenant_id, space_id, seq, change_id, device_id, device_seq, hlc, body) VALUES",
             "",
             changes,
+        )
+        .await?;
+        insert_rows(
+            tx,
+            "INSERT INTO series (tenant_id, space_id, coll, parent, seq, change_seq, bytes) VALUES",
+            "",
+            indexed,
         )
         .await?;
         insert_rows(
@@ -2207,10 +2271,78 @@ impl MyWrite {
         upsert_bucket_rows(tx, t, s, &buckets, false).await?;
         upsert_members(tx, t, s, &batch.members).await?;
         insert_events(tx, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
+        delete_series(tx, t, s, &batch.series_deleted, plan.head).await?;
         let tx = self.tx.take().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "no transaction"))?;
         tx.commit().await.my()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
+}
+
+/// A chunk number or seq as MySQL stores it (numbers past `i64::MAX` are clamped; devices count from 1).
+fn sql_u64(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Drops the indexed changes of `series` from the log and the space's byte count, and remembers the series as
+/// deleted (at `head`).
+async fn delete_series(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    series: &[SeriesKey],
+    head: Seq,
+) -> Result<(), StoreError> {
+    for chunk in series.chunks(CHUNK) {
+        let keys = marks(chunk.len(), 2);
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        for k in chunk {
+            p.extend([int(k.coll.0), b(k.parent.as_bytes())]);
+        }
+        let freed: i64 = tx
+            .exec_first(
+                format!(
+                    "SELECT CAST(COALESCE(SUM(bytes), 0) AS SIGNED) FROM series
+                     WHERE tenant_id = ? AND space_id = ? AND (coll, parent) IN ({keys})"
+                ),
+                p.clone(),
+            )
+            .await
+            .my()?
+            .unwrap_or(0);
+        tx.exec_drop(
+            format!(
+                "DELETE c FROM changes c JOIN series x
+                   ON x.tenant_id = c.tenant_id AND x.space_id = c.space_id AND x.change_seq = c.seq
+                 WHERE x.tenant_id = ? AND x.space_id = ? AND (x.coll, x.parent) IN ({keys})"
+            ),
+            p.clone(),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            format!("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND (coll, parent) IN ({keys})"),
+            p,
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            "UPDATE spaces SET bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
+            (int(freed), b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()?;
+    }
+    let rows: Vec<[Value; 5]> = series
+        .iter()
+        .map(|k| [b(t.as_bytes()), b(s.as_bytes()), int(k.coll.0), b(k.parent.as_bytes()), u(head.0)])
+        .collect();
+    insert_rows(
+        tx,
+        "INSERT INTO series_deleted (tenant_id, space_id, coll, parent, seq) VALUES",
+        "AS new ON DUPLICATE KEY UPDATE seq = series_deleted.seq",
+        rows,
+    )
+    .await
 }
 
 /// Upserts bucket rows; with `if_newer`, a row only replaces one from an earlier commit (the assignments run left to
@@ -2318,6 +2450,30 @@ impl SpaceWrite for MyWrite {
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         Ok(device_seqs(self.tx()?, t, s, devices).await?.into_iter().collect())
+    }
+
+    async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let tx = self.tx()?;
+        let mut out = Vec::new();
+        for chunk in series.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT coll, parent FROM series_deleted WHERE tenant_id = ? AND space_id = ? AND (coll, parent) IN ({})",
+                marks(chunk.len(), 2)
+            );
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            for k in chunk {
+                p.extend([int(k.coll.0), b(k.parent.as_bytes())]);
+            }
+            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
+                let coll = u32::try_from(get::<i64>(&r, 0)?).map_err(|_| corrupt("collection id"))?;
+                out.push(SeriesKey {
+                    coll: CollectionId(coll),
+                    parent: get_id(&r, 1, RecordId::from_slice, "parent id")?,
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
