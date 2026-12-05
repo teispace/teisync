@@ -1,0 +1,33 @@
+[package]
+name = "teisync-gateway"
+description = "teisync's client gateway: WebSocket connections, auth, push/pull and live fan-out over the bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["ws", "http1", "tokio"] }
+bytes.workspace = true
+teisync-auth.workspace = true
+teisync-bus.workspace = true
+teisync-client.workspace = true
+teisync-foundation.workspace = true
+teisync-proto.workspace = true
+teisync-server-core.workspace = true
+teisync-storage.workspace = true
+teisync-wire.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net"] }
+
+[dev-dependencies]
+jsonwebtoken.workspace = true
+serde_json.workspace = true
+teisync.workspace = true
+teisync-schema.workspace = true
+teisync-storage-sqlite.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
+
+[lints]
+workspace = true
