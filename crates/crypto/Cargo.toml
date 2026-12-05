@@ -1,0 +1,25 @@
+[package]
+name = "teisync-crypto"
+description = "teisync's end-to-end encryption: key hierarchy, sealed changes, key wraps, membership log and recovery envelopes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+hpke.workspace = true
+postcard.workspace = true
+serde.workspace = true
+sha2.workspace = true
+teisync-foundation.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
