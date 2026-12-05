@@ -207,14 +207,7 @@ async fn serve<S: SyncStore, B: Bus>(
         info!("admin API off (no admin token)");
     }
     if let Some(addr) = config.metrics.listen {
-        let ops = tokio::net::TcpListener::bind(addr).await?;
-        info!(addr = %ops.local_addr()?, "metrics listening");
-        let router = ops_router(gw.clone());
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(ops, router).await {
-                error!("metrics listener: {e}");
-            }
-        });
+        serve_metrics(addr, ops_router(gw.clone())).await?;
     }
     // JSON bodies are read whole, so they are bounded; file bytes stream through their own routes below.
     let mut app = app
@@ -225,17 +218,25 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     let app = app.layer(axum::middleware::from_fn(observe));
     let listener = IdleListener::new(tokio::net::TcpListener::bind(config.listen).await?, timeouts.connection_idle);
-    match &config.tls {
-        Some(tls) => {
-            let listener = TlsListener::new(listener, teisync_gateway::tls_server_config(&tls.files())?);
-            info!(addr = %listener.local_addr()?, "teisync-server listening (TLS 1.3, X25519MLKEM768 preferred)");
-            serve_until_stopped(listener, app, &gw, &config.shutdown).await
-        }
-        None => {
-            info!(addr = %listener.local_addr()?, "teisync-server listening");
-            serve_until_stopped(listener, app, &gw, &config.shutdown).await
-        }
+    if let Some(tls) = &config.tls {
+        let listener = TlsListener::new(listener, teisync_gateway::tls_server_config(&tls.files())?);
+        info!(addr = %listener.local_addr()?, "teisync-server listening (TLS 1.3, X25519MLKEM768 preferred)");
+        return serve_until_stopped(listener, app, &gw, &config.shutdown).await;
     }
+    info!(addr = %listener.local_addr()?, "teisync-server listening");
+    serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// `/metrics` and the probes on their own address, away from the public API.
+async fn serve_metrics(addr: std::net::SocketAddr, router: axum::Router) -> Result<(), BoxError> {
+    let ops = tokio::net::TcpListener::bind(addr).await?;
+    info!(addr = %ops.local_addr()?, "metrics listening");
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(ops, router).await {
+            error!("metrics listener: {e}");
+        }
+    });
+    Ok(())
 }
 
 /// The sync endpoint and the device, key and device-link APIs.

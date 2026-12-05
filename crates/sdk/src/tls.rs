@@ -3,8 +3,6 @@
 //! extra round trip. Records already sealed in private spaces stay end-to-end encrypted either way; this guards
 //! the transport (tokens, readable spaces, metadata) against record-now, decrypt-later.
 
-use std::sync::Arc;
-
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
 /// The provider: aws-lc-rs with its default groups (X25519MLKEM768, X25519, P-256, P-384).
@@ -21,7 +19,7 @@ pub(crate) fn install_default() {
 /// A client config trusting `roots`.
 #[cfg(any(feature = "http", test))]
 pub(crate) fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+    let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider()))
         .with_safe_default_protocol_versions()
         .unwrap_or_else(|_| rustls::ClientConfig::builder());
     builder.with_root_certificates(roots).with_no_client_auth()
@@ -30,6 +28,8 @@ pub(crate) fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfi
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
 
     use rustls::NamedGroup;
     use rustls::pki_types::pem::PemObject;
