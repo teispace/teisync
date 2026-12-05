@@ -56,6 +56,7 @@ pub(crate) async fn json(r: Result<reqwest::Response, reqwest::Error>) -> Result
         Ok(body)
     } else {
         let message = body.get("error").and_then(|m| m.as_str()).unwrap_or_default().to_owned();
-        Err(Error::Server { status: status.as_u16(), message })
+        let kind = body.get("kind").and_then(|k| k.as_str()).and_then(crate::ErrorKind::from_code);
+        Err(Error::Server { status: status.as_u16(), message, kind })
     }
 }

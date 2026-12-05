@@ -134,6 +134,8 @@ pub struct SpaceInfo {
     pub floor: Seq,
     /// When it was created (Unix milliseconds).
     pub created_ms: i64,
+    /// The bytes of the changes it stores (bodies, below the head and from the floor; files count apart).
+    pub bytes: u64,
 }
 
 /// A space's head, for cursors and "cursor too old" checks.
@@ -298,6 +300,17 @@ pub struct CommitBatch {
 }
 
 impl CommitBatch {
+    /// Body bytes of the accepted changes: what the commit adds to [`SpaceInfo::bytes`].
+    pub fn change_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|e| match e {
+                BatchEntry::Accept(c) => c.body.len() as u64,
+                BatchEntry::Reject(_) => 0,
+            })
+            .sum()
+    }
+
     /// Total body bytes of the changes and records.
     pub fn body_bytes(&self) -> usize {
         let changes: usize = self
