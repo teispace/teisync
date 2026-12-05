@@ -24,12 +24,12 @@ use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, ErrorKind, SpaceId};
-use teisync_server_core::{CoreError, MAX_KEY_EVENTS};
-use teisync_storage::{StoreError, SyncStore};
+use teisync_server_core::{CoreError, MAX_KEY_EVENTS, ROLE_ADMIN};
+use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, hex, principal, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, principal, unhex_vec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +64,7 @@ fn keys_refusal(e: &CoreError) -> Response {
     match e {
         CoreError::Refused(ErrorKind::Conflict, why) => fail(StatusCode::CONFLICT, why),
         CoreError::Refused(ErrorKind::TooLarge, why) => fail(StatusCode::PAYLOAD_TOO_LARGE, why),
+        CoreError::Refused(ErrorKind::Quota, why) => fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, why),
         CoreError::Store(StoreError::SpaceNotFound) => fail(StatusCode::NOT_FOUND, "no such space"),
         e => refusal(e),
     }
@@ -74,13 +75,18 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<SpaceIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
     let Ok(space) = body.id.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
     match gw.server.create_private_space(p.tenant, p.account, space, &body.kind).await {
-        Ok(true) => StatusCode::CREATED.into_response(),
+        Ok(true) => {
+            // The creator's open connections follow the new space at once.
+            let me = Member { account: p.account, role: ROLE_ADMIN, state: MemberState::Active };
+            gw.publish_members(p.tenant, space, &[me]).await;
+            StatusCode::CREATED.into_response()
+        }
         Ok(false) => StatusCode::OK.into_response(),
         Err(e) => keys_refusal(&e),
     }
@@ -92,7 +98,7 @@ async fn post_keys<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<KeysIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -118,7 +124,7 @@ async fn card<S: SyncStore, A: Authenticator, B: Bus>(
     Path(account): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -136,7 +142,7 @@ async fn put_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<EnvelopeIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -154,7 +160,7 @@ async fn get_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     Path(method): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

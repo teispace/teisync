@@ -22,6 +22,16 @@ public typealias Role = Teisync_Client_V1_Role
 public typealias Member = Teisync_Client_V1_Member
 /// An account's card (`card`, to add it to a space) and its identity key (`identity`, to remove it).
 public typealias AccountCard = Teisync_Client_V1_AccountCardReply
+public typealias Ephemeral = Teisync_Client_V1_Ephemeral
+/// An ephemeral message (`message`), or `lagged`: the reader fell behind and messages were dropped.
+public typealias EphemeralItem = Teisync_Client_V1_EphemeralItem
+public typealias SpaceGrant = Teisync_Client_V1_SpaceGrant
+public typealias SpaceMode = Teisync_Client_V1_SpaceMode
+public typealias SpaceStatus = Teisync_Client_V1_SpaceStatus
+public typealias Invitation = Teisync_Client_V1_Invitation
+public typealias LocalChange = Teisync_Client_V1_LocalChange
+public typealias CouldntSync = Teisync_Client_V1_CouldntSync
+public typealias Quarantined = Teisync_Client_V1_Quarantined
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -290,6 +300,8 @@ public final class TeisyncClient: @unchecked Sendable {
     /// local. `apiURL` is the server's base URL for its HTTP API (`https://sync.example.com`), needed by private
     /// spaces and, unless `files.url` is set, files. `files` turns files on. `accountRoot` (32 bytes) turns private
     /// spaces on: keep it in the Keychain and pass it at every open; the engine keeps it in memory only.
+    /// `windowTTL` (seconds) is how long a record from a window stays on the device after no window lists it; nil
+    /// for the engine's default (7 days).
     public init(
         schema: String,
         format: SchemaFormat = .toml,
@@ -299,7 +311,8 @@ public final class TeisyncClient: @unchecked Sendable {
         serverURL: String? = nil,
         apiURL: String? = nil,
         files: FilesConfig? = nil,
-        accountRoot: Data? = nil
+        accountRoot: Data? = nil,
+        windowTTL: TimeInterval? = nil
     ) throws {
         guard tsync_v1_abi_version() == UInt32(TSYNC_ABI_VERSION) else {
             throw TeisyncError(.unsupported, "engine ABI \(tsync_v1_abi_version()), expected \(TSYNC_ABI_VERSION)")
@@ -319,6 +332,12 @@ public final class TeisyncClient: @unchecked Sendable {
             req.files = f
         }
         req.accountRoot = accountRoot ?? Data()
+        if let windowTTL {
+            guard windowTTL.isFinite, windowTTL >= 0 else {
+                throw TeisyncError(.invalid, "windowTTL must be a finite number of seconds, 0 or more")
+            }
+            req.windowTtlMs = UInt64(min(windowTTL, 1e15) * 1000)
+        }
         let body: Data = try req.serializedBytes()
         var out: OpaquePointer?
         var reply = TsyncBytes(data: nil, len: 0, cap: 0)
@@ -576,12 +595,115 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.data
     }
 
+    /// Writes a file's bytes (a `blob` field's value) to `path` without holding the file in memory: downloaded
+    /// chunk by chunk, each checked. `path` appears only once it is complete; a failed download leaves nothing
+    /// behind. For large files; `fetch(_:)` for small ones.
+    public func fetch(_ value: Value, to path: String) async throws {
+        var req = Teisync_Client_V1_FetchToPathRequest()
+        req.value = value
+        req.path = path
+        let _: Teisync_Client_V1_FetchToPathReply = try await call(.fetchToPath, req)
+    }
+
     /// Where this device's upload of a file stands, or nil when it wasn't uploaded from here.
     public func uploadState(_ value: Value) async throws -> UploadState? {
         var req = Teisync_Client_V1_UploadStateRequest()
         req.value = value
         let reply: Teisync_Client_V1_UploadStateReply = try await call(.uploadState, req)
         return reply.hasState ? reply.state : nil
+    }
+
+    /// Attaches the file at `path` like `attach(space:_:mode:mediaType:name:)`, without reading it into memory: it
+    /// is sealed and staged chunk by chunk, so a large video costs one chunk of memory. Needs `files` at open.
+    public func attach(
+        space: Data, path: String, mode: FileMode = .sealed, mediaType: String, name: String? = nil
+    ) async throws -> Value {
+        var req = Teisync_Client_V1_AttachPathRequest()
+        req.space = space
+        req.path = path
+        req.mode = mode
+        req.mediaType = mediaType
+        if let name { req.name = name }
+        let reply: Teisync_Client_V1_AttachReply = try await call(.attachPath, req)
+        return reply.value
+    }
+
+    // MARK: Ephemeral channels
+
+    /// Sends an ephemeral message on a channel the schema declares (presence, typing, live location) to the space's
+    /// connected members. Never stored, sealed in private spaces, dropped when offline (it would be stale).
+    /// `ttlMs` 0 uses the channel's own. The server enforces the channel's size and rate.
+    public func send(space: Data, channel: String, _ value: Value, ttlMs: UInt32 = 0) async throws {
+        var req = Teisync_Client_V1_SendRequest()
+        req.space = space
+        req.channel = channel
+        req.value = value
+        req.ttlMs = ttlMs
+        let _: Teisync_Client_V1_SendReply = try await call(.send, req)
+    }
+
+    /// Who is present in `space` on `channel` now: each device's latest message that hasn't expired, newest first.
+    /// Empty while offline.
+    public func presence(space: Data, channel: String) async throws -> [Ephemeral] {
+        var req = Teisync_Client_V1_PresenceRequest()
+        req.space = space
+        req.channel = channel
+        let reply: Teisync_Client_V1_PresenceReply = try await call(.presence, req)
+        return reply.messages
+    }
+
+    // MARK: Account and grants
+
+    /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline
+    /// too. Read it again when `status()` turns `.live`.
+    public func spaces() async throws -> [SpaceGrant] {
+        let reply: Teisync_Client_V1_SpacesReply = try await call(.spaces, Teisync_Client_V1_SpacesRequest())
+        return reply.spaces
+    }
+
+    /// The signed-in account (16 bytes), once the server has told it (after the first connection), else nil.
+    public func account() async throws -> Data? {
+        let reply: Teisync_Client_V1_AccountReply = try await call(.account, Teisync_Client_V1_AccountRequest())
+        return reply.account.isEmpty ? nil : reply.account
+    }
+
+    // MARK: Recovery
+
+    /// A new random recovery code, as the user writes it down (`XXXX-XXXX-…`). Show it once and never keep it.
+    public func newRecoveryCode() async throws -> String {
+        let reply: Teisync_Client_V1_RecoveryCodeReply =
+            try await call(.newRecoveryCode, Teisync_Client_V1_NewRecoveryCodeRequest())
+        return reply.code
+    }
+
+    /// Reads a code the user typed (case, spaces and dashes don't matter) and returns it as written down; throws
+    /// `.invalid` when it isn't a code.
+    public func parseRecoveryCode(_ text: String) async throws -> String {
+        var req = Teisync_Client_V1_ParseRecoveryCodeRequest()
+        req.text = text
+        let reply: Teisync_Client_V1_RecoveryCodeReply = try await call(.parseRecoveryCode, req)
+        return reply.code
+    }
+
+    /// Stores this account's root key on the server sealed under `code`, so a new device can get the account back
+    /// with `recover(code:token:url:)`. Saving again with a new code replaces the old one. Needs the network,
+    /// `accountRoot` and `apiURL`.
+    public func saveRecovery(code: String) async throws {
+        var req = Teisync_Client_V1_SaveRecoveryRequest()
+        req.code = code
+        let _: Teisync_Client_V1_SaveRecoveryReply = try await call(.saveRecovery, req)
+    }
+
+    /// Gets an account back on a new device: fetches the recovery envelope of the account `token` signs in as, from
+    /// `url` (nil for `apiURL`), and opens it with `code`. Returns the account root key (32 bytes): keep it in the
+    /// Keychain and open the client again with it. Throws `.notFound` when the account saved none.
+    public func recover(code: String, token: String, url: String? = nil) async throws -> Data {
+        var req = Teisync_Client_V1_RecoverRequest()
+        req.code = code
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.recover, req)
+        return reply.accountRoot
     }
 
     // MARK: Private spaces
@@ -662,6 +784,76 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_RemoveMemberReply = try await call(.removeMember, req)
     }
 
+    /// Invites the account of `card` to `space` with `role`. It joins only when it accepts; until then it reads
+    /// nothing and isn't a member. With `history` it reads everything written before too once it accepts. Only an
+    /// admin can.
+    public func invite(space: Data, card: Data, role: Role, history: Bool = true) async throws {
+        try await invite(space, .card(card), role, history)
+    }
+
+    /// Invites an account by its id (its card is looked up on the server).
+    public func invite(space: Data, account: Data, role: Role, history: Bool = true) async throws {
+        try await invite(space, .account(account), role, history)
+    }
+
+    private func invite(
+        _ space: Data, _ who: Teisync_Client_V1_InviteRequest.OneOf_Who, _ role: Role, _ history: Bool
+    ) async throws {
+        var req = Teisync_Client_V1_InviteRequest()
+        req.space = space
+        req.who = who
+        req.role = role
+        req.history = history
+        let _: Teisync_Client_V1_InviteReply = try await call(.invite, req)
+    }
+
+    /// The private spaces this account is invited to and hasn't answered, as this device knows them.
+    public func invitations() async throws -> [Invitation] {
+        let reply: Teisync_Client_V1_InvitationsReply =
+            try await call(.invitations, Teisync_Client_V1_InvitationsRequest())
+        return reply.invitations
+    }
+
+    /// Accepts the invitation to `space`: this account becomes a member and the space syncs. Needs the network.
+    public func accept(space: Data) async throws {
+        var req = Teisync_Client_V1_AcceptRequest()
+        req.space = space
+        let _: Teisync_Client_V1_AcceptReply = try await call(.accept, req)
+    }
+
+    /// Declines the invitation to `space`. Needs the network.
+    public func decline(space: Data) async throws {
+        var req = Teisync_Client_V1_DeclineRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DeclineReply = try await call(.decline, req)
+    }
+
+    // MARK: Outbox
+
+    /// The changes waiting to upload, oldest first within each space: `space` nil for every space, `limit` per
+    /// space (0 for all).
+    public func pending(space: Data? = nil, limit: UInt32 = 0) async throws -> [LocalChange] {
+        var req = Teisync_Client_V1_PendingRequest()
+        req.space = space ?? Data()
+        req.limit = limit
+        let reply: Teisync_Client_V1_PendingReply = try await call(.pending, req)
+        return reply.changes
+    }
+
+    /// The changes the server refused for good, with its code and reason.
+    public func couldntSync() async throws -> [CouldntSync] {
+        let reply: Teisync_Client_V1_CouldntSyncReply =
+            try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
+        return reply.changes
+    }
+
+    /// Changes from the server this device couldn't open (a missing key, a bad signature).
+    public func quarantined() async throws -> [Quarantined] {
+        let reply: Teisync_Client_V1_QuarantinedReply =
+            try await call(.quarantined, Teisync_Client_V1_QuarantinedRequest())
+        return reply.changes
+    }
+
     // MARK: Derived ids
 
     /// The account id for `subject` at `issuer` in `tenant`, as the server derives it.
@@ -708,6 +900,11 @@ public final class TeisyncClient: @unchecked Sendable {
     /// What changed, after every local write and every applied server batch.
     public func changes() throws -> TeisyncStream<ChangesItem> {
         try stream(.changes, Teisync_Client_V1_ChangesRequest()) { (item: ChangesItem) in item }
+    }
+
+    /// Other devices' ephemeral messages as they arrive (a message without a value: that device left).
+    public func ephemeral() throws -> TeisyncStream<EphemeralItem> {
+        try stream(.ephemeral, Teisync_Client_V1_EphemeralRequest()) { (item: EphemeralItem) in item }
     }
 }
 

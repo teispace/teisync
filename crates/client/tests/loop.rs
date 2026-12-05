@@ -274,3 +274,16 @@ fn a_change_refused_for_now_goes_up_again_on_its_own() {
     assert!(devs[0].store.pending(space, 10).unwrap().is_empty(), "the change went up once the server took it");
     assert!((2..=5).contains(&sent), "backed off: {sent} pushes");
 }
+
+#[test]
+fn a_server_asking_to_wait_is_obeyed() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 9)];
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    let d = &mut devs[0];
+    let slow_down =
+        Incoming::Error { kind: ErrorKind::Quota, message: "slow down".into(), about: None, retry_after_ms: 7_000 };
+    let acts = d.engine.handle(&mut d.store, 2_000, Event::Received(slow_down)).unwrap();
+    assert_eq!(acts[..2], [Action::Close, Action::ConnectAfter(7_000)], "the wait beats the 1 s backoff");
+}

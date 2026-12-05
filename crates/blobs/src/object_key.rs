@@ -20,9 +20,14 @@ pub enum ObjectKind<'a> {
     Direct,
 }
 
+/// The prefix every object of a blob shares, `{tenant}/b/{blob_id}`: deleting it deletes the file.
+pub fn blob_prefix(tenant: TenantId, blob_id: BlobId) -> String {
+    format!("{}/b/{}", hex(tenant.as_bytes()), blob_id.to_hex())
+}
+
 /// The object key `{tenant}/b/{blob_id}/{c|m|v|d}/…`.
 pub fn object_key(tenant: TenantId, blob_id: BlobId, kind: ObjectKind<'_>) -> Result<String> {
-    let prefix = format!("{}/b/{}", hex(tenant.as_bytes()), blob_id.to_hex());
+    let prefix = blob_prefix(tenant, blob_id);
     Ok(match kind {
         ObjectKind::Chunk(addr) => format!("{prefix}/c/{}", addr.to_hex()),
         ObjectKind::Manifest(addr) => format!("{prefix}/m/{}", addr.to_hex()),

@@ -26,7 +26,7 @@ pub use blob_ref::{
 pub use chunker::{CdcParams, DEFAULT_CHUNK_SIZE};
 pub use error::{BlobError, Result};
 pub use keys::{ChunkKey, FileKey, SpaceChunkKey};
-pub use object_key::{ObjectKind, object_key};
+pub use object_key::{ObjectKind, blob_prefix, object_key};
 pub use plain::{direct, external, inline, open_inline, verify_plain};
 pub use sealed::{
     ChunkingChoice, Manifest, ManifestChunk, SEGMENT_SIZE, SealOptions, SealedChunk, SealedManifest, Sealer,
