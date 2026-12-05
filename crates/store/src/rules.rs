@@ -18,7 +18,7 @@ use crate::sql::Cached;
 use crate::store::{pending_of, rebuild_records, save_base};
 use crate::{ChangeTags, Store, StoreError};
 
-type Key = (SpaceId, CollectionId, RecordId);
+pub(crate) type Key = (SpaceId, CollectionId, RecordId);
 
 fn sub_id(id: u64) -> i64 {
     i64::try_from(id).unwrap_or(-1)
@@ -253,10 +253,8 @@ fn held_in(conn: &Connection, id: u64, space: SpaceId) -> Result<Vec<Key>, Store
 /// Removes from the device each of `keys` that nothing keeps: no subscription holds it, no window lists it, its
 /// space isn't synced in full, and no local change to it is waiting.
 pub(crate) fn drop_unheld(conn: &Connection, schema: &Schema, keys: Vec<Key>) -> Result<ChangeTags, StoreError> {
-    let mut tags = ChangeTags::default();
     let keys: BTreeSet<Key> = keys.into_iter().collect();
-    let mut pending: std::collections::BTreeMap<SpaceId, BTreeSet<(CollectionId, RecordId)>> =
-        std::collections::BTreeMap::new();
+    let mut unheld = Vec::with_capacity(keys.len());
     for (space, coll, id) in keys {
         let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
         let kept: bool = conn.row(
@@ -266,9 +264,24 @@ pub(crate) fn drop_unheld(conn: &Connection, schema: &Schema, keys: Vec<Key>) ->
             params![s, coll.0, i],
             |r| r.get(0),
         )?;
-        if kept {
-            continue;
+        if !kept {
+            unheld.push((space, coll, id));
         }
+    }
+    drop_unless_pending(conn, schema, unheld)
+}
+
+/// Drops records from the device (base and visible state) unless its outbox still changes them.
+pub(crate) fn drop_unless_pending(
+    conn: &Connection,
+    schema: &Schema,
+    keys: impl IntoIterator<Item = Key>,
+) -> Result<ChangeTags, StoreError> {
+    let mut tags = ChangeTags::default();
+    let mut pending: std::collections::BTreeMap<SpaceId, BTreeSet<(CollectionId, RecordId)>> =
+        std::collections::BTreeMap::new();
+    for (space, coll, id) in keys {
+        let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
         if let std::collections::btree_map::Entry::Vacant(e) = pending.entry(space) {
             e.insert(
                 pending_of(conn, space)?

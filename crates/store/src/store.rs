@@ -398,7 +398,7 @@ fn mark_applied(
     Ok(())
 }
 
-fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result<(), StoreError> {
+pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result<(), StoreError> {
     conn.exec(
         "INSERT INTO _ts_space (space, applied_seq) VALUES (?1, ?2) \
          ON CONFLICT(space) DO UPDATE SET applied_seq = max(applied_seq, ?2)",

@@ -2048,6 +2048,25 @@ impl SyncStore for PgStore {
             .collect()
     }
 
+    async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.build_transaction().read_only(true).start().await.pg()?;
+        let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let row = tx
+            .query_opt(
+                "SELECT seq FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq >= $3 AND hlc >= $4
+                 ORDER BY seq LIMIT 1",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(info.floor.0 as i64), &(stamp.as_u64() as i64)],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        Ok(match row {
+            Some(r) => Seq(get::<i64>(&r, 0)? as u64),
+            None => info.seq.next(),
+        })
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;

@@ -19,6 +19,7 @@ mod keys;
 mod read;
 mod rules;
 mod series;
+mod snapshot;
 mod sql;
 mod store;
 mod tags;
@@ -30,6 +31,7 @@ pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name
 pub use keys::{KeyringRows, KeyringUpdate};
 pub use read::Row;
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
+pub use snapshot::SnapshotTook;
 pub use store::{Quarantined, Store, WINDOW_TTL_MS};
 pub use tags::ChangeTags;
 pub use windows::{Subscription, Window};
