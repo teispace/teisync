@@ -15,8 +15,8 @@ use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
-    Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, observe, ops_router,
-    request_timeout, sessions_router,
+    Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, links_router, observe,
+    ops_router, request_timeout, sessions_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -129,7 +129,10 @@ async fn serve<S: SyncStore, B: Bus>(
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
     let timeouts = config.timeouts.core();
     let gw = Arc::new(Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts));
-    let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone())).merge(keys_router(gw.clone()));
+    let mut app = teisync_gateway::router(gw.clone())
+        .merge(devices_router(gw.clone()))
+        .merge(keys_router(gw.clone()))
+        .merge(links_router(gw.clone()));
     if let Some(sessions) = sessions {
         info!(issuer = sessions.issuer(), "sessions on");
         app = app.merge(sessions_router(Arc::new(SessionApi {

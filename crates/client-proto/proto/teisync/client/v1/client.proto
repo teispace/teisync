@@ -107,6 +107,26 @@ enum Method {
   METHOD_ATTACH_PATH = 45;
   // FetchToPathRequest -> FetchToPathReply. May download.
   METHOD_FETCH_TO_PATH = 46;
+  // LinkRequestRequest -> LinkRequestReply. Linking a new device (design §7.4), on the new device. Needs the network.
+  METHOD_LINK_REQUEST = 47;
+  // LinkCodeRequest -> LinkCodeReply. On the new device; waits for a trusted device.
+  METHOD_LINK_CODE = 48;
+  // LinkFinishRequest -> LinkFinishReply. On the new device; waits for the approval.
+  METHOD_LINK_FINISH = 49;
+  // LinkCancelRequest -> LinkCancelReply. On the new device.
+  METHOD_LINK_CANCEL = 50;
+  // LinkRequestsRequest -> LinkRequestsReply. On a trusted device. Needs OpenRequest.account_root and api_url.
+  METHOD_LINK_REQUESTS = 51;
+  // LinkBeginRequest -> LinkBeginReply. On a trusted device; waits for the new device.
+  METHOD_LINK_BEGIN = 52;
+  // LinkApproveRequest -> LinkApproveReply. On a trusted device, after the user confirmed the codes match.
+  METHOD_LINK_APPROVE = 53;
+  // LinkDenyRequest -> LinkDenyReply. On a trusted device.
+  METHOD_LINK_DENY = 54;
+  // DevicesRequest -> DevicesReply. This account's devices (design §7.3). Needs the network.
+  METHOD_DEVICES = 55;
+  // RevokeDeviceRequest -> RevokeDeviceReply. Revokes a device and moves the account's keys on. Needs the network.
+  METHOD_REVOKE_DEVICE = 56;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1003,6 +1023,141 @@ message RecoverReply {
   // The account root key (32 bytes), for OpenRequest.account_root. Keep it in the platform's key store.
   bytes account_root = 1;
 }
+
+// Asks to link this new device to the signed-in account from a device that already holds its keys. The engine
+// keeps the request's secrets until LINK_FINISH or LINK_CANCEL; they never leave it. Fails with NOT_FOUND when the
+// account has no device yet, and with QUOTA past three open requests. A request lapses after five minutes.
+message LinkRequestRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
+// The request, open on the server.
+message LinkRequestReply {
+  // Its id (32 hex characters), as trusted devices list it.
+  string id = 1;
+  // What to show as a QR code: a trusted device that scans it checks this device's key itself.
+  string payload = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+}
+
+// Waits for a trusted device to begin answering, and returns the code to show.
+message LinkCodeRequest {
+  // LinkRequestReply.id.
+  string id = 1;
+}
+
+// The six digits the trusted device shows too.
+message LinkCodeReply {
+  string code = 1;
+}
+
+// Waits for the trusted device's approval (call after LINK_CODE). Open the engine again with the root key it
+// returns. Fails with NOT_FOUND when the request lapsed or was turned down.
+message LinkFinishRequest {
+  // LinkRequestReply.id.
+  string id = 1;
+}
+
+// The account's keys.
+message LinkFinishReply {
+  // The account root key (32 bytes), for OpenRequest.account_root. Keep it in the platform's key store.
+  bytes account_root = 1;
+}
+
+// Ends this device's request and forgets its secrets.
+message LinkCancelRequest {
+  // LinkRequestReply.id.
+  string id = 1;
+}
+
+// The request ended.
+message LinkCancelReply {}
+
+// The open requests to link a new device to this account.
+message LinkRequestsRequest {}
+
+// An open request, oldest first.
+message PendingLink {
+  // Its id.
+  string id = 1;
+  // When the new device made it (Unix milliseconds, the server's clock).
+  int64 created_ms = 2;
+  // When it lapses.
+  int64 expires_ms = 3;
+  // Whether a trusted device has begun answering it.
+  bool challenged = 4;
+}
+
+// The open requests.
+message LinkRequestsReply {
+  repeated PendingLink links = 1;
+}
+
+// Begins answering a request and waits for the new device; returns the code to compare. Show it and ask the user
+// whether the new device shows the same: then LINK_APPROVE, else LINK_DENY. Fails with CONFLICT when another device
+// began answering first.
+message LinkBeginRequest {
+  // PendingLink.id, or the payload scanned from the new device's QR code.
+  string request = 1;
+}
+
+// The request being answered.
+message LinkBeginReply {
+  // Its id, for LINK_APPROVE and LINK_DENY.
+  string id = 1;
+  // The six digits the new device shows too.
+  string code = 2;
+}
+
+// Hands the account's keys to the new device, sealed to it and signed by this account.
+message LinkApproveRequest {
+  // LinkBeginReply.id.
+  string id = 1;
+}
+
+// The answer is on the server.
+message LinkApproveReply {}
+
+// Turns a request down: it ends, and the new device's wait fails.
+message LinkDenyRequest {
+  // PendingLink.id or LinkBeginReply.id.
+  string id = 1;
+}
+
+// The request ended.
+message LinkDenyReply {}
+
+// This account's devices as the server lists them, oldest first, revoked ones included.
+message DevicesRequest {}
+
+// One of the account's devices, its certificate checked against the account's identity.
+message AccountDevice {
+  // The device (16 bytes).
+  bytes device = 1;
+  // When it registered (Unix milliseconds).
+  int64 created_ms = 2;
+  // When it was revoked; absent while it is active.
+  optional int64 revoked_ms = 3;
+}
+
+// The devices.
+message DevicesReply {
+  repeated AccountDevice devices = 1;
+}
+
+// Revokes one of this account's devices (a lost phone) and moves the account's keys on, so it can't read anything
+// written from now on. History stays readable on the devices that remain.
+message RevokeDeviceRequest {
+  // The device (16 bytes). Not this one.
+  bytes device = 1;
+}
+
+// The device is revoked and the account's keys moved on.
+message RevokeDeviceReply {}
 
 // Invites an account to a private space. It joins only when it accepts; until then it reads nothing and isn't a
 // member. Only an admin can. The keys travel with the invitation, so no admin has to be online when it accepts.

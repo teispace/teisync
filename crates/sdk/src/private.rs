@@ -124,6 +124,11 @@ impl Keys {
         self.token.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The HTTP client, the server's URL and the current token (for device links).
+    pub(crate) fn http_parts(&self) -> (reqwest::Client, String, String) {
+        (self.http.clone(), self.url.clone(), self.token())
+    }
+
     pub(crate) async fn set_token(&self, token: &str) {
         token.clone_into(&mut self.token.lock().unwrap_or_else(PoisonError::into_inner));
         *self.registered.lock().await = false;

@@ -15,10 +15,10 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome,
-    DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+    DeviceLink, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0007_audit.sql"),
     include_str!("0008_sessions.sql"),
     include_str!("0009_sessions_device.sql"),
+    include_str!("0011_device_links.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -113,6 +114,24 @@ impl<T> Db<T> for rusqlite::Result<T> {
             StoreError::backend(kind, e)
         })
     }
+}
+
+const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
+
+/// A device link from a row of [`LINK_COLUMNS`].
+fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceLink, StoreError>> {
+    let (id, public, commitment): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+    let (challenge, reveal): (Option<Vec<u8>>, Option<Vec<u8>>) = (r.get(5)?, r.get(6)?);
+    Ok(DeviceLink::from_columns(
+        &id,
+        &public,
+        &commitment,
+        r.get(3)?,
+        r.get(4)?,
+        challenge.as_deref(),
+        reveal.as_deref(),
+        r.get(7)?,
+    ))
 }
 
 fn corrupt(what: &str) -> StoreError {
@@ -809,6 +828,121 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn link_create(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        link: DeviceLink,
+        max_open: u32,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let key = params![t.as_bytes(), a.as_bytes(), now_ms];
+            tx.execute("DELETE FROM device_links WHERE tenant_id = ?1 AND account_id = ?2 AND expires_ms <= ?3", key)
+                .db()?;
+            let open: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM device_links WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if open >= i64::from(max_open) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    t.as_bytes(),
+                    a.as_bytes(),
+                    link.id,
+                    link.public,
+                    link.commitment,
+                    link.created_ms,
+                    link.expires_ms
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn links(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<DeviceLink>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {LINK_COLUMNS} FROM device_links WHERE tenant_id = ?1 AND account_id = ?2 AND expires_ms > ?3
+                     ORDER BY created_ms, link_id"
+                ))
+                .db()?;
+            let rows = stmt.query_map(params![t.as_bytes(), a.as_bytes(), now_ms], link_row).db()?;
+            rows.map(|r| r.db().and_then(|r| r)).collect()
+        })
+        .await
+    }
+
+    async fn link(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> Result<Option<DeviceLink>, StoreError> {
+        call(&self.reader, move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {LINK_COLUMNS} FROM device_links
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND link_id = ?3 AND expires_ms > ?4"
+                ),
+                params![t.as_bytes(), a.as_bytes(), id, now_ms],
+                link_row,
+            )
+            .optional()
+            .db()?
+            .transpose()
+        })
+        .await
+    }
+
+    async fn link_step(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let sql = format!(
+            "UPDATE device_links SET {col} = ?5
+             WHERE tenant_id = ?1 AND account_id = ?2 AND link_id = ?3 AND expires_ms > ?4 AND {col} IS NULL{after}"
+        );
+        call(&self.writer, move |conn| {
+            let n = conn.execute(&sql, params![t.as_bytes(), a.as_bytes(), id, now_ms, value]).db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn link_delete(&self, t: TenantId, a: AccountId, id: [u8; 16]) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM device_links WHERE tenant_id = ?1 AND account_id = ?2 AND link_id = ?3",
+                    params![t.as_bytes(), a.as_bytes(), id],
+                )
+                .db()?;
+            Ok(n == 1)
         })
         .await
     }

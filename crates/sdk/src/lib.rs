@@ -39,6 +39,8 @@ mod files;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "private")]
+mod link;
+#[cfg(feature = "private")]
 mod private;
 mod transport;
 
@@ -48,6 +50,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub use ephemeral::Ephemeral;
 #[cfg(feature = "files")]
 pub use files::{FileMode, FilesConfig};
+#[cfg(feature = "private")]
+pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
 pub use private::AccountDevice;
 pub use teisync_client::{KeysError, SyncStatus};
@@ -82,6 +86,16 @@ pub mod keys {
 #[cfg(feature = "private")]
 pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Result<keys::AccountKeys, Error> {
     private::recover(url, token, code).await
+}
+
+/// Asks to link this new device to the signed-in account from a device that already holds its keys (design §7.4):
+/// opens a short-lived request at `url` with the app's `token`. Show [`LinkRequest::payload`] as a QR code or the
+/// six digits from [`LinkRequest::code`], then [`LinkRequest::finish`] returns the account keys once the user
+/// approves on the trusted device ([`Client::link_begin`], [`Client::link_approve`]). The server relays the request
+/// and never sees a key. An account has at most three requests open; each lapses after five minutes.
+#[cfg(feature = "private")]
+pub async fn link_request(url: &str, token: &str) -> Result<LinkRequest, Error> {
+    link::request(url, token).await
 }
 
 /// What went wrong.
@@ -680,6 +694,36 @@ impl Client {
     #[cfg(feature = "private")]
     pub async fn revoke_device(&self, device: DeviceId) -> Result<(), Error> {
         self.keys()?.revoke(device).await
+    }
+
+    /// The open requests to link a new device to this account, oldest first (see [`link_request`]).
+    #[cfg(feature = "private")]
+    pub async fn link_requests(&self) -> Result<Vec<PendingLink>, Error> {
+        self.keys()?.link_requests().await
+    }
+
+    /// Begins answering a link request: `request` is its id from [`Client::link_requests`], or the payload scanned
+    /// from the new device's QR code (which also checks the new device's key). Waits for the new device, then
+    /// returns the six-digit code: show it and ask the user whether the new device shows the same, then call
+    /// [`Client::link_approve`], or [`Client::link_deny`] when they differ. Fails with a 409 when another device
+    /// began answering first.
+    #[cfg(feature = "private")]
+    pub async fn link_begin(&self, request: &str) -> Result<LinkApproval, Error> {
+        self.keys()?.link_begin(request).await
+    }
+
+    /// Hands the account's keys to the new device, sealed to it and signed by this account, after the user
+    /// confirmed the codes match. The new device then gets the account's newer box keys from this device as soon as
+    /// it announces itself (design §7.3).
+    #[cfg(feature = "private")]
+    pub async fn link_approve(&self, approval: &LinkApproval) -> Result<(), Error> {
+        self.keys()?.link_approve(approval).await
+    }
+
+    /// Turns down a link request (by its id): it ends, and the new device's wait fails.
+    #[cfg(feature = "private")]
+    pub async fn link_deny(&self, id: &str) -> Result<(), Error> {
+        self.keys()?.link_deny(id).await
     }
 
     /// Removes an account by its id (its card names its identity).

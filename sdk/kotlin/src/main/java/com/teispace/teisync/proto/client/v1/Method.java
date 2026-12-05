@@ -388,6 +388,86 @@ public enum Method
    * <code>METHOD_FETCH_TO_PATH = 46;</code>
    */
   METHOD_FETCH_TO_PATH(46),
+  /**
+   * <pre>
+   * LinkRequestRequest -&gt; LinkRequestReply. Linking a new device (design §7.4), on the new device. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_LINK_REQUEST = 47;</code>
+   */
+  METHOD_LINK_REQUEST(47),
+  /**
+   * <pre>
+   * LinkCodeRequest -&gt; LinkCodeReply. On the new device; waits for a trusted device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_CODE = 48;</code>
+   */
+  METHOD_LINK_CODE(48),
+  /**
+   * <pre>
+   * LinkFinishRequest -&gt; LinkFinishReply. On the new device; waits for the approval.
+   * </pre>
+   *
+   * <code>METHOD_LINK_FINISH = 49;</code>
+   */
+  METHOD_LINK_FINISH(49),
+  /**
+   * <pre>
+   * LinkCancelRequest -&gt; LinkCancelReply. On the new device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_CANCEL = 50;</code>
+   */
+  METHOD_LINK_CANCEL(50),
+  /**
+   * <pre>
+   * LinkRequestsRequest -&gt; LinkRequestsReply. On a trusted device. Needs OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_LINK_REQUESTS = 51;</code>
+   */
+  METHOD_LINK_REQUESTS(51),
+  /**
+   * <pre>
+   * LinkBeginRequest -&gt; LinkBeginReply. On a trusted device; waits for the new device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_BEGIN = 52;</code>
+   */
+  METHOD_LINK_BEGIN(52),
+  /**
+   * <pre>
+   * LinkApproveRequest -&gt; LinkApproveReply. On a trusted device, after the user confirmed the codes match.
+   * </pre>
+   *
+   * <code>METHOD_LINK_APPROVE = 53;</code>
+   */
+  METHOD_LINK_APPROVE(53),
+  /**
+   * <pre>
+   * LinkDenyRequest -&gt; LinkDenyReply. On a trusted device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_DENY = 54;</code>
+   */
+  METHOD_LINK_DENY(54),
+  /**
+   * <pre>
+   * DevicesRequest -&gt; DevicesReply. This account's devices (design §7.3). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DEVICES = 55;</code>
+   */
+  METHOD_DEVICES(55),
+  /**
+   * <pre>
+   * RevokeDeviceRequest -&gt; RevokeDeviceReply. Revokes a device and moves the account's keys on. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_DEVICE = 56;</code>
+   */
+  METHOD_REVOKE_DEVICE(56),
   UNRECOGNIZED(-1),
   ;
 
@@ -763,6 +843,86 @@ public enum Method
    * <code>METHOD_FETCH_TO_PATH = 46;</code>
    */
   public static final int METHOD_FETCH_TO_PATH_VALUE = 46;
+  /**
+   * <pre>
+   * LinkRequestRequest -&gt; LinkRequestReply. Linking a new device (design §7.4), on the new device. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_LINK_REQUEST = 47;</code>
+   */
+  public static final int METHOD_LINK_REQUEST_VALUE = 47;
+  /**
+   * <pre>
+   * LinkCodeRequest -&gt; LinkCodeReply. On the new device; waits for a trusted device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_CODE = 48;</code>
+   */
+  public static final int METHOD_LINK_CODE_VALUE = 48;
+  /**
+   * <pre>
+   * LinkFinishRequest -&gt; LinkFinishReply. On the new device; waits for the approval.
+   * </pre>
+   *
+   * <code>METHOD_LINK_FINISH = 49;</code>
+   */
+  public static final int METHOD_LINK_FINISH_VALUE = 49;
+  /**
+   * <pre>
+   * LinkCancelRequest -&gt; LinkCancelReply. On the new device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_CANCEL = 50;</code>
+   */
+  public static final int METHOD_LINK_CANCEL_VALUE = 50;
+  /**
+   * <pre>
+   * LinkRequestsRequest -&gt; LinkRequestsReply. On a trusted device. Needs OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_LINK_REQUESTS = 51;</code>
+   */
+  public static final int METHOD_LINK_REQUESTS_VALUE = 51;
+  /**
+   * <pre>
+   * LinkBeginRequest -&gt; LinkBeginReply. On a trusted device; waits for the new device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_BEGIN = 52;</code>
+   */
+  public static final int METHOD_LINK_BEGIN_VALUE = 52;
+  /**
+   * <pre>
+   * LinkApproveRequest -&gt; LinkApproveReply. On a trusted device, after the user confirmed the codes match.
+   * </pre>
+   *
+   * <code>METHOD_LINK_APPROVE = 53;</code>
+   */
+  public static final int METHOD_LINK_APPROVE_VALUE = 53;
+  /**
+   * <pre>
+   * LinkDenyRequest -&gt; LinkDenyReply. On a trusted device.
+   * </pre>
+   *
+   * <code>METHOD_LINK_DENY = 54;</code>
+   */
+  public static final int METHOD_LINK_DENY_VALUE = 54;
+  /**
+   * <pre>
+   * DevicesRequest -&gt; DevicesReply. This account's devices (design §7.3). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DEVICES = 55;</code>
+   */
+  public static final int METHOD_DEVICES_VALUE = 55;
+  /**
+   * <pre>
+   * RevokeDeviceRequest -&gt; RevokeDeviceReply. Revokes a device and moves the account's keys on. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_DEVICE = 56;</code>
+   */
+  public static final int METHOD_REVOKE_DEVICE_VALUE = 56;
 
 
   @java.lang.Override
@@ -832,6 +992,16 @@ public enum Method
       case 44: return METHOD_PENDING;
       case 45: return METHOD_ATTACH_PATH;
       case 46: return METHOD_FETCH_TO_PATH;
+      case 47: return METHOD_LINK_REQUEST;
+      case 48: return METHOD_LINK_CODE;
+      case 49: return METHOD_LINK_FINISH;
+      case 50: return METHOD_LINK_CANCEL;
+      case 51: return METHOD_LINK_REQUESTS;
+      case 52: return METHOD_LINK_BEGIN;
+      case 53: return METHOD_LINK_APPROVE;
+      case 54: return METHOD_LINK_DENY;
+      case 55: return METHOD_DEVICES;
+      case 56: return METHOD_REVOKE_DEVICE;
       default: return null;
     }
   }

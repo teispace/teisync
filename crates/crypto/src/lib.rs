@@ -15,6 +15,7 @@ pub mod delivery;
 pub mod ephemeral;
 mod error;
 pub mod keys;
+pub mod link;
 pub mod membership;
 mod prim;
 pub mod recovery;

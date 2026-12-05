@@ -45,6 +45,14 @@ pub fn seal_to(recipient: BoxPublic, purpose: &str, ctx: &[u8], secret: &[u8]) -
     Ok(Sealed { recipient, enc: e, ct })
 }
 
+/// Opens `s`, sealed to `keys` for `purpose` and `ctx`.
+pub(crate) fn open_sealed(keys: &BoxKeys, s: &Sealed, purpose: &str, ctx: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if s.recipient != keys.public() {
+        return Err(CryptoError::Decrypt);
+    }
+    open_with(keys.secret(), s, purpose, ctx)
+}
+
 fn open_with(sk: &BoxSecret, s: &Sealed, purpose: &str, ctx: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let enc = Encapped::from_bytes(&s.enc).map_err(|_| CryptoError::Malformed("encapsulated key"))?;
     hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, BoxKem>(

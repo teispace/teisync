@@ -11,10 +11,10 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
-    OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
-    StoredDevice, StoredWindow,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -323,6 +323,54 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// The last key seq of a space (0: none yet).
     fn key_head(&self, tenant: TenantId, space: SpaceId) -> impl Future<Output = Result<Seq, StoreError>> + Send;
+
+    /// Stores a new device link for `account` unless it already has `max_open` that haven't lapsed (then `false`).
+    /// Lapsed links of the account go first.
+    fn link_create(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        link: DeviceLink,
+        max_open: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// `account`'s device links that haven't lapsed, oldest first.
+    fn links(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<DeviceLink>, StoreError>> + Send;
+
+    /// One of `account`'s device links, if it hasn't lapsed.
+    fn link(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<DeviceLink>, StoreError>> + Send;
+
+    /// Writes one step of a link: only once, only after the step before it, and only while it hasn't lapsed.
+    /// `false` when it couldn't.
+    fn link_step(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Deletes a link; `false` when there was none.
+    fn link_delete(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        id: [u8; 16],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// The bytes of files a space holds (for quotas).
     fn space_blob_bytes(
