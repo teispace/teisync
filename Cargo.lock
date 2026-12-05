@@ -2802,6 +2802,7 @@ dependencies = [
  "serde_json",
  "teisync-blobs",
  "teisync-client",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
  "teisync-proto",

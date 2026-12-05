@@ -36,6 +36,15 @@ const ENGINE_DDL: &[&str] = &[
     // Remote changes this device couldn't open (no key yet, or a bad signature), kept as the envelope bytes.
     "CREATE TABLE IF NOT EXISTS _ts_quarantine (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      seq INTEGER NOT NULL, reason TEXT NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",
+    // The keyring (design §7.3): secrets are sealed by the caller before they get here.
+    "CREATE TABLE IF NOT EXISTS _ts_key_space (space BLOB PRIMARY KEY NOT NULL, private INTEGER NOT NULL DEFAULT 0, \
+     cursor INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_key_epoch (space BLOB NOT NULL, epoch INTEGER NOT NULL, sealed BLOB NOT NULL, \
+     PRIMARY KEY (space, epoch)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_key_member (space BLOB NOT NULL, idx INTEGER NOT NULL, entry BLOB NOT NULL, \
+     PRIMARY KEY (space, idx)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
+     PRIMARY KEY (space, device)) WITHOUT ROWID",
 ];
 
 /// Prepares a connection: pragmas, engine tables, collection tables, and columns a newer schema added.

@@ -361,15 +361,21 @@ message Fetch {
 }
 
 // Both ways: membership and key epochs. Opaque to the server in private spaces.
+// S to C, a space's key log is the scope {space_id, bucket: "keys"}: a Fetch on it pulls key events, and a Poke on
+// it says the key log's head. Wrapped keys go only to their account, so a receiver sees gaps; prev_seq says which
+// seq an event follows for this receiver.
 message KeyEvent {
   // The space (16 bytes).
   bytes space_id = 1;
   // The key epoch it concerns.
   uint64 epoch = 2;
-  // Its place in the membership sub-log (0 when not yet assigned).
+  // Its place in the space's key log (0 when not yet assigned).
   uint64 seq = 3;
-  // The signed event (crypto crate format).
+  // The signed event (crypto crate format). Empty: nothing for this receiver up to seq.
   bytes payload = 4;
+  // The key seq this event follows for its receiver; everything between is not for it. A receiver that hasn't
+  // reached prev_seq missed an event and pulls.
+  uint64 prev_seq = 5;
 }
 
 // Both ways: presence, typing, live location. Never stored.

@@ -231,6 +231,11 @@ pub struct DeviceCert {
 }
 
 impl DeviceCert {
+    /// The postcard bytes (what `POST /v1/devices` takes).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("device certificate"))
+    }
+
     /// Checks the certificate and returns the device's public keys.
     pub fn verify(&self) -> Result<(DeviceId, DevicePublic), CryptoError> {
         verify(&self.account, "device-cert", &cert_bytes(&self.body), &self.sig)?;

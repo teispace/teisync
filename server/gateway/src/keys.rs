@@ -1,0 +1,120 @@
+//! Private spaces' keys over HTTP (design §7.3), with the same bearer token as sync. The server stores and relays
+//! key events; connected members get them on their sync connection.
+//!
+//! - `POST /v1/spaces` `{"id": "<uuid>", "kind": "<kind>"}`: creates a private space with the caller as its only
+//!   member and admin (201; 200 when the caller already made it; 409 when the id is taken).
+//! - `POST /v1/spaces/{space}/keys` `{"events": ["<hex of a postcard KeyPayload>", …]}`: appends key events in one
+//!   transaction: membership entries, device certificates, wrapped epoch keys (200 `{"seqs": [..]}`; 409 when
+//!   another admin changed the membership first: pull the space's keys and build the change again).
+//! - `GET /v1/accounts/{account}/card`: an account's card, `{"card": "<hex>"}` (404 when it has none). Members
+//!   use it to add the account to a space.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use teisync_auth::Authenticator;
+use teisync_bus::Bus;
+use teisync_foundation::{AccountId, ErrorKind, SpaceId};
+use teisync_server_core::{CoreError, MAX_KEY_EVENTS};
+use teisync_storage::{StoreError, SyncStore};
+
+use crate::Gateway;
+use crate::devices::refusal;
+use crate::rest::{fail, hex, principal, unhex_vec};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpaceIn {
+    id: String,
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysIn {
+    events: Vec<String>,
+}
+
+/// The routes, on the gateway's state.
+pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/spaces", post(create::<S, A, B>))
+        .route("/v1/spaces/{space}/keys", post(post_keys::<S, A, B>))
+        .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
+        .with_state(gw)
+}
+
+fn keys_refusal(e: &CoreError) -> Response {
+    match e {
+        CoreError::Refused(ErrorKind::Conflict, why) => fail(StatusCode::CONFLICT, why),
+        CoreError::Refused(ErrorKind::TooLarge, why) => fail(StatusCode::PAYLOAD_TOO_LARGE, why),
+        CoreError::Store(StoreError::SpaceNotFound) => fail(StatusCode::NOT_FOUND, "no such space"),
+        e => refusal(e),
+    }
+}
+
+async fn create<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+    Json(body): Json<SpaceIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = body.id.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    match gw.server.create_private_space(p.tenant, p.account, space, &body.kind).await {
+        Ok(true) => StatusCode::CREATED.into_response(),
+        Ok(false) => StatusCode::OK.into_response(),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn post_keys<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<KeysIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    if body.events.len() > MAX_KEY_EVENTS {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "too many key events");
+    }
+    let Some(events) = body.events.iter().map(|e| unhex_vec(e)).collect::<Option<Vec<_>>>() else {
+        return fail(StatusCode::BAD_REQUEST, "events must be hex");
+    };
+    match gw.server.post_keys(p.tenant, p.account, space, events).await {
+        Ok(posted) => {
+            let seqs: Vec<u64> = posted.seqs.iter().map(|s| s.0).collect();
+            gw.publish_keys(p.tenant, posted).await;
+            Json(serde_json::json!({ "seqs": seqs })).into_response()
+        }
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn card<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(account): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(account) = account.parse::<AccountId>() else { return fail(StatusCode::BAD_REQUEST, "bad account id") };
+    match gw.server.account_card(p.tenant, account).await {
+        Ok(Some(card)) => Json(serde_json::json!({ "card": hex(&card) })).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "no card for this account"),
+        Err(e) => keys_refusal(&e),
+    }
+}

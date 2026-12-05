@@ -12,11 +12,12 @@ use prost::Message;
 use teisync_crypto::CryptoError;
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
 use teisync_crypto::sealed::{SealInput, SealedChange};
-use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, SpaceId};
+use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, Seq, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
 use teisync_schema::Schema;
+use teisync_store::{Store, StoreError};
 
 /// A change set as it travels.
 #[derive(Clone, PartialEq, Debug)]
@@ -135,6 +136,16 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn device_keys(&self) -> Option<Arc<DeviceKeys>>;
     /// A member device's signing key in `space` (from its certificate).
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic>;
+    /// The last key seq applied in `space`, for keyrings fed by the server's key events (design §7.3); `None`
+    /// (the default) when this keyring takes no key events, and the engine ignores them.
+    fn key_cursor(&self, _space: SpaceId) -> Option<Seq> {
+        None
+    }
+    /// Applies the key event at `seq` (an empty payload only moves the cursor) and stores the result. Returns
+    /// whether keys changed. Events that don't check out are skipped, and the cursor moves past them.
+    fn receive(&self, _store: &mut Store, _space: SpaceId, _seq: Seq, _payload: &[u8]) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 }
 
 /// No private spaces: everything travels plain.

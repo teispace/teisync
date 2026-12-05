@@ -353,6 +353,18 @@ signed.
   Old data is not re-encrypted.
 - A backward key chain gives new members history, if the space's policy allows.
 - A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- **Delivery (phase 1).** Each private space has a **key log** with its own seq, separate from changes. Its events
+  are `KeyPayload`s, each signed by an account identity: a membership entry (public: the server replays it and
+  mirrors it into the space's members, so it enforces the log without writing it), a member device's certificate,
+  or an epoch key HPKE-wrapped to one account and signed by the admin who wrapped it (an unsigned wrap could come
+  from anyone). Members post batches over HTTP (`POST /v1/spaces/{id}/keys`, one transaction, so a removal, its
+  rotation and the new wraps land together; a stale log index answers `409`). A wrap reaches only its account's
+  sessions; every receiver gets each event with `prev`, the seq it follows for that receiver, so a gap it can't
+  explain triggers `PullKeys`. Accounts publish a signed **card** (AIK + ABK) when they register a device, and
+  members look cards up by account (`GET /v1/accounts/{id}/card`). Any signed-in account can create a private
+  space (`POST /v1/spaces`) as its first admin; the admin API can still create one for an app's backend.
+- **On the device** the keyring lives in the local database: epoch keys and device seeds sealed under the AVK, the
+  membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
   migration**: only how keys reach devices changes.
 
@@ -781,5 +793,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 |---|---|---|
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
+| 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -11,11 +11,15 @@
 //! - **Reconnect:** exponential backoff from 1 s to 60 s with jitter, reset by a successful handshake.
 //! - **Private spaces:** changes are sealed on push and opened on receive with a [`Keyring`]; a change this
 //!   device can't open goes to the store's quarantine and the stream goes on.
+//! - **Keys:** a [`StoreKeyring`] keeps keys in the device store and takes the space key logs the server relays
+//!   (membership, device certificates, wrapped epoch keys), in order per space.
 
 mod engine;
+mod keys;
 mod msg;
 mod seal;
 
 pub use engine::{Action, Event, SyncEngine, SyncStatus};
+pub use keys::{KeysError, StoreKeyring};
 pub use msg::{Incoming, Outgoing, PushOutcome};
 pub use seal::{Envelope, Keyring, MemoryKeyring, NoKeys, SealError, open, seal};

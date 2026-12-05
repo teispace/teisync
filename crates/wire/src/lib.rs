@@ -8,6 +8,9 @@
 //! A space's log is the scope `{space_id, bucket: ""}`. `Pull` travels as a `Fetch` with no record keys and the
 //! cursor as page token. Change sets travel as [`Envelope`]s: plain, or sealed in private spaces (the engine
 //! seals and opens them; the codec maps both forms).
+//!
+//! A space's key log is the scope `{space_id, bucket: "keys"}`: `PullKeys` is a `Fetch` on it, `KeyPoke` a `Poke`
+//! on it, and key events travel as `KeyEvent` frames.
 
 use std::collections::BTreeMap;
 
@@ -30,6 +33,17 @@ fn space_of(scope: Option<&pb::Scope>) -> Result<SpaceId, ProtoError> {
 
 fn scope(space: SpaceId) -> pb::Scope {
     pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }
+}
+
+/// The bucket name of a space's key log scope.
+pub const KEYS_BUCKET: &str = "keys";
+
+fn keys_scope(space: SpaceId) -> pb::Scope {
+    pb::Scope { space_id: space.as_bytes().to_vec(), bucket: KEYS_BUCKET.into() }
+}
+
+fn is_keys(scope: Option<&pb::Scope>) -> bool {
+    scope.is_some_and(|s| s.bucket == KEYS_BUCKET)
 }
 
 fn unenvelope(e: Option<pb::ChangeEnvelope>) -> Result<Envelope, ProtoError> {
@@ -193,6 +207,16 @@ impl ClientCodec {
                     limit: 0,
                 })
             }
+            Outgoing::PullKeys { space, after } => {
+                self.next_request += 1;
+                Body::Fetch(pb::Fetch {
+                    request_id: self.next_request,
+                    scope: Some(keys_scope(space)),
+                    records: Vec::new(),
+                    page_token: self.cursor(after),
+                    limit: 0,
+                })
+            }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
             Outgoing::Subscribe { id, stream, params } => Body::Subscribe(pb::Subscribe {
                 subscription_id: id,
@@ -238,7 +262,16 @@ impl ClientCodec {
                     .map(|s| Ok((Seq(s.seq), unenvelope(s.change)?)))
                     .collect::<Result<_, ProtoError>>()?,
             },
+            Body::Poke(p) if is_keys(p.scope.as_ref()) => {
+                Incoming::KeyPoke { space: space_of(p.scope.as_ref())?, seq: Seq(p.seq) }
+            }
             Body::Poke(p) => Incoming::Poke { space: space_of(p.scope.as_ref())?, seq: Seq(p.seq) },
+            Body::KeyEvent(k) => Incoming::KeyEvent {
+                space: SpaceId::from_bytes(id16(&k.space_id, "key_event.space_id")?),
+                seq: Seq(k.seq),
+                prev: Seq(k.prev_seq),
+                payload: k.payload,
+            },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
             Body::Error(e) => Incoming::Error { kind: error_kind(e.code), message: e.message },
             Body::StreamStatus(st) => match st.error {
@@ -288,6 +321,7 @@ impl ServerCodec {
                 let cursors = h
                     .positions
                     .iter()
+                    .filter(|p| !is_keys(p.scope.as_ref()))
                     .map(|p| Ok((space_of(p.scope.as_ref())?, cursor_seq(&p.cursor))))
                     .collect::<Result<_, ProtoError>>()?;
                 let backend_epoch =
@@ -310,6 +344,12 @@ impl ServerCodec {
                 }
                 self.push_requests.insert(space, p.request_id);
                 ClientFrame::Msg(Outgoing::Push { space, changes })
+            }
+            Body::Fetch(f) if f.records.is_empty() && is_keys(f.scope.as_ref()) => {
+                ClientFrame::Msg(Outgoing::PullKeys {
+                    space: space_of(f.scope.as_ref())?,
+                    after: cursor_seq(&f.page_token),
+                })
             }
             Body::Fetch(f) if f.records.is_empty() => ClientFrame::Msg(Outgoing::Pull {
                 space: space_of(f.scope.as_ref())?,
@@ -360,6 +400,14 @@ impl ServerCodec {
                 })
             }
             Incoming::Poke { space, seq } => Body::Poke(pb::Poke { scope: Some(scope(space)), seq: seq.0 }),
+            Incoming::KeyPoke { space, seq } => Body::Poke(pb::Poke { scope: Some(keys_scope(space)), seq: seq.0 }),
+            Incoming::KeyEvent { space, seq, prev, payload } => Body::KeyEvent(pb::KeyEvent {
+                space_id: space.as_bytes().to_vec(),
+                epoch: 0,
+                seq: seq.0,
+                payload,
+                prev_seq: prev.0,
+            }),
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })
             }

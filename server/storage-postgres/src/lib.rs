@@ -17,10 +17,10 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
-    KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredWindow,
-    SyncStore, plan_commit,
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
+    KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
+    RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_blobs.sql"),
     include_str!("migrations/0003_devices.sql"),
     include_str!("migrations/0004_windows.sql"),
+    include_str!("migrations/0005_keys.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -514,6 +515,204 @@ impl SyncStore for PgStore {
         };
         tx.commit().await.pg()?;
         Ok(out)
+    }
+
+    async fn account_card_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        card: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+        let pinned: Option<Vec<u8>> = tx
+            .query_opt("SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+            .await
+            .pg()?
+            .map(|r| r.get(0));
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
+            &[&tb, &ab, &card],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
+        let client = self.client().await?;
+        Ok(client
+            .query_opt(
+                "SELECT card FROM account_cards WHERE tenant_id = $1 AND account_id = $2",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0)))
+    }
+
+    async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                "SELECT account_id FROM account_identities WHERE tenant_id = $1 AND identity = $2
+                 ORDER BY created_ms LIMIT 1",
+                &[&&t.as_bytes()[..], &&identity[..]],
+            )
+            .await
+            .pg()?
+            .map(|r| get_id(&r, 0, AccountId::from_slice, "account id"))
+            .transpose()
+    }
+
+    async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        // The space row's lock orders key appends like change commits.
+        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let indexes: Vec<i64> = batch.events.iter().filter_map(|e| e.member_index.map(|i| i as i64)).collect();
+        if !indexes.is_empty() {
+            let taken = tx
+                .query_opt(
+                    "SELECT 1 FROM key_events WHERE tenant_id = $1 AND space_id = $2 AND member_index = ANY($3)",
+                    &[&tb, &sb, &indexes],
+                )
+                .await
+                .pg()?;
+            if taken.is_some() {
+                return Ok(KeyAppend::IndexTaken);
+            }
+        }
+        let head: i64 = get(
+            &tx.query_one(
+                "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",
+                &[&tb, &sb],
+            )
+            .await
+            .pg()?,
+            0,
+        )?;
+        let stmt = tx
+            .prepare_cached(
+                "INSERT INTO key_events
+                 (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            )
+            .await
+            .pg()?;
+        let mut seqs = Vec::with_capacity(batch.events.len());
+        for (n, e) in batch.events.iter().enumerate() {
+            let seq = head + 1 + n as i64;
+            let index = e.member_index.map(|i| i as i64);
+            let recipient = e.recipient.as_ref().map(|a| &a.as_bytes()[..]);
+            tx.execute(
+                &stmt,
+                &[
+                    &tb,
+                    &sb,
+                    &seq,
+                    &e.kind.code(),
+                    &index,
+                    &recipient,
+                    &&e.sender.as_bytes()[..],
+                    &i64::from(e.epoch),
+                    &e.payload,
+                    &e.created_ms,
+                ],
+            )
+            .await
+            .pg()?;
+            seqs.push(Seq(seq as u64));
+        }
+        upsert_members(&tx, t, s, &batch.members).await?;
+        tx.commit().await.pg()?;
+        Ok(KeyAppend::Appended(seqs))
+    }
+
+    async fn key_events_after(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        a: AccountId,
+        after: Seq,
+        limit: u32,
+    ) -> Result<KeyPage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).start().await.pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let head: i64 = get(
+            &tx.query_one(
+                "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",
+                &[&tb, &sb],
+            )
+            .await
+            .pg()?,
+            0,
+        )?;
+        let rows = tx
+            .query(
+                "SELECT seq, kind, epoch, payload FROM key_events
+                 WHERE tenant_id = $1 AND space_id = $2 AND seq > $3 AND seq <= $4
+                   AND (recipient IS NULL OR recipient = $5)
+                 ORDER BY seq LIMIT $6",
+                &[&tb, &sb, &(after.0 as i64), &head, &&a.as_bytes()[..], &(i64::from(limit) + 1)],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        let has_more = rows.len() > limit as usize;
+        let events = rows
+            .iter()
+            .take(limit as usize)
+            .map(|r| {
+                Ok(StoredKeyEvent {
+                    seq: get_seq(r, 0)?,
+                    kind: KeyEventKind::from_code(get(r, 1)?).ok_or_else(|| corrupt("key event kind"))?,
+                    epoch: u32::try_from(get::<i64>(r, 2)?).map_err(|_| corrupt("key epoch"))?,
+                    payload: get(r, 3)?,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let head = Seq((head as u64).max(after.0));
+        let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
+        Ok(KeyPage { events, upto, has_more })
+    }
+
+    async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query(
+                "SELECT payload FROM key_events WHERE tenant_id = $1 AND space_id = $2 AND member_index IS NOT NULL
+                 ORDER BY member_index",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..]],
+            )
+            .await
+            .pg()?
+            .iter()
+            .map(|r| get(r, 0))
+            .collect()
+    }
+
+    async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
+        let client = self.client().await?;
+        get_seq(
+            &client
+                .query_one(
+                    "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..]],
+                )
+                .await
+                .pg()?,
+            0,
+        )
     }
 
     async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {

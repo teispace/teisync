@@ -88,6 +88,8 @@ pub struct SyncEngine {
     spaces: BTreeSet<SpaceId>,
     in_flight: BTreeMap<SpaceId, usize>,
     pulling: BTreeSet<SpaceId>,
+    key_pulls: BTreeSet<SpaceId>,
+    key_wanted: BTreeMap<SpaceId, Seq>,
     failures: u32,
     jitter_seed: u64,
     last_heard_ms: u64,
@@ -105,6 +107,8 @@ impl SyncEngine {
             spaces: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             pulling: BTreeSet::new(),
+            key_pulls: BTreeSet::new(),
+            key_wanted: BTreeMap::new(),
             failures: 0,
             jitter_seed,
             last_heard_ms: 0,
@@ -186,16 +190,7 @@ impl SyncEngine {
                     out.push(Action::Send(Outgoing::Unsubscribe { id }));
                 }
             }
-            Event::KeysChanged => {
-                self.reopen_quarantined(store)?;
-                if self.conn == Conn::Live {
-                    self.spaces.extend(store.pending_spaces()?);
-                    let spaces: Vec<_> = self.spaces.iter().copied().collect();
-                    for s in spaces {
-                        self.push_next(store, s, &mut out)?;
-                    }
-                }
-            }
+            Event::KeysChanged => self.keys_changed(store, &mut out)?,
         }
         self.update_status(&mut out);
         Ok(out)
@@ -204,6 +199,63 @@ impl SyncEngine {
     fn reset_session(&mut self) {
         self.in_flight.clear();
         self.pulling.clear();
+        self.key_pulls.clear();
+        self.key_wanted.clear();
+    }
+
+    /// Opens what the new keys open and pushes private changes that were waiting for a key.
+    fn keys_changed(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        self.reopen_quarantined(store)?;
+        if self.conn == Conn::Live {
+            self.spaces.extend(store.pending_spaces()?);
+            let spaces: Vec<_> = self.spaces.iter().copied().collect();
+            for s in spaces {
+                self.push_next(store, s, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks for a space's key events after what we have, unless a pull is already out; remembers `upto` so the
+    /// pull is repeated if its answer stops short of it.
+    fn pull_keys(&mut self, space: SpaceId, have: Seq, upto: Seq, out: &mut Vec<Action>) {
+        let w = self.key_wanted.entry(space).or_default();
+        *w = (*w).max(upto);
+        if self.key_pulls.insert(space) {
+            out.push(Action::Send(Outgoing::PullKeys { space, after: have }));
+        }
+    }
+
+    /// One key event: applied when everything before it for this account is here (`prev`), else a pull.
+    fn key_event(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        seq: Seq,
+        prev: Seq,
+        payload: &[u8],
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        let Some(have) = self.keyring.key_cursor(space) else { return Ok(()) };
+        if seq > have {
+            if prev > have {
+                self.pull_keys(space, have, seq, out);
+                return Ok(());
+            }
+            if self.keyring.receive(store, space, seq, payload)? {
+                self.keys_changed(store, out)?;
+            }
+        }
+        // An empty event ends a pull's answer.
+        if payload.is_empty() && self.key_pulls.remove(&space) {
+            let have = self.keyring.key_cursor(space).unwrap_or(seq);
+            if self.key_wanted.get(&space).is_some_and(|w| *w > have) {
+                self.pull_keys(space, have, Seq::ZERO, out);
+            } else {
+                self.key_wanted.remove(&space);
+            }
+        }
+        Ok(())
     }
 
     fn lost(&mut self, out: &mut Vec<Action>) {
@@ -266,6 +318,17 @@ impl SyncEngine {
                 store.apply_window(id, space, list_version, &ids, &records)?;
             }
             Incoming::StreamError { id, message, .. } => store.window_error(id, &message)?,
+            Incoming::KeyPoke { space, seq } => {
+                if let Some(have) = self.keyring.key_cursor(space) {
+                    self.spaces.insert(space);
+                    if seq > have {
+                        self.pull_keys(space, have, seq, out);
+                    }
+                }
+            }
+            Incoming::KeyEvent { space, seq, prev, payload } => {
+                self.key_event(store, space, seq, prev, &payload, out)?;
+            }
             Incoming::PushResult { space, results } => {
                 self.in_flight.remove(&space);
                 let mut retry_later = false;

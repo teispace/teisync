@@ -69,6 +69,21 @@ impl Entry {
         &self.body.action
     }
 
+    /// Its place in the log (0 is the genesis entry).
+    pub fn index(&self) -> u64 {
+        self.body.index
+    }
+
+    /// The account identity that signed it.
+    pub fn author(&self) -> SignPublic {
+        self.body.author
+    }
+
+    /// The space.
+    pub fn space(&self) -> SpaceId {
+        self.body.space
+    }
+
     fn hash(&self) -> [u8; 32] {
         sha256(&[b"teisync/v1/member", &self.sig])
     }
@@ -182,6 +197,16 @@ impl Log {
     /// The current key epoch.
     pub fn epoch(&self) -> u32 {
         self.epoch
+    }
+
+    /// How many entries it holds (the next entry's index).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether it has no entries yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// The entries, for storage and sending.

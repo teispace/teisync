@@ -14,12 +14,31 @@
 //! # let _ = row; Ok(()) }
 //! ```
 //!
+//! **Private spaces** are end-to-end encrypted: the server stores and relays ciphertext and keys it can't read. The
+//! host keeps the account root key in the platform key store and passes it at open:
+//!
+//! ```no_run
+//! # async fn demo(schema: std::sync::Arc<teisync::Schema>, root: [u8; 32], friend: teisync::AccountId)
+//! # -> Result<(), teisync::Error> {
+//! use teisync::{Client, Config, WsTransport};
+//! let config = Config::new(schema).path("app.db").token("<jwt>").account_root(root).server("https://sync.example.com");
+//! let client = Client::open(config, WsTransport::new("wss://sync.example.com/v1/sync"))?;
+//! client.start();
+//! let space = client.create_private_space("garage").await?;
+//! client.add_account(space, friend, teisync::keys::ROLE_WRITER).await?;
+//! # Ok(()) }
+//! ```
+//!
 //! Writes commit locally at once and wait in the outbox; a background task (on the caller's Tokio runtime)
 //! keeps one connection to the server, pushes the outbox, pulls other devices' changes and reconnects with backoff.
 
 mod driver;
 #[cfg(feature = "files")]
 mod files;
+#[cfg(feature = "http")]
+mod http;
+#[cfg(feature = "private")]
+mod private;
 mod transport;
 
 use std::path::PathBuf;
@@ -27,7 +46,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(feature = "files")]
 pub use files::{FileMode, FilesConfig};
-pub use teisync_client::SyncStatus;
+pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, TenantId, Value,
 };
@@ -37,6 +56,17 @@ use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
 pub use transport::WsTransport;
 pub use transport::{BoxFuture, Link, Transport};
+
+/// Keys for private spaces (design §7): the account's keys, its card, and member roles.
+pub mod keys {
+    pub use teisync_crypto::delivery::AccountCard;
+    pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
+    pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
+    /// Reads and writes.
+    pub const ROLE_WRITER: u16 = 2;
+    /// Reads only.
+    pub const ROLE_READER: u16 = 3;
+}
 
 /// What went wrong.
 #[derive(Debug, thiserror::Error)]
@@ -48,14 +78,44 @@ pub enum Error {
     /// `Client::open` was called outside a Tokio runtime.
     #[error("teisync needs a Tokio runtime")]
     NoRuntime,
+    /// The keys of private spaces.
+    #[error(transparent)]
+    Keys(#[from] KeysError),
+    /// The server couldn't be reached.
+    #[error("network: {0}")]
+    Network(String),
+    /// The server refused a request.
+    #[error("the server answered {status}: {message}")]
+    Server {
+        /// The HTTP status.
+        status: u16,
+        /// The server's reason.
+        message: String,
+    },
+    /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
+    #[error("{0}")]
+    NotConfigured(&'static str),
 }
 
 impl Error {
     /// What the caller can do about it.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Store(e) => e.kind(),
+            Self::Store(e) | Self::Keys(KeysError::Store(e)) => e.kind(),
             Self::NoRuntime => ErrorKind::Internal,
+            Self::Keys(KeysError::Crypto(e)) => e.kind(),
+            Self::Keys(KeysError::OtherAccount) => ErrorKind::Forbidden,
+            Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
+            Self::Network(_) => ErrorKind::Retry,
+            Self::Server { status, .. } => match status {
+                401 => ErrorKind::Unauthorized,
+                403 => ErrorKind::Forbidden,
+                404 => ErrorKind::NotFound,
+                409 => ErrorKind::Conflict,
+                413 => ErrorKind::TooLarge,
+                429 | 500.. => ErrorKind::Retry,
+                _ => ErrorKind::Invalid,
+            },
         }
     }
 }
@@ -68,6 +128,8 @@ pub struct Config {
     token: String,
     build: String,
     clock: Arc<dyn Clock>,
+    account: Option<Arc<keys::AccountKeys>>,
+    server: Option<String>,
     #[cfg(feature = "files")]
     files: Option<FilesConfig>,
 }
@@ -87,9 +149,34 @@ impl Config {
             token: String::new(),
             build: concat!("teisync-rust/", env!("CARGO_PKG_VERSION")).into(),
             clock: Arc::new(SystemClock),
+            account: None,
+            server: None,
             #[cfg(feature = "files")]
             files: None,
         }
+    }
+
+    /// The signed-in account's keys, for private spaces. The host keeps the account root key in the platform's
+    /// key store (Keychain, Keystore) and hands it over at open; the SDK keeps it in memory only and never writes
+    /// it to the database.
+    #[must_use]
+    pub fn account(mut self, keys: Arc<keys::AccountKeys>) -> Self {
+        self.account = Some(keys);
+        self
+    }
+
+    /// Like [`Config::account`], from the 32 bytes of the account root key.
+    #[must_use]
+    pub fn account_root(self, root: [u8; 32]) -> Self {
+        self.account(Arc::new(keys::AccountKeys::from_root(keys::Secret::from_bytes(root))))
+    }
+
+    /// The server's base URL (`https://sync.example.com`) for its HTTP API: device registration and private
+    /// spaces' keys.
+    #[must_use]
+    pub fn server(mut self, url: impl Into<String>) -> Self {
+        self.server = Some(url.into());
+        self
     }
 
     /// The database file.
@@ -138,6 +225,43 @@ pub(crate) enum Cmd {
     Token(String),
     Subscribed(u64),
     Unsubscribed(u64),
+    #[cfg_attr(not(feature = "private"), allow(dead_code))]
+    KeysChanged,
+}
+
+/// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
+#[derive(Debug)]
+struct Ring {
+    inner: Arc<teisync_client::StoreKeyring>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl teisync_client::Keyring for Ring {
+    fn is_private(&self, space: SpaceId) -> bool {
+        self.inner.is_private(space)
+    }
+    fn current(&self, space: SpaceId) -> Option<teisync_crypto::keys::EpochKey> {
+        self.inner.current(space)
+    }
+    fn epoch(&self, space: SpaceId, epoch: u32) -> Option<teisync_crypto::keys::EpochKey> {
+        self.inner.epoch(space, epoch)
+    }
+    fn device_keys(&self) -> Option<Arc<teisync_crypto::keys::DeviceKeys>> {
+        self.inner.device_keys()
+    }
+    fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<keys::SignPublic> {
+        self.inner.device_public(space, device)
+    }
+    fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
+        self.inner.key_cursor(space)
+    }
+    fn receive(&self, store: &mut Store, space: SpaceId, seq: Seq, payload: &[u8]) -> Result<bool, StoreError> {
+        let changed = self.inner.receive(store, space, seq, payload)?;
+        if changed {
+            self.changed.notify_one();
+        }
+        Ok(changed)
+    }
 }
 
 /// A local database that syncs. Cheap to clone; the background task ends when the last clone is dropped.
@@ -149,6 +273,9 @@ pub struct Client {
     changes: broadcast::Sender<ChangeTags>,
     #[cfg(feature = "files")]
     files: Option<Arc<files::Files>>,
+    ring: Option<Arc<teisync_client::StoreKeyring>>,
+    #[cfg(feature = "private")]
+    keys: Option<Arc<private::Keys>>,
 }
 
 impl Client {
@@ -165,18 +292,44 @@ impl Client {
             let _ = tx.send(tags.clone());
         });
         let seed = u64::from_le_bytes(store.device_id().as_bytes()[..8].try_into().unwrap_or_default());
+        let keys_changed = Arc::new(tokio::sync::Notify::new());
+        let ring = match &config.account {
+            Some(a) => Some(Arc::new(teisync_client::StoreKeyring::open(&mut store, a.clone())?)),
+            None => None,
+        };
         let store = Arc::new(Mutex::new(store));
         let (cmds, rx) = mpsc::unbounded_channel();
         let (status_tx, status) = watch::channel(SyncStatus::Stopped);
+        let mut engine = teisync_client::SyncEngine::new(seed);
+        if let Some(r) = &ring {
+            engine = engine.with_keyring(Arc::new(Ring { inner: r.clone(), changed: keys_changed.clone() }));
+        }
         let d = driver::Driver::new(
             store.clone(),
             Arc::new(transport),
             config.clock.clone(),
+            engine,
             &config.token,
             &config.build,
-            seed,
             status_tx,
         );
+        #[cfg(feature = "private")]
+        let keys = match (&ring, &config.server) {
+            (Some(r), Some(url)) => {
+                let k = Arc::new(private::Keys::new(private::KeysParts {
+                    url: url.clone(),
+                    token: config.token.clone(),
+                    ring: r.clone(),
+                    store: store.clone(),
+                    clock: config.clock.clone(),
+                    cmds: cmds.clone(),
+                    changed: keys_changed,
+                })?);
+                rt.spawn(k.clone().run());
+                Some(k)
+            }
+            _ => None,
+        };
         #[cfg(feature = "files")]
         let files = match config.files {
             Some(fc) => {
@@ -194,6 +347,9 @@ impl Client {
             changes,
             #[cfg(feature = "files")]
             files,
+            ring,
+            #[cfg(feature = "private")]
+            keys,
         })
     }
 
@@ -202,6 +358,10 @@ impl Client {
         #[cfg(feature = "files")]
         if let Some(f) = &self.files {
             f.set_on(true);
+        }
+        #[cfg(feature = "private")]
+        if let Some(k) = &self.keys {
+            k.set_on(true);
         }
         let _ = self.cmds.send(Cmd::Start);
     }
@@ -212,6 +372,10 @@ impl Client {
         if let Some(f) = &self.files {
             f.set_on(false);
         }
+        #[cfg(feature = "private")]
+        if let Some(k) = &self.keys {
+            k.set_on(false);
+        }
         let _ = self.cmds.send(Cmd::Stop);
     }
 
@@ -221,6 +385,13 @@ impl Client {
         #[cfg(feature = "files")]
         if let Some(f) = &self.files {
             f.set_token(&token);
+        }
+        #[cfg(feature = "private")]
+        if let Some(k) = self.keys.clone() {
+            let t = token.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move { k.set_token(&t).await });
+            }
         }
         let _ = self.cmds.send(Cmd::Token(token));
     }
@@ -277,6 +448,89 @@ impl Client {
     /// these collections).
     pub fn changes(&self) -> broadcast::Receiver<ChangeTags> {
         self.changes.subscribe()
+    }
+
+    fn ring(&self) -> Result<&teisync_client::StoreKeyring, Error> {
+        self.ring.as_deref().ok_or(Error::NotConfigured("private spaces need Config::account"))
+    }
+
+    /// This account's card: its identity and box key, signed. Share it (a link, a QR code) so others can add this
+    /// account to their private spaces with [`Client::add_member`].
+    pub fn account_card(&self) -> Result<keys::AccountCard, Error> {
+        Ok(self.ring()?.card()?)
+    }
+
+    /// The members of a private space and their roles, from its membership log on this device.
+    pub fn members(&self, space: SpaceId) -> Result<Vec<(keys::SignPublic, keys::Member)>, Error> {
+        Ok(self.ring()?.members(space))
+    }
+
+    /// Whether this device holds a key for `space` (it can read and write it).
+    pub fn has_key(&self, space: SpaceId) -> Result<bool, Error> {
+        use teisync_client::Keyring as _;
+        Ok(self.ring()?.current(space).is_some())
+    }
+
+    #[cfg(feature = "private")]
+    fn keys(&self) -> Result<&private::Keys, Error> {
+        self.keys.as_deref().ok_or(Error::NotConfigured("private spaces need Config::account and Config::server"))
+    }
+
+    /// Creates an end-to-end encrypted space of the app-defined `kind`, with this account as its only member and
+    /// admin, and returns its id. Needs the network. Writes to it wait on this device until its first key is
+    /// back from the server (at once when connected).
+    #[cfg(feature = "private")]
+    pub async fn create_private_space(&self, kind: &str) -> Result<SpaceId, Error> {
+        let k = self.keys()?;
+        let space = SpaceId::new_v7(k.now_ms());
+        k.create_space(space, kind).await?;
+        k.start_space(space).await?;
+        Ok(space)
+    }
+
+    /// Starts the key log of a private space the app's backend created (through the admin API) with this
+    /// account as an admin member: makes the first epoch key and makes this account the log's admin.
+    #[cfg(feature = "private")]
+    pub async fn start_private_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.keys()?.start_space(space).await
+    }
+
+    /// The card of an account, from the server (checked: signed by the account's identity).
+    #[cfg(feature = "private")]
+    pub async fn card_of(&self, account: AccountId) -> Result<keys::AccountCard, Error> {
+        self.keys()?.card_of(account).await
+    }
+
+    /// Adds the account of `card` to `space` with `role` ([`keys::ROLE_ADMIN`], [`keys::ROLE_WRITER`] or
+    /// [`keys::ROLE_READER`]) and gives it every key this device holds for the space, so it reads the history
+    /// too. Only an admin can. Fails with a conflict when another admin changed the members first; try again
+    /// once their change has synced.
+    #[cfg(feature = "private")]
+    pub async fn add_member(&self, space: SpaceId, card: &keys::AccountCard, role: u16) -> Result<(), Error> {
+        let events = self.ring()?.add_events(space, card, role)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Adds an account by its id: looks its card up on the server, then [`Client::add_member`].
+    #[cfg(feature = "private")]
+    pub async fn add_account(&self, space: SpaceId, account: AccountId, role: u16) -> Result<(), Error> {
+        let card = self.card_of(account).await?;
+        self.add_member(space, &card, role).await
+    }
+
+    /// Removes a member (by its identity key) and moves the space to a new key epoch that only the remaining
+    /// members receive. The removed account keeps what it could already read, and can't read anything new.
+    #[cfg(feature = "private")]
+    pub async fn remove_member(&self, space: SpaceId, member: keys::SignPublic) -> Result<(), Error> {
+        let events = self.ring()?.remove_events(space, member)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Removes an account by its id (its card names its identity).
+    #[cfg(feature = "private")]
+    pub async fn remove_account(&self, space: SpaceId, account: AccountId) -> Result<(), Error> {
+        let card = self.card_of(account).await?;
+        self.remove_member(space, card.identity()).await
     }
 
     /// Attaches a file: returns the value for a `blob` field and uploads the bytes in the background (they are

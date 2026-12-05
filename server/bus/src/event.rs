@@ -3,7 +3,7 @@
 use std::fmt::{self, Write as _};
 
 use bytes::Bytes;
-use teisync_foundation::{Seq, SpaceId, TenantId};
+use teisync_foundation::{AccountId, Seq, SpaceId, TenantId};
 
 use crate::BusError;
 
@@ -33,6 +33,13 @@ impl Topic {
     /// The topic for a whole space.
     pub const fn space(tenant: TenantId, space: SpaceId) -> Self {
         Self { tenant, space, bucket: None }
+    }
+
+    /// The topic for one account's own events (key events addressed to it, design §7.3): the bucket `account`
+    /// of a pseudo-space whose id is the account id's bytes. Space ids and account ids are both random 16 bytes,
+    /// and no space uses that bucket name, so it never meets a space's topic.
+    pub fn account(tenant: TenantId, account: AccountId) -> Self {
+        Self::bucket(tenant, SpaceId::from_bytes(*account.as_bytes()), "account")
     }
 
     /// The topic for one bucket of a space.

@@ -65,10 +65,15 @@ fn every_message_survives_the_wire() {
 
     let pull = Outgoing::Pull { space, after: Seq(7) };
     assert_eq!(to_server(&mut c, &mut s, pull.clone()), ClientFrame::Msg(pull));
+    let pull_keys = Outgoing::PullKeys { space, after: Seq(3) };
+    assert_eq!(to_server(&mut c, &mut s, pull_keys.clone()), ClientFrame::Msg(pull_keys));
     for m in [
         Incoming::Changes { space, after: Seq(7), changes: vec![(Seq(8), Envelope::Plain(cs))] },
         Incoming::Changes { space, after: Seq(8), changes: vec![] },
         Incoming::Poke { space, seq: Seq(9) },
+        Incoming::KeyPoke { space, seq: Seq(4) },
+        Incoming::KeyEvent { space, seq: Seq(6), prev: Seq(4), payload: vec![1, 2, 3] },
+        Incoming::KeyEvent { space, seq: Seq(9), prev: Seq(6), payload: vec![] },
         Incoming::Pong { server_ms: 5 },
         Incoming::Error { kind: ErrorKind::Unauthorized, message: "expired".into() },
     ] {
