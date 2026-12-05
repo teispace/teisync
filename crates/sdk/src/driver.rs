@@ -94,7 +94,8 @@ impl Driver {
                     Some(Ok(None)) => continue,
                     Some(Err(_)) | None => { self.drop_link(); Event::Disconnected }
                 },
-                () = wait_until(self.connect_at) => { self.connect_at = None; self.connect().await }
+                // The engine decides when to connect (it knows the server's wait); its deadline is a tick.
+                () = wait_until(self.connect_at) => { self.connect_at = None; Event::Tick }
                 _ = tick.tick() => Event::Tick,
             };
             self.step(ev).await;
