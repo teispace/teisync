@@ -1,0 +1,151 @@
+//! The storage traits (design §8.2) **[frozen: trait surface for third-party adapters]**.
+//!
+//! Methods return `impl Future + Send` so a multi-threaded server can hold them across tasks; implementations
+//! write plain `async fn`.
+
+use std::future::Future;
+
+use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, RecordId, Seq, SpaceId, TenantId};
+
+use crate::error::StoreError;
+use crate::types::{
+    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, Limit, Member, NewSpace, OutboxEvent,
+    OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
+};
+
+/// A server database. Every key starts with the tenant.
+pub trait SyncStore: Send + Sync + 'static {
+    /// An open write to one space; holds the space's lock until it commits or drops.
+    type Write<'a>: SpaceWrite + Send + 'a
+    where
+        Self: 'a;
+
+    /// What this backend can hold per call.
+    fn caps(&self) -> &StoreCaps;
+
+    /// Creates or upgrades the tables, and makes the backend epoch on first run. Safe to run on every start and
+    /// from several nodes at once.
+    fn migrate(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The database's epoch (made by the first `migrate`, then stable).
+    fn backend_epoch(&self) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
+
+    /// Creates a space with its first members. Fails with [`StoreError::SpaceExists`] if the id is taken.
+    fn create_space(&self, tenant: TenantId, space: NewSpace) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// A space, if it exists.
+    fn space(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Option<SpaceInfo>, StoreError>> + Send;
+
+    /// Changes a space's status (admin).
+    fn set_space_status(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        status: SpaceStatus,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Locks an active space for writing and reads its head. Concurrent writers to the same space wait here, so
+    /// commits are ordered. Fails with [`StoreError::SpaceNotFound`] or [`StoreError::NotWritable`].
+    fn begin_write(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Self::Write<'_>, StoreError>> + Send;
+
+    /// Changes after `after`, in seq order, within `limit`. Fails with [`StoreError::Pruned`] if changes right
+    /// after `after` were pruned.
+    fn changes_after(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        after: Seq,
+        limit: Limit,
+    ) -> impl Future<Output = Result<ChangePage, StoreError>> + Send;
+
+    /// The space's head, floor and the backend epoch.
+    fn space_head(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<SpaceHead, StoreError>> + Send;
+
+    /// One page of a collection's materialised records after `after`, by record id. Pages are resumable across
+    /// calls; the device pulls the log after the first page's `as_of` (field merges make re-applying safe).
+    fn snapshot_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<SnapshotPage, StoreError>> + Send;
+
+    /// One account's membership of a space.
+    fn membership(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<Member>, StoreError>> + Send;
+
+    /// Every member of a space, by account id.
+    fn members(&self, tenant: TenantId, space: SpaceId)
+    -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
+
+    /// Unacknowledged events of `feed` after `after`, in position order. Positions are allocated before commit,
+    /// so across spaces a lower one can appear after a higher one was read: a consumer re-claims from
+    /// [`OutboxPos::ZERO`] now and then, and acknowledges what it handled with [`SyncStore::outbox_ack`].
+    fn outbox_claim(
+        &self,
+        feed: &FeedId,
+        after: OutboxPos,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<OutboxEvent>, StoreError>> + Send;
+
+    /// Removes handled events from `feed`; returns how many were removed.
+    fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Drops changes (and their dedupe rows) below `before`, once a snapshot covers them, and raises the floor.
+    /// Device sequences stay, so an old retry is still refused. Returns how many changes were dropped.
+    fn prune(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        before: Seq,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+}
+
+/// An open write to one space (design §4.5). Reads see the state under the lock. Dropping it without
+/// [`SpaceWrite::commit`] rolls back.
+pub trait SpaceWrite {
+    /// The head read under the lock.
+    fn head(&self) -> Seq;
+
+    /// The space, read under the lock.
+    fn space(&self) -> &SpaceInfo;
+
+    /// Which of `ids` the space has already seen, accepted or refused (any order; unknown ids are left out).
+    fn known_changes(&mut self, ids: &[ChangeId]) -> impl Future<Output = Result<Vec<KnownChange>, StoreError>> + Send;
+
+    /// The last stored device seq of each of `devices` (any order; devices with none are left out).
+    fn device_seqs(
+        &mut self,
+        devices: &[DeviceId],
+    ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
+
+    /// Materialised records, one slot per key (readable and server spaces).
+    fn read_records(
+        &mut self,
+        keys: &[RecordKey],
+    ) -> impl Future<Output = Result<Vec<Option<RecordRow>>, StoreError>> + Send;
+
+    /// Writes the batch in one transaction and assigns seqs `head+1..` to the accepted entries in order (see
+    /// [`crate::plan_commit`]). On error nothing is written.
+    fn commit(self, batch: CommitBatch) -> impl Future<Output = Result<CommitOutcome, StoreError>> + Send
+    where
+        Self: Sized;
+}

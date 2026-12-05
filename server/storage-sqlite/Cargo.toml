@@ -1,0 +1,22 @@
+[package]
+name = "teisync-storage-sqlite"
+description = "teisync server storage on SQLite: one writer, for small self-hosts, tests and the simulator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+teisync-foundation.workspace = true
+teisync-storage.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+uuid.workspace = true
+
+[dev-dependencies]
+teisync-storage = { workspace = true, features = ["conformance"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

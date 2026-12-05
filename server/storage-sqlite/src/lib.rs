@@ -1,0 +1,680 @@
+//! teisync server storage on SQLite (design §8.2): small self-hosts, tests and the simulator.
+//!
+//! One writer connection behind an async mutex is the space lock: [`SyncStore::begin_write`] takes it, so writes to
+//! every space are serialised and commit in order. Reads use a second connection (WAL mode), so they never wait for
+//! a writer. Every SQLite call runs on Tokio's blocking pool. The database file must not be written by another
+//! process.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
+use teisync_storage::{
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
+    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore, plan_commit,
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+/// Schema migrations, applied in order; `PRAGMA user_version` records the last one.
+const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+
+type Shared = Arc<Mutex<Connection>>;
+type Guard = OwnedMutexGuard<Connection>;
+
+/// A SQLite server store.
+#[derive(Debug)]
+pub struct SqliteStore {
+    path: PathBuf,
+    writer: Shared,
+    reader: Shared,
+    caps: StoreCaps,
+    epoch: OnceLock<BackendEpoch>,
+}
+
+impl SqliteStore {
+    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref().to_path_buf();
+        let p = path.clone();
+        let (writer, reader) = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+            let writer = connect(&p)?;
+            writer.pragma_update(None, "journal_mode", "WAL").db()?;
+            Ok((writer, connect(&p)?))
+        })
+        .await
+        .map_err(|e| StoreError::backend(ErrorKind::Internal, e))??;
+        Ok(Self {
+            path,
+            writer: Arc::new(Mutex::new(writer)),
+            reader: Arc::new(Mutex::new(reader)),
+            caps: StoreCaps::default(),
+            epoch: OnceLock::new(),
+        })
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn connect(path: &Path) -> Result<Connection, StoreError> {
+    let c = Connection::open(path).db()?;
+    c.pragma_update(None, "synchronous", "NORMAL").db()?;
+    c.busy_timeout(std::time::Duration::from_secs(5)).db()?;
+    Ok(c)
+}
+
+/// Maps SQLite errors to store errors.
+trait Db<T> {
+    fn db(self) -> Result<T, StoreError>;
+}
+
+impl<T> Db<T> for rusqlite::Result<T> {
+    fn db(self) -> Result<T, StoreError> {
+        self.map_err(|e| {
+            let kind = match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => ErrorKind::Retry,
+                Some(rusqlite::ErrorCode::ConstraintViolation) => ErrorKind::Conflict,
+                _ => ErrorKind::Io,
+            };
+            StoreError::backend(kind, e)
+        })
+    }
+}
+
+fn corrupt(what: &str) -> StoreError {
+    StoreError::Corrupt(format!("bad {what}"))
+}
+
+fn id<T>(bytes: &[u8], from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
+    from(bytes).ok_or_else(|| corrupt(what))
+}
+
+/// Runs `f` on the blocking pool with the connection behind `guard`, and hands the guard back.
+async fn blocking<T, F>(mut guard: Guard, f: F) -> (Option<Guard>, Result<T, StoreError>)
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        let r = f(&mut guard);
+        (guard, r)
+    })
+    .await
+    {
+        Ok((g, r)) => (Some(g), r),
+        Err(e) => (None, Err(StoreError::backend(ErrorKind::Internal, e))),
+    }
+}
+
+async fn call<T, F>(conn: &Shared, f: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+{
+    blocking(conn.clone().lock_owned().await, f).await.1
+}
+
+type OutboxRaw = (i64, Vec<u8>, Vec<u8>, i64, Vec<u8>);
+type SpaceRaw = (String, i16, i16, Option<Vec<u8>>, i64, i64, i64);
+
+fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
+    let raw: Option<SpaceRaw> = conn
+        .prepare_cached(
+            "SELECT kind, mode, status, parent, seq, floor, created FROM spaces WHERE tenant_id = ?1 AND space_id = ?2",
+        )
+        .db()?
+        .query_row(params![t.as_bytes(), s.as_bytes()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
+        .optional()
+        .db()?;
+    let Some((kind, mode, status, parent, seq, floor, created)) = raw else { return Ok(None) };
+    Ok(Some(SpaceInfo {
+        id: s,
+        kind,
+        mode: SpaceMode::from_code(mode).ok_or_else(|| corrupt("space mode"))?,
+        status: SpaceStatus::from_code(status).ok_or_else(|| corrupt("space status"))?,
+        parent: parent.map(|p| id(&p, SpaceId::from_slice, "parent id")).transpose()?,
+        seq: Seq(seq as u64),
+        floor: Seq(floor as u64),
+        created_ms: created,
+    }))
+}
+
+fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state",
+    )
+    .db()?
+    .execute(params![t.as_bytes(), s.as_bytes(), m.account.as_bytes(), m.role, m.state.code()])
+    .db()?;
+    Ok(())
+}
+
+fn member(account: &[u8], role: i64, state: i16) -> Result<Member, StoreError> {
+    Ok(Member {
+        account: id(account, AccountId::from_slice, "account id")?,
+        role: u16::try_from(role).map_err(|_| corrupt("role"))?,
+        state: MemberState::from_code(state).ok_or_else(|| corrupt("member state"))?,
+    })
+}
+
+fn record_row(key: RecordKey, seq: i64, deleted: bool, body: Vec<u8>) -> RecordRow {
+    RecordRow { key, seq: Seq(seq as u64), deleted, body }
+}
+
+impl SyncStore for SqliteStore {
+    type Write<'a> = SqliteWrite;
+
+    fn caps(&self) -> &StoreCaps {
+        &self.caps
+    }
+
+    async fn migrate(&self) -> Result<(), StoreError> {
+        let epoch = call(&self.writer, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0)).db()?;
+            for (i, sql) in MIGRATIONS.iter().enumerate().skip(usize::try_from(version).unwrap_or(usize::MAX)) {
+                tx.execute_batch(sql).db()?;
+                tx.pragma_update(None, "user_version", i as i64 + 1).db()?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('backend_epoch', ?1)",
+                params![uuid::Uuid::new_v4().as_bytes()],
+            )
+            .db()?;
+            let epoch: Vec<u8> =
+                tx.query_row("SELECT value FROM meta WHERE key = 'backend_epoch'", [], |r| r.get(0)).db()?;
+            tx.commit().db()?;
+            <[u8; 16]>::try_from(epoch.as_slice()).map(BackendEpoch).map_err(|_| corrupt("backend epoch"))
+        })
+        .await?;
+        let _ = self.epoch.set(epoch);
+        Ok(())
+    }
+
+    async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
+        if let Some(e) = self.epoch.get() {
+            return Ok(*e);
+        }
+        let epoch = call(&self.reader, |conn| {
+            let v: Option<Vec<u8>> = conn
+                .query_row("SELECT value FROM meta WHERE key = 'backend_epoch'", [], |r| r.get(0))
+                .optional()
+                .db()?;
+            let v = v.ok_or_else(|| StoreError::Invalid("the store isn't migrated yet".into()))?;
+            <[u8; 16]>::try_from(v.as_slice()).map(BackendEpoch).map_err(|_| corrupt("backend epoch"))
+        })
+        .await?;
+        let _ = self.epoch.set(epoch);
+        Ok(epoch)
+    }
+
+    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            if read_space(&tx, t, space.id)?.is_some() {
+                return Err(StoreError::SpaceExists);
+            }
+            tx.execute(
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7)",
+                params![
+                    t.as_bytes(),
+                    space.id.as_bytes(),
+                    space.kind,
+                    space.mode.code(),
+                    SpaceStatus::Active.code(),
+                    space.parent.as_ref().map(SpaceId::as_bytes),
+                    space.created_ms
+                ],
+            )
+            .db()?;
+            for m in &space.members {
+                upsert_member(&tx, t, space.id, m)?;
+            }
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
+        call(&self.reader, move |conn| read_space(conn, t, s)).await
+    }
+
+    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+                    params![t.as_bytes(), s.as_bytes(), status.code()],
+                )
+                .db()?;
+            if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+        })
+        .await
+    }
+
+    async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<SqliteWrite, StoreError> {
+        let guard = self.writer.clone().lock_owned().await;
+        let (guard, info) = blocking(guard, move |conn| read_space(conn, t, s)).await;
+        let info = info?.ok_or(StoreError::SpaceNotFound)?;
+        if info.status != SpaceStatus::Active {
+            return Err(StoreError::NotWritable(info.status));
+        }
+        Ok(SqliteWrite { guard, tenant: t, info, caps: self.caps.clone() })
+    }
+
+    async fn changes_after(&self, t: TenantId, s: SpaceId, after: Seq, limit: Limit) -> Result<ChangePage, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if after.0.saturating_add(1) < info.floor.0 {
+                return Err(StoreError::Pruned { floor: info.floor });
+            }
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT seq, change_id, device_id, device_seq, hlc, body FROM changes
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4",
+                )
+                .db()?;
+            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), after.0 as i64, limit.rows.max(1)]).db()?;
+            let mut changes = Vec::new();
+            let mut bytes = 0usize;
+            while let Some(r) = rows.next().db()? {
+                let body: Vec<u8> = r.get(5).db()?;
+                bytes += body.len();
+                if !changes.is_empty() && bytes > limit.bytes as usize {
+                    break;
+                }
+                let change_id: Vec<u8> = r.get(1).db()?;
+                let device_id: Vec<u8> = r.get(2).db()?;
+                changes.push(StoredChange {
+                    seq: Seq(r.get::<_, i64>(0).db()? as u64),
+                    change_id: id(&change_id, ChangeId::from_slice, "change id")?,
+                    device_id: id(&device_id, DeviceId::from_slice, "device id")?,
+                    device_seq: DeviceSeq(r.get::<_, i64>(3).db()? as u64),
+                    hlc: Hlc::from_u64(r.get::<_, i64>(4).db()? as u64),
+                    body,
+                });
+            }
+            let last = changes.last().map_or(after, |c| c.seq);
+            Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
+        })
+        .await
+    }
+
+    async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError> {
+        let backend_epoch = self.backend_epoch().await?;
+        let info = self.space(t, s).await?.ok_or(StoreError::SpaceNotFound)?;
+        Ok(SpaceHead { seq: info.seq, floor: info.floor, backend_epoch })
+    }
+
+    async fn snapshot_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<SnapshotPage, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let after: &[u8] = after.as_ref().map_or(&[], |r| r.as_bytes());
+            let limit = limit.max(1);
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT rec, seq, deleted, body FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 ORDER BY rec LIMIT ?5",
+                )
+                .db()?;
+            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1]).db()?;
+            let mut records = Vec::new();
+            while let Some(r) = rows.next().db()? {
+                let rec: Vec<u8> = r.get(0).db()?;
+                let key = RecordKey { coll, rec: id(&rec, RecordId::from_slice, "record id")? };
+                records.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?));
+            }
+            let next = if records.len() > limit as usize {
+                records.truncate(limit as usize);
+                records.last().map(|r| r.key.rec)
+            } else {
+                None
+            };
+            Ok(SnapshotPage { as_of: info.seq, records, next })
+        })
+        .await
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        call(&self.reader, move |conn| {
+            conn.prepare_cached(
+                "SELECT role, state FROM members WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
+            )
+            .db()?
+            .query_row(params![t.as_bytes(), s.as_bytes(), a.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .db()?
+            .map(|(role, state)| member(a.as_bytes(), role, state))
+            .transpose()
+        })
+        .await
+    }
+
+    async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT account_id, role, state FROM members WHERE tenant_id = ?1 AND space_id = ?2
+                     ORDER BY account_id",
+                )
+                .db()?;
+            let raw: Vec<(Vec<u8>, i64, i16)> = stmt
+                .query_map(params![t.as_bytes(), s.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.iter().map(|(a, role, state)| member(a, *role, *state)).collect()
+        })
+        .await
+    }
+
+    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
+        let feed = feed.clone();
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, tenant_id, space_id, seq, payload FROM outbox WHERE feed = ?1 AND id > ?2
+                     ORDER BY id LIMIT ?3",
+                )
+                .db()?;
+            let raw: Vec<OutboxRaw> = stmt
+                .query_map(params![feed.0, after.0 as i64, limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter()
+                .map(|(pos, t, s, seq, payload)| {
+                    Ok(OutboxEvent {
+                        pos: OutboxPos(pos as u64),
+                        feed: feed.clone(),
+                        tenant: id(&t, TenantId::from_slice, "tenant id")?,
+                        space: id(&s, SpaceId::from_slice, "space id")?,
+                        seq: Seq(seq as u64),
+                        payload,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
+        let feed = feed.clone();
+        let events = events.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let mut n = 0;
+            {
+                let mut stmt = tx.prepare_cached("DELETE FROM outbox WHERE feed = ?1 AND id = ?2").db()?;
+                for pos in &events {
+                    n += stmt.execute(params![feed.0, pos.0 as i64]).db()? as u64;
+                }
+            }
+            tx.commit().db()?;
+            Ok(n)
+        })
+        .await
+    }
+
+    async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let before = before.min(info.seq.next());
+            if before <= info.floor {
+                return Ok(0);
+            }
+            let key = params![t.as_bytes(), s.as_bytes(), before.0 as i64];
+            let n = tx.execute("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
+            tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
+            tx.execute("UPDATE spaces SET floor = ?3 WHERE tenant_id = ?1 AND space_id = ?2", key).db()?;
+            tx.commit().db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+}
+
+/// An open SQLite write: holds the writer connection, which is the lock.
+#[derive(Debug)]
+pub struct SqliteWrite {
+    guard: Option<Guard>,
+    tenant: TenantId,
+    info: SpaceInfo,
+    caps: StoreCaps,
+}
+
+impl SqliteWrite {
+    async fn run<T, F>(&mut self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let guard = self
+            .guard
+            .take()
+            .ok_or_else(|| StoreError::backend(ErrorKind::Internal, "the write lost its connection"))?;
+        let (guard, r) = blocking(guard, f).await;
+        self.guard = guard;
+        r
+    }
+}
+
+fn known(conn: &Connection, t: TenantId, s: SpaceId, c: ChangeId) -> Result<Option<KnownChange>, StoreError> {
+    let raw: Option<(Vec<u8>, i64, i64, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT device_id, device_seq, seq, rejected FROM dedupe
+             WHERE tenant_id = ?1 AND space_id = ?2 AND change_id = ?3",
+        )
+        .db()?
+        .query_row(params![t.as_bytes(), s.as_bytes(), c.as_bytes()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()
+        .db()?;
+    let Some((device, device_seq, seq, rejected)) = raw else { return Ok(None) };
+    Ok(Some(KnownChange {
+        change_id: c,
+        device_id: id(&device, DeviceId::from_slice, "device id")?,
+        device_seq: DeviceSeq(device_seq as u64),
+        outcome: match rejected {
+            Some(code) => KnownOutcome::Rejected(code),
+            None => KnownOutcome::Accepted(Seq(seq as u64)),
+        },
+    }))
+}
+
+fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> Result<Option<DeviceSeq>, StoreError> {
+    let v: Option<i64> = conn
+        .prepare_cached("SELECT last_seq FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3")
+        .db()?
+        .query_row(params![t.as_bytes(), s.as_bytes(), d.as_bytes()], |r| r.get(0))
+        .optional()
+        .db()?;
+    Ok(v.map(|v| DeviceSeq(v as u64)))
+}
+
+fn commit_batch(
+    conn: &mut Connection,
+    t: TenantId,
+    s: SpaceId,
+    batch: &CommitBatch,
+    caps: &StoreCaps,
+) -> Result<CommitOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+    let head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
+    let mut last = HashMap::new();
+    for d in batch.devices() {
+        if let Some(v) = last_device_seq(&tx, t, s, d)? {
+            last.insert(d, v);
+        }
+    }
+    let plan = plan_commit(head, batch, &last, caps)?;
+    for e in &batch.entries {
+        if known(&tx, t, s, e.change_id())?.is_some() {
+            return Err(StoreError::DuplicateChange(e.change_id()));
+        }
+    }
+
+    let (tb, sb) = (t.as_bytes(), s.as_bytes());
+    let mut at = head;
+    for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
+        let rejected = match (e, seq) {
+            (BatchEntry::Accept(c), Some(seq)) => {
+                at = *seq;
+                tx.prepare_cached(
+                    "INSERT INTO changes (tenant_id, space_id, seq, change_id, device_id, device_seq, hlc, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .db()?
+                .execute(params![
+                    tb,
+                    sb,
+                    seq.0 as i64,
+                    c.change_id.as_bytes(),
+                    c.device_id.as_bytes(),
+                    c.device_seq.0 as i64,
+                    c.hlc.as_u64() as i64,
+                    c.body
+                ])
+                .db()?;
+                None
+            }
+            (BatchEntry::Reject(r), _) => Some(r.code.as_str()),
+            (BatchEntry::Accept(_), None) => return Err(StoreError::backend(ErrorKind::Internal, "unplanned entry")),
+        };
+        tx.prepare_cached(
+            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .db()?
+        .execute(params![
+            tb,
+            sb,
+            e.change_id().as_bytes(),
+            e.device_id().as_bytes(),
+            e.device_seq().0 as i64,
+            at.0 as i64,
+            rejected
+        ])
+        .db()?;
+    }
+    for (d, n) in &plan.device_seqs {
+        tx.prepare_cached(
+            "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+        )
+        .db()?
+        .execute(params![tb, sb, d.as_bytes(), n.0 as i64])
+        .db()?;
+    }
+    for r in &batch.records {
+        tx.prepare_cached(
+            "INSERT INTO records (tenant_id, space_id, coll, rec, seq, deleted, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (tenant_id, space_id, coll, rec)
+             DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, body = excluded.body",
+        )
+        .db()?
+        .execute(params![tb, sb, r.key.coll.0, r.key.rec.as_bytes(), plan.head.0 as i64, r.deleted, r.body])
+        .db()?;
+    }
+    for m in &batch.members {
+        upsert_member(&tx, t, s, m)?;
+    }
+    for ev in &batch.outbox {
+        tx.prepare_cached("INSERT INTO outbox (feed, tenant_id, space_id, seq, payload) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .db()?
+            .execute(params![ev.feed.0, tb, sb, plan.head.0 as i64, ev.payload])
+            .db()?;
+    }
+    tx.execute(
+        "UPDATE spaces SET seq = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+        params![tb, sb, plan.head.0 as i64],
+    )
+    .db()?;
+    tx.commit().db()?;
+    Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
+}
+
+impl SpaceWrite for SqliteWrite {
+    fn head(&self) -> Seq {
+        self.info.seq
+    }
+
+    fn space(&self) -> &SpaceInfo {
+        &self.info
+    }
+
+    async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        let (t, s, ids) = (self.tenant, self.info.id, ids.to_vec());
+        self.run(move |conn| {
+            let mut out = Vec::new();
+            for c in ids {
+                out.extend(known(conn, t, s, c)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
+        let (t, s, devices) = (self.tenant, self.info.id, devices.to_vec());
+        self.run(move |conn| {
+            let mut out = Vec::new();
+            for d in devices {
+                out.extend(last_device_seq(conn, t, s, d)?.map(|n| (d, n)));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        let (t, s, keys) = (self.tenant, self.info.id, keys.to_vec());
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT seq, deleted, body FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
+                )
+                .db()?;
+            keys.into_iter()
+                .map(|key| {
+                    stmt.query_row(params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()], |r| {
+                        Ok(record_row(key, r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()
+                    .db()
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn commit(mut self, batch: CommitBatch) -> Result<CommitOutcome, StoreError> {
+        let (t, s, caps) = (self.tenant, self.info.id, self.caps.clone());
+        self.run(move |conn| commit_batch(conn, t, s, &batch, &caps)).await
+    }
+}

@@ -1,0 +1,29 @@
+//! The server storage contract (design §8.1, §8.2).
+//!
+//! A backend implements [`SyncStore`]. One space write is: [`SyncStore::begin_write`] locks the space and reads its
+//! head; the engine reads what it needs through the returned [`SpaceWrite`] (dedupe rows, device sequences,
+//! materialised records) and decides in memory; then [`SpaceWrite::commit`] writes the whole batch in one
+//! transaction and assigns `head+1..=head+n` to the accepted changes, in order. Dropping a write without committing
+//! rolls it back.
+//!
+//! The trait is narrow and batch-oriented and assumes nothing SQL-specific (no `RETURNING`, notify, triggers or
+//! database clocks), so ordered key-value stores can implement it too. Change bodies and record bodies are opaque
+//! bytes: an encoded change set in readable and server spaces, a sealed change in private ones.
+//!
+//! Every backend runs the same `conformance` suite (feature `conformance`).
+
+#[cfg(feature = "conformance")]
+pub mod conformance;
+mod error;
+mod plan;
+mod store;
+mod types;
+
+pub use error::StoreError;
+pub use plan::{CommitPlan, plan_commit};
+pub use store::{SpaceWrite, SyncStore};
+pub use types::{
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewChange, NewOutboxEvent, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, RecordUpsert,
+    Rejection, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredChange,
+};

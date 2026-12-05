@@ -1,0 +1,22 @@
+[package]
+name = "teisync-storage-postgres"
+description = "teisync server storage on Postgres: tokio-postgres with a deadpool pool and hand-written SQL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+deadpool-postgres.workspace = true
+teisync-foundation.workspace = true
+teisync-storage.workspace = true
+tokio-postgres.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+teisync-storage = { workspace = true, features = ["conformance"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

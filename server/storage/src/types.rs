@@ -1,0 +1,476 @@
+//! Rows and batches that cross the storage trait.
+
+use std::fmt;
+use std::time::Duration;
+
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
+
+/// What a backend can hold in one call. The engine splits batches to fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreCaps {
+    /// Most body bytes in one commit.
+    pub max_batch_bytes: usize,
+    /// Most entries (accepted plus rejected changes) in one commit.
+    pub max_batch_changes: usize,
+    /// Largest single change or record body; larger ones go to blob storage.
+    pub max_value_bytes: usize,
+    /// Longest a write transaction may stay open (5 s on FoundationDB).
+    pub max_txn: Duration,
+    /// Whether the database has a native notification channel a bus could use.
+    pub native_notify: bool,
+}
+
+impl Default for StoreCaps {
+    fn default() -> Self {
+        Self {
+            max_batch_bytes: 16 * 1024 * 1024,
+            max_batch_changes: 1000,
+            max_value_bytes: 4 * 1024 * 1024,
+            max_txn: Duration::from_secs(30),
+            native_notify: false,
+        }
+    }
+}
+
+/// A random id made when the server database is created. If it changes (a restore from backup), devices re-push
+/// what the server lost (design §6.5).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct BackendEpoch(pub [u8; 16]);
+
+impl fmt::Debug for BackendEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BackendEpoch(")?;
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Who can read a space's values and who merges (design §2) **[frozen per space]**.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum SpaceMode {
+    /// End-to-end encrypted: the server orders ciphertext only.
+    Private,
+    /// The server can read values and materialises records.
+    Readable,
+    /// Server-owned: devices send intents.
+    Server,
+}
+
+impl SpaceMode {
+    /// The stored number.
+    pub const fn code(self) -> i16 {
+        match self {
+            Self::Private => 0,
+            Self::Readable => 1,
+            Self::Server => 2,
+        }
+    }
+
+    /// The mode for a stored number.
+    pub const fn from_code(code: i16) -> Option<Self> {
+        match code {
+            0 => Some(Self::Private),
+            1 => Some(Self::Readable),
+            2 => Some(Self::Server),
+            _ => None,
+        }
+    }
+}
+
+/// A space's lifecycle state (design §14.1, G9).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum SpaceStatus {
+    /// Accepts writes.
+    Active,
+    /// Readable, no writes.
+    ReadOnly,
+    /// Locked by an admin.
+    Frozen,
+    /// Kept for history only.
+    Archived,
+}
+
+impl SpaceStatus {
+    /// The stored number.
+    pub const fn code(self) -> i16 {
+        match self {
+            Self::Active => 0,
+            Self::ReadOnly => 1,
+            Self::Frozen => 2,
+            Self::Archived => 3,
+        }
+    }
+
+    /// The status for a stored number.
+    pub const fn from_code(code: i16) -> Option<Self> {
+        match code {
+            0 => Some(Self::Active),
+            1 => Some(Self::ReadOnly),
+            2 => Some(Self::Frozen),
+            3 => Some(Self::Archived),
+            _ => None,
+        }
+    }
+}
+
+/// A member's state in a space (design §14.1, G9).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum MemberState {
+    /// Invited, not yet joined.
+    Invited,
+    /// A full member.
+    Active,
+    /// Left on their own.
+    Left,
+    /// Removed by an admin.
+    Removed,
+}
+
+impl MemberState {
+    /// The stored number.
+    pub const fn code(self) -> i16 {
+        match self {
+            Self::Invited => 0,
+            Self::Active => 1,
+            Self::Left => 2,
+            Self::Removed => 3,
+        }
+    }
+
+    /// The state for a stored number.
+    pub const fn from_code(code: i16) -> Option<Self> {
+        match code {
+            0 => Some(Self::Invited),
+            1 => Some(Self::Active),
+            2 => Some(Self::Left),
+            3 => Some(Self::Removed),
+            _ => None,
+        }
+    }
+}
+
+/// One account's membership of a space. Roles are numbered per space kind (design §14.1).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Member {
+    /// The account.
+    pub account: AccountId,
+    /// Its role id, declared per space kind.
+    pub role: u16,
+    /// Its state.
+    pub state: MemberState,
+}
+
+/// A space to create.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NewSpace {
+    /// Its id (UUIDv7, made on the device).
+    pub id: SpaceId,
+    /// The app-defined kind (`family`, `bike`, `chat`…), which picks its roles and rules.
+    pub kind: String,
+    /// Its mode; fixed for the life of the space.
+    pub mode: SpaceMode,
+    /// The parent space, whose members it inherits.
+    pub parent: Option<SpaceId>,
+    /// Server time in Unix milliseconds (stores never read a database clock).
+    pub created_ms: i64,
+    /// Its first members.
+    pub members: Vec<Member>,
+}
+
+/// A stored space.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SpaceInfo {
+    /// Its id.
+    pub id: SpaceId,
+    /// The app-defined kind.
+    pub kind: String,
+    /// Its mode.
+    pub mode: SpaceMode,
+    /// Its status.
+    pub status: SpaceStatus,
+    /// The parent space.
+    pub parent: Option<SpaceId>,
+    /// The head: the last assigned seq (0 = nothing yet).
+    pub seq: Seq,
+    /// The lowest seq still kept; changes below it were pruned.
+    pub floor: Seq,
+    /// When it was created (Unix milliseconds).
+    pub created_ms: i64,
+}
+
+/// A space's head, for cursors and "cursor too old" checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpaceHead {
+    /// The last assigned seq (0 = nothing yet).
+    pub seq: Seq,
+    /// The lowest seq still kept.
+    pub floor: Seq,
+    /// The server database's epoch.
+    pub backend_epoch: BackendEpoch,
+}
+
+/// A change to append: the engine has accepted it, and the store assigns its seq.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NewChange {
+    /// Its id, the idempotency key.
+    pub change_id: ChangeId,
+    /// The writing device.
+    pub device_id: DeviceId,
+    /// The device's own count in this space; must be exactly one past the last one stored.
+    pub device_seq: DeviceSeq,
+    /// The change's stamp.
+    pub hlc: Hlc,
+    /// The opaque body: an encoded change set, or a sealed change in private spaces.
+    pub body: Vec<u8>,
+}
+
+/// A change the engine refused for good. It takes no seq, but uses up its device seq and is remembered, so a retry
+/// gets the same answer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Rejection {
+    /// Its id.
+    pub change_id: ChangeId,
+    /// The writing device.
+    pub device_id: DeviceId,
+    /// The device's own count; must be exactly one past the last one stored.
+    pub device_seq: DeviceSeq,
+    /// The stable error code (`forbidden`, `invalid`…).
+    pub code: String,
+}
+
+/// One change set's result in a commit, in push order.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BatchEntry {
+    /// Append it and assign the next seq.
+    Accept(NewChange),
+    /// Remember the refusal.
+    Reject(Rejection),
+}
+
+impl BatchEntry {
+    /// The change's id.
+    pub fn change_id(&self) -> ChangeId {
+        match self {
+            Self::Accept(c) => c.change_id,
+            Self::Reject(r) => r.change_id,
+        }
+    }
+
+    /// The writing device.
+    pub fn device_id(&self) -> DeviceId {
+        match self {
+            Self::Accept(c) => c.device_id,
+            Self::Reject(r) => r.device_id,
+        }
+    }
+
+    /// The device's own count.
+    pub fn device_seq(&self) -> DeviceSeq {
+        match self {
+            Self::Accept(c) => c.device_seq,
+            Self::Reject(r) => r.device_seq,
+        }
+    }
+}
+
+/// A materialised record's key (readable and server spaces).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct RecordKey {
+    /// The collection.
+    pub coll: CollectionId,
+    /// The record.
+    pub rec: RecordId,
+}
+
+/// A materialised record to write.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RecordUpsert {
+    /// Its key.
+    pub key: RecordKey,
+    /// Whether it is a tombstone.
+    pub deleted: bool,
+    /// The opaque encoded record.
+    pub body: Vec<u8>,
+}
+
+/// A stored materialised record.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RecordRow {
+    /// Its key.
+    pub key: RecordKey,
+    /// The seq of the commit that last wrote it.
+    pub seq: Seq,
+    /// Whether it is a tombstone.
+    pub deleted: bool,
+    /// The opaque encoded record.
+    pub body: Vec<u8>,
+}
+
+/// A named outbox feed (webhooks, the app's backend, the notify worker).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct FeedId(pub String);
+
+/// A position in the outbox. Positions grow but may become visible out of order across spaces; see
+/// [`crate::SyncStore::outbox_claim`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct OutboxPos(pub u64);
+
+impl OutboxPos {
+    /// Before every event.
+    pub const ZERO: Self = Self(0);
+}
+
+/// An event to write to the outbox with a commit.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NewOutboxEvent {
+    /// The feed it goes to.
+    pub feed: FeedId,
+    /// Opaque payload.
+    pub payload: Vec<u8>,
+}
+
+/// A stored outbox event.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OutboxEvent {
+    /// Its position.
+    pub pos: OutboxPos,
+    /// The feed.
+    pub feed: FeedId,
+    /// The tenant of the commit that wrote it.
+    pub tenant: TenantId,
+    /// The space of the commit that wrote it.
+    pub space: SpaceId,
+    /// The space's head after that commit.
+    pub seq: Seq,
+    /// Opaque payload.
+    pub payload: Vec<u8>,
+}
+
+/// Everything one space write commits, in one transaction.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct CommitBatch {
+    /// Change results in push order; accepted ones get `head+1..` in this order.
+    pub entries: Vec<BatchEntry>,
+    /// Materialised records (readable and server spaces).
+    pub records: Vec<RecordUpsert>,
+    /// Membership changes, applied after the entries.
+    pub members: Vec<Member>,
+    /// Outbox events.
+    pub outbox: Vec<NewOutboxEvent>,
+}
+
+impl CommitBatch {
+    /// Total body bytes of the changes and records.
+    pub fn body_bytes(&self) -> usize {
+        let changes: usize = self
+            .entries
+            .iter()
+            .map(|e| match e {
+                BatchEntry::Accept(c) => c.body.len(),
+                BatchEntry::Reject(_) => 0,
+            })
+            .sum();
+        changes + self.records.iter().map(|r| r.body.len()).sum::<usize>()
+    }
+}
+
+/// What a commit assigned.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CommitOutcome {
+    /// The space's head after the commit.
+    pub head: Seq,
+    /// Per entry, in order: its seq, or `None` for a rejection.
+    pub seqs: Vec<Option<Seq>>,
+}
+
+/// What the store remembers about a change it has seen.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum KnownOutcome {
+    /// Accepted at this seq.
+    Accepted(Seq),
+    /// Refused with this code.
+    Rejected(String),
+}
+
+/// A change the store has seen, for dedupe.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct KnownChange {
+    /// Its id.
+    pub change_id: ChangeId,
+    /// The writing device.
+    pub device_id: DeviceId,
+    /// The device's own count.
+    pub device_seq: DeviceSeq,
+    /// What happened to it.
+    pub outcome: KnownOutcome,
+}
+
+/// A stored change, as delivered.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredChange {
+    /// Its seq.
+    pub seq: Seq,
+    /// Its id.
+    pub change_id: ChangeId,
+    /// The writing device.
+    pub device_id: DeviceId,
+    /// The device's own count.
+    pub device_seq: DeviceSeq,
+    /// The change's stamp.
+    pub hlc: Hlc,
+    /// The opaque body.
+    pub body: Vec<u8>,
+}
+
+impl StoredChange {
+    /// The body's size in bytes.
+    pub fn size(&self) -> usize {
+        self.body.len()
+    }
+}
+
+/// How much one read may return. At least one row comes back whatever `bytes` says, so a large change never
+/// blocks delivery.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limit {
+    /// Most rows.
+    pub rows: u32,
+    /// Most body bytes.
+    pub bytes: u32,
+}
+
+impl Limit {
+    /// A row limit with no byte limit.
+    pub const fn rows(rows: u32) -> Self {
+        Self { rows, bytes: u32::MAX }
+    }
+}
+
+/// A page of a space's log.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ChangePage {
+    /// Changes in seq order, gap-free from the requested position.
+    pub changes: Vec<StoredChange>,
+    /// The head when read.
+    pub head: Seq,
+    /// Whether more changes follow the last one returned.
+    pub has_more: bool,
+}
+
+/// A page of a space's materialised records, for bootstrap.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SnapshotPage {
+    /// The head when this page was read. A device pulls the log after the first page's `as_of`.
+    pub as_of: Seq,
+    /// Records in id order (tombstones included).
+    pub records: Vec<RecordRow>,
+    /// Where the next page starts, if any.
+    pub next: Option<RecordId>,
+}
