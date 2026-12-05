@@ -124,10 +124,9 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
-    let personal_space = config.personal_space.as_ref().map(config::PersonalSpace::core).transpose()?;
-    let limits = config.limits.core()?;
-    let bounds = config.connection.core(limits.max_frame_bytes)?;
-    let core = teisync_server_core::Config { personal_space, limits, ..teisync_server_core::Config::default() };
+    let core = config.core()?;
+    let bounds = config.connection.core(core.limits.max_frame_bytes)?;
+    let body_bytes = config.limits.body_bytes()?;
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
     let timeouts = config.timeouts.core();
     let gw = Arc::new(
@@ -200,7 +199,10 @@ async fn serve<S: SyncStore, B: Bus>(
             }
         });
     }
-    let mut app = app.layer(axum::middleware::from_fn_with_state(timeouts.request, request_timeout));
+    // JSON bodies are read whole, so they are bounded; file bytes stream through their own routes below.
+    let mut app = app
+        .layer(axum::extract::DefaultBodyLimit::max(body_bytes))
+        .layer(axum::middleware::from_fn_with_state(timeouts.request, request_timeout));
     if let Some(objects) = objects {
         app = app.merge(objects);
     }

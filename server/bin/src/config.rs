@@ -49,6 +49,8 @@ pub(crate) struct Config {
     #[serde(default)]
     pub connection: Connection,
     #[serde(default)]
+    pub sync: SyncSizes,
+    #[serde(default)]
     pub shutdown: Shutdown,
     /// Server-issued sessions (`/v1/auth/*`); absent turns them off.
     pub sessions: Option<SessionsConfig>,
@@ -142,6 +144,43 @@ impl Default for Bus {
 
 const fn default_bus_capacity() -> usize {
     teisync_bus::DEFAULT_CAPACITY
+}
+
+/// Page and batch sizes of the sync protocol.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SyncSizes {
+    /// Changes per pull page (and key events per key pull).
+    pub pull_rows: u32,
+    /// Bytes per pull page; a single larger change still goes, alone.
+    pub pull_bytes: u32,
+    /// Changes per push; the rest are answered "refused for now" and the device sends them again.
+    pub max_push_changes: usize,
+}
+
+impl Default for SyncSizes {
+    fn default() -> Self {
+        let d = teisync_server_core::Config::default();
+        Self { pull_rows: d.pull_rows, pull_bytes: d.pull_bytes, max_push_changes: d.max_push_changes }
+    }
+}
+
+impl SyncSizes {
+    /// Checks the sizes.
+    pub(crate) fn check(&self) -> Result<(), ConfigError> {
+        if !(1..=10_000).contains(&self.pull_rows) {
+            return Err(ConfigError::Invalid("sync.pull_rows: 1 to 10000".into()));
+        }
+        // A page must stay well inside the largest frame a device decodes (16 MiB).
+        if !(16 << 10..=8 << 20).contains(&self.pull_bytes) {
+            return Err(ConfigError::Invalid("sync.pull_bytes: 16384 to 8388608".into()));
+        }
+        // A device's push batch is 100 changes; smaller limits only slow it down.
+        if !(100..=100_000).contains(&self.max_push_changes) {
+            return Err(ConfigError::Invalid("sync.max_push_changes: 100 to 100000".into()));
+        }
+        Ok(())
+    }
 }
 
 /// What one sync connection may hold in memory (`teisync_gateway::Bounds`).
@@ -283,6 +322,22 @@ pub(crate) struct Limits {
     pub max_private_spaces_per_account: Option<usize>,
     pub max_private_space_bytes: Option<u64>,
     pub max_tenant_file_bytes: Option<u64>,
+    /// The largest HTTP request body the API reads (JSON); file bytes have their own limit.
+    pub max_body_bytes: Option<usize>,
+}
+
+/// The default for `limits.max_body_bytes`: room for a change of `max_change_bytes` written as JSON.
+pub(crate) const DEFAULT_BODY_BYTES: usize = 4 << 20;
+
+impl Limits {
+    /// The largest HTTP request body the API reads.
+    pub(crate) fn body_bytes(&self) -> Result<usize, ConfigError> {
+        let n = self.max_body_bytes.unwrap_or(DEFAULT_BODY_BYTES);
+        if !(4 << 10..=64 << 20).contains(&n) {
+            return Err(ConfigError::Invalid("limits.max_body_bytes: 4096 to 67108864".into()));
+        }
+        Ok(n)
+    }
 }
 
 /// One operation's rates; a scope left out keeps its default.
@@ -513,6 +568,20 @@ fn default_refresh() -> u64 {
 }
 
 impl Config {
+    /// The sync core's settings.
+    pub(crate) fn core(&self) -> Result<teisync_server_core::Config, ConfigError> {
+        let personal_space =
+            self.personal_space.as_ref().map(PersonalSpace::core).transpose().map_err(ConfigError::Invalid)?;
+        Ok(teisync_server_core::Config {
+            personal_space,
+            limits: self.limits.core()?,
+            pull_rows: self.sync.pull_rows,
+            pull_bytes: self.sync.pull_bytes,
+            max_push_changes: self.sync.max_push_changes,
+            ..teisync_server_core::Config::default()
+        })
+    }
+
     pub(crate) fn load(path: &PathBuf) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.clone(), e))?;
         let mut c: Self = toml::from_str(&text)?;
@@ -533,7 +602,9 @@ impl Config {
             return Err(ConfigError::Invalid(format!("log.level {:?} is not a valid filter", c.log.level)));
         }
         let limits = c.limits.core()?;
+        c.limits.body_bytes()?;
         c.connection.core(limits.max_frame_bytes)?;
+        c.sync.check()?;
         if !(16..=1 << 20).contains(&c.bus.capacity) {
             return Err(ConfigError::Invalid("bus.capacity: 16 to 1048576".into()));
         }
@@ -610,6 +681,26 @@ mod tests {
         let limits = c.limits.core().unwrap();
         assert_eq!(c.connection.core(limits.max_frame_bytes).unwrap(), teisync_gateway::Bounds::default());
         assert_eq!(c.bus.capacity, teisync_bus::DEFAULT_CAPACITY);
+        assert!(c.sync.check().is_ok());
+        assert_eq!(c.core().unwrap().max_push_changes, 1000);
+        let d = teisync_server_core::Config::default();
+        assert_eq!((c.sync.pull_rows, c.sync.pull_bytes, c.sync.max_push_changes), (500, 1 << 20, 1000));
+        assert_eq!((d.pull_rows, d.pull_bytes, d.max_push_changes), (500, 1 << 20, 1000));
+        assert_eq!(c.limits.body_bytes().unwrap(), DEFAULT_BODY_BYTES);
+    }
+
+    #[test]
+    fn sync_sizes_and_the_body_limit_are_checked() {
+        for bad in ["pull_rows = 0", "pull_bytes = 100", "pull_bytes = 16777216", "max_push_changes = 10"] {
+            let s: SyncSizes = toml::from_str(bad).unwrap();
+            assert!(s.check().is_err(), "{bad}");
+        }
+        let s: SyncSizes = toml::from_str("pull_rows = 100\npull_bytes = 262144\nmax_push_changes = 200").unwrap();
+        assert!(s.check().is_ok());
+        for (n, ok) in [(1, false), (65_536, true), (1 << 30, false)] {
+            let l = Limits { max_body_bytes: Some(n), ..Limits::default() };
+            assert_eq!(l.body_bytes().is_ok(), ok, "{n}");
+        }
     }
 
     #[test]

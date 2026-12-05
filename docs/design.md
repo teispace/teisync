@@ -558,6 +558,14 @@ buffers.
 | Fingerprints a `Subscribe` may name (`have`) | 1000 (a window's size) | The rest are ignored: those records are sent again | fixed |
 | Bus fan-out per topic and node (memory and Valkey) | 1024 events | A subscriber that far behind gets `Lagged` and pokes its device, which pulls from storage; the publisher never waits | `[bus] capacity` |
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
+| Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
+| A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
+| A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
+| A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
+| File bytes through the `fs` store | the size the URL was signed for | `413`; uploads stream to a temporary file and downloads stream from disk 64 KiB at a time, so no file is held in memory | per URL |
+| Objects per file request | 1000 | `400` | fixed |
+| Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
 
 ---
 
@@ -901,7 +909,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: admin API lists, exports and deletes spaces, empties Trash, keeps an audit log | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: timeouts and graceful shutdown | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
-| 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable | Bound memory everywhere (#45, T1) |
+| 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed | Bound memory everywhere (#45, T1) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
