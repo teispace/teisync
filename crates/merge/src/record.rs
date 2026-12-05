@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
 
 use crate::change::Op;
-use crate::field::{FieldState, MergeKind, SetElement};
+use crate::field::{FieldState, MergeKind, SetElement, Tally};
 
 /// What happens when an edit and a delete are concurrent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -79,6 +79,14 @@ impl Record {
         self.fields.get(&tag).map(FieldState::value)
     }
 
+    /// Adds `delta` more to counter field `tag` for `change`, which this record already counted ([`Tally::bump`]):
+    /// a second `add` to the field in the same local transaction. Does nothing to a field that isn't a counter.
+    pub fn bump_counter(&mut self, tag: FieldTag, change: ChangeId, delta: i64) {
+        if let Some(FieldState::Counter(t)) = self.fields.get_mut(&tag) {
+            t.bump(change, delta);
+        }
+    }
+
     /// Applies one op written at `stamp` by change `change`. `kind_of` gives each field's merge kind from the
     /// schema; a tag it doesn't know is merged last-writer-wins and kept.
     pub fn apply(
@@ -124,10 +132,8 @@ impl Record {
                 if kind(*tag) != MergeKind::Counter {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 }
-                match self.fields.entry(*tag).or_insert_with(|| FieldState::Counter(BTreeMap::new())) {
-                    FieldState::Counter(d) => {
-                        d.insert(change, *delta);
-                    }
+                match self.fields.entry(*tag).or_insert_with(|| FieldState::Counter(Tally::default())) {
+                    FieldState::Counter(t) => t.add(change, *delta),
                     _ => return Err(ApplyError::KindMismatch { tag: *tag }),
                 }
                 self.touch(stamp, policy);
@@ -191,10 +197,10 @@ impl Record {
                     Value::Null => 0,
                     _ => return Err(ApplyError::KindMismatch { tag }),
                 };
-                if let FieldState::Counter(d) =
-                    self.fields.entry(tag).or_insert_with(|| FieldState::Counter(BTreeMap::new()))
+                if let FieldState::Counter(t) =
+                    self.fields.entry(tag).or_insert_with(|| FieldState::Counter(Tally::default()))
                 {
-                    d.insert(change, delta);
+                    t.add(change, delta);
                 }
             }
             MergeKind::Set | MergeKind::Map => {
@@ -383,6 +389,53 @@ mod tests {
         assert_eq!(inc.ops.len(), 1);
         let twice = apply_all(rec, &[&inc, &inc], DeletePolicy::DeleteWins);
         assert_eq!(twice.get(LIKES), Some(5i64.into()));
+    }
+
+    /// Regression (#83): a counter kept every add's delta forever. Now its state stays small, the value is every
+    /// delta once, and two replicas that saw the same adds in different orders hold the same state.
+    #[test]
+    fn a_counter_folds_old_adds_and_converges() {
+        use crate::field::COUNTER_RECENT;
+        let n = COUNTER_RECENT * 4;
+        let ids: Vec<ChangeId> = (0..n as u128).map(|i| ChangeId::from_bytes((i + 1).to_be_bytes())).collect();
+        let delta = |i: usize| i as i64 % 7 - 2;
+        let mut forward = Tally::default();
+        let mut backward = Tally::default();
+        let mut shuffled = Tally::default();
+        for (i, c) in ids.iter().enumerate() {
+            forward.add(*c, delta(i));
+        }
+        for (i, c) in ids.iter().enumerate().rev() {
+            backward.add(*c, delta(i));
+        }
+        // A stride walk: late arrivals of old changes (an offline device) count too.
+        for k in 0..n {
+            let i = (k * 37) % n;
+            shuffled.add(ids[i], delta(i));
+        }
+        let want: i64 = (0..n).map(delta).sum();
+        for t in [&forward, &backward, &shuffled] {
+            assert_eq!(t.value(), want);
+            assert_eq!(t.recent.len(), COUNTER_RECENT);
+        }
+        assert_eq!(forward, backward);
+        assert_eq!(forward, shuffled);
+        // A recent change applied again counts once.
+        let last = *ids.last().unwrap();
+        forward.add(last, 1_000);
+        assert_eq!(forward.value(), want);
+
+        // A second add in the same transaction (`bump`) ends as if the change had carried the sum, whether the change
+        // is still recent or already folded.
+        for (bumped, by) in [(last, 5), (ids[0], 9)] {
+            let (mut a, mut b) = (Tally::default(), Tally::default());
+            for (i, c) in ids.iter().enumerate() {
+                a.add(*c, delta(i));
+                b.add(*c, delta(i) + if *c == bumped { by } else { 0 });
+            }
+            a.bump(bumped, by);
+            assert_eq!(a, b);
+        }
     }
 
     /// Regression: a remove applied before the add it observed (the add waited in quarantine for its key) let the

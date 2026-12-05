@@ -263,9 +263,10 @@ message FieldStateMsg {
     bytes change_id = 1;
     sint64 delta = 2;
   }
-  // counter: each change's delta.
+  // counter: the latest changes' deltas, plus the sum of older, folded ones.
   message Counter {
     repeated Delta deltas = 1;
+    sint64 total = 2;
   }
   // One element of a set, with the changes that added it.
   message Element {
