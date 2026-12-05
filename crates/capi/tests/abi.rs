@@ -691,8 +691,33 @@ fn attach_from_and_fetch_to_a_path() {
     assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &missing).unwrap_err().code(), ErrorCode::Invalid);
     let empty = pb::AttachPathRequest { path: String::new(), ..req };
     assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &empty).unwrap_err().code(), ErrorCode::Invalid);
+
+    // The host reports the network and the app sets its policy; releasing drops the queued upload and staging.
+    let c = pb::SetTransferConditionsRequest { online: true, metered: true, low_power: false };
+    let _: pb::SetTransferConditionsReply = e.call(Method::SetTransferConditions, &c).unwrap();
+    let p = pb::SetTransferPolicyRequest { on_metered: false, on_low_power: false };
+    let _: pb::SetTransferPolicyReply = e.call(Method::SetTransferPolicy, &p).unwrap();
+    let state = pb::UploadStateRequest { value: back_value(&e, &space, &file) };
+    assert!(e.call::<pb::UploadStateReply>(Method::UploadState, &state).unwrap().state.is_some());
+    let release = pb::ReleaseFileRequest { space: space.clone(), value: state.value.clone() };
+    let _: pb::ReleaseFileReply = e.call(Method::ReleaseFile, &release).unwrap();
+    assert_eq!(e.call::<pb::UploadStateReply>(Method::UploadState, &state).unwrap().state, None);
+    let bad = pb::ReleaseFileRequest { space: vec![1], value: state.value };
+    assert_eq!(e.call::<pb::ReleaseFileReply>(Method::ReleaseFile, &bad).unwrap_err().code(), ErrorCode::Invalid);
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Attaches the file at `file` to `space` again and returns its value.
+fn back_value(e: &Engine, space: &[u8], file: &std::path::Path) -> Option<teisync_client_proto::ValueMsg> {
+    let req = pb::AttachPathRequest {
+        space: space.to_vec(),
+        path: file.display().to_string(),
+        mode: pb::FileMode::Sealed.into(),
+        media_type: "application/octet-stream".into(),
+        name: None,
+    };
+    e.call::<pb::AttachReply>(Method::AttachPath, &req).unwrap().value
 }
 
 // ---- two engines through the real gateway ----

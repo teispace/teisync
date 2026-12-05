@@ -600,8 +600,9 @@ public final class TeisyncClient: @unchecked Sendable {
     }
 
     /// Writes a file's bytes (a `blob` field's value) to `path` without holding the file in memory: downloaded
-    /// chunk by chunk, each checked. `path` appears only once it is complete; a failed download leaves nothing
-    /// behind. For large files; `fetch(_:)` for small ones.
+    /// chunk by chunk, each checked. `path` appears only once it is complete. A download stopped by the network
+    /// keeps its partial file beside `path`, and the next call for the same file and path resumes from it; bad bytes
+    /// are never kept. For large files; `fetch(_:)` for small ones.
     public func fetch(_ value: Value, to path: String) async throws {
         var req = Teisync_Client_V1_FetchToPathRequest()
         req.value = value
@@ -615,6 +616,45 @@ public final class TeisyncClient: @unchecked Sendable {
         req.value = value
         let reply: Teisync_Client_V1_UploadStateReply = try await call(.uploadState, req)
         return reply.hasState ? reply.state : nil
+    }
+
+    /// Says that `space` no longer needs a file (a `blob` field's value): call it when the record holding it is
+    /// deleted, or the field gets another file, and no other record of the space refers to it. The server stops
+    /// counting it for quotas at once and deletes it after its grace period unless the space commits it again.
+    /// This device's copies go now; the request is sent in the background.
+    public func releaseFile(space: Data, _ value: Value) async throws {
+        var req = Teisync_Client_V1_ReleaseFileRequest()
+        req.space = space
+        req.value = value
+        let _: Teisync_Client_V1_ReleaseFileReply = try await call(.releaseFile, req)
+    }
+
+    /// File bytes the signed-in account holds on the server and its quota, and those of `space` when given (for a
+    /// storage page). Needs the network.
+    public func fileUsage(space: Data? = nil) async throws -> Teisync_Client_V1_FileUsageReply {
+        var req = Teisync_Client_V1_FileUsageRequest()
+        if let space { req.space = space }
+        return try await call(.fileUsage, req)
+    }
+
+    /// The device's network and power state. Call it from `NWPathMonitor` (`isExpensive`, `isConstrained`,
+    /// `status`) and on `NSProcessInfoPowerStateDidChange`; background uploads follow it and the transfer policy,
+    /// and nothing polls in between.
+    public func setTransferConditions(online: Bool, metered: Bool, lowPower: Bool) async throws {
+        var req = Teisync_Client_V1_SetTransferConditionsRequest()
+        req.online = online
+        req.metered = metered
+        req.lowPower = lowPower
+        let _: Teisync_Client_V1_SetTransferConditionsReply = try await call(.setTransferConditions, req)
+    }
+
+    /// When background uploads may run: on metered networks (an app's data-saver setting) and in Low Power Mode.
+    /// Until set: metered yes, low power no. Downloads the app asks for always run.
+    public func setTransferPolicy(onMetered: Bool, onLowPower: Bool) async throws {
+        var req = Teisync_Client_V1_SetTransferPolicyRequest()
+        req.onMetered = onMetered
+        req.onLowPower = onLowPower
+        let _: Teisync_Client_V1_SetTransferPolicyReply = try await call(.setTransferPolicy, req)
     }
 
     /// Attaches the file at `path` like `attach(space:_:mode:mediaType:name:)`, without reading it into memory: it

@@ -1,4 +1,5 @@
-//! The file transfer queue (`_ts_blob`, design §9): uploads waiting for the network, kept across restarts.
+//! The file transfer queue (`_ts_blob`, design §9): uploads waiting for the network, kept across restarts, and the
+//! releases (`_ts_blob_release`) that tell the server a space no longer needs a file.
 //!
 //! The record that refers to a file syncs at once; its bytes follow. A queued upload names the file, the space,
 //! the objects to store (chunks and a manifest, or the direct bytes) and the local directory holding them. A
@@ -167,6 +168,90 @@ impl Store {
     }
 }
 
+/// A release waiting to reach the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Release {
+    /// The file.
+    pub blob: [u8; 16],
+    /// The space that no longer needs it.
+    pub space: SpaceId,
+    /// Failed attempts so far.
+    pub attempts: u32,
+}
+
+impl Store {
+    /// Queues telling the server that `space` no longer needs `blob` (idempotent). A queued upload of the file
+    /// from this device is dropped, unless it already finished; returns its staging directory to delete.
+    pub fn queue_release(&mut self, blob: [u8; 16], space: SpaceId) -> Result<Option<String>, StoreError> {
+        let staged: Option<String> = self
+            .conn
+            .row(
+                "SELECT staged FROM _ts_blob WHERE blob = ?1 AND space = ?2 AND state <> ?3",
+                params![&blob[..], &space.as_bytes()[..], DONE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if staged.is_some() {
+            self.conn.exec("DELETE FROM _ts_blob WHERE blob = ?1", params![&blob[..]])?;
+        }
+        self.conn.exec(
+            "INSERT INTO _ts_blob_release (blob, space) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![&blob[..], &space.as_bytes()[..]],
+        )?;
+        Ok(staged)
+    }
+
+    /// Releases due now, oldest first.
+    pub fn due_releases(&self, limit: usize) -> Result<Vec<Release>, StoreError> {
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        let mut st = self.conn.prepare_cached(
+            "SELECT blob, space, attempts FROM _ts_blob_release WHERE next_at_ms <= ?1 ORDER BY next_at_ms LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![now, i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, u32>(2)?))
+        })?;
+        rows.map(|row| {
+            let (blob, space, attempts) = row?;
+            Ok(Release {
+                blob: blob_id(&blob)?,
+                space: SpaceId::from_slice(&space).ok_or_else(|| StoreError::Corrupt("space id".into()))?,
+                attempts,
+            })
+        })
+        .collect()
+    }
+
+    /// The server has the release; or it refused it for good (`retry_at_ms` `None`), which ends it too.
+    pub fn release_done(&mut self, blob: [u8; 16], space: SpaceId) -> Result<(), StoreError> {
+        self.conn.exec(
+            "DELETE FROM _ts_blob_release WHERE blob = ?1 AND space = ?2",
+            params![&blob[..], &space.as_bytes()[..]],
+        )?;
+        Ok(())
+    }
+
+    /// The release failed for now; it is tried again at `retry_at_ms`.
+    pub fn release_failed(&mut self, blob: [u8; 16], space: SpaceId, retry_at_ms: u64) -> Result<(), StoreError> {
+        self.conn.exec(
+            "UPDATE _ts_blob_release SET attempts = attempts + 1, next_at_ms = ?3 WHERE blob = ?1 AND space = ?2",
+            params![&blob[..], &space.as_bytes()[..], i64::try_from(retry_at_ms).unwrap_or(i64::MAX)],
+        )?;
+        Ok(())
+    }
+
+    /// When the next queued release, or upload when `uploads`, is due (Unix ms), or `None` when nothing waits: the
+    /// transfer worker sleeps until then instead of polling.
+    pub fn next_transfer_at(&self, uploads: bool) -> Result<Option<u64>, StoreError> {
+        let at: Option<i64> = self.conn.row(
+            "SELECT min(at) FROM (SELECT min(next_at_ms) AS at FROM _ts_blob WHERE state = ?1 AND ?2
+             UNION ALL SELECT min(next_at_ms) FROM _ts_blob_release)",
+            params![QUEUED, uploads],
+            |r| r.get(0),
+        )?;
+        Ok(at.map(|a| u64::try_from(a).unwrap_or(0)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -176,7 +261,7 @@ mod tests {
     use teisync_foundation::{Clock, SpaceId};
     use teisync_schema::Schema;
 
-    use super::{FileObject, NewUpload, UploadState};
+    use super::{FileObject, NewUpload, Release, UploadState};
     use crate::Store;
 
     #[derive(Debug, Default)]
@@ -219,5 +304,46 @@ mod tests {
         assert_eq!(s.upload_state([1; 16]).unwrap(), Some(UploadState::Done));
         assert_eq!(s.upload_state([2; 16]).unwrap(), Some(UploadState::Failed("403 Forbidden".into())));
         assert_eq!(s.upload_state([3; 16]).unwrap(), None);
+    }
+
+    #[test]
+    fn releases_queue_cancel_uploads_and_say_when_to_wake() {
+        let clock = Arc::new(Fake::default());
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut s = Store::open_in_memory(schema, clock.clone()).unwrap();
+        let space = SpaceId::new_v7(1);
+        assert_eq!(s.next_transfer_at(true).unwrap(), None, "nothing waits: no wake-up");
+        let up = NewUpload {
+            blob: [1; 16],
+            space,
+            size: 3,
+            objects: vec![FileObject { kind: "d".into(), name: String::new(), size: 3 }],
+            staged: "/tmp/1".into(),
+        };
+        s.queue_upload(&up).unwrap();
+        s.upload_failed([1; 16], "offline", Some(500)).unwrap();
+        assert_eq!(s.next_transfer_at(true).unwrap(), Some(500));
+        assert_eq!(s.next_transfer_at(false).unwrap(), None, "uploads held back: nothing to wake for");
+
+        // Releasing a file whose upload hasn't finished drops the upload; its staging goes too.
+        assert_eq!(s.queue_release([1; 16], space).unwrap(), Some("/tmp/1".into()));
+        assert_eq!(s.upload_state([1; 16]).unwrap(), None);
+        assert_eq!(s.queue_release([1; 16], space).unwrap(), None, "once is enough");
+        assert_eq!(s.next_transfer_at(true).unwrap(), Some(0));
+        assert_eq!(s.due_releases(10).unwrap(), vec![Release { blob: [1; 16], space, attempts: 0 }]);
+        s.release_failed([1; 16], space, 200).unwrap();
+        assert_eq!(s.due_releases(10).unwrap(), vec![]);
+        assert_eq!(s.next_transfer_at(true).unwrap(), Some(200));
+        clock.0.store(200, Ordering::Relaxed);
+        assert_eq!(s.due_releases(10).unwrap()[0].attempts, 1);
+        s.release_done([1; 16], space).unwrap();
+        assert_eq!(s.next_transfer_at(true).unwrap(), None);
+
+        // A finished upload stays finished; the release still goes.
+        s.queue_upload(&NewUpload { blob: [2; 16], ..up }).unwrap();
+        s.upload_done([2; 16]).unwrap();
+        assert_eq!(s.queue_release([2; 16], space).unwrap(), None);
+        assert_eq!(s.upload_state([2; 16]).unwrap(), Some(UploadState::Done));
+        assert_eq!(s.due_releases(10).unwrap().len(), 1);
     }
 }

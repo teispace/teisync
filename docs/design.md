@@ -861,6 +861,7 @@ export class TeisyncEvents {
   | `_ts_applied` | ids of changes already applied |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_blob` | file transfer state |
+  | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
 
 - **Reads:**
@@ -901,8 +902,19 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   fetch the file after `blob.committed`.
 - **Upload flow:** negotiate a batch (Git LFS style), get presigned URLs, upload, commit. Bytes never pass through
   sync nodes.
-- **Background transfers:** the core keeps the state in `_ts_blob`, and the host moves the bytes (iOS URLSession
-  background sessions, Android WorkManager, browser `fetch`). Uploads resume. Wi-Fi-only is an option per collection.
+- **Background transfers:** the core keeps the state in `_ts_blob` (uploads) and `_ts_blob_release` (releases to
+  send). One worker per client sleeps until the next due retry or until it is woken (a new file, a release,
+  changed conditions); it never polls, and it holds the client only weakly, so it ends with it. Upload URLs are
+  asked for in groups of 64 files, and a pass moves at most 8 files before it yields.
+- **Power and network.** The host reports `TransferConditions` (online, metered, low power) from its own signals
+  (iOS `NWPathMonitor` and Low Power Mode, Android `ConnectivityManager` and battery saver); the app sets a
+  `TransferPolicy` (uploads on metered networks: yes by default; in low power: no by default). Uploads that the
+  conditions don't allow wait without waking the device; releases are tiny and always go. Downloads happen when
+  the app asks. Hosts that move bytes themselves (URLSession background sessions, WorkManager) can do so later
+  without changing this state.
+- **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
+  buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
+  Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
 - **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
   local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
@@ -925,7 +937,8 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   and a sealed chunk's STREAM tags fail on any change, truncation or reordering.
 - **Resumable both ways.** Sealed files upload chunk by chunk (4 MiB); an upload request answers only the chunks
   not yet stored, so a retry after any failure or restart sends only what is missing. Downloads use `Range` from
-  the last whole chunk (direct files from the last byte) kept on disk.
+  the last whole chunk (direct files from the last byte) kept on disk: `fetch_to_path` keeps a partial file
+  beside the destination, re-checks its whole chunks and renames it into place only when `plain_hash` matches.
 - **Storage:** a `BlobStore` trait, with S3-compatible stores (AWS, R2, MinIO, GCS through interop) and the
   filesystem built in. Object keys are prefixed per space: `{tenant}/{space}/c|m|b|v/…`.
 
@@ -1216,4 +1229,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §7.4: link from a trusted device: commitment, six-digit code, ARK sealed to the new device and signed by the AIK; `/v1/links`; at most three open, five minutes, audited | Recovery from a trusted device (#45) |
 | 2026-12-05 | §8.3: external access tokens: pinned algorithms, required `kid`, `typ`, required claims, account-as-subject for a sole issuer; JWKS served stale while refreshing in the background, fail closed past a bound, 64 keys at most | Trust an app's own identity service in production (#45) |
 | 2026-12-05 | §9, §8.3, §8.5: file lifecycle: releases, a grace period and garbage collection; quotas per space and per account (set by the backend); `file.*` events; `fs` checks chunk addresses and serves ranges | Teiride backs up private photos and papers end to end encrypted (#8, #45 T6) |
+| 2026-12-05 | §9, §11: device side of files: releases queued and sent, resumable downloads, transfer conditions and policy from the host and app, a worker that sleeps instead of polling; `ReleaseFile` (57), `FileUsage` (58), `SetTransferConditions` (59), `SetTransferPolicy` (60) | Phones back up files without wasting battery, CPU or data (#8, #45 T6) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
