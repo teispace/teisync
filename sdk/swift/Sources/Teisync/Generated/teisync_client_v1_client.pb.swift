@@ -206,6 +206,18 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
 
   /// RevokeDeviceRequest -> RevokeDeviceReply. Revokes a device and moves the account's keys on. Needs the network.
   case revokeDevice // = 56
+
+  /// ReleaseFileRequest -> ReleaseFileReply. A space no longer needs a file (design §9); sent in the background.
+  case releaseFile // = 57
+
+  /// FileUsageRequest -> FileUsageReply. File bytes and quotas of the account and a space. Needs the network.
+  case fileUsage // = 58
+
+  /// SetTransferConditionsRequest -> SetTransferConditionsReply. The host's network and power state.
+  case setTransferConditions // = 59
+
+  /// SetTransferPolicyRequest -> SetTransferPolicyReply. When background uploads may run.
+  case setTransferPolicy // = 60
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -271,6 +283,10 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     case 54: self = .linkDeny
     case 55: self = .devices
     case 56: self = .revokeDevice
+    case 57: self = .releaseFile
+    case 58: self = .fileUsage
+    case 59: self = .setTransferConditions
+    case 60: self = .setTransferPolicy
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -334,6 +350,10 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     case .linkDeny: return 54
     case .devices: return 55
     case .revokeDevice: return 56
+    case .releaseFile: return 57
+    case .fileUsage: return 58
+    case .setTransferConditions: return 59
+    case .setTransferPolicy: return 60
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -397,6 +417,10 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     .linkDeny,
     .devices,
     .revokeDevice,
+    .releaseFile,
+    .fileUsage,
+    .setTransferConditions,
+    .setTransferPolicy,
   ]
 
 }
@@ -3628,8 +3652,9 @@ public nonisolated struct Teisync_Client_V1_AttachPathRequest: Sendable {
 }
 
 /// Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
-/// the whole checked against the file's hash. The path appears only once it is complete; a failed download leaves
-/// nothing behind. For large files; FETCH for small ones.
+/// the whole checked against the file's hash. The path appears only once it is complete. A download that stops on
+/// the network keeps its partial file beside the path, and the next FETCH_TO_PATH of the same file to the same path
+/// resumes from it; bad bytes are never kept. For large files; FETCH for small ones.
 public nonisolated struct Teisync_Client_V1_FetchToPathRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -3666,12 +3691,176 @@ public nonisolated struct Teisync_Client_V1_FetchToPathReply: Sendable {
   public init() {}
 }
 
+/// Says that a space no longer needs a file: when the record holding it is deleted, or the field gets another file,
+/// and no other record of the space refers to it. The server stops counting it for quotas at once and deletes it
+/// after its grace period unless the space commits it again. This device's copies go now; the request is queued
+/// and sent in the background.
+public nonisolated struct Teisync_Client_V1_ReleaseFileRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The space (16 bytes).
+  public var space: Data = Data()
+
+  /// A `blob` field's value.
+  public var value: Teisync_Sync_V1_ValueMsg {
+    get {_value ?? Teisync_Sync_V1_ValueMsg()}
+    set {_value = newValue}
+  }
+  /// Returns true if `value` has been explicitly set.
+  public var hasValue: Bool {self._value != nil}
+  /// Clears the value of `value`. Subsequent reads from it will return its default value.
+  public mutating func clearValue() {self._value = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _value: Teisync_Sync_V1_ValueMsg? = nil
+}
+
+/// The release is queued.
+public nonisolated struct Teisync_Client_V1_ReleaseFileReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Asks the server how many file bytes the signed-in account holds, and a space when given.
+public nonisolated struct Teisync_Client_V1_FileUsageRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The space (16 bytes); empty for the account only.
+  public var space: Data = Data()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// File bytes and quotas; a quota is absent when there is no limit.
+public nonisolated struct Teisync_Client_V1_FileUsageReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Bytes of files the account committed that a space still holds.
+  public var accountBytes: UInt64 = 0
+
+  /// The account's quota.
+  public var accountQuota: UInt64 {
+    get {_accountQuota ?? 0}
+    set {_accountQuota = newValue}
+  }
+  /// Returns true if `accountQuota` has been explicitly set.
+  public var hasAccountQuota: Bool {self._accountQuota != nil}
+  /// Clears the value of `accountQuota`. Subsequent reads from it will return its default value.
+  public mutating func clearAccountQuota() {self._accountQuota = nil}
+
+  /// Bytes of files the space holds, when a space was asked about.
+  public var spaceBytes: UInt64 {
+    get {_spaceBytes ?? 0}
+    set {_spaceBytes = newValue}
+  }
+  /// Returns true if `spaceBytes` has been explicitly set.
+  public var hasSpaceBytes: Bool {self._spaceBytes != nil}
+  /// Clears the value of `spaceBytes`. Subsequent reads from it will return its default value.
+  public mutating func clearSpaceBytes() {self._spaceBytes = nil}
+
+  /// The space's quota.
+  public var spaceQuota: UInt64 {
+    get {_spaceQuota ?? 0}
+    set {_spaceQuota = newValue}
+  }
+  /// Returns true if `spaceQuota` has been explicitly set.
+  public var hasSpaceQuota: Bool {self._spaceQuota != nil}
+  /// Clears the value of `spaceQuota`. Subsequent reads from it will return its default value.
+  public mutating func clearSpaceQuota() {self._spaceQuota = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _accountQuota: UInt64? = nil
+  fileprivate var _spaceBytes: UInt64? = nil
+  fileprivate var _spaceQuota: UInt64? = nil
+}
+
+/// The host's network and power state, from its own monitors (NWPathMonitor and Low Power Mode on Apple platforms,
+/// ConnectivityManager and PowerManager on Android). Send it whenever it changes; until then the engine assumes
+/// online, unmetered, normal power. Background uploads follow it and the transfer policy; nothing polls.
+public nonisolated struct Teisync_Client_V1_SetTransferConditionsRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Any network at all.
+  public var online: Bool = false
+
+  /// The network costs the user per byte (cellular, a hotspot, Data Saver).
+  public var metered: Bool = false
+
+  /// The device asks apps to save power.
+  public var lowPower: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Noted.
+public nonisolated struct Teisync_Client_V1_SetTransferConditionsReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// When background uploads may run (the app's data-saver setting, say). Until set: on metered networks yes, in
+/// low-power mode no. Downloads the app asks for always run.
+public nonisolated struct Teisync_Client_V1_SetTransferPolicyRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Upload on a metered network.
+  public var onMetered: Bool = false
+
+  /// Upload in low-power mode.
+  public var onLowPower: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Noted.
+public nonisolated struct Teisync_Client_V1_SetTransferPolicyReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 // MARK: - Code below here is support for the SwiftProtobuf runtime.
 
 fileprivate nonisolated let _protobuf_package = "teisync.client.v1"
 
 nonisolated extension Teisync_Client_V1_Method: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0METHOD_UNSPECIFIED\0\u{1}METHOD_OPEN\0\u{1}METHOD_START\0\u{1}METHOD_STOP\0\u{1}METHOD_SET_TOKEN\0\u{1}METHOD_WRITE\0\u{1}METHOD_GET\0\u{1}METHOD_LIST\0\u{1}METHOD_KV_GET\0\u{1}METHOD_QUERY\0\u{1}METHOD_STATUS\0\u{1}METHOD_CHANGES\0\u{1}METHOD_CLOSE\0\u{1}METHOD_SUBSCRIBE\0\u{1}METHOD_REFRESH\0\u{1}METHOD_UNSUBSCRIBE\0\u{1}METHOD_WINDOW\0\u{1}METHOD_ATTACH\0\u{1}METHOD_FETCH\0\u{1}METHOD_UPLOAD_STATE\0\u{1}METHOD_ACCOUNT_CARD\0\u{1}METHOD_MEMBERS\0\u{1}METHOD_HAS_KEY\0\u{1}METHOD_CREATE_PRIVATE_SPACE\0\u{1}METHOD_START_PRIVATE_SPACE\0\u{1}METHOD_ADD_MEMBER\0\u{1}METHOD_REMOVE_MEMBER\0\u{1}METHOD_DERIVE_ID\0\u{1}METHOD_KV_ENTRIES\0\u{1}METHOD_SEND\0\u{1}METHOD_EPHEMERAL\0\u{1}METHOD_PRESENCE\0\u{1}METHOD_SPACES\0\u{1}METHOD_ACCOUNT\0\u{1}METHOD_NEW_RECOVERY_CODE\0\u{1}METHOD_PARSE_RECOVERY_CODE\0\u{1}METHOD_SAVE_RECOVERY\0\u{1}METHOD_RECOVER\0\u{1}METHOD_INVITE\0\u{1}METHOD_INVITATIONS\0\u{1}METHOD_ACCEPT\0\u{1}METHOD_DECLINE\0\u{1}METHOD_COULDNT_SYNC\0\u{1}METHOD_QUARANTINED\0\u{1}METHOD_PENDING\0\u{1}METHOD_ATTACH_PATH\0\u{1}METHOD_FETCH_TO_PATH\0\u{1}METHOD_LINK_REQUEST\0\u{1}METHOD_LINK_CODE\0\u{1}METHOD_LINK_FINISH\0\u{1}METHOD_LINK_CANCEL\0\u{1}METHOD_LINK_REQUESTS\0\u{1}METHOD_LINK_BEGIN\0\u{1}METHOD_LINK_APPROVE\0\u{1}METHOD_LINK_DENY\0\u{1}METHOD_DEVICES\0\u{1}METHOD_REVOKE_DEVICE\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0METHOD_UNSPECIFIED\0\u{1}METHOD_OPEN\0\u{1}METHOD_START\0\u{1}METHOD_STOP\0\u{1}METHOD_SET_TOKEN\0\u{1}METHOD_WRITE\0\u{1}METHOD_GET\0\u{1}METHOD_LIST\0\u{1}METHOD_KV_GET\0\u{1}METHOD_QUERY\0\u{1}METHOD_STATUS\0\u{1}METHOD_CHANGES\0\u{1}METHOD_CLOSE\0\u{1}METHOD_SUBSCRIBE\0\u{1}METHOD_REFRESH\0\u{1}METHOD_UNSUBSCRIBE\0\u{1}METHOD_WINDOW\0\u{1}METHOD_ATTACH\0\u{1}METHOD_FETCH\0\u{1}METHOD_UPLOAD_STATE\0\u{1}METHOD_ACCOUNT_CARD\0\u{1}METHOD_MEMBERS\0\u{1}METHOD_HAS_KEY\0\u{1}METHOD_CREATE_PRIVATE_SPACE\0\u{1}METHOD_START_PRIVATE_SPACE\0\u{1}METHOD_ADD_MEMBER\0\u{1}METHOD_REMOVE_MEMBER\0\u{1}METHOD_DERIVE_ID\0\u{1}METHOD_KV_ENTRIES\0\u{1}METHOD_SEND\0\u{1}METHOD_EPHEMERAL\0\u{1}METHOD_PRESENCE\0\u{1}METHOD_SPACES\0\u{1}METHOD_ACCOUNT\0\u{1}METHOD_NEW_RECOVERY_CODE\0\u{1}METHOD_PARSE_RECOVERY_CODE\0\u{1}METHOD_SAVE_RECOVERY\0\u{1}METHOD_RECOVER\0\u{1}METHOD_INVITE\0\u{1}METHOD_INVITATIONS\0\u{1}METHOD_ACCEPT\0\u{1}METHOD_DECLINE\0\u{1}METHOD_COULDNT_SYNC\0\u{1}METHOD_QUARANTINED\0\u{1}METHOD_PENDING\0\u{1}METHOD_ATTACH_PATH\0\u{1}METHOD_FETCH_TO_PATH\0\u{1}METHOD_LINK_REQUEST\0\u{1}METHOD_LINK_CODE\0\u{1}METHOD_LINK_FINISH\0\u{1}METHOD_LINK_CANCEL\0\u{1}METHOD_LINK_REQUESTS\0\u{1}METHOD_LINK_BEGIN\0\u{1}METHOD_LINK_APPROVE\0\u{1}METHOD_LINK_DENY\0\u{1}METHOD_DEVICES\0\u{1}METHOD_REVOKE_DEVICE\0\u{1}METHOD_RELEASE_FILE\0\u{1}METHOD_FILE_USAGE\0\u{1}METHOD_SET_TRANSFER_CONDITIONS\0\u{1}METHOD_SET_TRANSFER_POLICY\0")
 }
 
 nonisolated extension Teisync_Client_V1_ErrorCode: SwiftProtobuf._ProtoNameProviding {
@@ -8716,6 +8905,256 @@ nonisolated extension Teisync_Client_V1_FetchToPathReply: SwiftProtobuf.Message,
   }
 
   public static func ==(lhs: Teisync_Client_V1_FetchToPathReply, rhs: Teisync_Client_V1_FetchToPathReply) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_ReleaseFileRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReleaseFileRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}value\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.space) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._value) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.space.isEmpty {
+      try visitor.visitSingularBytesField(value: self.space, fieldNumber: 1)
+    }
+    try { if let v = self._value {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_ReleaseFileRequest, rhs: Teisync_Client_V1_ReleaseFileRequest) -> Bool {
+    if lhs.space != rhs.space {return false}
+    if lhs._value != rhs._value {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_ReleaseFileReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReleaseFileReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_ReleaseFileReply, rhs: Teisync_Client_V1_ReleaseFileReply) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FileUsageRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FileUsageRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.space) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.space.isEmpty {
+      try visitor.visitSingularBytesField(value: self.space, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FileUsageRequest, rhs: Teisync_Client_V1_FileUsageRequest) -> Bool {
+    if lhs.space != rhs.space {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FileUsageReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FileUsageReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}account_bytes\0\u{3}account_quota\0\u{3}space_bytes\0\u{3}space_quota\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.accountBytes) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self._accountQuota) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self._spaceBytes) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self._spaceQuota) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if self.accountBytes != 0 {
+      try visitor.visitSingularUInt64Field(value: self.accountBytes, fieldNumber: 1)
+    }
+    try { if let v = self._accountQuota {
+      try visitor.visitSingularUInt64Field(value: v, fieldNumber: 2)
+    } }()
+    try { if let v = self._spaceBytes {
+      try visitor.visitSingularUInt64Field(value: v, fieldNumber: 3)
+    } }()
+    try { if let v = self._spaceQuota {
+      try visitor.visitSingularUInt64Field(value: v, fieldNumber: 4)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FileUsageReply, rhs: Teisync_Client_V1_FileUsageReply) -> Bool {
+    if lhs.accountBytes != rhs.accountBytes {return false}
+    if lhs._accountQuota != rhs._accountQuota {return false}
+    if lhs._spaceBytes != rhs._spaceBytes {return false}
+    if lhs._spaceQuota != rhs._spaceQuota {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_SetTransferConditionsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetTransferConditionsRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}online\0\u{1}metered\0\u{3}low_power\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.online) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.metered) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.lowPower) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.online != false {
+      try visitor.visitSingularBoolField(value: self.online, fieldNumber: 1)
+    }
+    if self.metered != false {
+      try visitor.visitSingularBoolField(value: self.metered, fieldNumber: 2)
+    }
+    if self.lowPower != false {
+      try visitor.visitSingularBoolField(value: self.lowPower, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_SetTransferConditionsRequest, rhs: Teisync_Client_V1_SetTransferConditionsRequest) -> Bool {
+    if lhs.online != rhs.online {return false}
+    if lhs.metered != rhs.metered {return false}
+    if lhs.lowPower != rhs.lowPower {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_SetTransferConditionsReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetTransferConditionsReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_SetTransferConditionsReply, rhs: Teisync_Client_V1_SetTransferConditionsReply) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_SetTransferPolicyRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetTransferPolicyRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}on_metered\0\u{3}on_low_power\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.onMetered) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.onLowPower) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.onMetered != false {
+      try visitor.visitSingularBoolField(value: self.onMetered, fieldNumber: 1)
+    }
+    if self.onLowPower != false {
+      try visitor.visitSingularBoolField(value: self.onLowPower, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_SetTransferPolicyRequest, rhs: Teisync_Client_V1_SetTransferPolicyRequest) -> Bool {
+    if lhs.onMetered != rhs.onMetered {return false}
+    if lhs.onLowPower != rhs.onLowPower {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_SetTransferPolicyReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetTransferPolicyReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_SetTransferPolicyReply, rhs: Teisync_Client_V1_SetTransferPolicyReply) -> Bool {
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -1,6 +1,6 @@
 [package]
 name = "teisync-bench"
-description = "Criterion benchmarks for teisync: the device store, merge, the frame codec and the server core on SQLite."
+description = "Criterion benchmarks for teisync: the device store, merge, the frame codec, the server core on SQLite and file sealing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ teisync-schema.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+teisync-blobs.workspace = true
 teisync-client.workspace = true
 teisync-proto.workspace = true
 teisync-server-core.workspace = true
@@ -41,6 +42,10 @@ harness = false
 
 [[bench]]
 name = "server"
+harness = false
+
+[[bench]]
+name = "files"
 harness = false
 
 [lints]

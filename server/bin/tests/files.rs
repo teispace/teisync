@@ -1,0 +1,141 @@
+//! Files through the real binary, as a phone uses them: uploads that wait for the network the host reports,
+//! releases that free the account's quota, and downloads that resume from what is already on disk.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{ADMIN, TENANT, http, token};
+use teisync::{
+    Client, Config, FileMode, FilesConfig, Schema, SpaceId, SyncStatus, TransferConditions, TransferPolicy,
+    UploadState, Value, WsTransport,
+};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.paper]
+id = 1
+fields = { title = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" } }
+"#;
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story, in the order a phone lives it
+async fn uploads_follow_the_network_releases_free_quota_and_downloads_resume() {
+    let server = common::start(SCHEMA).await;
+    let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    let user = format!("user-{}", uuid::Uuid::new_v4());
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"papers","mode":"readable","members":[{{"subject":"{user}","role":1}}]}}"#
+    );
+    let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{body}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let url = format!("ws://{addr}/v1/sync");
+    let files = |name: &str| FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
+    let open = |name: &str| {
+        Client::open(Config::new(schema.clone()).token(token(&user)).files(files(name)), WsTransport::new(&url))
+            .unwrap()
+    };
+    let (a, b) = (open("a-files"), open("b-files"));
+    for c in [&a, &b] {
+        c.start();
+        tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // On cellular with Data Saver on, a background upload waits; the record syncs at once.
+    a.set_transfer_policy(TransferPolicy { on_metered: false, on_low_power: false });
+    a.set_transfer_conditions(TransferConditions { online: true, metered: true, low_power: false });
+    // Three sealed chunks: two whole, one short.
+    let photo: Vec<u8> = (0..9_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let p = a.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("licence.jpg".into())).unwrap();
+    let (rec, _) = a.write(space, |w| w.create("paper", [("title", "licence".into()), ("photo", p.clone())])).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        matches!(a.upload_state(&p).unwrap(), Some(UploadState::Queued { attempts: 0, .. })),
+        "{:?}",
+        a.upload_state(&p)
+    );
+    // Wi-Fi: it goes at once (the worker is woken, not polling).
+    a.set_transfer_conditions(TransferConditions { online: true, metered: false, low_power: false });
+    until("the upload", || a.upload_state(&p).unwrap() == Some(UploadState::Done)).await;
+    let usage = a.file_usage(Some(space)).await.unwrap();
+    assert_eq!((usage.account_bytes, usage.space_bytes), (photo.len() as u64, Some(photo.len() as u64)));
+
+    // b downloads to disk; a download that stopped after the first chunk (and part of the second) resumes.
+    let mut row = None;
+    until("the record on b", || {
+        row = b.read(|s| s.get(space, "paper", rec)).unwrap();
+        row.is_some()
+    })
+    .await;
+    let value = row.unwrap().get("photo");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let dest = out.join("licence.jpg");
+    let Value::Blob(bytes) = &value else { panic!("not a file") };
+    let blob = teisync_blobs::BlobRef::from_bytes(bytes).unwrap();
+    let part = out.join(format!(".licence.jpg.teisync-{}.part", blob.blob_id.to_hex()));
+    let mut torn = photo[..(4 << 20) + 1000].to_vec();
+    torn[(4 << 20) + 10] ^= 1; // the torn tail is cut off, so even a bad byte there is harmless
+    std::fs::write(&part, &torn).unwrap();
+    b.fetch_to_path(&value, &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), photo);
+    assert!(!part.exists(), "the partial file became the file");
+    // A partial file with a bad whole chunk is caught by the file's hash and removed.
+    let mut bad = photo[..4 << 20].to_vec();
+    bad[7] ^= 1;
+    std::fs::write(&part, &bad).unwrap();
+    let dest2 = out.join("again.jpg");
+    let part2 = out.join(format!(".again.jpg.teisync-{}.part", blob.blob_id.to_hex()));
+    std::fs::rename(&part, &part2).unwrap();
+    assert!(b.fetch_to_path(&value, &dest2).await.is_err());
+    assert!(!part2.exists() && !dest2.exists(), "nothing bad is kept");
+    b.fetch_to_path(&value, &dest2).await.unwrap();
+    assert_eq!(std::fs::read(&dest2).unwrap(), photo);
+
+    // Deleting the paper releases its photo: the account's bytes drop at once, once is enough.
+    a.write(space, |w| w.delete("paper", rec)).unwrap();
+    a.release_file(space, &p).unwrap();
+    a.release_file(space, &p).unwrap();
+    let mut freed = false;
+    for _ in 0..250 {
+        if a.file_usage(Some(space)).await.unwrap().account_bytes == 0 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(freed, "the release reached the server");
+    // Still readable during the grace period (undo, and devices that still show it).
+    let _ = std::fs::remove_dir_all(dir.join("b-files").join("cache"));
+    assert_eq!(b.fetch(&value).await.unwrap(), photo);
+
+    // Releasing a file whose upload never ran drops the upload and its staged bytes.
+    a.set_transfer_conditions(TransferConditions { online: false, metered: false, low_power: false });
+    let q = a.attach(space, b"a draft scan", FileMode::Sealed, "image/jpeg", None).unwrap();
+    assert!(matches!(a.upload_state(&q).unwrap(), Some(UploadState::Queued { .. })));
+    a.release_file(space, &q).unwrap();
+    assert_eq!(a.upload_state(&q).unwrap(), None);
+    assert_eq!(std::fs::read_dir(dir.join("a-files").join("up")).unwrap().count(), 0, "staging is empty");
+
+    drop((a, b));
+    drop(server);
+}

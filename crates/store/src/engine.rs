@@ -13,6 +13,9 @@ const ENGINE_DDL: &[&str] = &[
      objects TEXT NOT NULL, staged TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, \
      next_at_ms INTEGER NOT NULL DEFAULT 0, error TEXT, created_ms INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_blob_due ON _ts_blob (state, next_at_ms)",
+    // Files a space no longer needs, waiting to tell the server (design §9, garbage collection).
+    "CREATE TABLE IF NOT EXISTS _ts_blob_release (blob BLOB NOT NULL, space BLOB NOT NULL, \
+     attempts INTEGER NOT NULL DEFAULT 0, next_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (blob, space)) WITHOUT ROWID",
     // When each window record was last in a window the server sent, so records no window lists are evicted later.
     "CREATE TABLE IF NOT EXISTS _ts_listed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",

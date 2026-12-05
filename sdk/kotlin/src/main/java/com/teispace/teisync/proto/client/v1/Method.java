@@ -468,6 +468,38 @@ public enum Method
    * <code>METHOD_REVOKE_DEVICE = 56;</code>
    */
   METHOD_REVOKE_DEVICE(56),
+  /**
+   * <pre>
+   * ReleaseFileRequest -&gt; ReleaseFileReply. A space no longer needs a file (design §9); sent in the background.
+   * </pre>
+   *
+   * <code>METHOD_RELEASE_FILE = 57;</code>
+   */
+  METHOD_RELEASE_FILE(57),
+  /**
+   * <pre>
+   * FileUsageRequest -&gt; FileUsageReply. File bytes and quotas of the account and a space. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_FILE_USAGE = 58;</code>
+   */
+  METHOD_FILE_USAGE(58),
+  /**
+   * <pre>
+   * SetTransferConditionsRequest -&gt; SetTransferConditionsReply. The host's network and power state.
+   * </pre>
+   *
+   * <code>METHOD_SET_TRANSFER_CONDITIONS = 59;</code>
+   */
+  METHOD_SET_TRANSFER_CONDITIONS(59),
+  /**
+   * <pre>
+   * SetTransferPolicyRequest -&gt; SetTransferPolicyReply. When background uploads may run.
+   * </pre>
+   *
+   * <code>METHOD_SET_TRANSFER_POLICY = 60;</code>
+   */
+  METHOD_SET_TRANSFER_POLICY(60),
   UNRECOGNIZED(-1),
   ;
 
@@ -923,6 +955,38 @@ public enum Method
    * <code>METHOD_REVOKE_DEVICE = 56;</code>
    */
   public static final int METHOD_REVOKE_DEVICE_VALUE = 56;
+  /**
+   * <pre>
+   * ReleaseFileRequest -&gt; ReleaseFileReply. A space no longer needs a file (design §9); sent in the background.
+   * </pre>
+   *
+   * <code>METHOD_RELEASE_FILE = 57;</code>
+   */
+  public static final int METHOD_RELEASE_FILE_VALUE = 57;
+  /**
+   * <pre>
+   * FileUsageRequest -&gt; FileUsageReply. File bytes and quotas of the account and a space. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_FILE_USAGE = 58;</code>
+   */
+  public static final int METHOD_FILE_USAGE_VALUE = 58;
+  /**
+   * <pre>
+   * SetTransferConditionsRequest -&gt; SetTransferConditionsReply. The host's network and power state.
+   * </pre>
+   *
+   * <code>METHOD_SET_TRANSFER_CONDITIONS = 59;</code>
+   */
+  public static final int METHOD_SET_TRANSFER_CONDITIONS_VALUE = 59;
+  /**
+   * <pre>
+   * SetTransferPolicyRequest -&gt; SetTransferPolicyReply. When background uploads may run.
+   * </pre>
+   *
+   * <code>METHOD_SET_TRANSFER_POLICY = 60;</code>
+   */
+  public static final int METHOD_SET_TRANSFER_POLICY_VALUE = 60;
 
 
   @java.lang.Override
@@ -1002,6 +1066,10 @@ public enum Method
       case 54: return METHOD_LINK_DENY;
       case 55: return METHOD_DEVICES;
       case 56: return METHOD_REVOKE_DEVICE;
+      case 57: return METHOD_RELEASE_FILE;
+      case 58: return METHOD_FILE_USAGE;
+      case 59: return METHOD_SET_TRANSFER_CONDITIONS;
+      case 60: return METHOD_SET_TRANSFER_POLICY;
       default: return null;
     }
   }
