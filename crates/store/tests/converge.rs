@@ -128,6 +128,8 @@ fn two_devices_converge_after_offline_edits() {
     // Typed columns are real SQL.
     let hits = a.query("SELECT name, odometer FROM c_bike WHERE odometer > ?1", &[Value::I64(200)]).unwrap();
     assert_eq!(hits, vec![vec![Value::from("Daily"), Value::I64(250)]]);
+    let by_name = a.query("SELECT odometer FROM c_bike WHERE name = ?1", &[Value::from("Daily")]).unwrap();
+    assert_eq!(by_name, vec![vec![Value::I64(250)]], "text arguments bind as text");
     assert_eq!(a.query("SELECT count(*) FROM c_points", &[]).unwrap(), vec![vec![Value::I64(1)]]);
     assert!(a.query("DELETE FROM c_bike", &[]).is_err());
 

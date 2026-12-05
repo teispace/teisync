@@ -138,3 +138,12 @@ async fn clients_sync_through_the_server() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// `wss://` needs a TLS crypto provider; connecting to a closed local port must fail as a network error, not a
+/// provider panic or "no process-level CryptoProvider".
+#[tokio::test]
+async fn wss_has_a_crypto_provider() {
+    let r = teisync::WsTransport::new("wss://127.0.0.1:9/v1/sync").connect().await;
+    let msg = r.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(!msg.contains("CryptoProvider"), "{msg}");
+}

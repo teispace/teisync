@@ -64,6 +64,11 @@ mod ws {
     impl Transport for WsTransport {
         fn connect(&self) -> BoxFuture<'_, std::io::Result<Link>> {
             Box::pin(async move {
+                // rustls needs a process-wide crypto provider for wss://; install ring's unless the host app
+                // already installed one. ring cross-builds cleanly for iOS and Android (aws-lc-rs does not link in
+                // the iOS dylib yet); post-quantum key exchange comes with aws-lc-rs later.
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
                 let mut req = self.url.as_str().into_client_request().map_err(std::io::Error::other)?;
                 let ua = concat!("teisync/", env!("CARGO_PKG_VERSION"));
                 req.headers_mut().insert("user-agent", HeaderValue::from_static(ua));
