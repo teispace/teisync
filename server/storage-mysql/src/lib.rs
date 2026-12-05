@@ -23,9 +23,9 @@ use teisync_foundation::{
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore,
-    plan_commit,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
+    StoredWindow, SyncStore, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_init.sql"),
     include_str!("migrations/0002_recovery.sql"),
     include_str!("migrations/0003_audit.sql"),
+    include_str!("migrations/0004_sessions.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
@@ -126,6 +127,9 @@ impl<T> My<T> for Result<T, mysql_async::Error> {
         })
     }
 }
+
+/// A stored refresh token: family, account, device, expiry, used.
+type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
 fn is_dup(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(s) if s.code == ER_DUP_ENTRY)
@@ -646,6 +650,100 @@ impl SyncStore for MyStore {
         )
         .await
         .my()?;
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
+    async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM sessions WHERE tenant_id = ? AND expires_ms <= ?",
+            (b(t.as_bytes()), i64::try_from(now_ms).unwrap_or(i64::MAX)),
+        )
+        .await
+        .my()?;
+        c.exec_drop(
+            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                b(t.as_bytes()),
+                b(&s.hash),
+                b(&s.family),
+                b(s.account.as_bytes()),
+                s.device.map(|d| b(d.as_bytes())),
+                i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
+            ),
+        )
+        .await
+        .my()
+    }
+
+    async fn session_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRotation, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let tb = b(t.as_bytes());
+        let row: Option<SessionRow> = tx
+            .exec_first(
+                "SELECT family, account_id, device_id, expires_ms, used FROM sessions
+                 WHERE tenant_id = ? AND hash = ? FOR UPDATE",
+                (tb.clone(), b(&old)),
+            )
+            .await
+            .my()?;
+        let Some((family, account, device, expires, used)) = row else { return Ok(SessionRotation::Unknown) };
+        if u64::try_from(expires).unwrap_or(0) <= now_ms {
+            return Ok(SessionRotation::Unknown);
+        }
+        if used {
+            tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
+                .await
+                .my()?;
+            tx.commit().await.my()?;
+            return Ok(SessionRotation::Reused);
+        }
+        tx.exec_drop("UPDATE sessions SET used = TRUE WHERE tenant_id = ? AND hash = ?", (tb.clone(), b(&old)))
+            .await
+            .my()?;
+        tx.exec_drop(
+            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                tb,
+                b(&next),
+                Value::Bytes(family),
+                Value::Bytes(account.clone()),
+                device.clone().map(Value::Bytes),
+                i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX),
+            ),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        let account = AccountId::from_slice(&account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
+        let device = device
+            .map(|d| DeviceId::from_slice(&d).ok_or_else(|| StoreError::Corrupt("device id".into())))
+            .transpose()?;
+        Ok(SessionRotation::Rotated { account, device })
+    }
+
+    async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let tb = b(t.as_bytes());
+        let family: Option<Vec<u8>> = tx
+            .exec_first(
+                "SELECT family FROM sessions WHERE tenant_id = ? AND hash = ? FOR UPDATE",
+                (tb.clone(), b(&token)),
+            )
+            .await
+            .my()?;
+        let Some(family) = family else { return Ok(false) };
+        tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
+            .await
+            .my()?;
         tx.commit().await.my()?;
         Ok(true)
     }

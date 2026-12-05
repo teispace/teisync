@@ -16,6 +16,7 @@ mod config;
 mod error;
 mod jwks;
 mod keys;
+mod sessions;
 mod tenant;
 
 use std::future::Future;
@@ -27,6 +28,7 @@ pub use config::{
     TenantConfig,
 };
 pub use error::AuthError;
+pub use sessions::{AccessToken, RefreshToken, SESSION_DEVICE_CLAIM, SESSION_TENANT_CLAIM, Sessions};
 pub use tenant::TenantAuthenticator;
 
 /// The User-Agent sent when fetching an issuer's JWKS.

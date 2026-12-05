@@ -23,6 +23,7 @@ mod keys;
 mod lifecycle;
 mod ops;
 mod rest;
+mod sessions;
 mod signal;
 
 use std::sync::Arc;
@@ -35,6 +36,7 @@ pub use http::router;
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
+pub use sessions::{SessionApi, sessions_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use teisync_auth::Authenticator;

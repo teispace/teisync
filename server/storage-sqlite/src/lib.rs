@@ -16,9 +16,9 @@ use teisync_foundation::{
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore,
-    plan_commit,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
+    StoredWindow, SyncStore, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0005_keys.sql"),
     include_str!("0006_recovery.sql"),
     include_str!("0007_audit.sql"),
+    include_str!("0008_sessions.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -76,6 +77,9 @@ impl SqliteStore {
         &self.path
     }
 }
+
+/// A stored refresh token: family, account, device, expiry, used.
+type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
 fn connect(path: &Path) -> Result<Connection, StoreError> {
     let c = Connection::open(path).db()?;
@@ -637,6 +641,100 @@ impl SyncStore for SqliteStore {
             .db()?;
             tx.commit().db()?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            tx.execute(
+                "DELETE FROM sessions WHERE tenant_id = ?1 AND expires_ms <= ?2",
+                params![t.as_bytes(), i64::try_from(now_ms).unwrap_or(i64::MAX)],
+            )
+            .db()?;
+            tx.execute(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    t.as_bytes(),
+                    s.hash,
+                    s.family,
+                    s.account.as_bytes(),
+                    s.device.map(|d| d.as_bytes().to_vec()),
+                    i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX)
+                ],
+            )
+            .db()?;
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn session_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRotation, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let row: Option<SessionRow> = tx
+                .query_row(
+                    "SELECT family, account_id, device_id, expires_ms, used FROM sessions
+                     WHERE tenant_id = ?1 AND hash = ?2",
+                    params![t.as_bytes(), old],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .db()?;
+            let Some((family, account, device, expires, used)) = row else { return Ok(SessionRotation::Unknown) };
+            if u64::try_from(expires).unwrap_or(0) <= now_ms {
+                return Ok(SessionRotation::Unknown);
+            }
+            if used {
+                tx.execute("DELETE FROM sessions WHERE tenant_id = ?1 AND family = ?2", params![t.as_bytes(), family])
+                    .db()?;
+                tx.commit().db()?;
+                return Ok(SessionRotation::Reused);
+            }
+            tx.execute("UPDATE sessions SET used = 1 WHERE tenant_id = ?1 AND hash = ?2", params![t.as_bytes(), old])
+                .db()?;
+            tx.execute(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    t.as_bytes(),
+                    next,
+                    family,
+                    account,
+                    device,
+                    i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX)
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            let account = AccountId::from_slice(&account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
+            let device = device
+                .map(|d| DeviceId::from_slice(&d).ok_or_else(|| StoreError::Corrupt("device id".into())))
+                .transpose()?;
+            Ok(SessionRotation::Rotated { account, device })
+        })
+        .await
+    }
+
+    async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = ?1 AND family =
+                       (SELECT family FROM sessions WHERE tenant_id = ?1 AND hash = ?2)",
+                    params![t.as_bytes(), token],
+                )
+                .db()?;
+            Ok(n > 0)
         })
         .await
     }

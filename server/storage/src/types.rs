@@ -586,3 +586,34 @@ pub struct AuditRecord {
     /// The entry.
     pub entry: AuditEntry,
 }
+
+/// A refresh token to store: what the server keeps of a session (design: server-issued sessions).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NewSession {
+    /// SHA-256 of the token's random part; the token itself is never stored.
+    pub hash: [u8; 32],
+    /// The sign-in it descends from; reusing a rotated token ends the whole family.
+    pub family: [u8; 16],
+    /// Whose session it is.
+    pub account: AccountId,
+    /// The device it was issued to, when the device said.
+    pub device: Option<DeviceId>,
+    /// When it expires (Unix milliseconds).
+    pub expires_at_ms: u64,
+}
+
+/// What rotating a refresh token found.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SessionRotation {
+    /// The token was live: it is now used, and the new one (same family, account and device) is stored.
+    Rotated {
+        /// Whose session it is.
+        account: AccountId,
+        /// The device it was issued to.
+        device: Option<DeviceId>,
+    },
+    /// The token was already used: the whole family is gone (someone else has a copy).
+    Reused,
+    /// No such token, or it expired.
+    Unknown,
+}
