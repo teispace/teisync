@@ -2,6 +2,7 @@
 
 use teisync_client::Envelope;
 use teisync_foundation::ErrorKind;
+use teisync_merge::MutationCall;
 use teisync_storage::{Member, MemberState, SpaceInfo, SpaceMode};
 
 /// Manages the space and its members.
@@ -23,6 +24,22 @@ pub trait Access: Send + Sync {
         member: Option<&Member>,
         change: &Envelope,
     ) -> Result<(), (ErrorKind, String)>;
+
+    /// Whether a member may call this mutation (it has a handler). Default: any active member.
+    fn can_call(
+        &self,
+        _space: &SpaceInfo,
+        member: Option<&Member>,
+        _call: &MutationCall,
+    ) -> Result<(), (ErrorKind, String)> {
+        if active(member) { Ok(()) } else { Err((ErrorKind::Forbidden, "not a member of this space".into())) }
+    }
+}
+
+/// Whether an active member may call mutations (intents) here. The default lets every active member call, so
+/// readers of a social space can like and comment; the handler decides the rest.
+pub(crate) fn active(member: Option<&Member>) -> bool {
+    member.is_some_and(|m| m.state == MemberState::Active)
 }
 
 /// The default: active members read; admins and writers write; server spaces are written by the server only.
