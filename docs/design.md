@@ -379,6 +379,12 @@ signed.
   Old data is not re-encrypted.
 - A backward key chain gives new members history, if the space's policy allows.
 - A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- **Invitations** need an answer. An admin signs `Invite` (account, box key, role) and wraps keys to the invitee
+  at once, so no admin has to be online later. The invitee signs `Accept` or `Decline`; an admin can take an
+  invitation back with `Remove`. The server mirrors it as an invited membership: the invitee pulls the key log,
+  and gets no data and can't write until it accepts. With history the invitee gets every epoch key; without, the
+  invitation starts a new epoch, and the invitee gets only that key. A rotation also wraps the new key to open
+  invitees.
 - **Delivery (phase 1).** Each private space has a **key log** with its own seq, separate from changes. Its events
   are `KeyPayload`s, each signed by an account identity: a membership entry (public: the server replays it and
   mirrors it into the space's members, so it enforces the log without writing it), a member device's certificate,

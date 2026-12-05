@@ -418,7 +418,12 @@ impl SyncStore for PgStore {
             .transpose()
     }
 
-    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
@@ -427,8 +432,7 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
-        let rows =
-            client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &MemberState::Active.code()]).await.pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &state.code()]).await.pg()?;
         rows.iter()
             .map(|r| {
                 let s: Vec<u8> = r.get(0);
