@@ -309,7 +309,7 @@ impl Files {
     async fn download(&self, blob: &BlobRef, objects: &[FileObject]) -> Result<Vec<Vec<u8>>, Fail> {
         let mut bytes = Vec::with_capacity(objects.len());
         for a in self.download_urls(blob, objects).await? {
-            bytes.push(self.get(&a).await?.bytes().await.map_err(|e| Fail::Retry(e.to_string()))?.to_vec());
+            bytes.push(capped(self.get(&a).await?, MAX_OBJECT_BYTES).await?);
         }
         Ok(bytes)
     }
@@ -385,6 +385,9 @@ impl Files {
                         while let Some(part) = r.chunk().await.map_err(invalid)? {
                             hash.update(&part);
                             size += part.len() as u64;
+                            if size > blob.size {
+                                return Err(invalid("the download is larger than the file"));
+                            }
                             out.write_all(&part).await.map_err(invalid)?;
                         }
                     }
@@ -413,7 +416,7 @@ impl Files {
                                     urls = Some(self.download_urls(&blob, group).await.map_err(net)?);
                                 }
                                 let a = urls.as_ref().and_then(|u| u.get(j)).ok_or_else(|| invalid("no download"))?;
-                                self.get(a).await.map_err(net)?.bytes().await.map_err(invalid)?.to_vec()
+                                capped(self.get(a).await.map_err(net)?, MAX_OBJECT_BYTES).await.map_err(net)?
                             };
                             let plain = teisync_blobs::open_chunk(&blob, &opened, i as u64, &bytes).map_err(invalid)?;
                             hash.update(&plain);
@@ -518,6 +521,26 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
 
 /// Chunks whose download URLs are asked for at once by [`Files::fetch_to_path`].
 const DOWNLOAD_BATCH: usize = 64;
+
+/// The largest chunk or manifest a download reads into memory. The server stores none larger (its
+/// `MAX_CHUNK_BYTES`), so a larger answer is wrong and is refused as it arrives rather than buffered.
+const MAX_OBJECT_BYTES: usize = 8 << 20;
+
+/// A response body read into memory, refused once it passes `max` bytes.
+async fn capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, Fail> {
+    let too_large = || Fail::Never(format!("the server sent an object over {max} bytes"));
+    if r.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut out = Vec::with_capacity(r.content_length().map_or(0, |n| n as usize));
+    while let Some(part) = r.chunk().await.map_err(|e| Fail::Retry(e.to_string()))? {
+        if out.len() + part.len() > max {
+            return Err(too_large());
+        }
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
 
 /// A reader that copies what it reads into `out`.
 struct Tee<R, W> {

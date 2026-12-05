@@ -19,7 +19,7 @@ use crate::http::{hex, json, unhex};
 const POLL: Duration = Duration::from_millis(500);
 
 fn bad(why: &'static str) -> Error {
-    Error::Server { status: 502, message: why.into() }
+    Error::Server { status: 502, message: why.into(), kind: None }
 }
 
 fn link_id(s: &str) -> Result<LinkId, Error> {

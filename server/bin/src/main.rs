@@ -12,7 +12,7 @@ use std::sync::Arc;
 use axum::serve::Listener;
 use teisync_auth::TenantAuthenticator;
 use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
-use teisync_bus::{Bus, MemoryBus, ValkeyBus};
+use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
     Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, links_router, observe,
@@ -95,12 +95,13 @@ async fn start(config: Config) -> Result<(), BoxError> {
 
 async fn with_bus<S: SyncStore>(config: Config, schema: Option<Arc<Schema>>, store: S) -> Result<(), BoxError> {
     store.migrate().await?;
-    match config.bus.url.clone() {
-        Some(url) => {
-            let bus = ValkeyBus::connect(&url).await?;
-            serve(config, schema, store, bus).await
-        }
-        None => serve(config, schema, store, MemoryBus::new()).await,
+    if let Some(url) = config.bus.url.clone() {
+        let options = ValkeyOptions { capacity: config.bus.capacity, ..ValkeyOptions::default() };
+        let bus = ValkeyBus::connect_with(&url, options).await?;
+        serve(config, schema, store, bus).await
+    } else {
+        let bus = MemoryBus::with_capacity(config.bus.capacity);
+        serve(config, schema, store, bus).await
     }
 }
 
@@ -123,12 +124,14 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
-    let personal_space = config.personal_space.as_ref().map(config::PersonalSpace::core).transpose()?;
-    let limits = config.limits.core()?;
-    let core = teisync_server_core::Config { personal_space, limits, ..teisync_server_core::Config::default() };
+    let core = config.core()?;
+    let bounds = config.connection.core(core.limits.max_frame_bytes)?;
+    let body_bytes = config.limits.body_bytes()?;
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
     let timeouts = config.timeouts.core();
-    let gw = Arc::new(Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts));
+    let gw = Arc::new(
+        Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),
+    );
     let mut app = teisync_gateway::router(gw.clone())
         .merge(devices_router(gw.clone()))
         .merge(keys_router(gw.clone()))
@@ -199,7 +202,10 @@ async fn serve<S: SyncStore, B: Bus>(
             }
         });
     }
-    let mut app = app.layer(axum::middleware::from_fn_with_state(timeouts.request, request_timeout));
+    // JSON bodies are read whole, so they are bounded; file bytes stream through their own routes below.
+    let mut app = app
+        .layer(axum::extract::DefaultBodyLimit::max(body_bytes))
+        .layer(axum::middleware::from_fn_with_state(timeouts.request, request_timeout));
     if let Some(objects) = objects {
         app = app.merge(objects);
     }

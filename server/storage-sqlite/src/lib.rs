@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0007_audit.sql"),
     include_str!("0008_sessions.sql"),
     include_str!("0009_sessions_device.sql"),
+    include_str!("0010_space_bytes.sql"),
     include_str!("0011_device_links.sql"),
 ];
 
@@ -168,18 +169,18 @@ where
 }
 
 type OutboxRaw = (i64, Vec<u8>, Vec<u8>, i64, Vec<u8>);
-type SpaceRaw = (String, i16, i16, Option<Vec<u8>>, i64, i64, i64);
+type SpaceRaw = (String, i16, i16, Option<Vec<u8>>, i64, i64, i64, i64);
 /// id, at_ms, tenant_id, action, target, request_id, detail.
 type AuditRaw = (i64, i64, Option<Vec<u8>>, String, String, Option<String>, String);
 
 fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
     let raw: Option<SpaceRaw> = conn
         .prepare_cached(
-            "SELECT kind, mode, status, parent, seq, floor, created FROM spaces WHERE tenant_id = ?1 AND space_id = ?2",
+            "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces WHERE tenant_id = ?1 AND space_id = ?2",
         )
         .db()?
         .query_row(params![t.as_bytes(), s.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
         })
         .optional()
         .db()?;
@@ -188,7 +189,7 @@ fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<Space
 
 fn space_info(
     s: SpaceId,
-    (kind, mode, status, parent, seq, floor, created): SpaceRaw,
+    (kind, mode, status, parent, seq, floor, created, bytes): SpaceRaw,
 ) -> Result<SpaceInfo, StoreError> {
     Ok(SpaceInfo {
         id: s,
@@ -199,6 +200,7 @@ fn space_info(
         seq: Seq(seq as u64),
         floor: Seq(floor as u64),
         created_ms: created,
+        bytes: bytes as u64,
     })
 }
 
@@ -428,6 +430,30 @@ impl SyncStore for SqliteStore {
             .db()?
             .map(|(role, state)| member(a.as_bytes(), role, state))
             .transpose()
+        })
+        .await
+    }
+
+    async fn account_space_count(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        mode: SpaceMode,
+        role: u16,
+    ) -> Result<u64, StoreError> {
+        call(&self.reader, move |conn| {
+            let n: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3 AND m.role = ?4 AND s.mode = ?5",
+                )
+                .db()?
+                .query_row(
+                    params![t.as_bytes(), a.as_bytes(), MemberState::Active.code(), role, mode.code()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(n as u64)
         })
         .await
     }
@@ -1220,14 +1246,17 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT space_id, kind, mode, status, parent, seq, floor, created FROM spaces
+                    "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes FROM spaces
                      WHERE tenant_id = ?1 AND space_id > ?2 ORDER BY space_id LIMIT ?3",
                 )
                 .db()?;
             let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
             let raw: Vec<(Vec<u8>, SpaceRaw)> = stmt
                 .query_map(params![t.as_bytes(), after, limit], |r| {
-                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                    Ok((
+                        r.get(0)?,
+                        (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?),
+                    ))
                 })
                 .db()?
                 .collect::<rusqlite::Result<_>>()
@@ -1417,9 +1446,20 @@ impl SyncStore for SqliteStore {
                 return Ok(0);
             }
             let key = params![t.as_bytes(), s.as_bytes(), before.0 as i64];
+            let freed: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3",
+                    key,
+                    |r| r.get(0),
+                )
+                .db()?;
             let n = tx.execute("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
-            tx.execute("UPDATE spaces SET floor = ?3 WHERE tenant_id = ?1 AND space_id = ?2", key).db()?;
+            tx.execute(
+                "UPDATE spaces SET floor = ?3, bytes = MAX(bytes - ?4, 0) WHERE tenant_id = ?1 AND space_id = ?2",
+                params![t.as_bytes(), s.as_bytes(), before.0 as i64, freed],
+            )
+            .db()?;
             tx.commit().db()?;
             Ok(n as u64)
         })
@@ -1600,8 +1640,8 @@ fn commit_batch(
             .db()?;
     }
     tx.execute(
-        "UPDATE spaces SET seq = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
-        params![tb, sb, plan.head.0 as i64],
+        "UPDATE spaces SET seq = ?3, bytes = bytes + ?4 WHERE tenant_id = ?1 AND space_id = ?2",
+        params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64],
     )
     .db()?;
     tx.commit().db()?;

@@ -14,6 +14,9 @@
 //! 4. forwards bus events to the device, and a poke after lost events;
 //! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
 //!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
+//!
+//! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
+//! live subscriptions. A device that reads too slowly is closed for `slow` instead of growing the queue.
 
 mod devices;
 mod ephemeral;
@@ -23,6 +26,7 @@ mod keys;
 mod lifecycle;
 mod links;
 mod ops;
+mod queue;
 mod rest;
 mod sessions;
 mod signal;
@@ -38,6 +42,7 @@ pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use links::links_router;
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
+pub use queue::{Bounds, OutRx, OutTx, outbound};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -57,9 +62,6 @@ use tracing::Instrument;
 /// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
 const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
 
-/// Frames waiting to go to one device; a device that falls this far behind is disconnected.
-pub const SEND_QUEUE: usize = 256;
-
 /// The gateway's parts.
 pub struct Gateway<S, A, B> {
     /// The sync logic.
@@ -74,18 +76,35 @@ pub struct Gateway<S, A, B> {
     pub timeouts: Timeouts,
     /// Shutdown: readiness, and telling connections to go.
     pub drain: Drain,
+    /// What one connection may hold.
+    pub bounds: Bounds,
 }
 
 impl<S, A, B> Gateway<S, A, B> {
     /// A gateway with the default timeouts.
     pub fn new(server: Arc<Server<S>>, auth: Arc<A>, bus: Arc<B>, clock: Arc<dyn Clock>) -> Self {
-        Self { server, auth, bus, clock, timeouts: Timeouts::default(), drain: Drain::default() }
+        Self {
+            server,
+            auth,
+            bus,
+            clock,
+            timeouts: Timeouts::default(),
+            drain: Drain::default(),
+            bounds: Bounds::default(),
+        }
     }
 
     /// Replaces the timeouts.
     #[must_use]
     pub const fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Replaces the per-connection bounds.
+    #[must_use]
+    pub const fn with_bounds(mut self, bounds: Bounds) -> Self {
+        self.bounds = bounds;
         self
     }
 }
@@ -152,7 +171,7 @@ impl Drop for Live {
 struct Conn {
     codec: ServerCodec,
     epoch: [u8; 16],
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: OutTx,
     opened: bool,
     reason: &'static str,
     /// This connection's rate-limit buckets.
@@ -171,10 +190,19 @@ impl Conn {
         true
     }
 
-    /// Sends an encoded frame; `false` when the device is gone.
+    /// Sends an encoded frame; `false` when the device is gone, or reads so slowly that the queue stayed full
+    /// for [`Bounds::slow_send`] (then the connection closes for `slow`).
     async fn raw(&mut self, frame: Vec<u8>) -> bool {
         metrics().frame("out", frame.len());
-        self.tx.send(frame).await.is_ok()
+        match self.tx.send(frame).await {
+            Ok(()) => true,
+            Err(queue::SendError::Slow) => {
+                self.reason = "slow";
+                tracing::info!("the device reads too slowly; closing");
+                false
+            }
+            Err(queue::SendError::Closed) => false,
+        }
     }
 
     async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
@@ -210,8 +238,10 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         if self.opened {
-            metrics().connection_closed(self.reason);
-            tracing::debug!(reason = self.reason, "connection closed");
+            // The socket pump may have found the device too slow and stopped this task.
+            let reason = if self.tx.is_slow() { "slow" } else { self.reason };
+            metrics().connection_closed(reason);
+            tracing::debug!(reason, "connection closed");
         }
     }
 }
@@ -264,15 +294,16 @@ fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
 }
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
-    /// Serves one connection until either side closes it. `rx` brings the device's frames, `tx` takes the
-    /// server's. Everything it logs is inside a `conn` span with a process-unique id.
-    pub async fn serve(&self, rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+    /// Serves one connection until either side closes it. `rx` brings the device's frames, `tx` (from
+    /// [`outbound`] with [`Gateway::bounds`]) takes the server's. Everything it logs is inside a `conn` span with a
+    /// process-unique id.
+    pub async fn serve(&self, rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
         let span = tracing::info_span!("conn", id = next_id());
         self.run(rx, tx).instrument(span).await;
     }
 
     #[allow(clippy::too_many_lines)] // the connection's life, in order
-    async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+    async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let mut conn = Conn {
             codec: ServerCodec::new(),
@@ -325,7 +356,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 
         // 2. Subscribe before sending catch-up, so nothing committed in between is missed: each space, and the
         //    account's own topic (key events for it).
-        let (bus_tx, mut bus_rx) = mpsc::channel::<(Option<SpaceId>, Delivery)>(SEND_QUEUE);
+        let (bus_tx, mut bus_rx) = mpsc::channel::<(Option<SpaceId>, Delivery)>(self.bounds.send_frames);
         let mut live = Live { tx: bus_tx, forwarders: HashMap::new() };
         let topics = std::iter::once(None).chain(session.spaces.iter().copied().map(Some));
         for space in topics.collect::<Vec<_>>() {
@@ -341,7 +372,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         if !conn.send(welcome).await {
             return;
         }
-        let (win_tx, mut win_rx) = mpsc::channel::<u64>(SEND_QUEUE);
+        let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
         let mut windows = LiveWindows::default();
         let mut eph =
             ephemeral::Ephemerals::new(self.bus.clone(), session.tenant, session.device, session.account, conn.epoch);
@@ -558,6 +589,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     true
                 }
             };
+        }
+        if let Outgoing::Subscribe { id, .. } = &msg
+            && !windows.0.contains_key(id)
+            && windows.0.len() >= self.bounds.max_subscriptions
+        {
+            metrics().limited("subscribe", "connection");
+            let message = format!("at most {} live subscriptions per connection", self.bounds.max_subscriptions);
+            return conn.send(vec![Incoming::StreamError { id: *id, kind: ErrorKind::Quota, message }]).await;
         }
         if let Outgoing::Subscribe { id, stream, params, have, have_filter } = msg {
             let have = teisync_server_core::Have::new(have, &have_filter);

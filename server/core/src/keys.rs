@@ -227,6 +227,13 @@ impl<S: SyncStore> Server<S> {
         if mine.len() >= max && !mine.iter().any(|(s, _)| *s == space) {
             return Err(refused(ErrorKind::Quota, format!("an account is in at most {max} spaces")));
         }
+        if let Some(max) = self.config.limits.max_private_spaces_per_account {
+            let held = self.store.account_space_count(tenant, account, SpaceMode::Private, ROLE_ADMIN).await?;
+            let retry = mine.iter().any(|(s, m)| *s == space && m.role == ROLE_ADMIN);
+            if held >= max as u64 && !retry {
+                return Err(refused(ErrorKind::Quota, format!("an account holds at most {max} private spaces")));
+            }
+        }
         let ns = NewSpace {
             id: space,
             kind: kind.to_owned(),

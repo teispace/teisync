@@ -16,7 +16,11 @@ const BACKOFF_MIN_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
 /// How early a reconnect tick may come and still count as on time.
 const RECONNECT_SLACK_MS: u64 = 50;
-const PUSH_BATCH: usize = 100;
+/// The most change sets one `Push` carries.
+pub const PUSH_BATCH: usize = 100;
+/// The most stored bytes one `Push` carries (a single larger change still goes, alone). Well under the server's
+/// default frame limit (8 MiB), so a full batch is never refused as too large a frame.
+pub const PUSH_BATCH_BYTES: usize = 1 << 20;
 const RETRY_MIN_MS: u64 = 2_000;
 const RETRY_MAX_MS: u64 = 60_000;
 
@@ -448,12 +452,20 @@ impl SyncEngine {
     ) -> Result<(), StoreError> {
         self.in_flight.remove(&space);
         let mut retry_later = false;
+        // Whether the server took any of the batch: then a change refused for now (the server takes so many per
+        // push) goes up again at once, in the next push, without a pause.
+        let mut progress = false;
         for (change, outcome) in results {
             match outcome {
-                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
+                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => {
+                    progress = true;
+                    store.ack(change, seq)?;
+                }
                 PushOutcome::Rewritten(seq, ops) => {
+                    progress = true;
                     store.rewritten(change, seq, ops)?;
                 }
+                PushOutcome::Rejected { retryable: true, .. } if progress => break,
                 PushOutcome::Rejected { retryable: true, .. } => {
                     // FIFO: later changes of this space wait behind this one, and it goes up again after a
                     // growing pause (the server's clock catches up with ours, a busy server recovers).
@@ -624,7 +636,7 @@ impl SyncEngine {
         }
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).
         let changes: Vec<Envelope> = store
-            .pending(space, PUSH_BATCH)?
+            .pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES)?
             .into_iter()
             .map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok())
             .collect();
