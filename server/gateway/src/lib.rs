@@ -8,8 +8,8 @@
 //! 1. waits up to [`Timeouts::hello`] for `Hello`, authenticates its token and answers with `Welcome` and catch-up;
 //! 2. subscribes to each of the account's spaces on the bus, and to the account's own topic, which carries key
 //!    events for it and signals: a membership change joins or leaves a space's topic at once (a removed member
-//!    gets nothing more from the space, not even what was already queued), and a removed device's connections
-//!    close. Lost account events re-read the account's spaces from storage;
+//!    gets nothing more from the space, not even what was already queued, and its presence there clears), and a
+//!    removed device's connections close. Lost account events re-read the account's spaces from storage;
 //! 3. answers pushes, pulls and pings; after a push, publishes the new changes (inline when small, else a poke);
 //! 4. forwards bus events to the device, and a poke after lost events;
 //! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
@@ -41,7 +41,7 @@ pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
 pub use queue::{Bounds, OutRx, OutTx, outbound};
-pub use sessions::{SessionApi, sessions_router};
+pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use teisync_auth::Authenticator;
@@ -409,7 +409,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         // Queued before the connection left the space: dropped.
                         Some(space) if !live.follows(space) => true,
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
-                        None => self.on_account_event(&mut conn, &mut session, d, &mut live).await,
+                        None => self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await,
                     };
                     if !ok {
                         return;
@@ -458,7 +458,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 
     /// A delivery on the account's topic: a key event for it (sent on to the device) or a signal. A lost event
     /// re-reads the account's spaces and pokes every space's key log. `false` ends the connection.
-    async fn on_account_event(&self, conn: &mut Conn, session: &mut Session, d: Delivery, live: &mut Live) -> bool {
+    async fn on_account_event(
+        &self,
+        conn: &mut Conn,
+        session: &mut Session,
+        d: Delivery,
+        live: &mut Live,
+        eph: &mut ephemeral::Ephemerals<B>,
+    ) -> bool {
         match d {
             Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(&p) => {
                 match signal::Signal::decode(&p) {
@@ -466,6 +473,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     // Fail closed: leaving needs no lookup.
                     Some(signal::Signal::Left(space)) => {
                         live.leave(session, space);
+                        eph.leave(space).await;
                         true
                     }
                     Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
@@ -475,10 +483,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
-            Delivery::Event(_) => self.resync(conn, session, live).await,
+            Delivery::Event(_) => self.resync(conn, session, live, eph).await,
             Delivery::Lagged { .. } => {
                 metrics().bus_lagged("account");
-                self.resync(conn, session, live).await
+                self.resync(conn, session, live, eph).await
             }
         }
     }
@@ -507,13 +515,20 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 
     /// After lost account events: follows exactly the spaces the account is an active member of, from storage,
     /// and pokes every key log. When storage can't say, the connection ends (fail closed); the device reconnects.
-    async fn resync(&self, conn: &mut Conn, session: &mut Session, live: &mut Live) -> bool {
+    async fn resync(
+        &self,
+        conn: &mut Conn,
+        session: &mut Session,
+        live: &mut Live,
+        eph: &mut ephemeral::Ephemerals<B>,
+    ) -> bool {
         let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
             return conn.close("error", ErrorKind::Retry, "reconnect").await;
         };
         let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
         for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
             live.leave(session, gone);
+            eph.leave(gone).await;
         }
         for space in now {
             if !self.join(conn, session, space, live).await {

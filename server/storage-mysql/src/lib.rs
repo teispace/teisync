@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_recovery.sql"),
     include_str!("migrations/0003_audit.sql"),
     include_str!("migrations/0004_sessions.sql"),
+    include_str!("migrations/0005_sessions_device.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
@@ -130,6 +131,14 @@ impl<T> My<T> for Result<T, mysql_async::Error> {
 
 /// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
+
+/// The account and device of a stored session.
+fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId, Option<DeviceId>), StoreError> {
+    let account = AccountId::from_slice(account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
+    let device =
+        device.map(|d| DeviceId::from_slice(d).ok_or_else(|| StoreError::Corrupt("device id".into()))).transpose()?;
+    Ok((account, device))
+}
 
 fn is_dup(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(s) if s.code == ER_DUP_ENTRY)
@@ -684,6 +693,7 @@ impl SyncStore for MyStore {
         next: [u8; 32],
         next_expires_at_ms: u64,
         now_ms: u64,
+        grace_ms: u64,
     ) -> Result<SessionRotation, StoreError> {
         let mut tx = self.write_tx().await?;
         let tb = b(t.as_bytes());
@@ -700,6 +710,30 @@ impl SyncStore for MyStore {
             return Ok(SessionRotation::Unknown);
         }
         if used {
+            // A retry within the grace window finds its successor unused and young enough.
+            let successor: Option<i64> = tx
+                .exec_first(
+                    "SELECT expires_ms FROM sessions
+                     WHERE tenant_id = ? AND hash = ? AND family = ? AND NOT used AND expires_ms >= ? AND expires_ms > ?",
+                    (
+                        tb.clone(),
+                        b(&next),
+                        Value::Bytes(family.clone()),
+                        i64::try_from(next_expires_at_ms.saturating_sub(grace_ms)).unwrap_or(i64::MAX),
+                        i64::try_from(now_ms).unwrap_or(i64::MAX),
+                    ),
+                )
+                .await
+                .my()?;
+            if let Some(expires) = successor {
+                tx.commit().await.my()?;
+                let (account, device) = session_owner(&account, device.as_deref())?;
+                return Ok(SessionRotation::Repeated {
+                    account,
+                    device,
+                    expires_at_ms: u64::try_from(expires).unwrap_or(0),
+                });
+            }
             tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
                 .await
                 .my()?;
@@ -723,11 +757,19 @@ impl SyncStore for MyStore {
         .await
         .my()?;
         tx.commit().await.my()?;
-        let account = AccountId::from_slice(&account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
-        let device = device
-            .map(|d| DeviceId::from_slice(&d).ok_or_else(|| StoreError::Corrupt("device id".into())))
-            .transpose()?;
+        let (account, device) = session_owner(&account, device.as_deref())?;
         Ok(SessionRotation::Rotated { account, device })
+    }
+
+    async fn session_end_device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows())
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {

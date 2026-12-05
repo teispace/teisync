@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0006_recovery.sql"),
     include_str!("0007_audit.sql"),
     include_str!("0008_sessions.sql"),
+    include_str!("0009_sessions_device.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -80,6 +81,14 @@ impl SqliteStore {
 
 /// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
+
+/// The account and device of a stored session.
+fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId, Option<DeviceId>), StoreError> {
+    let account = AccountId::from_slice(account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
+    let device =
+        device.map(|d| DeviceId::from_slice(d).ok_or_else(|| StoreError::Corrupt("device id".into()))).transpose()?;
+    Ok((account, device))
+}
 
 fn connect(path: &Path) -> Result<Connection, StoreError> {
     let c = Connection::open(path).db()?;
@@ -678,6 +687,7 @@ impl SyncStore for SqliteStore {
         next: [u8; 32],
         next_expires_at_ms: u64,
         now_ms: u64,
+        grace_ms: u64,
     ) -> Result<SessionRotation, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
@@ -695,6 +705,31 @@ impl SyncStore for SqliteStore {
                 return Ok(SessionRotation::Unknown);
             }
             if used {
+                // A retry within the grace window finds its successor unused and young enough.
+                let successor: Option<i64> = tx
+                    .query_row(
+                        "SELECT expires_ms FROM sessions
+                         WHERE tenant_id = ?1 AND hash = ?2 AND family = ?3 AND used = 0 AND expires_ms >= ?4
+                           AND expires_ms > ?5",
+                        params![
+                            t.as_bytes(),
+                            next,
+                            family,
+                            i64::try_from(next_expires_at_ms.saturating_sub(grace_ms)).unwrap_or(i64::MAX),
+                            i64::try_from(now_ms).unwrap_or(i64::MAX)
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .db()?;
+                if let Some(expires) = successor {
+                    let (account, device) = session_owner(&account, device.as_deref())?;
+                    return Ok(SessionRotation::Repeated {
+                        account,
+                        device,
+                        expires_at_ms: u64::try_from(expires).unwrap_or(0),
+                    });
+                }
                 tx.execute("DELETE FROM sessions WHERE tenant_id = ?1 AND family = ?2", params![t.as_bytes(), family])
                     .db()?;
                 tx.commit().db()?;
@@ -716,11 +751,21 @@ impl SyncStore for SqliteStore {
             )
             .db()?;
             tx.commit().db()?;
-            let account = AccountId::from_slice(&account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
-            let device = device
-                .map(|d| DeviceId::from_slice(&d).ok_or_else(|| StoreError::Corrupt("device id".into())))
-                .transpose()?;
+            let (account, device) = session_owner(&account, device.as_deref())?;
             Ok(SessionRotation::Rotated { account, device })
+        })
+        .await
+    }
+
+    async fn session_end_device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes()],
+                )
+                .db()?;
+            Ok(n as u64)
         })
         .await
     }

@@ -4,7 +4,8 @@
 //!   registers this device's signing key, and publishes the account's card (its box key, signed by the same
 //!   identity) when given (204). Do it once after sign-in, before pushing to or joining private spaces.
 //! - `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone): its key stops working,
-//!   its open connections close, and it can't connect again (204, or 404 when it wasn't active).
+//!   its server-issued sessions end (refresh tokens bound to it stop working), its open connections close, and it
+//!   can't connect again (204, or 404 when there was neither an active registration nor a session to end).
 
 use std::sync::Arc;
 
