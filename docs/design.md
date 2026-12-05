@@ -1058,6 +1058,10 @@ on_delete = "cascade"       # cascade (default): deleting the ride deletes its t
 - **Validation.** The server checks plain changes: chunks only in append collections with a parent, numbered from
   1, points that unpack; `DeleteSeries` only on such collections; one series per change. In private spaces it sees
   only the series index (§7.2), which members check against the body.
+- **From an app.** Rust: `Client::append_series`, `read_series` and `delete_series` (or the same on `Writer` and
+  `Store` inside `write` and `read`). Bindings: `AppendSeries` (61), `ReadSeries` (62) and `DeleteSeries` (63),
+  with points as `SeriesPoints { columns, values }` (`sint64`, so small and negative values stay short across the
+  boundary); Swift `appendSeries`, `readSeries`, `deleteSeries` and Kotlin the same.
 - **Cost** (Apple M2 Pro, `benches/series.rs`, per 1,000 points of five columns): pack 25 µs, unpack 15 µs, write a
   chunk to the device store on disk 210 µs (one transaction, packing included), read 1,000 points of a two-hour
   ride back 44 µs (unpacking included).
@@ -1356,6 +1360,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §7.5: rustls on aws-lc-rs with X25519MLKEM768 first (SDK and server); optional TLS on the server's own listener with certificate reload | Post-quantum transport before 1.0 (#45, D-045) |
 | 2026-12-05 | §8.1: `teisync-server probe` for image health checks; the image runs as nonroot and is built for amd64 and arm64; WebSocket read buffers start at 8 KiB (idle connection about 20 KiB on the server); R1 load test, 10,000 devices | Run teisync in production (#45, B2) |
 | 2026-12-05 | §2, §4.3, §7.2, §8.2, §8b, §9b: series: append collections with a `parent` and `on_delete`; packed chunks numbered per parent (`Append` fields 4–6), `DeleteSeries` (16); the series index in the sealed header's `ext[2]`; `_ts_series` and range reads on devices; `series` and `series_deleted` on the server, which drops a deleted series' changes and refuses its late chunks | Teiride stores ride tracks: a track read by ride and range, gone with its ride (#106) |
+| 2026-12-05 | §9b, §11: series from the SDK and bindings: `AppendSeries` (61), `ReadSeries` (62), `DeleteSeries` (63) in the client proto, C ABI, Swift and Kotlin | Teiride's apps record and show ride tracks through the SDK (#106) |
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

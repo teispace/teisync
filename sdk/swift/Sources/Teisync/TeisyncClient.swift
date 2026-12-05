@@ -36,6 +36,8 @@ public typealias Quarantined = Teisync_Client_V1_Quarantined
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// One of this account's devices (`revokedMs` set once revoked).
 public typealias AccountDevice = Teisync_Client_V1_AccountDevice
+/// A series read: the points of each chunk in the range (`parts`), and `more` when the limit cut it short.
+public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -608,6 +610,55 @@ public final class TeisyncClient: @unchecked Sendable {
         req.value = value
         req.path = path
         let _: Teisync_Client_V1_FetchToPathReply = try await call(.fetchToPath, req)
+    }
+
+    // MARK: Series (ride tracks, sensor logs; design §9b)
+
+    /// Writes one chunk of `parent`'s series in append collection `collection` (a ride's track points, say), in its
+    /// own transaction, numbered one past the series' last chunk on this device; it syncs in the background.
+    /// `values` holds `columns` integers per point, row after row; scale real numbers first (degrees × 10⁷ for
+    /// latitude and longitude, centimetres, milliseconds). Column 0 is the key (time, distance) and must not go
+    /// down within a chunk. Batch points into chunks of a few hundred (a minute or five of a 1 Hz track). Returns
+    /// the chunk's number.
+    @discardableResult
+    public func appendSeries(
+        space: Data, collection: String, parent: Data, columns: Int, values: [Int64]
+    ) async throws -> UInt64 {
+        var req = Teisync_Client_V1_AppendSeriesRequest()
+        req.space = space
+        req.collection = collection
+        req.parent = parent
+        req.points.columns = UInt32(clamping: columns)
+        req.points.values = values
+        let reply: Teisync_Client_V1_AppendSeriesReply = try await call(.appendSeries, req)
+        return reply.seq
+    }
+
+    /// `parent`'s series points whose key is in `from..<to` (nil: open), in series order, at most `limit` (0: all),
+    /// chunk by chunk. When `more` is set, read on from the last key plus one. From the local database, offline
+    /// too; only the chunks that overlap the range are unpacked.
+    public func readSeries(
+        space: Data, collection: String, parent: Data, from: Int64? = nil, to: Int64? = nil, limit: Int = 0
+    ) async throws -> SeriesRead {
+        var req = Teisync_Client_V1_ReadSeriesRequest()
+        req.space = space
+        req.collection = collection
+        req.parent = parent
+        if let from { req.from = from }
+        if let to { req.to = to }
+        req.limit = UInt32(clamping: limit)
+        return try await call(.readSeries, req)
+    }
+
+    /// Deletes `parent`'s series in `collection` for good, here and on the server (which stops counting it and
+    /// refuses later chunks). Deleting the parent record does this already when the collection says
+    /// `on_delete = "cascade"`.
+    public func deleteSeries(space: Data, collection: String, parent: Data) async throws {
+        var req = Teisync_Client_V1_DeleteSeriesRequest()
+        req.space = space
+        req.collection = collection
+        req.parent = parent
+        let _: Teisync_Client_V1_DeleteSeriesReply = try await call(.deleteSeries, req)
     }
 
     /// Where this device's upload of a file stands, or nil when it wasn't uploaded from here.

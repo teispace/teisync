@@ -65,11 +65,13 @@ pub use link::{LinkApproval, LinkRequest, PendingLink};
 pub use private::AccountDevice;
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
-    SpaceStatus, SystemClock, TenantId, Value,
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
+    SpaceId, SpaceMode, SpaceStatus, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
-pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Window, Writer};
+pub use teisync_store::{
+    ChangeTags, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
 pub use transport::WsTransport;
@@ -483,6 +485,37 @@ impl Client {
     /// Reads from the local database.
     pub fn read<R>(&self, f: impl FnOnce(&Store) -> Result<R, StoreError>) -> Result<R, Error> {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)
+    }
+
+    /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say; design §9b),
+    /// in its own transaction, numbered one past the series' last chunk on this device. Returns the chunk's number
+    /// and the change. Batch points into chunks of a few hundred (a minute or five of a 1 Hz track).
+    pub fn append_series(
+        &self,
+        space: SpaceId,
+        coll: &str,
+        parent: RecordId,
+        points: &Points,
+    ) -> Result<(u64, Option<ChangeId>), Error> {
+        self.write(space, |w| w.append_series(coll, parent, points))
+    }
+
+    /// Reads `parent`'s series in append collection `coll`: the points whose key is in the range, in series order.
+    /// Only the chunks that overlap the range are unpacked; offline too.
+    pub fn read_series(
+        &self,
+        space: SpaceId,
+        coll: &str,
+        parent: RecordId,
+        range: SeriesRange,
+    ) -> Result<SeriesRead, Error> {
+        self.read(|s| s.read_series(space, coll, parent, range))
+    }
+
+    /// Deletes `parent`'s series in append collection `coll`, for good, here and on the server. Deleting the parent
+    /// record does this already when the collection says `on_delete = "cascade"`.
+    pub fn delete_series(&self, space: SpaceId, coll: &str, parent: RecordId) -> Result<Option<ChangeId>, Error> {
+        Ok(self.write(space, |w| w.delete_series(coll, parent))?.1)
     }
 
     /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.

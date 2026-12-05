@@ -500,6 +500,31 @@ public enum Method
    * <code>METHOD_SET_TRANSFER_POLICY = 60;</code>
    */
   METHOD_SET_TRANSFER_POLICY(60),
+  /**
+   * <pre>
+   * AppendSeriesRequest -&gt; AppendSeriesReply. Writes one chunk of a parent's series (design §9b) in its own
+   * transaction; it syncs in the background.
+   * </pre>
+   *
+   * <code>METHOD_APPEND_SERIES = 61;</code>
+   */
+  METHOD_APPEND_SERIES(61),
+  /**
+   * <pre>
+   * ReadSeriesRequest -&gt; ReadSeriesReply. A parent's series points in a key range, from the local database.
+   * </pre>
+   *
+   * <code>METHOD_READ_SERIES = 62;</code>
+   */
+  METHOD_READ_SERIES(62),
+  /**
+   * <pre>
+   * DeleteSeriesRequest -&gt; DeleteSeriesReply. Deletes a parent's series for good.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_SERIES = 63;</code>
+   */
+  METHOD_DELETE_SERIES(63),
   UNRECOGNIZED(-1),
   ;
 
@@ -987,6 +1012,31 @@ public enum Method
    * <code>METHOD_SET_TRANSFER_POLICY = 60;</code>
    */
   public static final int METHOD_SET_TRANSFER_POLICY_VALUE = 60;
+  /**
+   * <pre>
+   * AppendSeriesRequest -&gt; AppendSeriesReply. Writes one chunk of a parent's series (design §9b) in its own
+   * transaction; it syncs in the background.
+   * </pre>
+   *
+   * <code>METHOD_APPEND_SERIES = 61;</code>
+   */
+  public static final int METHOD_APPEND_SERIES_VALUE = 61;
+  /**
+   * <pre>
+   * ReadSeriesRequest -&gt; ReadSeriesReply. A parent's series points in a key range, from the local database.
+   * </pre>
+   *
+   * <code>METHOD_READ_SERIES = 62;</code>
+   */
+  public static final int METHOD_READ_SERIES_VALUE = 62;
+  /**
+   * <pre>
+   * DeleteSeriesRequest -&gt; DeleteSeriesReply. Deletes a parent's series for good.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_SERIES = 63;</code>
+   */
+  public static final int METHOD_DELETE_SERIES_VALUE = 63;
 
 
   @java.lang.Override
@@ -1070,6 +1120,9 @@ public enum Method
       case 58: return METHOD_FILE_USAGE;
       case 59: return METHOD_SET_TRANSFER_CONDITIONS;
       case 60: return METHOD_SET_TRANSFER_POLICY;
+      case 61: return METHOD_APPEND_SERIES;
+      case 62: return METHOD_READ_SERIES;
+      case 63: return METHOD_DELETE_SERIES;
       default: return null;
     }
   }
