@@ -134,6 +134,18 @@ impl Authenticator for TenantAuthenticator {
 
 /// The tenant's header rules, checked before any key is looked up (so a refused token never triggers a fetch).
 fn check_header(header: &Header, cfg: &TenantConfig) -> Result<(), AuthError> {
+    // Keys come only from the tenant's configuration: a token that carries or points to its own key is refused
+    // (RFC 8725 §3.10), as is one with critical extensions this server doesn't implement (RFC 7515 §4.1.11).
+    let carried = [
+        ("jku", header.jku.is_some()),
+        ("jwk", header.jwk.is_some()),
+        ("x5u", header.x5u.is_some()),
+        ("x5c", header.x5c.is_some()),
+        ("crit", header.crit.is_some()),
+    ];
+    if let Some((name, _)) = carried.into_iter().find(|(_, present)| *present) {
+        return Err(AuthError::InvalidClaim(name));
+    }
     if !cfg.algorithms.is_empty() && !cfg.algorithms.contains(&header.alg) {
         return Err(AuthError::DisallowedAlgorithm);
     }

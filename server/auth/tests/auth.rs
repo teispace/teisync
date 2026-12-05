@@ -514,3 +514,30 @@ async fn header_rules_pin_algorithm_kid_and_type() {
     let t = jsonwebtoken::encode(&h, &good, &hs(HS_SECRET)).unwrap();
     assert_eq!(refused(&a, &t, NOW_MS).await, AuthError::DisallowedAlgorithm);
 }
+
+type HeaderEdit<'a> = &'a dyn Fn(&mut Header);
+
+#[tokio::test]
+async fn headers_that_carry_or_point_to_keys_are_refused() {
+    let key = ed_key(1);
+    let a = static_auth(vec![ed_static(&key)]);
+    let with_header = |edit: &dyn Fn(&mut Header)| {
+        let mut h = Header::new(Algorithm::EdDSA);
+        h.kid = Some("ed1".into());
+        edit(&mut h);
+        jsonwebtoken::encode(&h, &claims(), &ed_encoding(&key)).unwrap()
+    };
+    a.authenticate(&with_header(&|_| {}), NOW_MS).await.unwrap();
+    let own_key: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk(&key, "ed1")).unwrap();
+    let cases: [(&str, HeaderEdit); 5] = [
+        ("jku", &|h| h.jku = Some("https://attacker.example/jwks".into())),
+        ("jwk", &|h| h.jwk = Some(own_key.clone())),
+        ("x5u", &|h| h.x5u = Some("https://attacker.example/cert".into())),
+        ("x5c", &|h| h.x5c = Some(vec!["MIIB".into()])),
+        ("crit", &|h| h.crit = Some(vec!["exp".into()])),
+    ];
+    for (name, edit) in cases {
+        // Even when the carried key is the right one: keys come only from configuration.
+        assert_eq!(refused(&a, &with_header(edit), NOW_MS).await, AuthError::InvalidClaim(name), "{name}");
+    }
+}

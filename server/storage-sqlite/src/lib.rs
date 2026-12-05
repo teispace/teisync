@@ -14,13 +14,13 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
-    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error,
-    plan_commit,
+    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
+    RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore,
+    outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -926,6 +926,34 @@ impl SyncStore for SqliteStore {
                     params![t.as_bytes(), a.as_bytes(), d.as_bytes(), now_ms],
                 )
                 .db()?;
+            if n > 0 {
+                insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
+            }
+            tx.commit().db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn account_erase(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        window_key: String,
+        existed: bool,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let key = params![t.as_bytes(), a.as_bytes()];
+            let mut n = usize::from(existed);
+            for table in ACCOUNT_TABLES {
+                n += tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND account_id = ?2"), key).db()?;
+            }
+            n += tx
+                .execute("DELETE FROM windows WHERE tenant_id = ?1 AND key = ?2", params![t.as_bytes(), window_key])
+                .db()?;
+            n += tx.execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }

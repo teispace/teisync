@@ -35,9 +35,18 @@ pub(crate) struct Admin<S, A, B> {
     pub gw: Arc<Gateway<S, A, B>>,
     pub token: String,
     /// Each tenant's issuers, to turn subjects into accounts.
-    pub issuers: HashMap<TenantId, Vec<String>>,
+    pub issuers: HashMap<TenantId, Vec<Issuer>>,
     /// File bytes, deleted with their space (`None`: no files API).
     pub objects: Option<Arc<dyn Objects>>,
+}
+
+/// A trusted issuer, as the admin API names accounts by it.
+#[derive(Clone, Debug)]
+pub(crate) struct Issuer {
+    /// `iss`.
+    pub name: String,
+    /// Its subjects are account ids (`subject_is_account`), not derived from the issuer and subject.
+    pub subject_is_account: bool,
 }
 
 /// Object storage as the admin API needs it: deleting a file's objects.
@@ -77,6 +86,15 @@ impl PageQuery {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TenantQuery {
     tenant: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EraseQuery {
+    /// The tenant; without it, every tenant that trusts `issuer`.
+    tenant: Option<String>,
+    /// The issuer the subject is from; needed without `tenant`, or when the tenant trusts several.
+    issuer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +164,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
+        .route("/v1/admin/accounts/{account}", delete(erase_account::<S, A, B>))
         .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
         .with_state(admin.clone())
@@ -193,7 +212,7 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
         let space: SpaceId = parse("space", &body.space)?;
         let key = match (&body.subject, &body.key) {
             (Some(_), Some(_)) => return Err(fail(StatusCode::BAD_REQUEST, "give subject or key, not both")),
-            (Some(sub), None) => account_key(account_id(tenant, a.issuer(tenant, body.issuer.as_deref())?, sub)),
+            (Some(sub), None) => account_key(a.account(tenant, body.issuer.as_deref(), sub)?),
             (None, Some(k)) => k.clone(),
             (None, None) => String::new(),
         };
@@ -333,16 +352,25 @@ impl<S, A, B> Admin<S, A, B> {
     }
 
     /// The issuer a subject is from: the one given (it must be the tenant's), else the tenant's only one.
-    fn issuer(&self, tenant: TenantId, given: Option<&str>) -> Result<&str, Response> {
+    fn issuer(&self, tenant: TenantId, given: Option<&str>) -> Result<&Issuer, Response> {
         let list = self.issuers.get(&tenant).ok_or_else(|| fail(StatusCode::NOT_FOUND, "unknown tenant"))?;
         match (given, list.as_slice()) {
             (Some(g), _) => list
                 .iter()
-                .find(|i| *i == g)
-                .map(String::as_str)
+                .find(|i| i.name == g)
                 .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "the tenant doesn't trust that issuer")),
             (None, [only]) => Ok(only),
             (None, _) => Err(fail(StatusCode::BAD_REQUEST, "the tenant trusts several issuers; give issuer")),
+        }
+    }
+
+    /// The account a subject signs in as, the way the authenticator names it.
+    pub(crate) fn account(&self, tenant: TenantId, issuer: Option<&str>, subject: &str) -> Result<AccountId, Response> {
+        let i = self.issuer(tenant, issuer)?;
+        if i.subject_is_account {
+            subject.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, "the issuer's subjects are account ids"))
+        } else {
+            Ok(account_id(tenant, &i.name, subject))
         }
     }
 
@@ -352,11 +380,109 @@ impl<S, A, B> Admin<S, A, B> {
                 if !(1..=3).contains(&m.role) {
                     return Err(fail(StatusCode::BAD_REQUEST, "role must be 1 (admin), 2 (writer) or 3 (reader)"));
                 }
-                let account: AccountId = account_id(tenant, self.issuer(tenant, m.issuer.as_deref())?, &m.subject);
+                let account = self.account(tenant, m.issuer.as_deref(), &m.subject)?;
                 let state = if m.removed { MemberState::Removed } else { MemberState::Active };
                 Ok(Member { account, role: m.role, state })
             })
             .collect()
+    }
+}
+
+impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
+    /// Deletes a space and everything in it, then its files; open connections leave it at once. Returns what went.
+    async fn remove_space(&self, tenant: TenantId, info: &SpaceInfo) -> Result<serde_json::Value, Response> {
+        let space = info.id;
+        // Read before the delete: afterwards nobody knows who was in it.
+        let members = self.store.members(tenant, space).await.map_err(|e| store_fail(&e))?;
+        let events =
+            self.gw.server.events().space_deleted(tenant, info, Actor::admin(), now_ms()).map_err(|e| core_fail(&e))?;
+        let orphans = self.store.space_delete(tenant, space, events).await.map_err(|e| store_fail(&e))?;
+        let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
+        self.gw.publish_members(tenant, space, &gone).await;
+        // The rows are gone; files that fail to go now are only unreachable bytes, reported for a retry by hand.
+        let (mut objects, mut failed) = (0u64, Vec::new());
+        if let Some(store) = &self.objects {
+            for blob in &orphans {
+                let prefix = blob_prefix(tenant, BlobId::from_bytes(*blob));
+                match store.delete_prefix(&prefix).await {
+                    Ok(n) => objects += n,
+                    Err(e) => {
+                        // Garbage collection deletes it later.
+                        tracing::warn!(prefix, error = %e, "a deleted space's file wasn't removed; collected later");
+                        let _ = self.store.blob_gc_schedule(tenant, *blob, now_ms() as i64).await;
+                        failed.push(prefix);
+                    }
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "members": members.len(), "files": orphans.len(), "objects": objects, "files_failed": failed
+        }))
+    }
+
+    /// Writes membership changes to a space and tells open connections (removed members leave it at once).
+    async fn write_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) -> Result<(), CoreError> {
+        let w = self.store.begin_write(tenant, space).await?;
+        let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
+        let outbox = self.gw.server.events().members(tenant, &space_ref, Actor::admin(), members, now_ms())?;
+        w.commit(CommitBatch { members: members.to_vec(), outbox, ..CommitBatch::default() }).await?;
+        self.gw.publish_members(tenant, space, members).await;
+        Ok(())
+    }
+
+    /// Erases one tenant's account (see [`erase_account`]). `None` when there was nothing to erase.
+    async fn erase(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        subject: &str,
+    ) -> Result<Option<serde_json::Value>, Response> {
+        let (mut deleted, mut left) = (0u64, 0u64);
+        for state in [MemberState::Active, MemberState::Invited] {
+            let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;
+            for (space, member) in spaces {
+                let Some(info) = self.store.space(tenant, space).await.map_err(|e| store_fail(&e))? else { continue };
+                if self.shared_with_others(tenant, space, account).await? {
+                    let gone = Member { state: MemberState::Removed, ..member };
+                    self.write_members(tenant, space, &[gone]).await.map_err(|e| core_fail(&e))?;
+                    left += 1;
+                } else {
+                    self.remove_space(tenant, &info).await?;
+                    deleted += 1;
+                }
+            }
+        }
+        let events =
+            self.gw.server.events().account_erased(tenant, account, subject, now_ms()).map_err(|e| core_fail(&e))?;
+        let existed = deleted + left > 0;
+        let found = self
+            .store
+            .account_erase(tenant, account, account_key(account), existed, events)
+            .await
+            .map_err(|e| store_fail(&e))?;
+        if !found {
+            return Ok(None);
+        }
+        self.gw.publish_account_erased(tenant, account).await;
+        Ok(Some(serde_json::json!({ "spaces_deleted": deleted, "spaces_left": left })))
+    }
+
+    /// Whether anyone but `account` is an active or invited member of `space`.
+    async fn shared_with_others(&self, tenant: TenantId, space: SpaceId, account: AccountId) -> Result<bool, Response> {
+        let mut after = None;
+        loop {
+            let page = self.store.members_page(tenant, space, after, MAX_PAGE).await.map_err(|e| store_fail(&e))?;
+            if page
+                .iter()
+                .any(|m| m.account != account && matches!(m.state, MemberState::Active | MemberState::Invited))
+            {
+                return Ok(true);
+            }
+            match page.last() {
+                Some(m) if page.len() == MAX_PAGE as usize => after = Some(m.account),
+                _ => return Ok(false),
+            }
+        }
     }
 }
 
@@ -420,20 +546,9 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let result = async {
-        let w = a.store.begin_write(tenant, space).await.map_err(CoreError::from)?;
-        let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
-        let outbox = a.gw.server.events().members(tenant, &space_ref, Actor::admin(), &members, now_ms())?;
-        w.commit(CommitBatch { members: members.clone(), outbox, ..CommitBatch::default() })
-            .await
-            .map_err(CoreError::from)
-    }
-    .await;
-    if let Err(e) = result {
+    if let Err(e) = a.write_members(tenant, space, &members).await {
         return core_fail(&e);
     }
-    // Removed members' open connections leave the space at once; added ones join it.
-    a.gw.publish_members(tenant, space, &members).await;
     let changed: Vec<_> = members
         .iter()
         .map(|m| serde_json::json!({ "account": m.account.to_string(), "role": m.role, "state": state_name(m.state) }))
@@ -567,47 +682,64 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    // Read before the delete: afterwards nobody knows who was in it.
     let info = match a.store.space(tenant, space).await {
         Ok(Some(i)) => i,
         Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
         Err(e) => return store_fail(&e),
     };
-    let members = match a.store.members(tenant, space).await {
-        Ok(m) => m,
-        Err(e) => return store_fail(&e),
+    let detail = match a.remove_space(tenant, &info).await {
+        Ok(d) => d,
+        Err(r) => return r,
     };
-    let events = match a.gw.server.events().space_deleted(tenant, &info, Actor::admin(), now_ms()) {
-        Ok(e) => e,
-        Err(e) => return core_fail(&e),
-    };
-    let orphans = match a.store.space_delete(tenant, space, events).await {
-        Ok(o) => o,
-        Err(e) => return store_fail(&e),
-    };
-    let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
-    a.gw.publish_members(tenant, space, &gone).await;
-    // The rows are gone; files that fail to go now are only unreachable bytes, reported for a retry by hand.
-    let (mut objects, mut failed) = (0u64, Vec::new());
-    if let Some(store) = &a.objects {
-        for blob in &orphans {
-            let prefix = blob_prefix(tenant, BlobId::from_bytes(*blob));
-            match store.delete_prefix(&prefix).await {
-                Ok(n) => objects += n,
-                Err(e) => {
-                    // Garbage collection deletes it later.
-                    tracing::warn!(prefix, error = %e, "a deleted space's file wasn't removed; collected later");
-                    let _ = a.store.blob_gc_schedule(tenant, *blob, now_ms() as i64).await;
-                    failed.push(prefix);
-                }
-            }
-        }
-    }
-    let detail = serde_json::json!({
-        "members": members.len(), "files": orphans.len(), "objects": objects, "files_failed": failed
-    });
     a.audit(rid, Some(tenant), "space.delete", space, detail.clone()).await;
     Json(detail).into_response()
+}
+
+/// `DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`: erases an account, as the app's backend asks once its
+/// own deletion is final. Spaces where nobody else is a member are deleted with everything in them (records, log,
+/// key log, files); in shared spaces the account's membership ends and what it wrote stays with the space. Then
+/// everything kept about the account itself goes (identity, devices, card, recovery, sessions, links, quota, its
+/// windows), its open connections close, and an `account.erased` event is written. 204 when it erased something,
+/// 404 when there was nothing (already erased, or never seen); both mean done. Safe to repeat after a failure: it
+/// picks up where it stopped.
+async fn erase_account<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(subject): Path<String>,
+    Query(q): Query<EraseQuery>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Response {
+    let parsed = (|| {
+        a.guard(&headers)?;
+        let tenants: Vec<TenantId> = match (&q.tenant, &q.issuer) {
+            (Some(t), _) => vec![parse("tenant", t)?],
+            (None, Some(iss)) => {
+                a.issuers.iter().filter(|(_, l)| l.iter().any(|i| i.name == *iss)).map(|(t, _)| *t).collect()
+            }
+            (None, None) => return Err(fail(StatusCode::BAD_REQUEST, "give issuer (or tenant)")),
+        };
+        tenants
+            .into_iter()
+            .map(|t| Ok((t, a.account(t, q.issuer.as_deref(), &subject)?)))
+            .collect::<Result<Vec<_>, Response>>()
+    })();
+    let accounts = match parsed {
+        Ok(p) if p.is_empty() => return fail(StatusCode::NOT_FOUND, "no tenant trusts that issuer"),
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut erased = false;
+    for (tenant, account) in accounts {
+        match a.erase(tenant, account, &subject).await {
+            Ok(Some(detail)) => {
+                erased = true;
+                a.audit(rid.clone(), Some(tenant), "account.erase", account, detail).await;
+            }
+            Ok(None) => {}
+            Err(r) => return r,
+        }
+    }
+    if erased { StatusCode::NO_CONTENT.into_response() } else { fail(StatusCode::NOT_FOUND, "no such account") }
 }
 
 /// `POST /v1/admin/trash/purge`: deletes the tenant's tombstones whose deleting change is older than

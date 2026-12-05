@@ -21,13 +21,13 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
-    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats,
-    outbox_error, plan_commit,
+    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
+    RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore,
+    feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -1459,6 +1459,43 @@ impl SyncStore for MyStore {
         }
         tx.commit().await.my()?;
         Ok(revoked)
+    }
+
+    async fn account_erase(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        window_key: String,
+        existed: bool,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let mut n = u64::from(existed);
+        for table in ACCOUNT_TABLES {
+            tx.exec_drop(
+                format!("DELETE FROM {table} WHERE tenant_id = ? AND account_id = ?"),
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
+        }
+        tx.exec_drop("DELETE FROM windows WHERE tenant_id = ? AND `key` = ?", (b(t.as_bytes()), window_key))
+            .await
+            .my()?;
+        n += tx.affected_rows();
+        tx.exec_drop(
+            "UPDATE blobs SET account_id = NULL WHERE tenant_id = ? AND account_id = ?",
+            (b(t.as_bytes()), b(a.as_bytes())),
+        )
+        .await
+        .my()?;
+        n += tx.affected_rows();
+        if n > 0 {
+            insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(n > 0)
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {

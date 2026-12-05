@@ -367,6 +367,17 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("device_revoke", self.0.device_revoke(t, a, d, now_ms, events)).await
     }
 
+    async fn account_erase(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        window_key: String,
+        existed: bool,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("account_erase", self.0.account_erase(t, a, window_key, existed, events)).await
+    }
+
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
         timed("device_key", self.0.device_key(t, a, d)).await
     }
