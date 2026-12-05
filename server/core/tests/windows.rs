@@ -9,7 +9,7 @@ use teisync_client::{Incoming, Outgoing};
 use teisync_foundation::{AccountId, CollectionId, FieldTag, RecordId, SpaceId, SystemClock, TenantId, Value};
 use teisync_merge::Op;
 use teisync_schema::Schema;
-use teisync_server_core::{ROLE_READER, Server, Session};
+use teisync_server_core::{Have, ROLE_READER, Server, Session};
 use teisync_storage::{Member, MemberState, NewSpace, RecordKey, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
@@ -22,15 +22,28 @@ fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", m
 "#;
 const POST: CollectionId = CollectionId(1);
 
-/// Subscribes the device's way (with what its store holds) and applies the answer; returns how many records came.
-async fn refresh(server: &Server<SqliteStore>, session: &Session, dev: &mut Store, id: u64) -> (usize, Vec<u64>) {
+/// Subscribes the device's way (with what its store holds, exact or as a filter) and applies the answer; returns
+/// how many records came and the fingerprints the server listed. The device's checksum must match the server's.
+async fn refresh_with(
+    server: &Server<SqliteStore>,
+    session: &Session,
+    dev: &mut Store,
+    id: u64,
+    exact: bool,
+) -> (usize, Vec<u64>) {
     let sub = dev.subscriptions().unwrap().into_iter().find(|s| s.id == id).unwrap();
-    let have: HashSet<u64> = sub.have.into_iter().collect();
-    let (reply, listed) = server.subscribe(session, id, &sub.stream, &sub.params, &have).await.unwrap();
-    let Incoming::Window { space, list_version, ids, records, .. } = reply else { panic!("{reply:?}") };
+    let (have, filter) = sub.have(exact);
+    let (reply, listed) =
+        server.subscribe(session, id, &sub.stream, &sub.params, &Have::new(have, &filter)).await.unwrap();
+    let Incoming::Window { space, list_version, ids, records, checksum, .. } = reply else { panic!("{reply:?}") };
     let n = records.len();
     dev.apply_window(id, space, list_version, &ids, &records).unwrap();
+    assert_eq!(dev.window_checksum(id).unwrap(), checksum, "the device holds what the server listed");
     (n, listed)
+}
+
+async fn refresh(server: &Server<SqliteStore>, session: &Session, dev: &mut Store, id: u64) -> (usize, Vec<u64>) {
+    refresh_with(server, session, dev, id, true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -68,7 +81,7 @@ async fn a_refresh_sends_only_what_changed() {
     let (sent, listed) = refresh(&server, &session, &mut dev, id).await;
     assert_eq!(sent, 3);
     // The device's fingerprints of what it stored match the server's: the cache really is recognised.
-    let held: HashSet<u64> = dev.subscriptions().unwrap()[0].have.iter().copied().collect();
+    let held: HashSet<u64> = dev.subscriptions().unwrap()[0].held.iter().copied().collect();
     assert_eq!(held, listed.into_iter().collect::<HashSet<_>>());
 
     // Pull to refresh with nothing new: no records travel.
@@ -89,6 +102,77 @@ async fn a_refresh_sends_only_what_changed() {
     let w = dev.window(id).unwrap().unwrap();
     assert_eq!(w.rows.len(), 4);
     assert_eq!(w.rows[1].get("likes"), Value::I64(1), "the liked post is the new version");
+
+    drop(server);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// A long window goes as a Bloom filter (about 10 bits a record). A false positive, which would leave the device
+/// without a record, shows as a checksum mismatch; asking again with exact fingerprints fixes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_says_what_the_device_holds_and_its_mistakes_are_caught() {
+    let path = std::env::temp_dir().join(format!("teisync-windows-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock));
+    let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let ns = NewSpace {
+        id: space,
+        kind: "feed".into(),
+        mode: SpaceMode::Server,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_READER, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    let posts: Vec<RecordId> = (1..=300).map(|_| RecordId::new_v7(1)).collect();
+    let ops = posts
+        .iter()
+        .map(|&rec| Op::Create { coll: POST, rec, fields: vec![(FieldTag(1), Value::from("a ride"))] })
+        .collect();
+    server.write_as_server(tenant, space, ops).await.unwrap();
+    let mut keys: Vec<RecordKey> = posts.iter().map(|&rec| RecordKey { coll: POST, rec }).collect();
+    server.publish_window(tenant, "feed", "", space, &keys).await.unwrap();
+
+    let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
+    let id = dev.subscribe("feed", &BTreeMap::new()).unwrap();
+    assert_eq!(refresh(&server, &session, &mut dev, id).await.0, 300);
+
+    // 300 held versions travel as a filter of about 375 bytes, not 2,400 bytes of fingerprints.
+    let sub = dev.subscriptions().unwrap().remove(0);
+    let (exact, filter) = sub.have(false);
+    assert_eq!(exact, Vec::<u64>::new());
+    assert!(filter.len() < 400, "{} bytes", filter.len());
+    // Nothing new: nothing travels (a filter never misses what the device holds).
+    let (have, f) = sub.have(false);
+    let (reply, _) = server.subscribe(&session, id, "feed", &BTreeMap::new(), &Have::new(have, &f)).await.unwrap();
+    let Incoming::Window { records, checksum, .. } = reply else { panic!() };
+    assert_eq!(records.len(), 0);
+    assert_eq!(dev.window_checksum(id).unwrap(), checksum);
+
+    // A new post, and a filter that claims everything (the worst false positive): the server skips the post, and
+    // the checksum shows it.
+    let fresh = RecordId::new_v7(1);
+    let create = Op::Create { coll: POST, rec: fresh, fields: vec![(FieldTag(1), Value::from("new ride"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    keys.insert(0, RecordKey { coll: POST, rec: fresh });
+    server.publish_window(tenant, "feed", "", space, &keys).await.unwrap();
+    let all = [&[1u8, 1][..], &[0xff; 8]].concat();
+    let (reply, _) = server.subscribe(&session, id, "feed", &BTreeMap::new(), &Have::new([], &all)).await.unwrap();
+    let Incoming::Window { space: sp, list_version, ids, records, checksum, .. } = reply else { panic!() };
+    assert_eq!(records.len(), 0);
+    dev.apply_window(id, sp, list_version, &ids, &records).unwrap();
+    assert_ne!(dev.window_checksum(id).unwrap(), checksum, "the skipped post is noticed");
+    // Asking again with exact fingerprints brings exactly the missing post.
+    assert_eq!(refresh_with(&server, &session, &mut dev, id, true).await.0, 1);
+    assert_eq!(dev.window(id).unwrap().unwrap().rows.len(), 301);
 
     drop(server);
     for suffix in ["", "-wal", "-shm"] {

@@ -121,6 +121,25 @@ fn every_message_survives_the_wire() {
         assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
     }
     assert_eq!(to_server(&mut c, &mut s, Outgoing::Ping), ClientFrame::Msg(Outgoing::Ping));
+
+    // Subscriptions say what they hold as fingerprints or a filter; windows carry their checksum.
+    let sub = Outgoing::Subscribe {
+        id: 3,
+        stream: "feed".into(),
+        params: [("key".to_owned(), teisync_foundation::Value::from("post"))].into(),
+        have: vec![1, 2],
+        have_filter: teisync_foundation::Bloom::of(&[7, 8, 9]).to_bytes(),
+    };
+    assert_eq!(to_server(&mut c, &mut s, sub.clone()), ClientFrame::Msg(sub));
+    let window = Incoming::Window {
+        id: 3,
+        space,
+        list_version: 2,
+        ids: vec![(CollectionId(1), RecordId::new_v7(1))],
+        records: vec![],
+        checksum: 0xdead_beef,
+    };
+    assert_eq!(to_client(&mut c, &mut s, window.clone()), window);
 }
 
 const SCHEMA: &str = r#"

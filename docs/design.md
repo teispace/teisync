@@ -289,8 +289,14 @@ range, so the server tells a too-old client to update rather than letting it cor
 
 - Posts, comments and profiles live in `server` spaces and are cached on devices with the eviction class `cache`.
   The feed therefore reads offline, with "loaded 2 h ago", a small offline banner and pull to refresh.
-- A ranked feed is delivered as a `Window`: ordered ids, a `list_version`, and the records not already cached. Cached
-  records are validated with an existence filter instead of being downloaded again.
+- A ranked feed is delivered as a `Window`: ordered ids, a `list_version`, and the records not already cached.
+  **Existence filter:** with `Subscribe` the device says which versions it holds, as fingerprints (the first 8 bytes
+  of SHA-256 of a record's encoded state) for a short list, or as a Bloom filter of them for a longer one (about
+  10 bits a record, 1 % false positives; format frozen in `teisync_foundation::Bloom`). The server sends only
+  records whose current version isn't held. A false positive would leave the device without a record, so every
+  `Window` carries a checksum, the wrapping sum of the listed records' fingerprints: a device whose own sum differs
+  asks once more with exact fingerprints, which can't be wrong that way. A mismatch costs a resend, never a stale
+  record.
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.
@@ -869,4 +875,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
+| 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
