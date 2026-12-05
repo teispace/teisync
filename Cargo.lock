@@ -2870,6 +2870,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-capi"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "jsonwebtoken",
+ "prost",
+ "serde_json",
+ "teisync",
+ "teisync-auth",
+ "teisync-bus",
+ "teisync-client-proto",
+ "teisync-foundation",
+ "teisync-gateway",
+ "teisync-proto",
+ "teisync-schema",
+ "teisync-server-core",
+ "teisync-storage",
+ "teisync-storage-sqlite",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "teisync-client"
 version = "0.1.0"
 dependencies = [
@@ -2881,6 +2904,17 @@ dependencies = [
  "teisync-schema",
  "teisync-store",
  "thiserror",
+]
+
+[[package]]
+name = "teisync-client-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
+ "teisync-foundation",
+ "teisync-proto",
 ]
 
 [[package]]

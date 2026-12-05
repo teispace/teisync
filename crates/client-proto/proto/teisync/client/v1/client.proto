@@ -1,0 +1,428 @@
+// The client API that every language SDK speaks to the engine (design §11.1): a local RPC over the tsync_v1_* C ABI.
+//
+// A call names a Method and carries the encoded request; the reply is the matching reply message, or an Error.
+// Streams (STATUS, CHANGES) deliver one item message per callback, as credit allows.
+//
+// Numbering plan [frozen]: Method values, ErrorCode values and field numbers are never reused or reordered; new
+// methods, fields and codes are appended. `buf breaking` guards this file.
+syntax = "proto3";
+
+package teisync.client.v1;
+
+import "teisync/sync/v1/value.proto";
+
+// Every call and stream the engine answers. The value is the `method` argument of tsync_v1_call and
+// tsync_v1_stream_open.
+enum Method {
+  METHOD_UNSPECIFIED = 0;
+  // OpenRequest -> OpenReply. Only through tsync_v1_open, never tsync_v1_call.
+  METHOD_OPEN = 1;
+  // StartRequest -> StartReply.
+  METHOD_START = 2;
+  // StopRequest -> StopReply.
+  METHOD_STOP = 3;
+  // SetTokenRequest -> SetTokenReply.
+  METHOD_SET_TOKEN = 4;
+  // WriteRequest -> WriteReply.
+  METHOD_WRITE = 5;
+  // GetRequest -> GetReply.
+  METHOD_GET = 6;
+  // ListRequest -> ListReply.
+  METHOD_LIST = 7;
+  // KvGetRequest -> KvGetReply.
+  METHOD_KV_GET = 8;
+  // QueryRequest -> QueryReply.
+  METHOD_QUERY = 9;
+  // Stream: StatusRequest -> StatusItem, the latest status whenever it changes (coalesced).
+  METHOD_STATUS = 10;
+  // Stream: ChangesRequest -> ChangesItem, after every local write and every applied server batch.
+  METHOD_CHANGES = 11;
+  // CloseRequest -> CloseReply. Only through tsync_v1_close, never tsync_v1_call.
+  METHOD_CLOSE = 12;
+}
+
+// Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
+// Append-only.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_RETRY = 1;
+  ERROR_CODE_CONFLICT = 2;
+  ERROR_CODE_NOT_FOUND = 3;
+  ERROR_CODE_UNAUTHORIZED = 4;
+  ERROR_CODE_FORBIDDEN = 5;
+  ERROR_CODE_QUOTA = 6;
+  ERROR_CODE_INVALID = 7;
+  ERROR_CODE_TOO_LARGE = 8;
+  ERROR_CODE_CLOCK_AHEAD = 9;
+  ERROR_CODE_MUST_RESYNC = 10;
+  ERROR_CODE_UPGRADE_REQUIRED = 11;
+  ERROR_CODE_CORRUPT = 12;
+  ERROR_CODE_IO = 13;
+  ERROR_CODE_UNSUPPORTED = 14;
+  ERROR_CODE_INTERNAL = 15;
+}
+
+// The reply of a failed call or stream.
+message Error {
+  // What the caller can do about it.
+  ErrorCode code = 1;
+  // For logs and developers; not for people.
+  string message = 2;
+}
+
+// Opens a database and the engine around it.
+message OpenRequest {
+  // The app schema, as TOML or JSON text.
+  string schema = 1;
+  // How to read `schema`.
+  SchemaFormat schema_format = 2;
+  // The database file; empty for an in-memory database.
+  string path = 3;
+  // The sign-in token sent in the handshake.
+  string token = 4;
+  // The app's build, such as `myapp-ios/2.3.1`; empty for the engine's own.
+  string build = 5;
+  // The sync endpoint, such as `wss://sync.example.com/v1/sync`; empty to stay local.
+  string server_url = 6;
+}
+
+// How the schema text is written.
+enum SchemaFormat {
+  // TOML.
+  SCHEMA_FORMAT_UNSPECIFIED = 0;
+  // TOML.
+  SCHEMA_FORMAT_TOML = 1;
+  // JSON.
+  SCHEMA_FORMAT_JSON = 2;
+}
+
+// The engine is open.
+message OpenReply {
+  // This device's id (16 bytes).
+  bytes device_id = 1;
+}
+
+// Starts syncing.
+message StartRequest {}
+
+// Syncing started (connecting in the background).
+message StartReply {}
+
+// Stops syncing; local reads and writes keep working.
+message StopRequest {}
+
+// Syncing stopped.
+message StopReply {}
+
+// Replaces the sign-in token (used from the next handshake).
+message SetTokenRequest {
+  // The new token.
+  string token = 1;
+}
+
+// The token was replaced.
+message SetTokenReply {}
+
+// Writes in one local transaction; the change syncs in the background.
+message WriteRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The ops, applied in order. Any failure rolls back the whole write.
+  repeated WriteOp ops = 2;
+  // The intent of this transaction, for servers that re-run it.
+  MutationCall mutation = 3;
+}
+
+// A named mutation (`ride.finish@2`).
+message MutationCall {
+  // Its name.
+  string name = 1;
+  // Its version.
+  uint32 version = 2;
+  // Its arguments.
+  teisync.sync.v1.ValueMsg args = 3;
+}
+
+// One write op. Collections and fields are named as in the schema.
+message WriteOp {
+  // The op.
+  oneof op {
+    // Creates a record.
+    Create create = 1;
+    // Writes a register field.
+    Set set = 2;
+    // Adds to a counter field.
+    Add add = 3;
+    // Adds an element to a set field.
+    SetElem set_add = 4;
+    // Removes an element from a set field.
+    SetElem set_remove = 5;
+    // Puts a key in a map field.
+    Put put = 6;
+    // Deletes a key from a map field.
+    Del del = 7;
+    // Moves a record to Trash.
+    RecordRef delete = 8;
+    // Brings a record back from Trash.
+    RecordRef restore = 9;
+    // Puts an entry in a kv collection.
+    KvPut kv_put = 10;
+    // Deletes an entry from a kv collection.
+    KvDel kv_del = 11;
+    // Picks the value of a review field.
+    Set resolve = 12;
+    // Writes one chunk of an append collection.
+    Append append = 13;
+  }
+
+  // Creates a record.
+  message Create {
+    // The collection.
+    string collection = 1;
+    // The record id (16 bytes); empty for a new time-ordered id, returned in WriteReply.created.
+    bytes id = 2;
+    // Initial field values by name.
+    map<string, teisync.sync.v1.ValueMsg> fields = 3;
+  }
+
+  // Writes a field.
+  message Set {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The value.
+    teisync.sync.v1.ValueMsg value = 4;
+  }
+
+  // Adds to a counter field.
+  message Add {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The amount (may be negative).
+    sint64 delta = 4;
+  }
+
+  // An element of a set field.
+  message SetElem {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The element.
+    teisync.sync.v1.ValueMsg elem = 4;
+  }
+
+  // Puts a key in a map field.
+  message Put {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The key.
+    string key = 4;
+    // The value.
+    teisync.sync.v1.ValueMsg value = 5;
+  }
+
+  // Deletes a key from a map field.
+  message Del {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The key.
+    string key = 4;
+  }
+
+  // A record.
+  message RecordRef {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+  }
+
+  // Puts an entry in a kv collection.
+  message KvPut {
+    // The kv collection.
+    string collection = 1;
+    // The key.
+    bytes key = 2;
+    // The value.
+    teisync.sync.v1.ValueMsg value = 3;
+    // When it expires (Unix ms); absent to keep it.
+    optional uint64 expires_at_ms = 4;
+  }
+
+  // Deletes an entry from a kv collection.
+  message KvDel {
+    // The kv collection.
+    string collection = 1;
+    // The key.
+    bytes key = 2;
+  }
+
+  // One chunk of an append collection.
+  message Append {
+    // The append collection.
+    string collection = 1;
+    // The items.
+    repeated teisync.sync.v1.ValueMsg items = 2;
+  }
+}
+
+// The write committed locally.
+message WriteReply {
+  // The ids of the records made by Create and Append ops, in op order.
+  repeated bytes created = 1;
+  // The change id (16 bytes); empty when the write changed nothing.
+  bytes change_id = 2;
+}
+
+// A record as an app reads it.
+message Row {
+  // Its space (16 bytes).
+  bytes space = 1;
+  // Its id (16 bytes).
+  bytes id = 2;
+  // Whether it's in Trash.
+  bool deleted = 3;
+  // Live field values by name (absent when never written).
+  map<string, teisync.sync.v1.ValueMsg> fields = 4;
+  // Its create stamp's hybrid clock reading (0 when unknown).
+  uint64 created_hlc = 5;
+  // Its newest write's hybrid clock reading.
+  uint64 updated_hlc = 6;
+}
+
+// Reads one record (also when in Trash).
+message GetRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// The record, if it exists.
+message GetReply {
+  // Absent when there is no such record.
+  Row row = 1;
+}
+
+// Lists a collection's records in a space, oldest first.
+message ListRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // List deleted records instead.
+  bool trash = 3;
+}
+
+// The records.
+message ListReply {
+  // Oldest first.
+  repeated Row rows = 1;
+}
+
+// Reads a kv entry.
+message KvGetRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The kv collection.
+  string collection = 2;
+  // The key.
+  bytes key = 3;
+}
+
+// The kv entry, if live.
+message KvGetReply {
+  // Absent when deleted, expired or never written.
+  teisync.sync.v1.ValueMsg value = 1;
+}
+
+// Runs read-only SQL over the typed tables (`c_<collection>`).
+message QueryRequest {
+  // The SQL; anything that writes is refused.
+  string sql = 1;
+  // Positional arguments (`?1`, `?2`…).
+  repeated teisync.sync.v1.ValueMsg args = 2;
+}
+
+// The result rows.
+message QueryReply {
+  // One entry per result row.
+  repeated QueryRow rows = 1;
+}
+
+// One result row.
+message QueryRow {
+  // The columns, in select order.
+  repeated teisync.sync.v1.ValueMsg values = 1;
+}
+
+// Subscribes to the sync status.
+message StatusRequest {}
+
+// The sync status.
+enum SyncStatus {
+  SYNC_STATUS_UNSPECIFIED = 0;
+  // Not syncing (signed out or stopped).
+  SYNC_STATUS_STOPPED = 1;
+  // Offline or connecting; local writes wait in the outbox.
+  SYNC_STATUS_OFFLINE = 2;
+  // Connected and handshaking.
+  SYNC_STATUS_CONNECTING = 3;
+  // Live: changes flow both ways.
+  SYNC_STATUS_LIVE = 4;
+}
+
+// One status update (the first item is the current status).
+message StatusItem {
+  // The status.
+  SyncStatus status = 1;
+}
+
+// Subscribes to what changed.
+message ChangesRequest {}
+
+// One commit's changes (or several, merged, when the reader fell behind).
+message ChangesItem {
+  // Collections with changed records.
+  repeated Touched records = 1;
+  // kv collections with changed entries.
+  repeated Touched kv = 2;
+  // The reader fell behind and changes were dropped: re-run every query.
+  bool lagged = 3;
+}
+
+// A collection of a space that changed.
+message Touched {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection's name.
+  string collection = 2;
+  // The changed records (16 bytes each); empty for kv collections.
+  repeated bytes ids = 3;
+}
+
+// Closes the engine.
+message CloseRequest {}
+
+// The engine closed.
+message CloseReply {}
