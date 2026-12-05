@@ -19,6 +19,7 @@ teisync-merge = { path = "crates/merge", version = "0.1.0" }
 teisync-proto = { path = "crates/proto", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
 teisync-store = { path = "crates/store", version = "0.1.0" }
+teisync-server-core = { path = "server/core", version = "0.1.0" }
 teisync-storage = { path = "server/storage", version = "0.1.0" }
 teisync-storage-sqlite = { path = "server/storage-sqlite", version = "0.1.0" }
 teisync-wire = { path = "crates/wire", version = "0.1.0" }
@@ -49,6 +50,7 @@ sha2 = "0.11.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
 tokio-postgres = "0.7.19"
+tokio-tungstenite = { version = "0.30.0", default-features = false }
 zeroize = { version = "1.9.2", features = ["derive"] }
 toml = "1.2.3"
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
