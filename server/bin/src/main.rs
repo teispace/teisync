@@ -17,8 +17,8 @@ use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
-    Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, links_router, observe,
-    ops_router, request_timeout, sessions_router,
+    Files, Gateway, IdleListener, SessionApi, TlsListener, devices_router, files_router, keys_router, links_router,
+    observe, ops_router, request_timeout, sessions_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -225,8 +225,17 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     let app = app.layer(axum::middleware::from_fn(observe));
     let listener = IdleListener::new(tokio::net::TcpListener::bind(config.listen).await?, timeouts.connection_idle);
-    info!(addr = %listener.local_addr()?, "teisync-server listening");
-    serve_until_stopped(listener, app, &gw, &config.shutdown).await
+    match &config.tls {
+        Some(tls) => {
+            let listener = TlsListener::new(listener, teisync_gateway::tls_server_config(&tls.files())?);
+            info!(addr = %listener.local_addr()?, "teisync-server listening (TLS 1.3, X25519MLKEM768 preferred)");
+            serve_until_stopped(listener, app, &gw, &config.shutdown).await
+        }
+        None => {
+            info!(addr = %listener.local_addr()?, "teisync-server listening");
+            serve_until_stopped(listener, app, &gw, &config.shutdown).await
+        }
+    }
 }
 
 /// The sync endpoint and the device, key and device-link APIs.
@@ -240,12 +249,16 @@ fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Ga
 /// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers
 /// to notice, stop accepting, tell sync connections to reconnect elsewhere, and wait for them and in-flight
 /// requests up to the drain deadline.
-async fn serve_until_stopped<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(
-    listener: IdleListener<tokio::net::TcpListener>,
+async fn serve_until_stopped<S: SyncStore, A: teisync_auth::Authenticator, B: Bus, L>(
+    listener: L,
     app: axum::Router,
     gw: &Gateway<S, A, B>,
     shutdown: &config::Shutdown,
-) -> Result<(), BoxError> {
+) -> Result<(), BoxError>
+where
+    L: Listener,
+    L::Addr: std::fmt::Debug,
+{
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut http = tokio::spawn(async move {
         axum::serve(listener, app)

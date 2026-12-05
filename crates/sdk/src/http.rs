@@ -1,20 +1,13 @@
-//! The HTTP client the files and keys APIs share: rustls with ring and the webpki roots (the same on every
-//! platform), a fixed user agent, and JSON errors mapped to [`Error`].
+//! The HTTP client the files and keys APIs share: rustls on aws-lc-rs with post-quantum key exchange first and the
+//! webpki roots (the same on every platform, [`crate::tls`]), a fixed user agent, and JSON errors mapped to
+//! [`Error`].
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Error;
 
-/// A rustls client config with ring and the webpki roots.
 fn tls() -> rustls::ClientConfig {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_or_else(
-        |_| rustls::ClientConfig::builder().with_root_certificates(roots.clone()).with_no_client_auth(),
-        |b| b.with_root_certificates(roots.clone()).with_no_client_auth(),
-    )
+    crate::tls::client_config(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
 }
 
 /// A new HTTP client.
