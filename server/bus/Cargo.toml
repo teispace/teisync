@@ -1,0 +1,27 @@
+[package]
+name = "teisync-bus"
+description = "Fan-out bus for teisync servers: publish after commit, refcounted subscriptions, in-memory and Valkey backends."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Valkey (or Redis-protocol) pub/sub for clusters.
+valkey = ["dep:redis", "dep:futures-util", "tokio/time"]
+
+[dependencies]
+bytes.workspace = true
+futures-util = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
+teisync-foundation.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+
+[lints]
+workspace = true

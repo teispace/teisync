@@ -1,0 +1,228 @@
+//! The cluster bus on Valkey (or any Redis-protocol server) pub/sub.
+//!
+//! Each node keeps one connection for publishing ([`ConnectionManager`], which reconnects by itself) and one shared
+//! pub/sub connection owned by a background task. The task subscribes a channel when a topic gets its first local
+//! subscriber and unsubscribes when the last one leaves. When the pub/sub connection drops, it reconnects with
+//! backoff, subscribes every live topic again, and sends [`Delivery::Lagged`](crate::Delivery::Lagged) to every
+//! subscriber, since events published meanwhile were lost.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig, PubSubSink, PubSubStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::hub::{Hub, Upstream};
+use crate::{Bus, BusError, BusEvent, DEFAULT_CAPACITY, Subscription, Topic};
+
+/// Settings for [`ValkeyBus`].
+#[derive(Clone, Debug)]
+pub struct ValkeyOptions {
+    /// Events held per topic for the slowest local subscriber (see [`DEFAULT_CAPACITY`]).
+    pub capacity: usize,
+    /// First wait before reconnecting the pub/sub connection.
+    pub reconnect_min: Duration,
+    /// Longest wait between reconnect attempts (the wait doubles up to this).
+    pub reconnect_max: Duration,
+    /// How long connecting, a PUBLISH or a SUBSCRIBE may take before the caller gets a [`BusError::Connection`].
+    pub command_timeout: Duration,
+}
+
+impl Default for ValkeyOptions {
+    fn default() -> Self {
+        Self {
+            capacity: DEFAULT_CAPACITY,
+            reconnect_min: Duration::from_millis(50),
+            reconnect_max: Duration::from_secs(5),
+            command_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// A bus shared by every node through Valkey pub/sub. Channel names come from [`Topic::channel`]; messages are
+/// [`BusEvent::encode_frame`] frames. Clones share the same connections.
+#[derive(Clone)]
+pub struct ValkeyBus {
+    hub: Arc<Hub>,
+    publisher: ConnectionManager,
+    upstream: mpsc::UnboundedSender<Upstream>,
+}
+
+impl std::fmt::Debug for ValkeyBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValkeyBus").field("topics", &self.hub.len()).finish_non_exhaustive()
+    }
+}
+
+impl ValkeyBus {
+    /// Connects to `url` (`redis://host:port`, `rediss://…` is not enabled) with default options.
+    pub async fn connect(url: &str) -> Result<Self, BusError> {
+        Self::connect_with(url, ValkeyOptions::default()).await
+    }
+
+    /// Connects to `url` with `options`. Needs a tokio runtime: the pub/sub connection runs in a spawned task that
+    /// lives until this bus and all its subscriptions are dropped.
+    pub async fn connect_with(url: &str, options: ValkeyOptions) -> Result<Self, BusError> {
+        let client = redis::Client::open(url).map_err(|e| BusError::Connection(e.to_string()))?;
+        // The pub/sub connection first: it tries once, so an unreachable server fails fast.
+        let (sink, stream) = open_pubsub(&client, options.command_timeout).await?;
+        let config = ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(options.command_timeout))
+            .set_response_timeout(Some(options.command_timeout));
+        let publisher = client.get_connection_manager_with_config(config).await?;
+        let hub = Hub::new(options.capacity);
+        let (upstream, commands) = mpsc::unbounded_channel();
+        let task = Task { client, hub: Arc::clone(&hub), commands, options };
+        tokio::spawn(task.run(sink, stream));
+        Ok(Self { hub, publisher, upstream })
+    }
+
+    /// How many topics have local subscribers on this node.
+    pub fn topic_count(&self) -> usize {
+        self.hub.len()
+    }
+}
+
+impl Bus for ValkeyBus {
+    async fn publish(&self, ev: BusEvent) -> Result<(), BusError> {
+        let ev = ev.bounded();
+        let mut conn = self.publisher.clone();
+        redis::cmd("PUBLISH")
+            .arg(ev.topic.channel())
+            .arg(ev.encode_frame())
+            .query_async::<i64>(&mut conn)
+            .await
+            .map(drop)
+            .map_err(BusError::from)
+    }
+
+    async fn subscribe(&self, topic: &Topic) -> Result<Subscription, BusError> {
+        let (sub, first) = self.hub.subscribe(topic, Some(self.upstream.clone()));
+        if first {
+            let (reply, answer) = oneshot::channel();
+            self.upstream.send(Upstream::Subscribe(topic.clone(), reply)).map_err(|_| BusError::Closed)?;
+            // On an error, dropping `sub` releases the topic again.
+            answer.await.map_err(|_| BusError::Closed)??;
+        }
+        Ok(sub)
+    }
+}
+
+/// The background task that owns the pub/sub connection.
+struct Task {
+    client: redis::Client,
+    hub: Arc<Hub>,
+    commands: mpsc::UnboundedReceiver<Upstream>,
+    options: ValkeyOptions,
+}
+
+/// Why the connected loop ended.
+enum Exit {
+    /// Every bus handle and subscription is gone.
+    Done,
+    /// The connection dropped.
+    Disconnected,
+}
+
+impl Task {
+    async fn run(mut self, sink: PubSubSink, stream: PubSubStream) {
+        let mut conn = Some((sink, stream));
+        loop {
+            if let Some((sink, stream)) = conn.take()
+                && matches!(self.connected(sink, stream).await, Exit::Done)
+            {
+                return;
+            }
+            match self.reconnect().await {
+                Some(pair) => {
+                    conn = Some(pair);
+                    // Anything published while we were away is lost: every subscriber re-reads from storage.
+                    self.hub.lag_all();
+                }
+                None => return,
+            }
+        }
+    }
+
+    async fn connected(&mut self, mut sink: PubSubSink, mut stream: PubSubStream) -> Exit {
+        loop {
+            tokio::select! {
+                command = self.commands.recv() => match command {
+                    None => return Exit::Done,
+                    Some(Upstream::Subscribe(topic, reply)) => {
+                        let result = match timeout(self.options.command_timeout, sink.subscribe(topic.channel())).await {
+                            Ok(done) => done.map_err(BusError::from),
+                            Err(_) => Err(BusError::Connection("subscribe timed out".into())),
+                        };
+                        let _ = reply.send(result);
+                    }
+                    Some(Upstream::Unsubscribe(topic)) => {
+                        if !self.hub.contains(&topic) {
+                            // A failure here means the connection is gone; the stream will end next.
+                            let _ = sink.unsubscribe(topic.channel()).await;
+                        }
+                    }
+                },
+                message = stream.next() => match message {
+                    Some(msg) => self.deliver(msg.get_channel_name(), msg.get_payload_bytes()),
+                    None => return Exit::Disconnected,
+                },
+            }
+        }
+    }
+
+    fn deliver(&self, channel: &str, frame: &[u8]) {
+        let Some(topic) = Topic::from_channel(channel) else { return };
+        match BusEvent::decode_frame(topic.clone(), frame) {
+            Ok(ev) => self.hub.send(ev),
+            // A frame we cannot read is a lost event.
+            Err(_) => self.hub.lag(&topic),
+        }
+    }
+
+    /// Reconnects with backoff, answering commands meanwhile. `None` when the bus is gone.
+    async fn reconnect(&mut self) -> Option<(PubSubSink, PubSubStream)> {
+        let mut wait = self.options.reconnect_min;
+        let mut next_try = Instant::now();
+        loop {
+            tokio::select! {
+                command = self.commands.recv() => match command? {
+                    Upstream::Subscribe(_, reply) => {
+                        let _ = reply.send(Err(BusError::Connection("reconnecting to the bus".into())));
+                    }
+                    // Topics are subscribed again from the hub when the connection is back.
+                    Upstream::Unsubscribe(_) => {}
+                },
+                () = sleep_until(next_try) => {
+                    if let Ok(pair) = self.open().await {
+                        return Some(pair);
+                    }
+                    next_try = Instant::now() + wait;
+                    wait = (wait * 2).min(self.options.reconnect_max);
+                }
+            }
+        }
+    }
+
+    /// A new pub/sub connection subscribed to every topic with local subscribers.
+    async fn open(&self) -> Result<(PubSubSink, PubSubStream), BusError> {
+        let (mut sink, stream) = open_pubsub(&self.client, self.options.command_timeout).await?;
+        let channels: Vec<String> = self.hub.topics().iter().map(Topic::channel).collect();
+        if !channels.is_empty() {
+            timeout(self.options.command_timeout, sink.subscribe(channels))
+                .await
+                .map_err(|_| BusError::Connection("resubscribe timed out".into()))??;
+        }
+        Ok((sink, stream))
+    }
+}
+
+/// A new pub/sub connection, or a [`BusError::Connection`] if it takes longer than `limit`.
+async fn open_pubsub(client: &redis::Client, limit: Duration) -> Result<(PubSubSink, PubSubStream), BusError> {
+    let pubsub = timeout(limit, client.get_async_pubsub())
+        .await
+        .map_err(|_| BusError::Connection("connecting to the bus timed out".into()))??;
+    Ok(pubsub.split())
+}
