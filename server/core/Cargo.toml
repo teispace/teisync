@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 postcard.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 teisync-client.workspace = true
@@ -18,6 +19,7 @@ teisync-merge.workspace = true
 teisync-schema.workspace = true
 teisync-storage.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 teisync-crypto.workspace = true
@@ -25,7 +27,6 @@ teisync-storage-sqlite.workspace = true
 teisync-store.workspace = true
 teisync-wire.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-uuid.workspace = true
 
 [lints]
 workspace = true

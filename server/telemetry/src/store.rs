@@ -8,10 +8,10 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member,
-    MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, ScannedRecord, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice,
-    StoredWindow, SyncStore,
+    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange,
+    Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
+    RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -91,8 +91,13 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         self.0.backend_epoch().await
     }
 
-    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
-        timed("create_space", self.0.create_space(t, space)).await
+    async fn create_space_with(
+        &self,
+        t: TenantId,
+        space: NewSpace,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<(), StoreError> {
+        timed("create_space", self.0.create_space_with(t, space, events)).await
     }
 
     async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
@@ -251,12 +256,20 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         sign_key: [u8; 32],
         cert: Vec<u8>,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
     ) -> Result<DeviceRegistration, StoreError> {
-        timed("device_register", self.0.device_register(t, a, identity, d, sign_key, cert, now_ms)).await
+        timed("device_register", self.0.device_register(t, a, identity, d, sign_key, cert, now_ms, events)).await
     }
 
-    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
-        timed("device_revoke", self.0.device_revoke(t, a, d, now_ms)).await
+    async fn device_revoke(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        d: DeviceId,
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("device_revoke", self.0.device_revoke(t, a, d, now_ms, events)).await
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -354,8 +367,13 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("members_page", self.0.members_page(t, s, after, limit)).await
     }
 
-    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
-        timed("space_delete", self.0.space_delete(t, s)).await
+    async fn space_delete(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<Vec<[u8; 16]>, StoreError> {
+        timed("space_delete", self.0.space_delete(t, s, events)).await
     }
 
     async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
@@ -374,12 +392,69 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("members", self.0.members(t, s)).await
     }
 
-    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
-        timed("outbox_claim", self.0.outbox_claim(feed, after, limit)).await
+    async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
+        timed("feed_put", self.0.feed_put(feed, spec, now_ms)).await
     }
 
-    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
-        timed("outbox_ack", self.0.outbox_ack(feed, events)).await
+    async fn feed_delete(&self, feed: &FeedId) -> Result<bool, StoreError> {
+        timed("feed_delete", self.0.feed_delete(feed)).await
+    }
+
+    async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
+        timed("feeds", self.0.feeds()).await
+    }
+
+    async fn outbox_read(
+        &self,
+        feed: &FeedId,
+        state: OutboxState,
+        after: OutboxPos,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        timed("outbox_read", self.0.outbox_read(feed, state, after, limit)).await
+    }
+
+    async fn outbox_lease(
+        &self,
+        feed: &FeedId,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        timed("outbox_lease", self.0.outbox_lease(feed, now_ms, lease_ms, limit)).await
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
+        timed("outbox_ack", self.0.outbox_ack(feed, events, now_ms)).await
+    }
+
+    async fn outbox_fail(
+        &self,
+        feed: &FeedId,
+        events: &[OutboxPos],
+        retry_at_ms: Option<i64>,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        timed("outbox_fail", self.0.outbox_fail(feed, events, retry_at_ms, error, now_ms)).await
+    }
+
+    async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
+        timed("outbox_requeue", self.0.outbox_requeue(feed, now_ms)).await
+    }
+
+    async fn outbox_purge(
+        &self,
+        feed: &FeedId,
+        delivered_before_ms: i64,
+        dead_before_ms: i64,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        timed("outbox_purge", self.0.outbox_purge(feed, delivered_before_ms, dead_before_ms, limit)).await
+    }
+
+    async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
+        timed("outbox_stats", self.0.outbox_stats()).await
     }
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {

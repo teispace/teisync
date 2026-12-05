@@ -12,9 +12,10 @@ use teisync_foundation::{
 use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member,
-    MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, ScannedRecord, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
+    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange,
+    Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
+    RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps,
+    StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -38,7 +39,18 @@ pub trait SyncStore: Send + Sync + 'static {
     fn backend_epoch(&self) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
 
     /// Creates a space with its first members. Fails with [`StoreError::SpaceExists`] if the id is taken.
-    fn create_space(&self, tenant: TenantId, space: NewSpace) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn create_space(&self, tenant: TenantId, space: NewSpace) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.create_space_with(tenant, space, Vec::new())
+    }
+
+    /// Creates a space with its first members and writes `events` to the outbox in the same transaction (seq 0).
+    /// Fails with [`StoreError::SpaceExists`] if the id is taken; then nothing is written.
+    fn create_space_with(
+        &self,
+        tenant: TenantId,
+        space: NewSpace,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// A space, if it exists.
     fn space(
@@ -145,6 +157,7 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Registers a device's signing key (design §7.2). The account's identity key is pinned at its first device;
     /// later devices must be certified by the same identity. `cert` is the certificate as the device sent it.
+    /// `events` go to the outbox (about no space, seq 0) in the same transaction, only when the device is new.
     #[allow(clippy::too_many_arguments)]
     fn device_register(
         &self,
@@ -155,15 +168,18 @@ pub trait SyncStore: Send + Sync + 'static {
         sign_key: [u8; 32],
         cert: Vec<u8>,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<DeviceRegistration, StoreError>> + Send;
 
-    /// Removes a device: its key stops verifying for good. Returns whether it was active.
+    /// Removes a device: its key stops verifying for good. Returns whether it was active. `events` go to the
+    /// outbox (about no space, seq 0) in the same transaction, only when it was.
     fn device_revoke(
         &self,
         tenant: TenantId,
         account: AccountId,
         device: DeviceId,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// An active device's signing key.
@@ -304,7 +320,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Appends key events to a space's key log (design §7.3) and applies their membership changes, in one
-    /// transaction that holds the space's lock. Events get the next key seqs in order. Fails with
+    /// transaction that holds the space's lock, with the batch's outbox events (carrying the space's head). Events
+    /// get the next key seqs in order. Fails with
     /// [`StoreError::SpaceNotFound`].
     fn key_append(
         &self,
@@ -362,12 +379,14 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 
     /// Deletes a space and everything in it, in one transaction: its changes, dedupe and device rows, members,
-    /// records, key log, windows, pending outbox events and file references. Returns the files no other space of
-    /// the tenant holds, for the caller to delete from object storage. [`StoreError::SpaceNotFound`] when absent.
+    /// records, key log, windows, outbox events (pending or kept) and file references; then writes `events` to the
+    /// outbox (with the space's last head). Returns the files no other space of the tenant holds, for the caller
+    /// to delete from object storage. [`StoreError::SpaceNotFound`] when absent.
     fn space_delete(
         &self,
         tenant: TenantId,
         space: SpaceId,
+        events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;
 
     /// Empties Trash: deletes the tenant's tombstones (deleted records) whose deleting change is still in the log
@@ -389,18 +408,73 @@ pub trait SyncStore: Send + Sync + 'static {
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 
-    /// Unacknowledged events of `feed` after `after`, in position order. Positions are allocated before commit,
-    /// so across spaces a lower one can appear after a higher one was read: a consumer re-claims from
-    /// [`OutboxPos::ZERO`] now and then, and acknowledges what it handled with [`SyncStore::outbox_ack`].
-    fn outbox_claim(
+    /// Registers a feed, or replaces its definition. Events are written only for registered feeds.
+    fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Removes a feed and every event it holds. Returns whether it existed.
+    fn feed_delete(&self, feed: &FeedId) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Every registered feed, by name.
+    fn feeds(&self) -> impl Future<Output = Result<Vec<StoredFeed>, StoreError>> + Send;
+
+    /// Events of `feed` in `state` after `after`, in position order, at most `limit`. Reading changes nothing:
+    /// pending events stay pending until acknowledged. Positions can become visible out of order across spaces
+    /// (see [`OutboxPos`]), so a consumer that reads this way starts again from [`OutboxPos::ZERO`] now and then.
+    fn outbox_read(
         &self,
         feed: &FeedId,
+        state: OutboxState,
         after: OutboxPos,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<OutboxEvent>, StoreError>> + Send;
 
-    /// Removes handled events from `feed`; returns how many were removed.
-    fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    /// Leases up to `limit` due events of `feed` for delivery, in position order: pending events due at `now_ms`
+    /// (see [`NewOutboxEvent::at_ms`] and [`SyncStore::outbox_fail`]) with no earlier pending event of the same
+    /// space that is not due. Each leased event's attempts go up by one and it is not due again for `lease_ms`, so
+    /// concurrent consumers (other nodes) never hold two events of one space at once and a space's events are
+    /// delivered in order. Leases of one feed are serialised. An unregistered feed has nothing to lease.
+    fn outbox_lease(
+        &self,
+        feed: &FeedId,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<OutboxEvent>, StoreError>> + Send;
+
+    /// Marks pending events of `feed` delivered at `now_ms`; returns how many were pending.
+    fn outbox_ack(
+        &self,
+        feed: &FeedId,
+        events: &[OutboxPos],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Records a failed delivery of pending events of `feed`: each is due again at `retry_at_ms`, or, with `None`,
+    /// goes to the dead-letter state. `error` (cut to 1,000 bytes) is kept with them. Returns how many were pending.
+    fn outbox_fail(
+        &self,
+        feed: &FeedId,
+        events: &[OutboxPos],
+        retry_at_ms: Option<i64>,
+        error: &str,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Queues every dead event of `feed` again, due at `now_ms` with no attempts; returns how many.
+    fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Deletes up to `limit` events of `feed` delivered before `delivered_before_ms` or given up on before
+    /// `dead_before_ms`; returns how many went.
+    fn outbox_purge(
+        &self,
+        feed: &FeedId,
+        delivered_before_ms: i64,
+        dead_before_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// How many events each feed holds, by state (feeds that hold none are left out).
+    fn outbox_stats(&self) -> impl Future<Output = Result<Vec<FeedStats>, StoreError>> + Send;
 
     /// One page of a sync rule's bucket (design §6.3): its rows after `read.after` in `(seq, coll, rec)` order, each
     /// with the record's state while it is in the bucket. The head and floor are read before the rows, in the
