@@ -91,8 +91,9 @@ uint64_t tsync_v1_call(const struct TsyncHandle *handle,
                        TsyncCallback cb,
                        void *ctx);
 
-// Opens a stream (`METHOD_STATUS`, `METHOD_CHANGES`). Returns the stream id, or 0 when it couldn't open (then
-// `cb` never fires). No item is delivered until the host grants credit with [`tsync_v1_stream_credit`].
+// Opens a stream (`METHOD_STATUS`, `METHOD_CHANGES`, `METHOD_EPHEMERAL`). Returns the stream id, or 0 when it
+// couldn't open (then `cb` never fires). No item is delivered until the host grants credit with
+// [`tsync_v1_stream_credit`].
 //
 // # Safety
 // As [`tsync_v1_call`].

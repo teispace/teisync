@@ -1,12 +1,12 @@
 //! A record's merged state and how ops apply to it (design §4.2). Deletion is its own last-writer-wins register
 //! that field ops never touch, unless the collection's policy lets edits restore.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
 
 use crate::change::Op;
-use crate::field::{FieldState, MergeKind};
+use crate::field::{FieldState, MergeKind, SetElement};
 
 /// What happens when an edit and a delete are concurrent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -140,14 +140,10 @@ impl Record {
                 else {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 };
-                let entry = m.entry(elem.canonical()).or_insert_with(|| (elem.clone(), BTreeSet::new()));
+                let entry = m.entry(elem.canonical()).or_insert_with(|| SetElement::new(elem));
                 match op {
-                    Op::SetAdd { .. } => {
-                        entry.1.insert(change);
-                    }
-                    Op::SetRemove { observed, .. } => observed.iter().for_each(|c| {
-                        entry.1.remove(c);
-                    }),
+                    Op::SetAdd { .. } => entry.add(change),
+                    Op::SetRemove { observed, .. } => entry.remove(observed),
                     _ => {}
                 }
                 self.touch(stamp, policy);
@@ -161,8 +157,10 @@ impl Record {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 };
                 let value = if let Op::Put { value, .. } = op { Some(value.clone()) } else { None };
+                // A newer write wins. An equal stamp is the same change: its later op wins, so a put then a del
+                // of one key in one write removes it (and applying the change again ends the same way).
                 match m.get(key) {
-                    Some((s, _)) if *s >= stamp => {}
+                    Some((s, _)) if *s > stamp => {}
                     _ => {
                         m.insert(key.clone(), (stamp, value));
                     }
@@ -206,7 +204,7 @@ impl Record {
                         let st = self.fields.entry(tag).or_insert_with(|| FieldState::Set(BTreeMap::new()));
                         if let FieldState::Set(m) = st {
                             for e in items {
-                                m.entry(e.canonical()).or_insert_with(|| (e.clone(), BTreeSet::new())).1.insert(change);
+                                m.entry(e.canonical()).or_insert_with(|| SetElement::new(&e)).add(change);
                             }
                         }
                     }
@@ -215,7 +213,7 @@ impl Record {
                         if let FieldState::Map(m) = st {
                             for (k, v) in kv {
                                 match m.get(&k) {
-                                    Some((s, _)) if *s >= stamp => {}
+                                    Some((s, _)) if *s > stamp => {}
                                     _ => {
                                         m.insert(k, (stamp, Some(v)));
                                     }
@@ -387,6 +385,51 @@ mod tests {
         assert_eq!(twice.get(LIKES), Some(5i64.into()));
     }
 
+    /// Regression: a remove applied before the add it observed (the add waited in quarantine for its key) let the
+    /// add bring the element back on this device only.
+    #[test]
+    fn a_remove_before_its_add_keeps_the_element_removed() {
+        let rec = RecordId::new_v7(1);
+        let add = change(1, 10, vec![Op::SetAdd { coll: C, rec, tag: TAGS, elem: "x".into() }]);
+        let remove = change(
+            2,
+            20,
+            vec![Op::SetRemove { coll: C, rec, tag: TAGS, elem: "x".into(), observed: vec![add.change_id] }],
+        );
+        for p in permutations(&[&add, &remove, &add]) {
+            assert_eq!(apply_all(rec, &p, DeletePolicy::DeleteWins).get(TAGS), Some(Value::List(vec![])));
+        }
+    }
+
+    /// Regression: one change writing a review field twice kept its first value as the winner but its second as
+    /// the conflict when a newer write arrived first.
+    #[test]
+    fn review_written_twice_in_one_change_converges() {
+        let rec = RecordId::new_v7(1);
+        let twice = change(
+            1,
+            10,
+            vec![
+                Op::Resolve { coll: C, rec, tag: FieldTag(6), value: "a".into() },
+                Op::Resolve { coll: C, rec, tag: FieldTag(6), value: "b".into() },
+            ],
+        );
+        let newer = change(2, 20, vec![Op::Set { coll: C, rec, tag: FieldTag(6), value: "c".into() }]);
+        let review = |t: FieldTag| if t.0 == 6 { Some(MergeKind::Review) } else { kinds(t) };
+        let run = |order: &[&ChangeSet]| {
+            let mut r = Record::new(C, rec);
+            for c in order {
+                for op in &c.ops {
+                    let _ = r.apply(op, Stamp::new(c.hlc, c.device_id), c.change_id, &review, DeletePolicy::DeleteWins);
+                }
+            }
+            r
+        };
+        let first = run(&[&twice, &newer]);
+        assert_eq!(run(&[&newer, &twice]), first);
+        assert_eq!(run(&[&twice, &newer, &twice]), first);
+    }
+
     #[test]
     fn wrong_kind_is_refused() {
         let rec = RecordId::new_v7(1);
@@ -401,5 +444,25 @@ mod tests {
             r.apply(&other, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
             Err(ApplyError::WrongRecord)
         );
+    }
+
+    #[test]
+    fn a_put_then_del_in_one_write_removes_the_key() {
+        let rec = RecordId::new_v7(1);
+        let both = change(
+            1,
+            10,
+            vec![
+                Op::Put { coll: C, rec, tag: META, key: "k".into(), value: 1i64.into() },
+                Op::Del { coll: C, rec, tag: META, key: "k".into() },
+                Op::Put { coll: C, rec, tag: META, key: "j".into(), value: 2i64.into() },
+            ],
+        );
+        let once = apply_all(rec, &[&both], DeletePolicy::DeleteWins);
+        let twice = apply_all(rec, &[&both, &both], DeletePolicy::DeleteWins);
+        assert_eq!(twice.get(META), once.get(META), "applying the change again changes nothing");
+        let Some(Value::Map(m)) = once.get(META) else { panic!("{:?}", once.get(META)) };
+        assert!(!m.iter().any(|(k, _)| k == "k"), "the later del wins: {m:?}");
+        assert!(m.iter().any(|(k, v)| k == "j" && *v == Value::I64(2)));
     }
 }

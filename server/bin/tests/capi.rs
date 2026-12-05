@@ -16,8 +16,11 @@ use common::{ADMIN, TENANT, http, token};
 use prost::Message;
 use teisync_capi::{
     TsyncBytes, TsyncHandle, TsyncStatus, tsync_v1_call, tsync_v1_close, tsync_v1_free_bytes, tsync_v1_open,
+    tsync_v1_stream_credit, tsync_v1_stream_open,
 };
-use teisync_client_proto::pb::{self, ErrorCode, Method, add_member_request, derive_id_request, remove_member_request};
+use teisync_client_proto::pb::{
+    self, ErrorCode, Method, add_member_request, derive_id_request, invite_request, remove_member_request,
+};
 use teisync_foundation::{SpaceId, Value};
 
 const SCHEMA: &str = r#"
@@ -28,6 +31,10 @@ fields = { body = { tag = 1, type = "text" } }
 [collections.note]
 id = 2
 fields = { body = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" } }
+[channels.location]
+max_bytes = 64
+per_second = 5
+ttl_ms = 60000
 "#;
 const P1: &str = "0193a1b2-0000-7000-8000-0000000000a1";
 const P2: &str = "0193a1b2-0000-7000-8000-0000000000a2";
@@ -72,6 +79,18 @@ impl Engine {
     fn ok<R: Message + Default>(&self, method: Method, req: &impl Message) -> R {
         self.call(method, req).unwrap_or_else(|e| panic!("{method:?}: {e:?}"))
     }
+
+    /// Opens a stream with `credit` items granted; its events arrive on the receiver. The context is leaked (the
+    /// test ends soon after).
+    fn stream(&self, method: Method, credit: u32) -> mpsc::Receiver<Event> {
+        let (tx, rx) = mpsc::channel::<Event>();
+        let ctx = Box::into_raw(Box::new(tx));
+        let id =
+            unsafe { tsync_v1_stream_open(self.0, method as u32, std::ptr::null(), 0, Some(on_event), ctx.cast()) };
+        assert_ne!(id, 0);
+        unsafe { tsync_v1_stream_credit(self.0, id, credit) };
+        rx
+    }
 }
 
 impl Drop for Engine {
@@ -100,8 +119,8 @@ fn space_of(out: &str) -> SpaceId {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)] // one story: a feed, a file, a private space
-fn the_c_abi_reaches_windows_files_and_private_spaces() {
+#[allow(clippy::too_many_lines)] // one story: a feed, a file, private spaces, presence, recovery
+fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recovery() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(common::start(SCHEMA));
     let addr = server.addr.clone();
@@ -203,6 +222,10 @@ fn the_c_abi_reaches_windows_files_and_private_spaces() {
     let fetched =
         bob.ok::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value: row.fields.get("photo").cloned() });
     assert_eq!(fetched.data, photo, "bob downloaded and opened the sealed photo");
+    let dest = server.dir.join("bob-photo.jpg");
+    let to_path = pb::FetchToPathRequest { value: row.fields.get("photo").cloned(), path: dest.display().to_string() };
+    let _: pb::FetchToPathReply = bob.ok(Method::FetchToPath, &to_path);
+    assert_eq!(std::fs::read(&dest).unwrap(), photo, "and wrote it to disk");
 
     // Private spaces: Alice creates one, adds Bob by his derived account id, then removes him by identity.
     let account_of = |subject: &str| {
@@ -244,17 +267,102 @@ fn the_c_abi_reaches_windows_files_and_private_spaces() {
     // Cards: Bob reads Alice's from the server and it matches the one her device makes.
     let own = alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
     let looked_up =
-        bob.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: alice_account });
+        bob.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: alice_account.clone() });
     assert_eq!(looked_up, own);
 
     let bob_card =
-        alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: bob_account });
+        alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: bob_account.clone() });
     let remove = pb::RemoveMemberRequest {
         space: space.clone(),
         who: Some(remove_member_request::Who::Identity(bob_card.identity)),
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
     assert_eq!(members(&alice).len(), 1);
+
+    // Grants and the account, as the handshake told them.
+    let spaces = alice.ok::<pb::SpacesReply>(Method::Spaces, &pb::SpacesRequest {}).spaces;
+    let grant = spaces.iter().find(|g| g.space == shared).expect("alice is granted the shared space");
+    assert_eq!(
+        (grant.kind.as_str(), grant.mode(), grant.status(), grant.role),
+        ("notes", pb::SpaceMode::Readable, pb::SpaceStatus::Active, 1)
+    );
+    assert_eq!(grant.parent.len(), 0);
+    assert_eq!(alice.ok::<pb::AccountReply>(Method::Account, &pb::AccountRequest {}).account, alice_account);
+
+    // Ephemeral: Alice shares where she is; Bob hears it on his stream and sees her present.
+    let heard = bob.stream(Method::Ephemeral, 100);
+    let send = pb::SendRequest {
+        space: shared.clone(),
+        channel: "location".into(),
+        value: Some(Value::from("27.70,85.32").into()),
+        ttl_ms: 0,
+    };
+    let _: pb::SendReply = alice.ok(Method::Send, &send);
+    let (status, bytes) = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(status, TsyncStatus::Item);
+    let item = pb::EphemeralItem::decode(bytes.as_slice()).unwrap();
+    let message = item.message.unwrap();
+    assert!(!item.lagged);
+    assert_eq!((message.space.as_slice(), message.channel.as_str()), (shared.as_slice(), "location"));
+    assert_eq!(message.account, alice_account);
+    assert_eq!(text(message.value.as_ref()), Value::from("27.70,85.32"));
+    assert!(message.expires_at_ms > 0);
+    let presence = pb::PresenceRequest { space: shared.clone(), channel: "location".into() };
+    let present = bob.ok::<pb::PresenceReply>(Method::Presence, &presence).messages;
+    assert_eq!(present, vec![message]);
+
+    // Invitations: Alice invites Bob to a new private space; he accepts and gets its key. A second one he declines.
+    let invite_to = |kind: &str| {
+        let space = alice
+            .ok::<pb::CreatePrivateSpaceReply>(
+                Method::CreatePrivateSpace,
+                &pb::CreatePrivateSpaceRequest { kind: kind.into() },
+            )
+            .space;
+        eventually("alice holds the new key", || {
+            alice.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: space.clone() }).has_key
+        });
+        let invite = pb::InviteRequest {
+            space: space.clone(),
+            who: Some(invite_request::Who::Account(bob_account.clone())),
+            role: pb::Role::Writer.into(),
+            history: true,
+        };
+        let _: pb::InviteReply = alice.ok(Method::Invite, &invite);
+        space
+    };
+    let invitations = || bob.ok::<pb::InvitationsReply>(Method::Invitations, &pb::InvitationsRequest {}).invitations;
+    let trip = invite_to("trip");
+    eventually("bob is invited", || invitations().iter().any(|i| i.space == trip));
+    let invitation = invitations().into_iter().find(|i| i.space == trip).unwrap();
+    assert_eq!((invitation.role(), invitation.by.as_slice()), (pb::Role::Writer, own.identity.as_slice()));
+    let _: pb::AcceptReply = bob.ok(Method::Accept, &pb::AcceptRequest { space: trip.clone() });
+    eventually("bob gets the trip's key", || {
+        bob.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: trip.clone() }).has_key
+    });
+    let party = invite_to("party");
+    eventually("bob is invited again", || invitations().iter().any(|i| i.space == party));
+    let _: pb::DeclineReply = bob.ok(Method::Decline, &pb::DeclineRequest { space: party.clone() });
+    eventually("the declined invitation goes", || invitations().iter().all(|i| i.space != party));
+
+    // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
+    let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;
+    let _: pb::SaveRecoveryReply = alice.ok(Method::SaveRecovery, &pb::SaveRecoveryRequest { code: code.clone() });
+    let recover = pb::RecoverRequest { code: code.to_lowercase(), token: token("alice"), url: String::new() };
+    assert_eq!(bob.ok::<pb::RecoverReply>(Method::Recover, &recover).account_root, vec![0xa1; 32]);
+    let other = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;
+    assert!(
+        bob.call::<pb::RecoverReply>(Method::Recover, &pb::RecoverRequest { code: other, ..recover.clone() }).is_err()
+    );
+    let unsaved = pb::RecoverRequest { token: token("bob"), ..recover };
+    assert_eq!(bob.call::<pb::RecoverReply>(Method::Recover, &unsaved).unwrap_err().code(), ErrorCode::NotFound);
+
+    // Everything synced: the outbox drains and nothing was refused or quarantined.
+    eventually("alice's outbox drains", || {
+        alice.ok::<pb::PendingReply>(Method::Pending, &pb::PendingRequest::default()).changes.is_empty()
+    });
+    assert_eq!(alice.ok::<pb::CouldntSyncReply>(Method::CouldntSync, &pb::CouldntSyncRequest {}).changes.len(), 0);
+    assert_eq!(bob.ok::<pb::QuarantinedReply>(Method::Quarantined, &pb::QuarantinedRequest {}).changes.len(), 0);
 
     drop((alice, bob));
     drop(server);

@@ -2,10 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use teisync::{AccountId, ChangeTags, RecordId, Row, Schema, SpaceId, SyncStatus, UploadState, Value, Window, keys};
+use teisync::{
+    AccountId, ChangeTags, RecordId, Row, Schema, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SyncStatus, UploadState,
+    Value, Window, keys,
+};
 use teisync_client_proto::ValueMsg;
 use teisync_client_proto::pb::{self, write_op};
 use teisync_foundation::ErrorKind;
+use teisync_merge::ChangeSet;
 
 /// A failed call's reply.
 pub(crate) type Fail = pb::Error;
@@ -189,5 +193,85 @@ pub(crate) fn changes(schema: &Schema, tags: &ChangeTags) -> pb::ChangesItem {
             .map(|(s, c)| pb::Touched { space: s.as_bytes().to_vec(), collection: name(*c), ids: vec![] })
             .collect(),
         lagged: false,
+    }
+}
+
+/// An ephemeral message for the wire; a "left" has no value.
+pub(crate) fn ephemeral(e: teisync::Ephemeral) -> pb::Ephemeral {
+    pb::Ephemeral {
+        space: e.space.as_bytes().to_vec(),
+        channel: e.channel,
+        device: e.device.as_bytes().to_vec(),
+        account: e.account.as_bytes().to_vec(),
+        value: e.value.map(Into::into),
+        expires_at_ms: e.expires_at_ms,
+    }
+}
+
+/// A space grant for the wire.
+pub(crate) fn grant(g: SpaceGrant) -> pb::SpaceGrant {
+    let mode = match g.mode {
+        SpaceMode::Private => pb::SpaceMode::Private,
+        SpaceMode::Readable => pb::SpaceMode::Readable,
+        SpaceMode::Server => pb::SpaceMode::Server,
+        _ => pb::SpaceMode::Unspecified,
+    };
+    let status = match g.status {
+        SpaceStatus::Active => pb::SpaceStatus::Active,
+        SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
+        SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
+        SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        _ => pb::SpaceStatus::Unspecified,
+    };
+    pb::SpaceGrant {
+        space: g.space.as_bytes().to_vec(),
+        kind: g.kind,
+        mode: mode.into(),
+        status: status.into(),
+        role: g.role,
+        parent: g.parent.map(|p| p.as_bytes().to_vec()).unwrap_or_default(),
+    }
+}
+
+/// An invitation for the wire. The role keeps its number, known to this library or not.
+pub(crate) fn invitation(i: keys::Invitation) -> pb::Invitation {
+    pb::Invitation { space: i.space.as_bytes().to_vec(), role: i32::from(i.role), by: i.by.0.to_vec() }
+}
+
+/// A local change set for the wire: the collections and records its ops write, in op order, without repeats.
+pub(crate) fn local_change(schema: &Schema, c: &ChangeSet) -> pb::LocalChange {
+    let name = |id| schema.by_id(id).map(|c| c.name.clone()).unwrap_or_default();
+    let space = c.space_id.as_bytes().to_vec();
+    let mut records: Vec<pb::Touched> = Vec::new();
+    let mut kv: Vec<pb::Touched> = Vec::new();
+    for op in &c.ops {
+        let collection = name(op.collection());
+        match op.record() {
+            Some(rec) => {
+                let rec = rec.as_bytes().to_vec();
+                match records.iter_mut().find(|t| t.collection == collection) {
+                    Some(t) if !t.ids.contains(&rec) => t.ids.push(rec),
+                    Some(_) => {}
+                    None => records.push(pb::Touched { space: space.clone(), collection, ids: vec![rec] }),
+                }
+            }
+            None if !kv.iter().any(|t| t.collection == collection) => {
+                kv.push(pb::Touched { space: space.clone(), collection, ids: vec![] });
+            }
+            None => {}
+        }
+    }
+    pb::LocalChange {
+        change_id: c.change_id.as_bytes().to_vec(),
+        space,
+        device_seq: c.device_seq.0,
+        hlc: c.hlc.as_u64(),
+        mutation: c.mutation.as_ref().map(|m| pb::MutationCall {
+            name: m.name.clone(),
+            version: m.version,
+            args: Some(m.args.clone().into()),
+        }),
+        records,
+        kv,
     }
 }

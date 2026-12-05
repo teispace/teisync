@@ -69,6 +69,9 @@ pub trait BlobStore: Send + Sync + 'static {
     fn head(&self, key: &str) -> impl Future<Output = Result<Option<u64>, BlobStoreError>> + Send;
     /// Deletes the object (no error when it's already gone).
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), BlobStoreError>> + Send;
+    /// Deletes every object under `prefix` (whole `/` segments: `t/b/1` holds `t/b/1/c/…`, not `t/b/10`); returns
+    /// how many went.
+    fn delete_prefix(&self, prefix: &str) -> impl Future<Output = Result<u64, BlobStoreError>> + Send;
 }
 
 /// Accepts only keys teisync makes: `/`-separated segments of `a-z 0-9 . _ -`, none empty or starting with `.`.

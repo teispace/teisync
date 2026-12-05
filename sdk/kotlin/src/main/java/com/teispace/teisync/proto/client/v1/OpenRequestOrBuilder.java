@@ -180,4 +180,25 @@ public interface OpenRequestOrBuilder extends
    * @return The accountRoot.
    */
   com.google.protobuf.ByteString getAccountRoot();
+
+  /**
+   * <pre>
+   * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+   * default (7 days). Records in spaces synced in full are never evicted.
+   * </pre>
+   *
+   * <code>optional uint64 window_ttl_ms = 10;</code>
+   * @return Whether the windowTtlMs field is set.
+   */
+  boolean hasWindowTtlMs();
+  /**
+   * <pre>
+   * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+   * default (7 days). Records in spaces synced in full are never evicted.
+   * </pre>
+   *
+   * <code>optional uint64 window_ttl_ms = 10;</code>
+   * @return The windowTtlMs.
+   */
+  long getWindowTtlMs();
 }

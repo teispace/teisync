@@ -12,6 +12,12 @@ pub(crate) const FILES_SECRET: &str = "11111111111111111111111111111111111111111
 pub(crate) const ADMIN: &str = "an-admin-token-that-is-long-enough-1234";
 pub(crate) const TENANT: &str = "0193a1b2-0000-7000-8000-000000000001";
 
+/// A subject no earlier run used: the suites share one database and tenant on MySQL and Postgres, so a test that
+/// counts an account's spaces or devices names its own accounts.
+pub(crate) fn subject(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// A sign-in token for `sub`.
 pub(crate) fn token(sub: &str) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -22,23 +28,85 @@ pub(crate) fn token(sub: &str) -> String {
 
 /// A tiny HTTP/1.1 request; returns (status, body).
 pub(crate) async fn http(addr: &str, method: &str, path: &str, auth: &str, body: &str) -> (u16, String) {
+    let (status, _, body) = http_full(addr, method, path, &[("Authorization", &format!("Bearer {auth}"))], body).await;
+    (status, body)
+}
+
+/// A tiny HTTP/1.1 request with extra headers; returns (status, response headers, body).
+pub(crate) async fn http_full(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let extra = headers.iter().fold(String::new(), |mut s, (k, v)| {
+        use std::fmt::Write;
+        let _ = write!(s, "{k}: {v}\r\n");
+        s
+    });
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).await.unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
     let status = out[9..12].parse().unwrap();
-    (status, out.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned())
+    let (head, rest) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    (status, head.to_owned(), rest.to_owned())
 }
 
 /// A running server; killed and its directory removed on drop.
 pub(crate) struct Running {
     pub(crate) addr: String,
+    /// The metrics listener (`/metrics`, `/healthz`, `/readyz`).
+    pub(crate) metrics: String,
     pub(crate) dir: PathBuf,
     child: tokio::process::Child,
+}
+
+impl Running {
+    /// Sends SIGTERM and waits up to `within` for the process to exit; its exit status, or `None` if still up.
+    #[cfg(unix)]
+    pub(crate) async fn terminate(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let pid = self.child.id().unwrap().to_string();
+        let sent = std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(within, self.child.wait()).await.ok().map(Result::unwrap)
+    }
+
+    /// Stops the server and returns what it logged (when started with `logs`).
+    pub(crate) async fn stop_and_logs(mut self) -> String {
+        let _ = self.child.start_kill();
+        let mut out = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut out).await;
+        }
+        out
+    }
+}
+
+/// How to start the server.
+pub(crate) struct Options<'a> {
+    /// More TOML tables, appended to the configuration.
+    pub(crate) extra: &'a str,
+    /// `RUST_LOG`.
+    pub(crate) rust_log: &'a str,
+    /// Capture standard error for [`Running::stop_and_logs`].
+    pub(crate) logs: bool,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self { extra: "", rust_log: "warn", logs: false }
+    }
+}
+
+fn free_addr() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    format!("127.0.0.1:{port}")
 }
 
 impl Drop for Running {
@@ -48,13 +116,17 @@ impl Drop for Running {
     }
 }
 
-/// Starts the binary with `schema`, SQLite, the admin API, one tenant and the fs file store.
+/// Starts the binary with `schema`, SQLite, the admin API, one tenant, the fs file store and a metrics listener.
 pub(crate) async fn start(schema: &str) -> Running {
+    start_with(schema, &Options::default()).await
+}
+
+/// [`start`] with options.
+pub(crate) async fn start_with(schema: &str, opts: &Options<'_>) -> Running {
     let dir = std::env::temp_dir().join(format!("teisync-bin-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("schema.toml"), schema).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let addr = format!("127.0.0.1:{port}");
+    let (addr, metrics) = (free_addr(), free_addr());
     std::fs::write(
         dir.join("teisync.toml"),
         format!(
@@ -75,34 +147,60 @@ store = "fs"
 dir = "{files}"
 public_url = "http://{addr}"
 secret = "{FILES_SECRET}"
+[metrics]
+listen = "{metrics}"
+{extra}
 "#,
+            extra = opts.extra,
             files = dir.join("objects").display(),
             schema = dir.join("schema.toml").display(),
             db = dir.join("data.db").display()
         ),
     )
     .unwrap();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg(dir.join("teisync.toml"))
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"));
+    cmd.arg(dir.join("teisync.toml"))
         .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .env("RUST_LOG", opts.rust_log)
+        .kill_on_drop(true);
+    if opts.logs {
+        cmd.stderr(std::process::Stdio::piped());
+    }
+    let child = cmd.spawn().unwrap();
     // Up to 30 s: a cold start under a full parallel `cargo test` can take well over the usual few hundred ms.
+    let mut up = false;
     for _ in 0..600 {
         if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-            return Running { addr, dir, child };
+            up = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("teisync-server didn't listen on {addr} within 30 s");
+    assert!(up, "teisync-server didn't listen on {addr} within 30 s");
+    for _ in 0..600 {
+        if tokio::net::TcpStream::connect(&metrics).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Running { addr, metrics, dir, child }
 }
 
 /// Polls `f` for up to 5 s.
 pub(crate) async fn eventually(mut f: impl FnMut() -> bool) -> bool {
     for _ in 0..250 {
         if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Polls the async check `f` for up to 5 s.
+pub(crate) async fn eventually_async<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) -> bool {
+    for _ in 0..250 {
+        if f().await {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

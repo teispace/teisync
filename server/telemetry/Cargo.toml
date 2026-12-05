@@ -1,0 +1,22 @@
+[package]
+name = "teisync-telemetry"
+description = "teisync server metrics (Prometheus) and a storage wrapper that times every call; never ids as labels."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prometheus-client.workspace = true
+teisync-foundation.workspace = true
+teisync-storage.workspace = true
+
+[dev-dependencies]
+teisync-storage = { workspace = true, features = ["conformance"] }
+teisync-storage-sqlite.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

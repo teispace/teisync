@@ -18,6 +18,7 @@ prost.workspace = true
 teisync.workspace = true
 teisync-client-proto.workspace = true
 teisync-foundation.workspace = true
+teisync-merge.workspace = true
 teisync-proto.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 

@@ -1,0 +1,25 @@
+# Fuzzing
+
+cargo-fuzz targets (libFuzzer, nightly). They live outside the workspace, so `cargo build`, `cargo test` and
+`cargo deny` don't see them.
+
+| Target | Input |
+|---|---|
+| `frame` | frame codec bytes (header, zstd, size bounds); decoded frames round-trip |
+| `proto` | protobuf change sets, records, values, sealed changes and envelopes, converted to engine types and back |
+| `wire` | frames through the client's and the server's codecs |
+| `blob_ref` | the frozen `BlobRef` encoding |
+| `blob_sealed` | sealed manifests and chunks swapped for fuzzed ones; seal-then-open of any content |
+| `schema` | schema TOML and JSON, then the SQLite DDL |
+| `json_ops` | ops as JSON (the backend API) |
+| `key_payload` | key events and account cards members post |
+
+```sh
+cargo install cargo-fuzz
+cargo +nightly fuzz run frame                         # until stopped
+cargo +nightly fuzz run frame -- -max_total_time=600  # ten minutes
+cargo +nightly fuzz run frame -- -jobs=8 -workers=8   # in parallel
+```
+
+Corpora and crashes go to `fuzz/corpus/` and `fuzz/artifacts/` (ignored by git). A crash becomes a regression
+test next to the code it hit.

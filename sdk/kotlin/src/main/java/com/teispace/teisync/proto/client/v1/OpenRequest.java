@@ -607,6 +607,60 @@ public  final class OpenRequest extends
     accountRoot_ = getDefaultInstance().getAccountRoot();
   }
 
+  public static final int WINDOW_TTL_MS_FIELD_NUMBER = 10;
+  private long windowTtlMs_;
+  /**
+   * <pre>
+   * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+   * default (7 days). Records in spaces synced in full are never evicted.
+   * </pre>
+   *
+   * <code>optional uint64 window_ttl_ms = 10;</code>
+   * @return Whether the windowTtlMs field is set.
+   */
+  @java.lang.Override
+  public boolean hasWindowTtlMs() {
+    return ((bitField0_ & 0x00000002) != 0);
+  }
+  /**
+   * <pre>
+   * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+   * default (7 days). Records in spaces synced in full are never evicted.
+   * </pre>
+   *
+   * <code>optional uint64 window_ttl_ms = 10;</code>
+   * @return The windowTtlMs.
+   */
+  @java.lang.Override
+  public long getWindowTtlMs() {
+    return windowTtlMs_;
+  }
+  /**
+   * <pre>
+   * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+   * default (7 days). Records in spaces synced in full are never evicted.
+   * </pre>
+   *
+   * <code>optional uint64 window_ttl_ms = 10;</code>
+   * @param value The windowTtlMs to set.
+   */
+  private void setWindowTtlMs(long value) {
+    bitField0_ |= 0x00000002;
+    windowTtlMs_ = value;
+  }
+  /**
+   * <pre>
+   * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+   * default (7 days). Records in spaces synced in full are never evicted.
+   * </pre>
+   *
+   * <code>optional uint64 window_ttl_ms = 10;</code>
+   */
+  private void clearWindowTtlMs() {
+    bitField0_ = (bitField0_ & ~0x00000002);
+    windowTtlMs_ = 0L;
+  }
+
   public static com.teispace.teisync.proto.client.v1.OpenRequest parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -1308,6 +1362,62 @@ public  final class OpenRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * </pre>
+     *
+     * <code>optional uint64 window_ttl_ms = 10;</code>
+     * @return Whether the windowTtlMs field is set.
+     */
+    @java.lang.Override
+    public boolean hasWindowTtlMs() {
+      return instance.hasWindowTtlMs();
+    }
+    /**
+     * <pre>
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * </pre>
+     *
+     * <code>optional uint64 window_ttl_ms = 10;</code>
+     * @return The windowTtlMs.
+     */
+    @java.lang.Override
+    public long getWindowTtlMs() {
+      return instance.getWindowTtlMs();
+    }
+    /**
+     * <pre>
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * </pre>
+     *
+     * <code>optional uint64 window_ttl_ms = 10;</code>
+     * @param value The windowTtlMs to set.
+     * @return This builder for chaining.
+     */
+    public Builder setWindowTtlMs(long value) {
+      copyOnWrite();
+      instance.setWindowTtlMs(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * </pre>
+     *
+     * <code>optional uint64 window_ttl_ms = 10;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearWindowTtlMs() {
+      copyOnWrite();
+      instance.clearWindowTtlMs();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.OpenRequest)
   }
   @java.lang.Override
@@ -1334,10 +1444,12 @@ public  final class OpenRequest extends
             "apiUrl_",
             "files_",
             "accountRoot_",
+            "windowTtlMs_",
           };
           java.lang.String info =
-              "\u0000\t\u0000\u0001\u0001\t\t\u0000\u0000\u0000\u0001\u0208\u0002\f\u0003\u0208" +
-              "\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n";
+              "\u0000\n\u0000\u0001\u0001\n\n\u0000\u0000\u0000\u0001\u0208\u0002\f\u0003\u0208" +
+              "\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n\n\u1003\u0001" +
+              "";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

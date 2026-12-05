@@ -63,7 +63,7 @@ async fn clients_sync_over_websockets() {
     };
     server.store().create_space(tenant, ns).await.unwrap();
 
-    let gw = Arc::new(Gateway { server, auth: Arc::new(auth), bus: Arc::new(MemoryBus::new()), clock: clock.clone() });
+    let gw = Arc::new(Gateway::new(server, Arc::new(auth), Arc::new(MemoryBus::new()), clock.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
     let http = tokio::spawn(async move { axum::serve(listener, router(gw)).await });
@@ -95,6 +95,68 @@ async fn clients_sync_over_websockets() {
     assert_ne!(*c.status().borrow(), SyncStatus::Live);
 
     drop((a, b, c));
+    http.abort();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Waits up to 5 s for the client's status to pass `f`.
+async fn status_becomes(c: &Client, f: impl FnMut(&SyncStatus) -> bool) {
+    let mut s = c.status();
+    tokio::time::timeout(Duration::from_secs(5), s.wait_for(f)).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_connections_close_and_shutdown_sends_devices_elsewhere() {
+    use futures_util::StreamExt;
+    use teisync_gateway::Timeouts;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let path = std::env::temp_dir().join(format!("teisync-gw-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), clock.clone()));
+    let tenant = TenantId::new_random();
+    let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
+    let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
+    // Devices ping every 30 s, so a 1 s idle limit closes a quiet one.
+    let timeouts = Timeouts { idle: Duration::from_secs(1), ..Timeouts::default() };
+    let gw = Arc::new(
+        Gateway::new(server, Arc::new(auth), Arc::new(MemoryBus::new()), clock.clone()).with_timeouts(timeouts),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
+    let http = tokio::spawn({
+        let gw = gw.clone();
+        async move { axum::serve(listener, router(gw)).await }
+    });
+
+    let exp = clock.now_ms() / 1000 + 3600;
+    let a = Client::open(Config::new(schema).token(token("rider-1", exp)), WsTransport::new(&url)).unwrap();
+    a.start();
+    status_becomes(&a, |s| *s == SyncStatus::Live).await;
+    status_becomes(&a, |s| *s != SyncStatus::Live).await;
+    assert!(teisync_telemetry::metrics().encode().contains("teisync_connections_closed_total{reason=\"idle\"}"));
+
+    // The device comes back; a second socket hasn't said hello yet. Shutdown reaches both.
+    status_becomes(&a, |s| *s == SyncStatus::Live).await;
+    let (mut raw, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(gw.drain.open() >= 2, "{}", gw.drain.open());
+    gw.drain.start();
+    match tokio::time::timeout(Duration::from_secs(5), raw.next()).await.unwrap() {
+        Some(Ok(Message::Close(Some(f)))) => assert_eq!(u16::from(f.code), 1012, "service restart"),
+        other => panic!("{other:?}"),
+    }
+    status_becomes(&a, |s| *s != SyncStatus::Live).await;
+    assert!(teisync_telemetry::metrics().encode().contains("teisync_connections_closed_total{reason=\"shutdown\"} 1"));
+    drop((a, raw));
+    assert!(gw.drain.closed(Duration::from_secs(5)).await, "{} still open", gw.drain.open());
+
     http.abort();
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();

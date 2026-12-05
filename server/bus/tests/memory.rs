@@ -22,6 +22,7 @@ async fn nothing_pending(sub: &mut Subscription) {
 #[tokio::test]
 async fn fans_out_to_every_subscriber() {
     let bus = MemoryBus::new();
+    bus.ping().await.unwrap();
     let t = topic(1, 1);
     let mut subs = Vec::new();
     for _ in 0..3 {

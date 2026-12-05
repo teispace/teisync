@@ -1,5 +1,5 @@
 # teisync-server configuration. Secrets can come from the environment instead:
-# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN.
+# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN, TEISYNC_METRICS_LISTEN.
 
 listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
@@ -20,8 +20,49 @@ url = "redis://valkey:6379"
 # kind = "personal"
 # mode = "readable"   # or "private"
 
+[log]
+# "text" (default) or "json": one object per line, with the span's fields (conn.id, http.request_id).
+format = "json"
+# A tracing filter; RUST_LOG overrides it.
+level = "info"
+
+[metrics]
+# /metrics (Prometheus, OpenMetrics text), /healthz and /readyz on their own address, away from the public API.
+# TEISYNC_METRICS_LISTEN overrides it; leave out to turn the listener off. /healthz and /readyz are on the main
+# listener too.
+listen = "0.0.0.0:9464"
+
+[limits]
+# Every value has a safe default; set only what you change. Rates are token buckets held per node:
+# { per_sec, burst }, per_sec = 0 turns one off. Refusals tell the device how long to wait.
+# max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
+# max_change_bytes = 1048576        # larger changes are refused for good (too_large)
+# max_spaces_per_account = 10000    # spaces an account may be in when it creates one
+# max_tenant_file_bytes = 107374182400
+# [limits.push]
+# connection = { per_sec = 20, burst = 100 }
+# account = { per_sec = 50, burst = 200 }
+# tenant = { per_sec = 2000, burst = 5000 }
+# [limits.pull]       # pulls and key pulls: 50/200, 100/400, 5000/10000
+# [limits.subscribe]  # 10/50, 20/100, 1000/2000
+# [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
+
+[timeouts]
+# hello_secs = 10              # from the WebSocket upgrade to Hello
+# idle_secs = 90               # a sync connection with nothing from the device (devices ping every 30 s)
+# request_secs = 30            # an HTTP API request, body included (file bytes are exempt)
+# connection_idle_secs = 120   # a TCP connection with no bytes either way
+
+[shutdown]
+# On SIGTERM: /readyz answers 503 for delay_secs (so load balancers stop sending), then the server stops
+# accepting, tells devices to reconnect elsewhere (WebSocket close 1012) and waits up to drain_secs.
+# Give the orchestrator's stop timeout at least delay_secs + drain_secs.
+# delay_secs = 0
+# drain_secs = 25
+
 [admin]
-# Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
+# Bearer token for /v1/admin (spaces, members, export, delete, Trash, audit log); at least 32 characters.
+# Leave out to disable.
 # token = "..."
 
 [files]
@@ -45,3 +86,27 @@ jwks_url = "https://auth.example.com/.well-known/jwks.json"
 # rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
 # For local development only (needs TEISYNC_ALLOW_DEV_SECRETS=1):
 # hs256_dev_secret = "at least thirty-two bytes of secret"
+
+# A tenant may trust several issuers: list it once per issuer. The same person at two issuers is two accounts.
+# Sign in with Apple (`aud` is the app's bundle id or Services ID):
+# [[tenants]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# issuer = "https://appleid.apple.com"
+# audiences = ["com.example.app"]
+# jwks_url = "https://appleid.apple.com/auth/keys"
+# Google (`aud` is each OAuth client id that signs riders in):
+# [[tenants]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# issuer = "https://accounts.google.com"
+# audiences = ["1234-ios.apps.googleusercontent.com", "1234-android.apps.googleusercontent.com"]
+# jwks_url = "https://www.googleapis.com/oauth2/v3/certs"
+
+# Sessions the server issues itself, so an app needs no auth backend: a device exchanges an ID token from any
+# issuer above once (POST /v1/auth/exchange) for a short access token and a refresh token that rotates on every use
+# (POST /v1/auth/refresh; POST /v1/auth/logout ends it). Needed when an issuer's ID tokens are short-lived and the
+# device can't renew them (Sign in with Apple's last about ten minutes).
+# [sessions]
+# issuer = "https://sync.example.com"   # must differ from every tenant's issuer
+# key = "base64 of a 32-byte random seed"  # better: TEISYNC_SESSION_KEY; `openssl rand -base64 32`
+# access_ttl_secs = 900
+# refresh_ttl_secs = 5184000
