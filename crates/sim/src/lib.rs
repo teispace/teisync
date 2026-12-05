@@ -1,0 +1,1306 @@
+//! Deterministic simulation of teisync (design §13, phase H).
+//!
+//! A run puts N devices, each a real [`Store`] on its own SQLite file and a real [`SyncEngine`], in front of the
+//! real server core ([`Server`]) on SQLite. Every message travels as frame bytes through the wire codecs and a
+//! simulated network that delays frames, cuts connections (resets, and half-open ones the device only notices by
+//! its ping timeout), lets a dead connection's last frames still reach the server, takes devices offline, and
+//! restarts devices (reopening their database file) and the server. Devices write all the time, readable spaces
+//! and a private (sealed) space whose keys travel through the server's key log.
+//!
+//! Everything that decides *what happens when* comes from one seed: virtual time, latencies, faults, writes and
+//! the tenant, account and space ids. Record, change and device ids and keys still come from the OS, so a value
+//! tie between two devices' writes at the same instant may break the other way on a rerun; the schedule and every
+//! count in the [`Report`] replay (the `a_seed_replays` test checks it).
+//!
+//! ```sh
+//! cargo test -p teisync-sim --release                                # 24 seeds, as CI runs them
+//! TEISYNC_SIM_SEEDS=20000 cargo test -p teisync-sim --release -- --nocapture
+//! TEISYNC_SIM_FIRST=5000 TEISYNC_SIM_SEEDS=1000 cargo test -p teisync-sim --release
+//! TEISYNC_SIM_SEED=164 cargo test -p teisync-sim --release -- --nocapture   # one seed, with its trace
+//! ```
+//!
+//! After the chaos the network heals and the run checks:
+//! - **no lost writes:** every change the server acknowledged is in its log, and every change a device committed
+//!   reached the log (none was refused or dropped);
+//! - **convergence:** each device's stored state equals a fresh device that only read the server's log, and the
+//!   server's materialised records in readable spaces; in the private space every device holds the same state and
+//!   the server only ever held ciphertext;
+//! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teisync_client::{Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine};
+use teisync_crypto::delivery::AccountCard;
+use teisync_crypto::keys::AccountKeys;
+use teisync_foundation::{AccountId, ChangeId, Clock, CollectionId, RecordId, Seq, SpaceId, TenantId, Value};
+use teisync_merge::Record;
+use teisync_schema::Schema;
+use teisync_server_core::{KeyPosted, ROLE_ADMIN, ROLE_WRITER, Server, Session};
+use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
+use teisync_storage_sqlite::SqliteStore;
+use teisync_store::Store;
+use teisync_wire::{ClientCodec, ClientFrame, ServerCodec, decode_frame, encode_frame};
+
+/// The app schema the simulated devices use: one of each common merge kind, and a kv collection.
+pub const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+[collections.note.fields]
+title = { tag = 1, type = "text" }
+odo   = { tag = 2, type = "i64", merge = "max" }
+stars = { tag = 3, type = "i64", merge = "counter" }
+tags  = { tag = 4, type = "set<text>" }
+meta  = { tag = 5, type = "map<i64>" }
+born  = { tag = 6, type = "i64", merge = "immutable" }
+[collections.prefs]
+id = 2
+kind = "kv"
+"#;
+
+/// Marks plaintext written into the private space; the server must never hold it.
+const SECRET: &str = "SECRET-";
+
+/// A run's knobs. [`Config::from_seed`] varies them by seed.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The seed.
+    pub seed: u64,
+    /// Devices (two accounts share them).
+    pub devices: usize,
+    /// Steps of chaos before healing.
+    pub steps: u32,
+    /// Chance per step that some device writes.
+    pub write: f64,
+    /// Chance per frame that its connection resets right there.
+    pub reset: f64,
+    /// Chance per frame that its connection goes half-open (silently drops everything from then on).
+    pub half_open: f64,
+    /// Chance per step that a device goes offline or back online.
+    pub flap: f64,
+    /// Chance per step that a device restarts (its database reopened).
+    pub restart_device: f64,
+    /// Chance per step that the server restarts.
+    pub restart_server: f64,
+    /// Whether the run has a private space.
+    pub private: bool,
+    /// Largest one-way latency in ms.
+    pub max_latency_ms: u64,
+    /// How far ahead of the server the last device's clock runs, in ms (beyond the 5 minute drift bound when
+    /// large: its changes are refused with `clock_ahead` until the server's time catches up).
+    pub clock_ahead_ms: u64,
+    /// Changes per pull page (small pages make devices pull again after a poke).
+    pub pull_rows: u32,
+    /// Chance that new changes go out as a poke (the device pulls) instead of inline.
+    pub poke: f64,
+}
+
+impl Config {
+    /// A configuration drawn from `seed`: device count, fault rates and latencies vary run to run.
+    pub fn from_seed(seed: u64) -> Self {
+        let mut r = Rng::new(seed ^ 0x5eed_c0f1_9a7e_0001);
+        Self {
+            seed,
+            devices: 2 + r.below(4) as usize,
+            steps: 300 + r.below(500) as u32,
+            write: 0.2 + r.unit() * 0.4,
+            reset: r.unit() * 0.02,
+            half_open: r.unit() * 0.005,
+            flap: r.unit() * 0.02,
+            restart_device: r.unit() * 0.01,
+            restart_server: r.unit() * 0.004,
+            private: r.chance(0.7),
+            max_latency_ms: 5 + r.below(400),
+            clock_ahead_ms: if r.chance(0.2) { r.below(9 * 60_000) } else { 0 },
+            pull_rows: [3, 10, 500][r.below(3) as usize],
+            poke: r.unit() * 0.5,
+        }
+    }
+}
+
+/// What a run saw.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Report {
+    /// Local transactions committed on devices.
+    pub writes: u64,
+    /// Of those, in the private space.
+    pub private_writes: u64,
+    /// Changes in the server's logs at the end.
+    pub logged: u64,
+    /// Frames sent either way.
+    pub frames: u64,
+    /// Connections cut (resets and half-open).
+    pub cuts: u64,
+    /// Device restarts.
+    pub device_restarts: u64,
+    /// Server restarts.
+    pub server_restarts: u64,
+    /// Pushes the server answered as duplicates (a lost answer, then the same changes again).
+    pub duplicates: u64,
+    /// Virtual time from healing to quiet, in ms.
+    pub settle_ms: u64,
+}
+
+/// A failed run: what broke, and the last things that happened.
+#[derive(Debug)]
+pub struct Failure {
+    /// The seed (rerun it with `TEISYNC_SIM_SEED`).
+    pub seed: u64,
+    /// What broke.
+    pub what: String,
+    /// The last events before it, oldest first.
+    pub trace: Vec<String>,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "seed {}: {}", self.seed, self.what)?;
+        for t in &self.trace {
+            writeln!(f, "  {t}")?;
+        }
+        Ok(())
+    }
+}
+
+/// splitmix64: small, fast and fully reproducible.
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    /// A generator for `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// The next 64 random bits.
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..n` (`0` when `n` is 0).
+    pub fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next_u64() % n }
+    }
+
+    /// A float in `[0, 1)`.
+    pub fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// True with probability `p`.
+    pub fn chance(&mut self, p: f64) -> bool {
+        self.unit() < p
+    }
+}
+
+/// Virtual time, shared by the server and (with a skew) every device.
+#[derive(Clone, Debug)]
+struct VClock {
+    now: Arc<AtomicU64>,
+    skew_ms: i64,
+}
+
+impl Clock for VClock {
+    fn now_ms(&self) -> u64 {
+        self.now.load(Ordering::Relaxed).saturating_add_signed(self.skew_ms)
+    }
+}
+
+/// One direction of a connection: frames with their arrival times, in order (a socket keeps order).
+#[derive(Debug, Default)]
+struct Pipe {
+    frames: VecDeque<(u64, Vec<u8>)>,
+    last: u64,
+}
+
+impl Pipe {
+    fn send(&mut self, at: u64, bytes: Vec<u8>) {
+        let at = at.max(self.last);
+        self.last = at;
+        self.frames.push_back((at, bytes));
+    }
+}
+
+#[derive(Debug)]
+struct Conn {
+    dev: usize,
+    up: Pipe,
+    down: Pipe,
+    codec: ServerCodec,
+    session: Option<Session>,
+    /// Spaces whose new changes this connection is sent (the bus topics it follows).
+    follows: BTreeSet<SpaceId>,
+    /// The server side is gone: nothing more is answered.
+    server_gone: bool,
+    /// Half-open: the device still thinks it is connected, but nothing gets through either way.
+    half_open: bool,
+}
+
+struct Device {
+    account: usize,
+    path: PathBuf,
+    skew_ms: i64,
+    store: Store,
+    engine: SyncEngine,
+    codec: ClientCodec,
+    ring: Arc<StoreKeyring>,
+    conn: Option<u64>,
+    online: bool,
+    reconnect_at: Option<u64>,
+    next_tick: u64,
+    /// Every change this device committed.
+    committed: BTreeSet<ChangeId>,
+    /// Changes the server told this device it holds.
+    acked: BTreeSet<ChangeId>,
+    /// The device id (kept across restarts by the database).
+    id: teisync_foundation::DeviceId,
+}
+
+/// One simulated world.
+pub struct Sim {
+    cfg: Config,
+    rng: Rng,
+    clock: Arc<AtomicU64>,
+    dir: PathBuf,
+    db: PathBuf,
+    rt: tokio::runtime::Runtime,
+    schema: Arc<Schema>,
+    tenant: TenantId,
+    server: Option<Server<SqliteStore>>,
+    server_back_at: u64,
+    accounts: Vec<(AccountId, Arc<AccountKeys>)>,
+    devs: Vec<Device>,
+    conns: BTreeMap<u64, Conn>,
+    next_conn: u64,
+    shared: SpaceId,
+    personal: Vec<SpaceId>,
+    private: Option<SpaceId>,
+    private_id: SpaceId,
+    /// Whether the second account was added to the private space yet.
+    second_added: bool,
+    trace: VecDeque<String>,
+    report: Report,
+    healing: bool,
+}
+
+type R<T> = Result<T, String>;
+
+fn err<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String {
+    move |e| format!("{what}: {e}")
+}
+
+const TRACE: usize = 60;
+const TICK_MS: u64 = 1_000;
+/// How long the network may take to settle after healing before the run counts as stuck.
+const SETTLE_LIMIT_MS: u64 = 20 * 60 * 1_000;
+
+impl std::fmt::Debug for Sim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sim").field("cfg", &self.cfg).finish_non_exhaustive()
+    }
+}
+
+impl Sim {
+    /// Builds the world for `cfg`: the server database, the accounts, the spaces and the devices.
+    pub fn new(cfg: Config) -> R<Self> {
+        let rng = Rng::new(cfg.seed);
+        let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let dir = std::env::temp_dir().join(format!("teisync-sim-{}-{}-{}", std::process::id(), cfg.seed, unique()));
+        std::fs::create_dir_all(&dir).map_err(err("temp dir"))?;
+        let db = dir.join("server.db");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(err("runtime"))?;
+        let schema = Arc::new(Schema::from_toml(SCHEMA).map_err(err("schema"))?);
+        // Ids the run makes come from the seed too, so spaces sort the same way every time.
+        let mut ids = Rng::new(cfg.seed ^ 0x1d5);
+        let mut id16 = || {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&ids.next_u64().to_be_bytes());
+            b[8..].copy_from_slice(&ids.next_u64().to_be_bytes());
+            b
+        };
+        let tenant = TenantId::from_bytes(id16());
+        let shared = SpaceId::from_bytes(id16());
+        let private_id = SpaceId::from_bytes(id16());
+        let account_ids = [AccountId::from_bytes(id16()), AccountId::from_bytes(id16())];
+        let mut sim = Self {
+            rng,
+            clock,
+            dir,
+            db,
+            rt,
+            schema,
+            tenant,
+            server: None,
+            server_back_at: 0,
+            accounts: Vec::new(),
+            devs: Vec::new(),
+            conns: BTreeMap::new(),
+            next_conn: 1,
+            shared,
+            personal: Vec::new(),
+            private: None,
+            private_id,
+            second_added: false,
+            trace: VecDeque::new(),
+            report: Report::default(),
+            healing: false,
+            cfg,
+        };
+        sim.start_server()?;
+        for id in account_ids {
+            let keys = Arc::new(AccountKeys::generate().map_err(err("account keys"))?);
+            sim.accounts.push((id, keys));
+        }
+        let members: Vec<Member> = sim
+            .accounts
+            .iter()
+            .map(|(a, _)| Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active })
+            .collect();
+        let (shared, tenant) = (sim.shared, sim.tenant);
+        let mut personal = Vec::new();
+        {
+            let server = sim.server.as_ref().ok_or("no server")?;
+            let ns = NewSpace {
+                id: shared,
+                kind: "shared".into(),
+                mode: SpaceMode::Readable,
+                parent: None,
+                created_ms: 1,
+                members,
+            };
+            sim.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create space"))?;
+            // A personal space per account: readable, one member.
+            for (a, _) in &sim.accounts {
+                let id = SpaceId::personal(tenant, *a);
+                let ns = NewSpace {
+                    id,
+                    kind: "personal".into(),
+                    mode: SpaceMode::Readable,
+                    parent: None,
+                    created_ms: 1,
+                    members: vec![Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active }],
+                };
+                sim.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create personal space"))?;
+                personal.push(id);
+            }
+        }
+        sim.personal = personal;
+        for i in 0..sim.cfg.devices {
+            let account = i % 2;
+            let mut skew_ms = sim.rng.below(4_000) as i64 - 2_000 + i as i64 * 7;
+            if i + 1 == sim.cfg.devices {
+                skew_ms += sim.cfg.clock_ahead_ms as i64;
+            }
+            let path = sim.dir.join(format!("device-{i}.db"));
+            let dev = sim.open_device(account, path, skew_ms, None)?;
+            sim.devs.push(dev);
+        }
+        // Register every device and publish the accounts' cards (the control plane: POST /v1/devices).
+        for i in 0..sim.devs.len() {
+            sim.register(i)?;
+        }
+        if sim.cfg.private {
+            sim.create_private()?;
+        }
+        for i in 0..sim.devs.len() {
+            sim.event(i, Event::Start)?;
+        }
+        Ok(sim)
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.load(Ordering::Relaxed)
+    }
+
+    fn log(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if self.trace.len() == TRACE {
+            self.trace.pop_front();
+        }
+        let t = self.now() % 10_000_000;
+        self.trace.push_back(format!("[{t:>7}] {s}"));
+    }
+
+    fn fail(&self, what: String) -> Failure {
+        Failure { seed: self.cfg.seed, what, trace: self.trace.iter().cloned().collect() }
+    }
+
+    fn start_server(&mut self) -> R<()> {
+        let store = self.rt.block_on(SqliteStore::open(&self.db)).map_err(err("open server db"))?;
+        self.rt.block_on(store.migrate()).map_err(err("migrate"))?;
+        let clock = VClock { now: self.clock.clone(), skew_ms: 0 };
+        let config = teisync_server_core::Config { pull_rows: self.cfg.pull_rows, ..Default::default() };
+        self.server =
+            Some(Server::new(Arc::new(store), Some(self.schema.clone()), Arc::new(clock)).with_config(config));
+        Ok(())
+    }
+
+    fn open_device(&self, account: usize, path: PathBuf, skew_ms: i64, seed: Option<u64>) -> R<Device> {
+        let clock = VClock { now: self.clock.clone(), skew_ms };
+        let mut store = Store::open(&path, self.schema.clone(), Arc::new(clock)).map_err(err("open device db"))?;
+        let ring = Arc::new(StoreKeyring::open(&mut store, self.accounts[account].1.clone()).map_err(err("keyring"))?);
+        let jitter = seed.unwrap_or_else(|| self.cfg.seed.wrapping_mul(31).wrapping_add(account as u64 + 1)) | 1;
+        let engine = SyncEngine::new(jitter).with_keyring(ring.clone());
+        let id = store.device_id();
+        Ok(Device {
+            account,
+            path,
+            skew_ms,
+            store,
+            engine,
+            codec: ClientCodec::new("token", "sim/1"),
+            ring,
+            conn: None,
+            online: true,
+            reconnect_at: None,
+            next_tick: 0,
+            committed: BTreeSet::new(),
+            acked: BTreeSet::new(),
+            id,
+        })
+    }
+
+    fn register(&mut self, i: usize) -> R<()> {
+        let Some(server) = &self.server else { return Ok(()) };
+        let d = &self.devs[i];
+        let account = self.accounts[d.account].0;
+        let cert = d.ring.cert(self.now()).to_bytes().map_err(err("cert"))?;
+        let card = d.ring.card().map_err(err("card"))?.to_bytes().map_err(err("card"))?;
+        self.rt.block_on(server.register_device(self.tenant, account, Some(d.id), &cert)).map_err(err("register"))?;
+        self.rt.block_on(server.register_card(self.tenant, account, &card)).map_err(err("card"))?;
+        Ok(())
+    }
+
+    /// Device 0 creates the private space and posts its first key events.
+    fn create_private(&mut self) -> R<()> {
+        let space = self.private_id;
+        let account = self.accounts[0].0;
+        let server = self.server.as_ref().ok_or("no server")?;
+        self.rt
+            .block_on(server.create_private_space(self.tenant, account, space, "private"))
+            .map_err(err("create private space"))?;
+        let now = self.now();
+        let d = &mut self.devs[0];
+        d.ring.mark_private(&mut d.store, space).map_err(err("mark private"))?;
+        let events = d.ring.create_events(space, now).map_err(err("create events"))?;
+        self.private = Some(space);
+        self.post_keys(0, space, &events)
+    }
+
+    /// Posts key events from device `i` (the control plane: POST /v1/spaces/{id}/keys), applies them here when
+    /// nothing came between, and relays them to the account's connections, as the gateway does.
+    fn post_keys(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<()> {
+        let Some(server) = &self.server else { return Ok(()) };
+        let account = self.accounts[self.devs[i].account].0;
+        let posted: KeyPosted = match self.rt.block_on(server.post_keys(self.tenant, account, space, events.to_vec())) {
+            Ok(p) => p,
+            // A stale log (another post got there first) or a busy server: the caller tries again later.
+            Err(e) => {
+                self.log(format!("dev{i} post keys refused: {e}"));
+                return Ok(());
+            }
+        };
+        self.log(format!("dev{i} posted {} key events to {space}", posted.seqs.len()));
+        let first = posted.seqs.first().copied().unwrap_or(Seq::ZERO);
+        let d = &mut self.devs[i];
+        if first.0 > 0 && d.ring.key_cursor(space) == Some(Seq(first.0 - 1)) {
+            let mut changed = false;
+            for (seq, e) in posted.seqs.iter().zip(events) {
+                changed |= d.ring.receive(&mut d.store, space, *seq, e).map_err(err("receive keys"))?;
+            }
+            if changed {
+                self.event(i, Event::KeysChanged)?;
+            }
+        }
+        self.relay_keys(&posted)
+    }
+
+    fn relay_keys(&mut self, posted: &KeyPosted) -> R<()> {
+        let epoch = self.backend_epoch()?;
+        let now = self.now();
+        let ids: Vec<u64> = self.conns.keys().copied().collect();
+        for (account, msgs) in &posted.deliveries {
+            for id in &ids {
+                let Some(c) = self.conns.get_mut(id) else { continue };
+                let Some(s) = &c.session else { continue };
+                if s.account != *account || c.server_gone {
+                    continue;
+                }
+                let mut out = Vec::new();
+                if c.follows.insert(posted.space) {
+                    // The account was just added: follow the space and poke the device to pull it.
+                    let head = self
+                        .rt
+                        .block_on(
+                            self.server.as_ref().ok_or("no server")?.store().space_head(self.tenant, posted.space),
+                        )
+                        .map_err(err("head"))?;
+                    out.push(Incoming::Poke { space: posted.space, seq: head.seq });
+                }
+                out.extend(msgs.iter().cloned());
+                for m in out {
+                    let f = c.codec.encode(m, epoch).map_err(err("encode"))?;
+                    let lat = latency(&mut self.rng, self.cfg.max_latency_ms);
+                    c.down.send(now + lat, encode_frame(&f));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn backend_epoch(&self) -> R<[u8; 16]> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        Ok(self.rt.block_on(server.store().backend_epoch()).map_err(err("backend epoch"))?.0)
+    }
+
+    /// Feeds one event to device `i`'s engine and carries out what it asks.
+    fn event(&mut self, i: usize, ev: Event) -> R<()> {
+        let now = self.devs[i].store_now(&self.clock);
+        let d = &mut self.devs[i];
+        let acts = d.engine.handle(&mut d.store, now, ev).map_err(err("engine"))?;
+        self.actions(i, acts)
+    }
+
+    fn actions(&mut self, i: usize, acts: Vec<Action>) -> R<()> {
+        let mut queue: VecDeque<Action> = acts.into();
+        while let Some(a) = queue.pop_front() {
+            match a {
+                Action::Connect => {
+                    let up = self.devs[i].online && self.server.is_some();
+                    let now = self.devs[i].store_now(&self.clock);
+                    let ev = if up {
+                        let id = self.next_conn;
+                        self.next_conn += 1;
+                        self.conns.insert(
+                            id,
+                            Conn {
+                                dev: i,
+                                up: Pipe::default(),
+                                down: Pipe::default(),
+                                codec: ServerCodec::new(),
+                                session: None,
+                                follows: BTreeSet::new(),
+                                server_gone: false,
+                                half_open: false,
+                            },
+                        );
+                        self.devs[i].conn = Some(id);
+                        self.devs[i].codec.reset();
+                        self.devs[i].next_tick = self.now() + TICK_MS;
+                        self.log(format!("dev{i} connected (conn {id})"));
+                        Event::Connected
+                    } else {
+                        Event::Disconnected
+                    };
+                    let d = &mut self.devs[i];
+                    queue.extend(d.engine.handle(&mut d.store, now, ev).map_err(err("engine"))?);
+                }
+                Action::ConnectAfter(ms) => self.devs[i].reconnect_at = Some(self.now() + ms),
+                Action::Close => {
+                    if let Some(id) = self.devs[i].conn.take() {
+                        self.log(format!("dev{i} closed conn {id}"));
+                        self.drop_conn(id);
+                    }
+                }
+                Action::Send(msg) => self.send(i, msg)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, i: usize, msg: Outgoing) -> R<()> {
+        let Some(id) = self.devs[i].conn else { return Ok(()) };
+        let frame = self.devs[i].codec.encode(msg).map_err(err("client encode"))?;
+        let lat = latency(&mut self.rng, self.cfg.max_latency_ms);
+        let now = self.now();
+        if let Some(c) = self.conns.get_mut(&id) {
+            c.up.send(now + lat, encode_frame(&frame));
+            self.report.frames += 1;
+        }
+        Ok(())
+    }
+
+    /// The server forgets the connection; frames already on the way up may still arrive (a socket's last
+    /// packets), but nothing more comes down.
+    fn drop_conn(&mut self, id: u64) {
+        if let Some(c) = self.conns.get_mut(&id) {
+            c.server_gone = true;
+            c.down.frames.clear();
+        }
+    }
+
+    /// Cuts device `i`'s connection now (a reset: the device hears of it at once).
+    fn reset(&mut self, i: usize, why: &str) -> R<()> {
+        if let Some(id) = self.devs[i].conn.take() {
+            self.report.cuts += 1;
+            self.log(format!("dev{i} conn {id} reset ({why})"));
+            self.drop_conn(id);
+            self.event(i, Event::Disconnected)?;
+        }
+        Ok(())
+    }
+
+    fn half_open(&mut self, id: u64) {
+        if let Some(c) = self.conns.get_mut(&id)
+            && !c.half_open
+        {
+            self.report.cuts += 1;
+            c.half_open = true;
+            c.server_gone = true;
+            c.up.frames.clear();
+            c.down.frames.clear();
+            let dev = c.dev;
+            self.log(format!("dev{dev} conn {id} went half-open"));
+        }
+    }
+
+    /// Delivers every frame due by now, in arrival order.
+    fn deliver(&mut self) -> R<()> {
+        loop {
+            let now = self.now();
+            // The earliest due frame over all connections and both directions.
+            let mut best: Option<(u64, u64, bool)> = None;
+            for (id, c) in &self.conns {
+                for (up, p) in [(true, &c.up), (false, &c.down)] {
+                    if let Some((at, _)) = p.frames.front()
+                        && *at <= now
+                        && best.is_none_or(|(b, _, _)| *at < b)
+                    {
+                        best = Some((*at, *id, up));
+                    }
+                }
+            }
+            let Some((_, id, up)) = best else { return Ok(()) };
+            let Some(c) = self.conns.get_mut(&id) else { return Ok(()) };
+            let Some((_, bytes)) = (if up { c.up.frames.pop_front() } else { c.down.frames.pop_front() }) else {
+                continue;
+            };
+            if !self.healing {
+                if self.rng.chance(self.cfg.reset) {
+                    let dev = c.dev;
+                    if self.devs[dev].conn == Some(id) {
+                        self.reset(dev, "a frame was lost")?;
+                    } else {
+                        self.drop_conn(id);
+                    }
+                    continue;
+                }
+                if self.rng.chance(self.cfg.half_open) {
+                    self.half_open(id);
+                    continue;
+                }
+            }
+            if up { self.deliver_up(id, &bytes)? } else { self.deliver_down(id, &bytes)? }
+        }
+    }
+
+    fn deliver_down(&mut self, id: u64, bytes: &[u8]) -> R<()> {
+        let Some(c) = self.conns.get(&id) else { return Ok(()) };
+        let i = c.dev;
+        if self.devs[i].conn != Some(id) {
+            return Ok(());
+        }
+        let frame = decode_frame(bytes).map_err(err("decode frame"))?;
+        let msg = self.devs[i].codec.decode(frame).map_err(err("client decode"))?;
+        if let Some(msg) = msg {
+            if let Incoming::PushResult { results, .. } = &msg {
+                for (change, o) in results {
+                    match o {
+                        PushOutcome::Accepted(_) | PushOutcome::Rewritten(..) => {
+                            self.devs[i].acked.insert(*change);
+                        }
+                        PushOutcome::Duplicate(_) => {
+                            self.devs[i].acked.insert(*change);
+                            self.report.duplicates += 1;
+                        }
+                        PushOutcome::Rejected { retryable: false, kind, message } => {
+                            return Err(format!(
+                                "dev{i}: the server refused change {change} for good: {kind:?} {message}"
+                            ));
+                        }
+                        PushOutcome::Rejected { .. } => {}
+                    }
+                }
+            }
+            if let Incoming::Error { kind, message, .. } = &msg {
+                self.log(format!("dev{i} got error {kind:?}: {message}"));
+            }
+            self.event(i, Event::Received(msg))?;
+        }
+        Ok(())
+    }
+
+    fn deliver_up(&mut self, id: u64, bytes: &[u8]) -> R<()> {
+        if self.server.is_none() {
+            return Ok(());
+        }
+        let epoch = self.backend_epoch()?;
+        let (tenant, now) = (self.tenant, self.now());
+        let Some(c) = self.conns.get_mut(&id) else { return Ok(()) };
+        if c.half_open {
+            return Ok(());
+        }
+        let frame = decode_frame(bytes).map_err(err("decode frame"))?;
+        let Some(frame) = c.codec.decode(frame).map_err(err("server decode"))? else { return Ok(()) };
+        let account = self.accounts[self.devs[c.dev].account].0;
+        let server = self.server.as_ref().ok_or("no server")?;
+        let (replies, pushed) = match frame {
+            ClientFrame::Hello { msg, .. } => {
+                if c.server_gone {
+                    return Ok(());
+                }
+                match self.rt.block_on(server.hello(tenant, account, &msg)) {
+                    Ok((session, out)) => {
+                        c.follows = session.spaces.iter().copied().collect();
+                        c.session = Some(session);
+                        (out, None)
+                    }
+                    Err(e) => (vec![Incoming::Error { kind: e.kind(), message: e.to_string(), about: None }], None),
+                }
+            }
+            ClientFrame::Msg(m) => {
+                // A frame of a connection the server already dropped still lands (its last packets): pushes are
+                // applied, nothing is answered.
+                let Some(session) = c.session.clone() else { return Ok(()) };
+                let about = m.about();
+                match self.rt.block_on(server.handle(&session, m)) {
+                    Ok(r) => r,
+                    Err(e) => (vec![Incoming::Error { kind: e.kind(), message: e.to_string(), about }], None),
+                }
+            }
+        };
+        let gone = c.server_gone;
+        let dev = c.dev;
+        if gone {
+            self.log(format!("dev{dev} late frame on dead conn {id} reached the server"));
+        } else {
+            for r in replies {
+                let f = c.codec.encode(r, epoch).map_err(err("server encode"))?;
+                let lat = latency(&mut self.rng, self.cfg.max_latency_ms);
+                c.down.send(now + lat, encode_frame(&f));
+                self.report.frames += 1;
+            }
+        }
+        // The bus: new changes go to every connection following the space, inline, as the gateway sends them.
+        if let Some(p) = pushed.filter(|p| !p.accepted.is_empty()) {
+            let first = p.accepted.first().map_or(Seq::ZERO, |(s, _)| *s);
+            let msg = if self.rng.chance(self.cfg.poke) {
+                Incoming::Poke { space: p.space, seq: p.head }
+            } else {
+                Incoming::Changes { space: p.space, after: Seq(first.0 - 1), changes: p.accepted }
+            };
+            for c in self.conns.values_mut() {
+                if c.server_gone || c.session.is_none() || !c.follows.contains(&p.space) {
+                    continue;
+                }
+                let f = ServerCodec::new().encode(msg.clone(), epoch).map_err(err("bus encode"))?;
+                let lat = latency(&mut self.rng, self.cfg.max_latency_ms);
+                c.down.send(now + lat, encode_frame(&f));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ticks devices whose timers are due: the 1 s tick while connected, and reconnect deadlines.
+    fn ticks(&mut self) -> R<()> {
+        let now = self.now();
+        for i in 0..self.devs.len() {
+            if self.devs[i].conn.is_some() && self.devs[i].next_tick <= now {
+                self.devs[i].next_tick = now + TICK_MS;
+                self.event(i, Event::Tick)?;
+            }
+            if let Some(at) = self.devs[i].reconnect_at
+                && at <= now
+                && self.devs[i].conn.is_none()
+            {
+                self.devs[i].reconnect_at = None;
+                self.event(i, Event::Tick)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The control plane: devices announce themselves in private spaces they joined, and the first account adds
+    /// the second one once.
+    fn control(&mut self) -> R<()> {
+        let Some(space) = self.private else { return Ok(()) };
+        if self.server.is_none() {
+            return Ok(());
+        }
+        for i in 0..self.devs.len() {
+            if !self.devs[i].online {
+                continue;
+            }
+            for s in self.devs[i].ring.unannounced() {
+                let e = self.devs[i].ring.device_event(self.now()).map_err(err("device event"))?;
+                self.post_keys(i, s, &[e])?;
+            }
+        }
+        if !self.second_added && self.devs[0].online && self.devs[0].ring.current(space).is_some() {
+            let server = self.server.as_ref().ok_or("no server")?;
+            let other = self.accounts[1].0;
+            let card = self.rt.block_on(server.account_card(self.tenant, other)).map_err(err("card"))?;
+            let card = AccountCard::from_bytes(&card.ok_or("no card")?).map_err(err("card"))?;
+            if let Ok(events) = self.devs[0].ring.add_events(space, &card, ROLE_WRITER) {
+                self.post_keys(0, space, &events)?;
+                let m = self
+                    .rt
+                    .block_on(self.server.as_ref().ok_or("no server")?.store().membership(self.tenant, space, other))
+                    .map_err(err("membership"))?;
+                self.second_added = m.is_some_and(|m| m.state == MemberState::Active);
+            }
+        }
+        Ok(())
+    }
+
+    /// One random local transaction on device `i`.
+    fn write(&mut self, i: usize) -> R<()> {
+        let d = &self.devs[i];
+        let mut spaces = vec![self.shared, self.personal[d.account]];
+        if let Some(p) = self.private
+            && d.ring.current(p).is_some()
+        {
+            spaces.push(p);
+        }
+        let space = spaces[self.rng.below(spaces.len() as u64) as usize];
+        let n = 1 + self.rng.below(3);
+        let mut ops = Vec::new();
+        for _ in 0..n {
+            ops.push(self.rng.next_u64());
+        }
+        let secret = self.private == Some(space);
+        let schema_coll = CollectionId(1);
+        let d = &mut self.devs[i];
+        let ((), change) = d
+            .store
+            .write(space, |w| {
+                for r in &ops {
+                    let rec = RecordId::derived(space, schema_coll, &[(*r % 6) as u8]);
+                    let v = (r >> 8) % 1000;
+                    let word = if secret { format!("{SECRET}{v}") } else { format!("w{v}") };
+                    match (r >> 4) % 11 {
+                        0 => w.create_with_id(
+                            "note",
+                            rec,
+                            [("title", word.as_str().into()), ("born", Value::I64(v as i64)), ("stars", Value::I64(1))],
+                        )?,
+                        1 | 2 => w.set("note", rec, "title", word.as_str())?,
+                        3 => w.set("note", rec, "odo", (v as i64) - 100)?,
+                        4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
+                        5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,
+                        6 => w.set_remove("note", rec, "tags", format!("t{}", v % 4))?,
+                        7 => w.put("note", rec, "meta", &format!("k{}", v % 3), (v % 50) as i64)?,
+                        8 => w.delete("note", rec)?,
+                        9 => w.restore("note", rec)?,
+                        _ => {
+                            let key = format!("k{}", v % 4);
+                            if v % 5 == 0 {
+                                w.kv_del("prefs", key.as_bytes())?;
+                            } else {
+                                w.kv_put("prefs", key.as_bytes(), word.as_str(), None)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(err("local write"))?;
+        if let Some(c) = change {
+            d.committed.insert(c);
+            self.report.writes += 1;
+            self.report.private_writes += u64::from(secret);
+            self.event(i, Event::LocalWrite(space))?;
+        }
+        Ok(())
+    }
+
+    fn restart_device(&mut self, i: usize) -> R<()> {
+        self.report.device_restarts += 1;
+        if let Some(id) = self.devs[i].conn.take() {
+            self.drop_conn(id);
+        }
+        let (account, path, skew) = (self.devs[i].account, self.devs[i].path.clone(), self.devs[i].skew_ms);
+        let seed = self.rng.next_u64() | 1;
+        let mut fresh = self.open_device(account, path, skew, Some(seed))?;
+        let old = &mut self.devs[i];
+        if fresh.id != old.id {
+            return Err(format!("dev{i} came back as another device"));
+        }
+        fresh.committed = std::mem::take(&mut old.committed);
+        fresh.acked = std::mem::take(&mut old.acked);
+        fresh.online = old.online;
+        // The old store and engine are dropped here, as when the app is killed.
+        self.devs[i] = fresh;
+        self.log(format!("dev{i} restarted"));
+        self.event(i, Event::Start)
+    }
+
+    fn crash_server(&mut self) -> R<()> {
+        self.report.server_restarts += 1;
+        self.server = None;
+        let ids: Vec<u64> = self.conns.keys().copied().collect();
+        for id in ids {
+            self.drop_conn(id);
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.up.frames.clear();
+            }
+        }
+        for i in 0..self.devs.len() {
+            self.reset(i, "server down")?;
+        }
+        self.server_back_at = self.now() + 1_000 + self.rng.below(30_000);
+        self.log("server crashed");
+        Ok(())
+    }
+
+    fn step(&mut self) -> R<()> {
+        let dt = 1 + self.rng.below(250);
+        self.clock.fetch_add(dt, Ordering::Relaxed);
+        if self.server.is_none() && self.now() >= self.server_back_at {
+            self.start_server()?;
+            self.log("server back");
+        }
+        if !self.healing {
+            let n = self.devs.len() as u64;
+            if self.rng.chance(self.cfg.write) {
+                let i = self.rng.below(n) as usize;
+                self.write(i)?;
+            }
+            if self.rng.chance(self.cfg.flap) {
+                let i = self.rng.below(n) as usize;
+                self.devs[i].online = !self.devs[i].online;
+                self.log(format!("dev{i} {}", if self.devs[i].online { "online" } else { "offline" }));
+                if !self.devs[i].online {
+                    self.reset(i, "went offline")?;
+                }
+            }
+            if self.rng.chance(self.cfg.restart_device) {
+                let i = self.rng.below(n) as usize;
+                self.restart_device(i)?;
+            }
+            if self.rng.chance(self.cfg.restart_server) && self.server.is_some() {
+                self.crash_server()?;
+            }
+        }
+        self.deliver()?;
+        self.ticks()?;
+        if self.rng.chance(0.05) || self.healing {
+            self.control()?;
+        }
+        // Prune connections nobody uses any more.
+        let live: BTreeSet<u64> = self.devs.iter().filter_map(|d| d.conn).collect();
+        self.conns.retain(|id, c| live.contains(id) || !c.up.frames.is_empty());
+        Ok(())
+    }
+
+    /// Runs the chaos, heals, waits for quiet and checks everything. Cleans up its files either way.
+    pub fn run(mut self) -> Result<Report, Failure> {
+        let out = self.run_inner();
+        let dir = self.dir.clone();
+        drop(self);
+        let _ = std::fs::remove_dir_all(dir);
+        out
+    }
+
+    fn run_inner(&mut self) -> Result<Report, Failure> {
+        for _ in 0..self.cfg.steps {
+            self.step().map_err(|e| self.fail(e))?;
+        }
+        // Heal: no more faults or writes; every device online; connections renewed (a network change).
+        self.healing = true;
+        self.log("healing");
+        let healed_at = self.now();
+        if self.server.is_none() {
+            self.start_server().map_err(|e| self.fail(e))?;
+        }
+        for i in 0..self.devs.len() {
+            self.devs[i].online = true;
+            self.reset(i, "heal").map_err(|e| self.fail(e))?;
+        }
+        loop {
+            self.step().map_err(|e| self.fail(e))?;
+            if self.quiet().map_err(|e| self.fail(e))? {
+                break;
+            }
+            if self.now() - healed_at > SETTLE_LIMIT_MS {
+                let why = self.why_not_quiet();
+                return Err(self.fail(format!("no quiet {} min after healing: {why}", SETTLE_LIMIT_MS / 60_000)));
+            }
+        }
+        self.report.settle_ms = self.now() - healed_at;
+        self.check().map_err(|e| self.fail(e))?;
+        Ok(self.report.clone())
+    }
+
+    fn spaces_of(&self, i: usize) -> Vec<SpaceId> {
+        let d = &self.devs[i];
+        let mut v = vec![self.shared, self.personal[d.account]];
+        if let Some(p) = self.private
+            && (d.account == 0 || self.second_added)
+        {
+            v.push(p);
+        }
+        v
+    }
+
+    fn quiet(&mut self) -> R<bool> {
+        if self.conns.values().any(|c| !c.up.frames.is_empty() || !c.down.frames.is_empty()) {
+            return Ok(false);
+        }
+        if self.private.is_some() && !self.second_added {
+            return Ok(false);
+        }
+        let server = self.server.as_ref().ok_or("no server")?;
+        for i in 0..self.devs.len() {
+            let d = &self.devs[i];
+            if d.conn.is_none() || d.engine.status() != teisync_client::SyncStatus::Live {
+                return Ok(false);
+            }
+            if !d.ring.unannounced().is_empty() {
+                return Ok(false);
+            }
+            for s in self.spaces_of(i) {
+                if !d.store.pending(s, 1).map_err(err("pending"))?.is_empty() {
+                    return Ok(false);
+                }
+                let head = self.rt.block_on(server.store().space_head(self.tenant, s)).map_err(err("head"))?;
+                if d.store.applied_seq(s).map_err(err("applied"))? < head.seq {
+                    return Ok(false);
+                }
+            }
+            if !d.store.quarantined().map_err(err("quarantine"))?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn why_not_quiet(&self) -> String {
+        let mut out = Vec::new();
+        for (i, d) in self.devs.iter().enumerate() {
+            let pending: usize =
+                self.spaces_of(i).iter().map(|s| d.store.pending(*s, 1000).map_or(0, |p| p.len())).sum();
+            let q = d.store.quarantined().map_or(0, |q| q.len());
+            let applied: Vec<u64> =
+                self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
+            out.push(format!(
+                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}",
+                d.engine.status(),
+                d.conn,
+                d.ring.unannounced().len()
+            ));
+        }
+        out.join("; ")
+    }
+
+    /// Every change in a space's server log, in order.
+    fn server_log(&self, space: SpaceId) -> R<Vec<teisync_storage::StoredChange>> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        let mut out = Vec::new();
+        let mut after = Seq::ZERO;
+        loop {
+            let page = self
+                .rt
+                .block_on(server.store().changes_after(self.tenant, space, after, Limit { rows: 500, bytes: 1 << 26 }))
+                .map_err(err("changes"))?;
+            let last = page.changes.last().map(|c| c.seq);
+            out.extend(page.changes);
+            match last {
+                Some(l) if page.has_more => after = l,
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    fn check(&mut self) -> R<()> {
+        let mut spaces = vec![self.shared];
+        spaces.extend(self.personal.iter().copied());
+        spaces.extend(self.private);
+        let mut logged: BTreeSet<ChangeId> = BTreeSet::new();
+        for s in &spaces {
+            let log = self.server_log(*s)?;
+            for (n, c) in log.iter().enumerate() {
+                if c.seq != Seq(n as u64 + 1) {
+                    return Err(format!("space {s}: the log has a gap or a repeat at {}", c.seq.0));
+                }
+                if !logged.insert(c.change_id) {
+                    return Err(format!("change {} is in the log twice", c.change_id));
+                }
+                if Some(*s) == self.private && contains(&c.body, SECRET) {
+                    return Err(format!("the server holds plaintext of change {}", c.change_id));
+                }
+            }
+        }
+        self.report.logged = logged.len() as u64;
+        for (i, d) in self.devs.iter().enumerate() {
+            if let Some(c) = d.acked.iter().find(|c| !logged.contains(c)) {
+                return Err(format!("dev{i}: change {c} was acknowledged but is not in the server's log"));
+            }
+            if let Some(c) = d.committed.iter().find(|c| !logged.contains(c)) {
+                return Err(format!("dev{i}: change {c} was committed locally but never reached the server"));
+            }
+            if let Ok(cs) = d.store.couldnt_sync()
+                && let Some((cs, code, msg)) = cs.first()
+            {
+                return Err(format!("dev{i}: change {} couldn't sync: {code} {msg}", cs.change_id));
+            }
+        }
+        // Readable spaces: every device that belongs matches a fresh device that only read the log, and the
+        // server's materialised records.
+        for s in [self.shared].into_iter().chain(self.personal.clone()) {
+            let reference = self.reference(s)?;
+            let server_records = self.server_records(s)?;
+            let want = state(&reference, s)?;
+            if records(&reference, s)? != server_records {
+                return Err(format!("space {s}: the server's materialised records differ from the log's"));
+            }
+            for (i, d) in self.devs.iter().enumerate() {
+                if !self.spaces_of(i).contains(&s) {
+                    continue;
+                }
+                if state(&d.store, s)? != want {
+                    return Err(format!("dev{i}: space {s} differs from the server's state"));
+                }
+            }
+        }
+        // The private space: every device that holds its key agrees.
+        if let Some(p) = self.private {
+            let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
+            for (i, d) in self.devs.iter().enumerate() {
+                if d.ring.current(p).is_none() {
+                    return Err(format!("dev{i} never got the private space's key"));
+                }
+                let st = state(&d.store, p)?;
+                match &first {
+                    None => first = Some((i, st)),
+                    Some((j, want)) if *want != st => {
+                        return Err(format!("dev{i} and dev{j} differ in the private space"));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A fresh device that pulls the whole log of a readable space through a session.
+    fn reference(&self, space: SpaceId) -> R<Store> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        let clock = VClock { now: self.clock.clone(), skew_ms: 0 };
+        let mut store = Store::open_in_memory(self.schema.clone(), Arc::new(clock)).map_err(err("reference"))?;
+        let account = if self.personal[1] == space { self.accounts[1].0 } else { self.accounts[0].0 };
+        let hello = Outgoing::Hello { device: store.device_id(), schema: 1, cursors: vec![] };
+        let (session, _) = self.rt.block_on(server.hello(self.tenant, account, &hello)).map_err(err("hello"))?;
+        let mut after = Seq::ZERO;
+        loop {
+            let msgs = self.rt.block_on(server.pull(&session, space, after)).map_err(err("pull"))?;
+            let mut more = false;
+            for m in msgs {
+                match m {
+                    Incoming::Changes { changes, .. } => {
+                        let plain: Vec<_> = changes
+                            .into_iter()
+                            .filter_map(|(q, e)| match e {
+                                Envelope::Plain(cs) => Some((q, cs)),
+                                Envelope::Sealed(_) => None,
+                            })
+                            .collect();
+                        if let Some((q, _)) = plain.last() {
+                            after = *q;
+                        }
+                        store.apply_remote(space, &plain).map_err(err("reference apply"))?;
+                    }
+                    Incoming::Poke { seq, .. } if seq > after => more = true,
+                    _ => {}
+                }
+            }
+            if !more {
+                return Ok(store);
+            }
+        }
+    }
+
+    fn server_records(&self, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        let page = self
+            .rt
+            .block_on(server.store().snapshot_page(self.tenant, space, CollectionId(1), None, 10_000))
+            .map_err(err("snapshot"))?;
+        page.records
+            .into_iter()
+            .map(|r| {
+                let rec: Record = postcard::from_bytes(&r.body).map_err(err("server record"))?;
+                Ok((rec.id.as_bytes().to_vec(), postcard::to_stdvec(&rec).map_err(err("encode"))?))
+            })
+            .collect()
+    }
+}
+
+impl Device {
+    fn store_now(&self, clock: &Arc<AtomicU64>) -> u64 {
+        clock.load(Ordering::Relaxed).saturating_add_signed(self.skew_ms)
+    }
+}
+
+fn latency(rng: &mut Rng, max: u64) -> u64 {
+    // Mostly quick, sometimes slow.
+    if rng.chance(0.1) { rng.below(max * 4 + 1) } else { rng.below(max + 1) }
+}
+
+fn unique() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// A space's stored state on a device: each record's full merge state and every kv entry.
+fn state(store: &Store, space: SpaceId) -> R<Vec<Vec<Value>>> {
+    let sp = Value::Bytes(space.as_bytes().to_vec());
+    let mut rows = store
+        .query(
+            "SELECT id, _deleted, title, odo, stars, tags, meta, born, _meta FROM c_note WHERE _space = ?1 ORDER BY id",
+            std::slice::from_ref(&sp),
+        )
+        .map_err(err("query"))?;
+    rows.extend(
+        store
+            .query("SELECT coll, key, entry FROM _ts_kv WHERE space = ?1 ORDER BY coll, key", &[sp])
+            .map_err(err("query kv"))?,
+    );
+    Ok(rows)
+}
+
+/// A space's records on a device, as the server materialises them (merge state by id).
+fn records(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let sp = Value::Bytes(space.as_bytes().to_vec());
+    let rows = store.query("SELECT id, _meta FROM c_note WHERE _space = ?1", &[sp]).map_err(err("query"))?;
+    rows.into_iter()
+        .map(|r| match (r.first(), r.get(1)) {
+            (Some(Value::Bytes(id)), Some(Value::Bytes(meta))) => {
+                let rec: Record = postcard::from_bytes(meta).map_err(err("device record"))?;
+                Ok((id.clone(), postcard::to_stdvec(&rec).map_err(err("encode"))?))
+            }
+            _ => Err("a row without id or state".to_owned()),
+        })
+        .collect()
+}
+
+/// Runs one seed with its drawn configuration.
+pub fn run_seed(seed: u64) -> Result<Report, Failure> {
+    let cfg = Config::from_seed(seed);
+    match Sim::new(cfg) {
+        Ok(sim) => sim.run(),
+        Err(what) => Err(Failure { seed, what, trace: Vec::new() }),
+    }
+}

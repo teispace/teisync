@@ -3080,6 +3080,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-sim"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "teisync-client",
+ "teisync-crypto",
+ "teisync-foundation",
+ "teisync-merge",
+ "teisync-schema",
+ "teisync-server-core",
+ "teisync-storage",
+ "teisync-storage-sqlite",
+ "teisync-store",
+ "teisync-wire",
+ "tokio",
+]
+
+[[package]]
 name = "teisync-storage"
 version = "0.1.0"
 dependencies = [
