@@ -18,8 +18,10 @@ teisync-merge = { path = "crates/merge", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
 teisync-store = { path = "crates/store", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
-chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+aead-stream = { version = "0.6.0", features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+fastcdc = { version = "5.0.0", default-features = false }
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
