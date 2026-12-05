@@ -47,7 +47,12 @@ pub struct Subscription {
     pub stream: String,
     /// Its parameters.
     pub params: BTreeMap<String, Value>,
+    /// Fingerprints of the window records this device holds, so the server sends only what changed.
+    pub have: Vec<u64>,
 }
+
+/// At most this many fingerprints go with a subscription (8 bytes each).
+const MAX_HAVE: usize = 2_000;
 
 type Ids = Vec<(u32, [u8; 16])>;
 
@@ -150,13 +155,27 @@ impl Store {
 
     /// Every subscription, to send after connecting.
     pub fn subscriptions(&self) -> Result<Vec<Subscription>, StoreError> {
-        let mut st = self.conn.prepare_cached("SELECT id, stream, params FROM _ts_sub ORDER BY id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
-        rows.map(|row| {
-            let (id, stream, params) = row?;
-            Ok(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)? })
-        })
-        .collect()
+        type Raw = (i64, String, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let raw: Vec<Raw> = {
+            let mut st = self.conn.prepare_cached("SELECT id, stream, params, space, ids FROM _ts_sub ORDER BY id")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut base =
+            self.conn.prepare_cached("SELECT state FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (id, stream, params, space, ids) in raw {
+            let mut have = Vec::new();
+            if let (Some(space), Some(ids)) = (space, ids) {
+                for (coll, rec) in dec::<Ids>(&ids)?.into_iter().take(MAX_HAVE) {
+                    let state: Option<Vec<u8>> =
+                        base.query_row(params![space, coll, rec.as_slice()], |r| r.get(0)).optional()?;
+                    have.extend(state.map(|b| teisync_foundation::fingerprint(&b)));
+                }
+            }
+            out.push(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)?, have });
+        }
+        Ok(out)
     }
 
     /// Takes a window from the server. An older list version than the one held is ignored.
