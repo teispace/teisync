@@ -88,6 +88,8 @@ hs256_dev_secret = "{SECRET}"
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
         .arg(dir.join("teisync.toml"))
         .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+        // It reads the database file to prove the server holds ciphertext only, so it stays on SQLite.
+        .env_remove("TEISYNC_DATABASE_URL")
         .env("RUST_LOG", "warn")
         .kill_on_drop(true)
         .spawn()
