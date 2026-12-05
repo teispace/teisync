@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome};
+use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, FieldTag, RecordId, Seq,
     SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Value,
@@ -93,6 +93,29 @@ fn scope(space: SpaceId) -> pb::Scope {
     pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }
 }
 
+/// A snapshot page of plain records, as both stream rows and a space's bootstrap snapshot send them.
+fn snapshot_page(
+    scope: pb::Scope,
+    seq: Seq,
+    page_token: Vec<u8>,
+    next_page_token: Vec<u8>,
+    records: Vec<Record>,
+    has_more: bool,
+) -> pb::SnapshotPage {
+    pb::SnapshotPage {
+        scope: Some(scope),
+        snapshot_seq: seq.0,
+        page_token,
+        records: records
+            .into_iter()
+            .map(|r| pb::SnapshotRecord { body: Some(pb::snapshot_record::Body::Plain(r.into())) })
+            .collect(),
+        has_more,
+        next_page_token,
+        ..pb::SnapshotPage::default()
+    }
+}
+
 /// A sync-rule bucket's scope: the space, and the bucket id in hex.
 fn bucket_scope(space: SpaceId, bucket: BucketId) -> pb::Scope {
     pb::Scope { space_id: space.as_bytes().to_vec(), bucket: bucket.hex() }
@@ -130,6 +153,29 @@ fn plain_records(records: Vec<pb::SnapshotRecord>) -> Result<Vec<Record>, ProtoE
             _ => None,
         })
         .collect()
+}
+
+/// The first byte of a whole-space `Fetch.page_token` that continues a bootstrap snapshot, followed by its seq
+/// (8 bytes, big-endian) and the [`SnapshotPos`]. Log cursors start with their version (1), so the two never meet.
+const SNAPSHOT_TOKEN: u8 = b'S';
+
+fn snapshot_token(upto: Seq, after: SnapshotPos) -> Vec<u8> {
+    let mut out = vec![SNAPSHOT_TOKEN];
+    out.extend_from_slice(&upto.0.to_be_bytes());
+    out.extend_from_slice(&after.encode());
+    out
+}
+
+fn snapshot_from_token(b: &[u8]) -> Option<(Seq, SnapshotPos)> {
+    if b.first() != Some(&SNAPSHOT_TOKEN) || b.len() < 9 {
+        return None;
+    }
+    let upto = Seq(u64::from_be_bytes(b[1..9].try_into().ok()?));
+    Some((upto, SnapshotPos::decode(&b[9..])?))
+}
+
+fn snapshot_pos(b: &[u8], what: &'static str) -> Result<SnapshotPos, ProtoError> {
+    SnapshotPos::decode(b).ok_or(ProtoError::Missing(what))
 }
 
 /// The bucket name of a space's key log scope.
@@ -327,6 +373,16 @@ impl ClientCodec {
                     limit: 0,
                 })
             }
+            Outgoing::PullSnapshot { space, upto, after } => {
+                let request_id = self.request(About::Pull(space));
+                Body::Fetch(pb::Fetch {
+                    request_id,
+                    scope: Some(scope(space)),
+                    records: Vec::new(),
+                    page_token: snapshot_token(upto, after),
+                    limit: 0,
+                })
+            }
             Outgoing::PullKeys { space, after } => {
                 let request_id = self.request(About::PullKeys(space));
                 Body::Fetch(pb::Fetch {
@@ -439,6 +495,15 @@ impl ClientCodec {
                     since: (st.since_field != 0).then_some((FieldTag(st.since_field), st.since_window_ms)),
                 },
             },
+            // A whole-space scope: a bootstrap snapshot page (§6.5). Bucket pages always name their bucket.
+            Body::SnapshotPage(p) if p.scope.as_ref().is_some_and(|s| s.bucket.is_empty()) => Incoming::Snapshot {
+                space: space_of(p.scope.as_ref())?,
+                upto: Seq(p.snapshot_seq),
+                after: snapshot_pos(&p.page_token, "snapshot_page.page_token")?,
+                next: snapshot_pos(&p.next_page_token, "snapshot_page.next_page_token")?,
+                records: plain_records(p.records)?,
+                more: p.has_more,
+            },
             Body::SnapshotPage(p) if p.subscription_id != 0 => {
                 let (space, bucket) = bucket_of(p.scope.as_ref())?;
                 Incoming::Rows {
@@ -527,7 +592,10 @@ impl ServerCodec {
             Body::Fetch(f) if f.records.is_empty() => {
                 let space = space_of(f.scope.as_ref())?;
                 self.requests.insert(About::Pull(space), f.request_id);
-                ClientFrame::Msg(Outgoing::Pull { space, after: cursor_seq(&f.page_token) })
+                ClientFrame::Msg(match snapshot_from_token(&f.page_token) {
+                    Some((upto, after)) => Outgoing::PullSnapshot { space, upto, after },
+                    None => Outgoing::Pull { space, after: cursor_seq(&f.page_token) },
+                })
             }
             Body::Ping(_) => ClientFrame::Msg(Outgoing::Ping),
             Body::Ephemeral(e) => {
@@ -638,21 +706,16 @@ impl ServerCodec {
             }
             Incoming::Rows { id, space, bucket, after, upto, records, removed, reset, more } => {
                 Body::SnapshotPage(pb::SnapshotPage {
-                    scope: Some(bucket_scope(space, bucket)),
-                    snapshot_seq: upto.seq.0,
-                    page_token: after.encode(),
-                    records: records
-                        .into_iter()
-                        .map(|r| pb::SnapshotRecord { body: Some(pb::snapshot_record::Body::Plain(r.into())) })
-                        .collect(),
-                    has_more: more,
-                    next_page_token: upto.encode(),
-                    priority: 0,
                     subscription_id: id,
                     removed: record_keys_to_pb(removed),
                     reset,
+                    ..snapshot_page(bucket_scope(space, bucket), upto.seq, after.encode(), upto.encode(), records, more)
                 })
             }
+            Incoming::Snapshot { space, upto, after, next, records, more } => Body::SnapshotPage(pb::SnapshotPage {
+                reset: after.is_start(),
+                ..snapshot_page(scope(space), upto, after.encode(), next.encode(), records, more)
+            }),
             Incoming::StreamStatus { id, buckets, since } => Body::StreamStatus(pb::StreamStatus {
                 subscription_id: id,
                 scopes: buckets.into_iter().map(|(s, b)| bucket_scope(s, b)).collect(),

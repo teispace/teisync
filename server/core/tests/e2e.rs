@@ -507,3 +507,80 @@ async fn a_push_past_the_limit_takes_what_fits_and_the_rest_comes_again() {
     assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
     assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(5));
 }
+
+/// Past the history window the server drops the log (§6.5): a device that was offline below the new floor, and a
+/// brand-new one, bootstrap from the space's records, page by page. The offline device keeps and pushes what it
+/// wrote, deletes stay deleted, and everyone converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devices_behind_the_floor_bootstrap_from_the_snapshot_and_keep_their_outbox() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account, account]).await;
+    // Two records a page, so the snapshot takes several.
+    let schema = w.server.schema().cloned();
+    let config = teisync_server_core::Config { pull_rows: 2, ..teisync_server_core::Config::default() };
+    w.server = Server::new(w.server.store().clone(), schema, Arc::new(Wall(w.clock.clone()))).with_config(config);
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let mut notes = Vec::new();
+    for i in 0..5 {
+        let (n, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", format!("n{i}").into())])).unwrap();
+        notes.push(n);
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.get(space, "note", notes[4]).unwrap().unwrap().get("body"), Value::from("n4"));
+
+    // Device 1 goes offline and writes: an edit and a new note.
+    let now = w.now();
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, now, Event::Disconnected).unwrap();
+    d.session = None;
+    w.clock.store(20_000, Ordering::Relaxed);
+    w.devs[1].store.write(space, |x| x.set("note", notes[0], "body", "offline edit")).unwrap();
+    let (mine, _) = w.devs[1].store.write(space, |x| x.create("note", [("body", "offline new".into())])).unwrap();
+
+    // Meanwhile device 0 deletes one, edits one and adds more.
+    w.clock.store(21_000, Ordering::Relaxed);
+    w.devs[0].store.write(space, |x| x.delete("note", notes[1])).unwrap();
+    w.devs[0].store.write(space, |x| x.set("note", notes[2], "body", "edited")).unwrap();
+    for i in 5..8 {
+        let (n, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", format!("n{i}").into())])).unwrap();
+        notes.push(n);
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+
+    // The window passes: everything stamped before now goes.
+    w.clock.store(100_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    let dropped = w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap();
+    assert_eq!(dropped, 10);
+    let head = w.server.store().space_head(w.tenant, space).await.unwrap();
+    assert_eq!((head.seq, head.floor), (Seq(10), Seq(11)));
+    // A second pass has nothing left to drop; private spaces are never compacted.
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap(), 0);
+    let private = teisync_storage::SpaceInfo { mode: SpaceMode::Private, ..info };
+    assert!(!w.server.keeps_records(&private));
+
+    // Device 1 returns, and device 2 starts fresh.
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    w.act(2, Event::Start).await;
+    w.act(0, Event::Tick).await;
+
+    for (i, d) in w.devs.iter().enumerate() {
+        let body = |n| d.store.get(space, "note", n).unwrap().map(|r| r.get("body"));
+        assert_eq!(body(notes[0]), Some(Value::from("offline edit")), "device {i}");
+        let trash: Vec<_> = d.store.list(space, "note", true).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(trash, vec![notes[1]], "device {i}: deleted stays deleted");
+        assert_eq!(d.store.list(space, "note", false).unwrap().len(), 8, "device {i}");
+        assert_eq!(body(notes[2]), Some(Value::from("edited")), "device {i}");
+        assert_eq!(body(notes[7]), Some(Value::from("n7")), "device {i}");
+        assert_eq!(body(mine), Some(Value::from("offline new")), "device {i}");
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![], "device {i}");
+        assert_eq!(d.store.applied_seq(space).unwrap(), Seq(12), "device {i}");
+    }
+}

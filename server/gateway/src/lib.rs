@@ -728,6 +728,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 if let Some(p) = &pushed {
                     count_push(&p.reply);
                 }
+                for r in &replies {
+                    if let Incoming::Snapshot { records, .. } = r {
+                        metrics().snapshot_page(records.len());
+                    }
+                }
                 let ok = conn.send(replies).await;
                 if let Some(p) = pushed {
                     self.publish(session.tenant, p).await;

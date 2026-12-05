@@ -650,6 +650,16 @@ pub trait SyncStore: Send + Sync + 'static {
     /// many rows went.
     fn rules_retire(&self, keep: &[[u8; 16]]) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// The first kept seq whose change is stamped at or after `stamp`, or the head's next when there is none: every
+    /// kept change below it is older than `stamp`. Reads from the floor up and stops at the first match, so it costs
+    /// what a prune up to it would drop. [`StoreError::SpaceNotFound`] when absent.
+    fn first_seq_since(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        stamp: Hlc,
+    ) -> impl Future<Output = Result<Seq, StoreError>> + Send;
+
     /// Drops changes (and their dedupe rows) below `before`, once a snapshot covers them, and raises the floor.
     /// Bucket rows of records that left their bucket below it go too (a device behind the floor starts its
     /// buckets over). Device sequences stay, so an old retry is still refused. Returns how many changes were

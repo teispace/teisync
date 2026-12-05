@@ -2024,6 +2024,21 @@ impl SyncStore for MyStore {
         Ok(n)
     }
 
+    async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let seq: Option<u64> = tx
+            .exec_first(
+                "SELECT seq FROM changes WHERE tenant_id = ? AND space_id = ? AND seq >= ? AND hlc >= ?
+                 ORDER BY seq LIMIT 1",
+                (b(t.as_bytes()), b(s.as_bytes()), u(info.floor.0), u(stamp.as_u64())),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        Ok(seq.map_or(info.seq.next(), Seq))
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         let mut tx = self.write_tx().await?;
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
