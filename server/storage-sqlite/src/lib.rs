@@ -15,10 +15,10 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
-    StoredWindow, SyncStore, plan_commit,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0007_audit.sql"),
     include_str!("0008_sessions.sql"),
     include_str!("0009_sessions_device.sql"),
+    include_str!("0010_events.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -148,7 +149,112 @@ where
     blocking(conn.clone().lock_owned().await, f).await.1
 }
 
-type OutboxRaw = (i64, Vec<u8>, Vec<u8>, i64, Vec<u8>);
+/// The columns an outbox event is read from, in [`outbox_row`]'s order.
+const OUTBOX_COLS: &str = "id, feed, tenant_id, space_id, seq, created_ms, state, attempts, last_error, payload";
+
+fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRaw> {
+    Ok(OutboxRaw {
+        pos: r.get(0)?,
+        feed: r.get(1)?,
+        tenant: r.get(2)?,
+        space: r.get(3)?,
+        seq: r.get(4)?,
+        created_ms: r.get(5)?,
+        state: r.get(6)?,
+        attempts: r.get(7)?,
+        last_error: r.get(8)?,
+        payload: r.get(9)?,
+    })
+}
+
+struct OutboxRaw {
+    pos: i64,
+    feed: String,
+    tenant: Vec<u8>,
+    space: Vec<u8>,
+    seq: i64,
+    created_ms: i64,
+    state: i16,
+    attempts: i64,
+    last_error: Option<String>,
+    payload: Vec<u8>,
+}
+
+impl OutboxRaw {
+    fn event(self) -> Result<OutboxEvent, StoreError> {
+        Ok(OutboxEvent {
+            pos: OutboxPos(self.pos as u64),
+            feed: FeedId(self.feed),
+            tenant: id(&self.tenant, TenantId::from_slice, "tenant id")?,
+            space: id(&self.space, SpaceId::from_slice, "space id")?,
+            seq: Seq(self.seq as u64),
+            created_ms: self.created_ms,
+            state: OutboxState::from_code(self.state).ok_or_else(|| corrupt("outbox state"))?,
+            attempts: self.attempts as u32,
+            last_error: self.last_error,
+            payload: self.payload,
+        })
+    }
+}
+
+/// Writes outbox events about space `s` (nil: none), each carrying the seq `seq` gives it.
+fn insert_events(
+    conn: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    events: &[NewOutboxEvent],
+    seq: impl Fn(&NewOutboxEvent) -> Seq,
+) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO outbox (feed, tenant_id, space_id, seq, created_ms, next_ms, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+        )
+        .db()?;
+    for ev in events {
+        stmt.execute(params![ev.feed.0, t.as_bytes(), s.as_bytes(), seq(ev).0 as i64, ev.at_ms, ev.payload]).db()?;
+    }
+    Ok(())
+}
+
+/// The pending events of a feed (`?1`) due at `?2` with no earlier pending event of their space that isn't due,
+/// at most `?3`.
+const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ?1 AND o.state = 0 AND o.next_ms <= ?2
+     AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
+       AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > ?2)
+     ORDER BY o.id LIMIT ?3";
+
+/// Reads outbox events: `tail` is the `WHERE` clause and what follows, over `params`.
+fn read_events(conn: &Connection, tail: &str, params: impl rusqlite::Params) -> Result<Vec<OutboxEvent>, StoreError> {
+    let sql = format!("SELECT {OUTBOX_COLS} FROM outbox {tail}");
+    let raw: Vec<OutboxRaw> =
+        conn.prepare_cached(&sql).db()?.query_map(params, outbox_row).db()?.collect::<rusqlite::Result<_>>().db()?;
+    raw.into_iter().map(OutboxRaw::event).collect()
+}
+
+/// Sets the state of pending events of `feed` with `sql` (whose `?1` is the feed and `?2` the position); returns
+/// how many changed.
+fn update_pending(
+    conn: &mut Connection,
+    sql: &str,
+    feed: &FeedId,
+    events: &[OutboxPos],
+    rest: &[&dyn rusqlite::ToSql],
+) -> Result<u64, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+    let mut n = 0;
+    {
+        let mut stmt = tx.prepare_cached(sql).db()?;
+        for pos in events {
+            let pos = pos.0 as i64;
+            let mut p: Vec<&dyn rusqlite::ToSql> = vec![&feed.0, &pos];
+            p.extend_from_slice(rest);
+            n += stmt.execute(p.as_slice()).db()? as u64;
+        }
+    }
+    tx.commit().db()?;
+    Ok(n)
+}
 type SpaceRaw = (String, i16, i16, Option<Vec<u8>>, i64, i64, i64);
 /// id, at_ms, tenant_id, action, target, request_id, detail.
 type AuditRaw = (i64, i64, Option<Vec<u8>>, String, String, Option<String>, String);
@@ -261,7 +367,12 @@ impl SyncStore for SqliteStore {
         Ok(epoch)
     }
 
-    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+    async fn create_space_with(
+        &self,
+        t: TenantId,
+        space: NewSpace,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<(), StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             if read_space(&tx, t, space.id)?.is_some() {
@@ -284,6 +395,7 @@ impl SyncStore for SqliteStore {
             for m in &space.members {
                 upsert_member(&tx, t, space.id, m)?;
             }
+            insert_events(&tx, t, space.id, &events, |_| Seq::ZERO)?;
             tx.commit().db()
         })
         .await
@@ -469,6 +581,7 @@ impl SyncStore for SqliteStore {
         sign_key: [u8; 32],
         cert: Vec<u8>,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
     ) -> Result<DeviceRegistration, StoreError> {
         call(&self.writer, move |conn| {
             // Immediate: it reads, then writes. A deferred transaction would have to upgrade its lock, and with a
@@ -509,6 +622,7 @@ impl SyncStore for SqliteStore {
                         params![t.as_bytes(), a.as_bytes(), d.as_bytes(), sign_key, cert, now_ms],
                     )
                     .db()?;
+                    insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
                     DeviceRegistration::Registered
                 }
             };
@@ -518,15 +632,27 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
+    async fn device_revoke(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        d: DeviceId,
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
-            let n = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
                 .execute(
                     "UPDATE devices SET revoked_ms = ?4
                      WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3 AND revoked_ms IS NULL",
                     params![t.as_bytes(), a.as_bytes(), d.as_bytes(), now_ms],
                 )
                 .db()?;
+            if n > 0 {
+                insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
+            }
+            tx.commit().db()?;
             Ok(n > 0)
         })
         .await
@@ -884,7 +1010,7 @@ impl SyncStore for SqliteStore {
     async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let space_head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
             let (tb, sb) = (t.as_bytes(), s.as_bytes());
             for e in &batch.events {
                 if let Some(i) = e.member_index {
@@ -935,6 +1061,7 @@ impl SyncStore for SqliteStore {
             for m in &batch.members {
                 upsert_member(&tx, t, s, m)?;
             }
+            insert_events(&tx, t, s, &batch.outbox, |_| space_head)?;
             tx.commit().db()?;
             Ok(KeyAppend::Appended(seqs))
         })
@@ -1099,10 +1226,15 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+    async fn space_delete(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<Vec<[u8; 16]>, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
             let key = params![t.as_bytes(), s.as_bytes()];
             let orphans: Vec<Vec<u8>> = tx
                 .prepare(
@@ -1117,6 +1249,7 @@ impl SyncStore for SqliteStore {
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
+            insert_events(&tx, t, s, &events, |_| head)?;
             tx.commit().db()?;
             orphans.iter().map(|b| <[u8; 16]>::try_from(b.as_slice()).map_err(|_| corrupt("blob id"))).collect()
         })
@@ -1195,54 +1328,177 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
-        let feed = feed.clone();
-        call(&self.reader, move |conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, tenant_id, space_id, seq, payload FROM outbox WHERE feed = ?1 AND id > ?2
-                     ORDER BY id LIMIT ?3",
-                )
-                .db()?;
-            let raw: Vec<OutboxRaw> = stmt
-                .query_map(params![feed.0, after.0 as i64, limit], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .db()?
-                .collect::<rusqlite::Result<_>>()
-                .db()?;
-            raw.into_iter()
-                .map(|(pos, t, s, seq, payload)| {
-                    Ok(OutboxEvent {
-                        pos: OutboxPos(pos as u64),
-                        feed: feed.clone(),
-                        tenant: id(&t, TenantId::from_slice, "tenant id")?,
-                        space: id(&s, SpaceId::from_slice, "space id")?,
-                        seq: Seq(seq as u64),
-                        payload,
-                    })
-                })
-                .collect()
+    async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
+        let (feed, spec) = (feed.0.clone(), spec.to_owned());
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (feed) DO UPDATE SET spec = excluded.spec, updated_ms = excluded.updated_ms",
+                params![feed, spec, now_ms],
+            )
+            .db()
+            .map(drop)
         })
         .await
     }
 
-    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
-        let feed = feed.clone();
-        let events = events.to_vec();
+    async fn feed_delete(&self, feed: &FeedId) -> Result<bool, StoreError> {
+        let feed = feed.0.clone();
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            let mut n = 0;
-            {
-                let mut stmt = tx.prepare_cached("DELETE FROM outbox WHERE feed = ?1 AND id = ?2").db()?;
-                for pos in &events {
-                    n += stmt.execute(params![feed.0, pos.0 as i64]).db()? as u64;
-                }
-            }
+            tx.execute("DELETE FROM outbox WHERE feed = ?1", params![feed]).db()?;
+            let n = tx.execute("DELETE FROM event_feeds WHERE feed = ?1", params![feed]).db()?;
             tx.commit().db()?;
-            Ok(n)
+            Ok(n > 0)
         })
         .await
+    }
+
+    async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
+        call(&self.reader, |conn| {
+            conn.prepare_cached("SELECT feed, spec, updated_ms FROM event_feeds ORDER BY feed")
+                .db()?
+                .query_map([], |r| Ok(StoredFeed { feed: FeedId(r.get(0)?), spec: r.get(1)?, updated_ms: r.get(2)? }))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()
+        })
+        .await
+    }
+
+    async fn outbox_read(
+        &self,
+        feed: &FeedId,
+        state: OutboxState,
+        after: OutboxPos,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        let feed = feed.0.clone();
+        call(&self.reader, move |conn| {
+            read_events(
+                conn,
+                "WHERE feed = ?1 AND state = ?2 AND id > ?3 ORDER BY id LIMIT ?4",
+                params![feed, state.code(), after.0 as i64, limit],
+            )
+        })
+        .await
+    }
+
+    async fn outbox_lease(
+        &self,
+        feed: &FeedId,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        let feed = feed.0.clone();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let known: Option<i64> = tx
+                .query_row("SELECT 1 FROM event_feeds WHERE feed = ?1", params![feed], |r| r.get(0))
+                .optional()
+                .db()?;
+            if known.is_none() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<i64> = tx
+                .prepare_cached(LEASE_DUE)
+                .db()?
+                .query_map(params![feed, now_ms, limit], |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                tx.prepare_cached("UPDATE outbox SET next_ms = ?2, attempts = attempts + 1 WHERE id = ?1")
+                    .db()?
+                    .execute(params![id, now_ms.saturating_add(lease_ms)])
+                    .db()?;
+                out.extend(read_events(&tx, "WHERE id = ?1", params![id])?);
+            }
+            tx.commit().db()?;
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
+        let (feed, events) = (feed.clone(), events.to_vec());
+        call(&self.writer, move |conn| {
+            let sql = "UPDATE outbox SET state = 1, done_ms = ?3 WHERE feed = ?1 AND id = ?2 AND state = 0";
+            update_pending(conn, sql, &feed, &events, &[&now_ms])
+        })
+        .await
+    }
+
+    async fn outbox_fail(
+        &self,
+        feed: &FeedId,
+        events: &[OutboxPos],
+        retry_at_ms: Option<i64>,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let (feed, events, error) = (feed.clone(), events.to_vec(), outbox_error(error).to_owned());
+        call(&self.writer, move |conn| {
+            if let Some(at) = retry_at_ms {
+                let sql = "UPDATE outbox SET next_ms = ?3, last_error = ?4 WHERE feed = ?1 AND id = ?2 AND state = 0";
+                update_pending(conn, sql, &feed, &events, &[&at, &error])
+            } else {
+                let sql = "UPDATE outbox SET state = 2, done_ms = ?3, last_error = ?4
+                           WHERE feed = ?1 AND id = ?2 AND state = 0";
+                update_pending(conn, sql, &feed, &events, &[&now_ms, &error])
+            }
+        })
+        .await
+    }
+
+    async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
+        let feed = feed.0.clone();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?2, done_ms = NULL WHERE feed = ?1 AND state = 2",
+                    params![feed, now_ms],
+                )
+                .db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn outbox_purge(
+        &self,
+        feed: &FeedId,
+        delivered_before_ms: i64,
+        dead_before_ms: i64,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let feed = feed.0.clone();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE feed = ?1
+                       AND ((state = 1 AND done_ms < ?2) OR (state = 2 AND done_ms < ?3)) ORDER BY id LIMIT ?4)",
+                    params![feed, delivered_before_ms, dead_before_ms, limit],
+                )
+                .db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
+        let rows: Vec<(String, i16, i64, Option<i64>)> = call(&self.reader, |conn| {
+            conn.prepare_cached("SELECT feed, state, count(*), min(created_ms) FROM outbox GROUP BY feed, state")
+                .db()?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()
+        })
+        .await?;
+        Ok(teisync_storage::feed_stats(rows.into_iter().map(|(f, st, n, oldest)| (f, st, n as u64, oldest))))
     }
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
@@ -1430,12 +1686,7 @@ fn commit_batch(
     for m in &batch.members {
         upsert_member(&tx, t, s, m)?;
     }
-    for ev in &batch.outbox {
-        tx.prepare_cached("INSERT INTO outbox (feed, tenant_id, space_id, seq, payload) VALUES (?1, ?2, ?3, ?4, ?5)")
-            .db()?
-            .execute(params![ev.feed.0, tb, sb, plan.head.0 as i64, ev.payload])
-            .db()?;
-    }
+    insert_events(&tx, t, s, &batch.outbox, |ev| plan.event_seq(ev))?;
     tx.execute(
         "UPDATE spaces SET seq = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
         params![tb, sb, plan.head.0 as i64],

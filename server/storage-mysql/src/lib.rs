@@ -22,10 +22,11 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
-    StoredWindow, SyncStore, plan_commit,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error,
+    plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -35,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0003_audit.sql"),
     include_str!("migrations/0004_sessions.sql"),
     include_str!("migrations/0005_sessions_device.sql"),
+    include_str!("migrations/0006_events.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
@@ -182,6 +184,87 @@ fn get_id<T>(row: &Row, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> R
 #[allow(clippy::cast_sign_loss)] // stored from u64
 fn get_seq(row: &Row, i: usize) -> Result<Seq, StoreError> {
     Ok(Seq(get::<i64>(row, i)? as u64))
+}
+
+/// The columns an outbox event is read from, in [`outbox_from`]'s order.
+const OUTBOX_COLS: &str = "id, feed, tenant_id, space_id, seq, created_ms, state, attempts, last_error, payload";
+
+/// The pending events of a feed due at a time (given twice) with no earlier pending event of their space that
+/// isn't due, at most a limit.
+const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ? AND o.state = 0 AND o.next_ms <= ?
+     AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
+       AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > ?)
+     ORDER BY o.id LIMIT ?";
+
+#[allow(clippy::cast_sign_loss)] // positions and attempts are stored from unsigned numbers
+fn outbox_from(r: &Row) -> Result<OutboxEvent, StoreError> {
+    Ok(OutboxEvent {
+        pos: OutboxPos(get::<i64>(r, 0)? as u64),
+        feed: FeedId(get(r, 1)?),
+        tenant: get_id(r, 2, TenantId::from_slice, "tenant id")?,
+        space: get_id(r, 3, SpaceId::from_slice, "space id")?,
+        seq: get_seq(r, 4)?,
+        created_ms: get(r, 5)?,
+        state: OutboxState::from_code(get(r, 6)?).ok_or_else(|| corrupt("outbox state"))?,
+        attempts: get::<i64>(r, 7)? as u32,
+        last_error: get(r, 8)?,
+        payload: get(r, 9)?,
+    })
+}
+
+/// Writes outbox events about space `s` (nil: none); `seq` gives the seq each carries.
+async fn insert_events(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    events: &[NewOutboxEvent],
+    seq: impl Fn(&NewOutboxEvent) -> Seq,
+) -> Result<(), StoreError> {
+    let rows: Vec<[Value; 7]> = events
+        .iter()
+        .map(|e| {
+            [
+                Value::from(e.feed.0.as_str()),
+                b(t.as_bytes()),
+                b(s.as_bytes()),
+                u(seq(e).0),
+                int(e.at_ms),
+                int(e.at_ms),
+                b(&e.payload),
+            ]
+        })
+        .collect();
+    insert_rows(
+        tx,
+        "INSERT INTO outbox (feed, tenant_id, space_id, seq, created_ms, next_ms, payload) VALUES",
+        "",
+        rows,
+    )
+    .await
+}
+
+/// `UPDATE outbox SET <set> WHERE feed = ? AND id IN (…) AND state = 0` for `events`, with `set`'s values first;
+/// returns how many changed.
+async fn update_pending(
+    c: &mut mysql_async::Conn,
+    set: &str,
+    values: &[Value],
+    feed: &FeedId,
+    events: &[OutboxPos],
+) -> Result<u64, StoreError> {
+    let mut n = 0;
+    for chunk in events.chunks(CHUNK) {
+        let sql = format!(
+            "UPDATE outbox SET {set} WHERE feed = ? AND id IN ({}) AND state = 0",
+            vec!["?"; chunk.len()].join(",")
+        );
+        let mut p = values.to_vec();
+        p.push(Value::from(feed.0.as_str()));
+        p.extend(chunk.iter().map(|e| u(e.0)));
+        c.exec_drop(sql, p).await.my()?;
+        n += c.affected_rows();
+    }
+    Ok(n)
 }
 
 async fn read_space<Q: Queryable>(
@@ -397,7 +480,12 @@ impl SyncStore for MyStore {
         Ok(epoch)
     }
 
-    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+    async fn create_space_with(
+        &self,
+        t: TenantId,
+        space: NewSpace,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.write_tx().await?;
         let r = tx
             .exec_drop(
@@ -419,6 +507,7 @@ impl SyncStore for MyStore {
             r => r.my()?,
         }
         upsert_members(&mut tx, t, space.id, &space.members).await?;
+        insert_events(&mut tx, t, space.id, &events, |_| Seq::ZERO).await?;
         tx.commit().await.my()
     }
 
@@ -585,6 +674,7 @@ impl SyncStore for MyStore {
         sign_key: [u8; 32],
         cert: Vec<u8>,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
     ) -> Result<DeviceRegistration, StoreError> {
         let mut tx = self.write_tx().await?;
         let (tb, ab, db) = (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()));
@@ -625,6 +715,9 @@ impl SyncStore for MyStore {
                 )
                 .await
                 .my()?;
+                if tx.affected_rows() == 1 {
+                    insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+                }
                 DeviceRegistration::Registered
             }
         };
@@ -856,7 +949,7 @@ impl SyncStore for MyStore {
     async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
         let mut tx = self.write_tx().await?;
         // The space row's lock orders key appends like change commits.
-        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let space_head = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
         let indexes: Vec<Value> = batch.events.iter().filter_map(|e| e.member_index.map(u)).collect();
         if !indexes.is_empty() {
             let sql = format!(
@@ -896,6 +989,7 @@ impl SyncStore for MyStore {
             seqs.push(Seq(seq as u64));
         }
         upsert_members(&mut tx, t, s, &batch.members).await?;
+        insert_events(&mut tx, t, s, &batch.outbox, |_| space_head).await?;
         tx.commit().await.my()?;
         Ok(KeyAppend::Appended(seqs))
     }
@@ -962,16 +1056,28 @@ impl SyncStore for MyStore {
         Ok(Seq(key_head(&mut self.conn().await?, t, s).await? as u64))
     }
 
-    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
+    async fn device_revoke(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        d: DeviceId,
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        tx.exec_drop(
             "UPDATE devices SET revoked_ms = ?
              WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND revoked_ms IS NULL",
             (int(now_ms), b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
         )
         .await
         .my()?;
-        Ok(c.affected_rows() > 0)
+        let revoked = tx.affected_rows() > 0;
+        if revoked {
+            insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(revoked)
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -1146,10 +1252,15 @@ impl SyncStore for MyStore {
         rows.iter().map(|r| member_from_at(r, 0)).collect()
     }
 
-    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+    async fn space_delete(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<Vec<[u8; 16]>, StoreError> {
         let mut tx = self.write_tx().await?;
         // The row lock waits for a commit in flight; writers that come after find no space.
-        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let head = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
         let key = (b(t.as_bytes()), b(s.as_bytes()));
         let orphans: Vec<Vec<u8>> = tx
             .exec(
@@ -1169,6 +1280,7 @@ impl SyncStore for MyStore {
                 .await
                 .my()?;
         }
+        insert_events(&mut tx, t, s, &events, |_| head).await?;
         tx.commit().await.my()?;
         Ok(orphans)
     }
@@ -1234,41 +1346,145 @@ impl SyncStore for MyStore {
             .collect()
     }
 
-    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
+    async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
         let mut c = self.conn().await?;
-        let rows: Vec<Row> = c
-            .exec(
-                "SELECT id, tenant_id, space_id, seq, payload FROM outbox WHERE feed = ? AND id > ? ORDER BY id LIMIT ?",
-                (feed.0.as_str(), u(after.0), int(limit)),
-            )
-            .await
-            .my()?;
+        c.exec_drop(
+            "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES (?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE spec = new.spec, updated_ms = new.updated_ms",
+            (feed.0.as_str(), spec, int(now_ms)),
+        )
+        .await
+        .my()
+    }
+
+    async fn feed_delete(&self, feed: &FeedId) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        tx.exec_drop("DELETE FROM event_feeds WHERE feed = ?", (feed.0.as_str(),)).await.my()?;
+        let existed = tx.affected_rows() > 0;
+        tx.exec_drop("DELETE FROM outbox WHERE feed = ?", (feed.0.as_str(),)).await.my()?;
+        tx.commit().await.my()?;
+        Ok(existed)
+    }
+
+    async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c.query("SELECT feed, spec, updated_ms FROM event_feeds ORDER BY feed").await.my()?;
         rows.iter()
-            .map(|r| {
-                #[allow(clippy::cast_sign_loss)]
-                Ok(OutboxEvent {
-                    pos: OutboxPos(get::<i64>(r, 0)? as u64),
-                    feed: feed.clone(),
-                    tenant: get_id(r, 1, TenantId::from_slice, "tenant id")?,
-                    space: get_id(r, 2, SpaceId::from_slice, "space id")?,
-                    seq: get_seq(r, 3)?,
-                    payload: get(r, 4)?,
-                })
-            })
+            .map(|r| Ok(StoredFeed { feed: FeedId(get(r, 0)?), spec: get(r, 1)?, updated_ms: get(r, 2)? }))
             .collect()
     }
 
-    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
+    async fn outbox_read(
+        &self,
+        feed: &FeedId,
+        state: OutboxState,
+        after: OutboxPos,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
         let mut c = self.conn().await?;
-        let mut n = 0;
-        for chunk in events.chunks(CHUNK) {
-            let sql = format!("DELETE FROM outbox WHERE feed = ? AND id IN ({})", vec!["?"; chunk.len()].join(","));
-            let mut p = vec![Value::from(feed.0.as_str())];
-            p.extend(chunk.iter().map(|e| u(e.0)));
-            c.exec_drop(sql, p).await.my()?;
-            n += c.affected_rows();
+        let sql =
+            format!("SELECT {OUTBOX_COLS} FROM outbox WHERE feed = ? AND state = ? AND id > ? ORDER BY id LIMIT ?");
+        let rows: Vec<Row> = c.exec(sql, (feed.0.as_str(), int(state.code()), u(after.0), int(limit))).await.my()?;
+        rows.iter().map(outbox_from).collect()
+    }
+
+    async fn outbox_lease(
+        &self,
+        feed: &FeedId,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        // The feed's row serialises leases: each one sees the leases before it.
+        let known: Option<i64> =
+            tx.exec_first("SELECT 1 FROM event_feeds WHERE feed = ? FOR UPDATE", (feed.0.as_str(),)).await.my()?;
+        if known.is_none() {
+            return Ok(Vec::new());
         }
-        Ok(n)
+        let ids: Vec<i64> = tx.exec(LEASE_DUE, (feed.0.as_str(), int(now_ms), int(now_ms), int(limit))).await.my()?;
+        if ids.is_empty() {
+            tx.commit().await.my()?;
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; ids.len()].join(",");
+        let mut p = vec![int(now_ms.saturating_add(lease_ms))];
+        p.extend(ids.iter().map(|i| int(*i)));
+        tx.exec_drop(format!("UPDATE outbox SET next_ms = ?, attempts = attempts + 1 WHERE id IN ({marks})"), p)
+            .await
+            .my()?;
+        let rows: Vec<Row> = tx
+            .exec(
+                format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id IN ({marks}) ORDER BY id"),
+                ids.iter().map(|i| int(*i)).collect::<Vec<_>>(),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        rows.iter().map(outbox_from).collect()
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        update_pending(&mut c, "state = 1, done_ms = ?", &[int(now_ms)], feed, events).await
+    }
+
+    async fn outbox_fail(
+        &self,
+        feed: &FeedId,
+        events: &[OutboxPos],
+        retry_at_ms: Option<i64>,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let error = Value::from(outbox_error(error));
+        let (set, at) = match retry_at_ms {
+            Some(at) => ("next_ms = ?, last_error = ?", at),
+            None => ("state = 2, done_ms = ?, last_error = ?", now_ms),
+        };
+        update_pending(&mut c, set, &[int(at), error], feed, events).await
+    }
+
+    async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE feed = ? AND state = 2",
+            (int(now_ms), feed.0.as_str()),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows())
+    }
+
+    async fn outbox_purge(
+        &self,
+        feed: &FeedId,
+        delivered_before_ms: i64,
+        dead_before_ms: i64,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM outbox WHERE feed = ? AND ((state = 1 AND done_ms < ?) OR (state = 2 AND done_ms < ?))
+             ORDER BY id LIMIT ?",
+            (feed.0.as_str(), int(delivered_before_ms), int(dead_before_ms), int(limit)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows())
+    }
+
+    async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> =
+            c.query("SELECT feed, state, count(*), min(created_ms) FROM outbox GROUP BY feed, state").await.my()?;
+        #[allow(clippy::cast_sign_loss)]
+        let rows = rows
+            .iter()
+            .map(|r| Ok((get::<String>(r, 0)?, get::<i16>(r, 1)?, get::<i64>(r, 2)? as u64, get(r, 3)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(feed_stats(rows))
     }
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
@@ -1433,12 +1649,7 @@ impl MyWrite {
         )
         .await?;
         upsert_members(tx, t, s, &batch.members).await?;
-        let outbox: Vec<[Value; 5]> = batch
-            .outbox
-            .iter()
-            .map(|e| [Value::from(e.feed.0.as_str()), tb.clone(), sb.clone(), u(plan.head.0), b(&e.payload)])
-            .collect();
-        insert_rows(tx, "INSERT INTO outbox (feed, tenant_id, space_id, seq, payload) VALUES", "", outbox).await?;
+        insert_events(tx, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         let tx = self.tx.take().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "no transaction"))?;
         tx.commit().await.my()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })

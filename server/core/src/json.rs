@@ -45,6 +45,32 @@ pub fn value(ty: &FieldType, j: &Json) -> Result<Value, (ErrorKind, String)> {
     })
 }
 
+/// A value as JSON, the way [`value`] reads it: ids as UUID text, bytes as arrays of numbers, lists and sets as
+/// arrays, maps as objects, a file reference as `{"blob": "<hex>"}`, and floats that JSON can't hold as null.
+pub fn value_json(v: &Value) -> Json {
+    match v {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::I64(n) => Json::from(*n),
+        Value::F64(f) => serde_json::Number::from_f64(*f).map_or(Json::Null, Json::Number),
+        Value::Text(t) => Json::String(t.clone()),
+        Value::Bytes(b) => Json::Array(b.iter().map(|x| Json::from(*x)).collect()),
+        Value::Uuid(id) => Json::String(teisync_foundation::RecordId::from_bytes(*id).to_string()),
+        Value::List(items) => Json::Array(items.iter().map(value_json).collect()),
+        Value::Map(m) => Json::Object(m.iter().map(|(k, v)| (k.clone(), value_json(v))).collect()),
+        Value::Blob(b) => serde_json::json!({ "blob": hex(&b.0) }),
+    }
+}
+
+/// Lower-case hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 /// The element type of a set or list field (for `set_add` and `set_remove`).
 fn element(ty: &FieldType) -> &FieldType {
     match ty {
@@ -136,7 +162,7 @@ mod tests {
     use teisync_merge::Op;
     use teisync_schema::Schema;
 
-    use super::ops_from_json;
+    use super::{ops_from_json, value_json};
 
     const SCHEMA: &str = r#"
 version = 1
@@ -160,6 +186,9 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
         assert!(matches!(ops[1], Op::Add { tag: FieldTag(1), delta: 2, .. }));
         assert!(matches!(&ops[2], Op::SetAdd { elem: Value::Text(t), .. } if t == "work"));
         assert!(matches!(ops[3], Op::Delete { .. }));
+
+        let v = Value::List(vec![Value::Null, Value::F64(f64::NAN), Value::Bytes(vec![1, 2]), Value::Uuid([0; 16])]);
+        assert_eq!(value_json(&v), serde_json::json!([null, null, [1, 2], "00000000-0000-0000-0000-000000000000"]));
 
         for bad in [
             serde_json::json!([{"op": "set", "collection": "nope", "id": id, "field": "body", "value": "x"}]),

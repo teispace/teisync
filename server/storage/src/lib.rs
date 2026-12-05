@@ -24,8 +24,9 @@ pub use plan::{CommitPlan, plan_commit};
 pub use store::{SpaceWrite, SyncStore};
 pub use types::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow,
-    RecordUpsert, Rejection, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps,
-    StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, window_ids, window_ids_from,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, MAX_OUTBOX_ERROR,
+    Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
+    OutboxState, RecordKey, RecordRow, RecordUpsert, Rejection, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow,
+    feed_stats, outbox_error, window_ids, window_ids_from,
 };

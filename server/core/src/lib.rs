@@ -23,6 +23,7 @@
 mod access;
 mod devices;
 mod error;
+pub mod events;
 mod intents;
 mod json;
 mod keys;
@@ -35,8 +36,9 @@ use std::sync::Arc;
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::check_cert;
 pub use error::CoreError;
+pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, OnFull};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
-pub use json::{ops_from_json, value as value_from_json};
+pub use json::{ops_from_json, value as value_from_json, value_json};
 pub use keys::{KeyPosted, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
@@ -131,6 +133,7 @@ pub struct Server<S> {
     intents: Arc<dyn Intents>,
     config: Config,
     limiter: Arc<Limiter>,
+    events: Arc<Events>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
@@ -162,7 +165,25 @@ impl<S: SyncStore> Server<S> {
             access: Arc::new(MemberAccess),
             intents: Arc::new(IntentMap::new()),
             config: Config::default(),
+            events: Arc::new(Events::default()),
         }
+    }
+
+    /// Sets the event feeds (design §8.4): every write then emits its events to the outbox in its transaction.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<Events>) -> Self {
+        self.events = events;
+        self
+    }
+
+    /// The event feeds.
+    pub const fn events(&self) -> &Arc<Events> {
+        &self.events
+    }
+
+    /// The server's time in Unix milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
     }
 
     /// Sets the mutation handlers (design §6.4).
@@ -235,7 +256,9 @@ impl<S: SyncStore> Server<S> {
                     created_ms: i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX),
                     members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
                 };
-                match self.store.create_space(tenant, ns).await {
+                let events =
+                    self.events.space_created(tenant, &ns, Actor::device(account, *device), self.clock.now_ms())?;
+                match self.store.create_space_with(tenant, ns, events).await {
                     // Another device of the account made it first.
                     Ok(()) | Err(StoreError::SpaceExists) => spaces.push(id),
                     Err(e) => return Err(e.into()),
@@ -485,6 +508,26 @@ impl<S: SyncStore> Server<S> {
                 .collect();
             batch.records = materialise::fold(&mut w, schema, &accepted).await?;
         }
+        if !self.events.is_empty() {
+            // Each accepted change with its batch entry (refusals take entries too).
+            let mut entry = 0u32;
+            let mut emitted = Vec::new();
+            for (e, v) in changes.iter().zip(&verdicts) {
+                match v {
+                    Verdict::Accept(_) => {
+                        emitted.push((entry, e));
+                        entry += 1;
+                    }
+                    Verdict::Refuse(..) => entry += 1,
+                    _ => {}
+                }
+            }
+            let actor = Actor::device(session.account, session.device);
+            let now = self.clock.now_ms();
+            let space_ref = events::SpaceRef::from(&info);
+            batch.outbox =
+                self.events.changes(self.schema.as_deref(), t, &space_ref, actor, &emitted, &batch.records, now)?;
+        }
 
         let (head, seqs) = if batch.entries.is_empty() {
             drop(w);
@@ -558,6 +601,15 @@ impl<S: SyncStore> Server<S> {
             hlc: e.hlc(),
             body: encode_body(&e)?,
         }));
+        batch.outbox = self.events.changes(
+            self.schema.as_deref(),
+            tenant,
+            &events::SpaceRef::from(&info),
+            Actor::server(device),
+            &[(0, &e)],
+            &batch.records,
+            now,
+        )?;
         let out = w.commit(batch).await?;
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
@@ -576,9 +628,12 @@ impl<S: SyncStore> Server<S> {
         use teisync_storage::DeviceRegistration as R;
         let (identity, device, key) =
             devices::check_cert(cert, token_device).map_err(|(k, why)| CoreError::Refused(k, why))?;
-        let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
+        let now_ms = self.clock.now_ms();
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let refused = |why: &str| Err(CoreError::Refused(ErrorKind::Forbidden, why.into()));
-        match self.store.device_register(tenant, account, identity.0, device, key.0, cert.to_vec(), now).await? {
+        let events = self.events.device(tenant, account, device, false, now_ms)?;
+        match self.store.device_register(tenant, account, identity.0, device, key.0, cert.to_vec(), now, events).await?
+        {
             R::Registered => Ok(()),
             R::OtherIdentity => refused("the certificate isn't signed by this account's identity"),
             R::KeyChanged => refused("this device is registered with another key"),
@@ -595,8 +650,10 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         device: DeviceId,
     ) -> Result<bool, CoreError> {
-        let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
-        let active = self.store.device_revoke(tenant, account, device, now).await?;
+        let now_ms = self.clock.now_ms();
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let events = self.events.device(tenant, account, device, true, now_ms)?;
+        let active = self.store.device_revoke(tenant, account, device, now, events).await?;
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;
         Ok(active || ended > 0)

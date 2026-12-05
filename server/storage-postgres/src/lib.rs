@@ -18,10 +18,11 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
-    StoredWindow, SyncStore, plan_commit,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error,
+    plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -38,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_audit.sql"),
     include_str!("migrations/0008_sessions.sql"),
     include_str!("migrations/0009_sessions_device.sql"),
+    include_str!("migrations/0010_events.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -129,6 +131,59 @@ fn get_id<T>(row: &Row, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> R
 
 fn get_seq(row: &Row, i: usize) -> Result<Seq, StoreError> {
     Ok(Seq(get::<i64>(row, i)? as u64))
+}
+
+/// The columns an outbox event is read from, in [`outbox_from`]'s order.
+const OUTBOX_COLS: &str = "id, feed, tenant_id, space_id, seq, created_ms, state, attempts, last_error, payload";
+
+/// The pending events of feed `$1` due at `$2` with no earlier pending event of their space that isn't due, at most
+/// `$3`.
+const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = $1 AND o.state = 0 AND o.next_ms <= $2
+     AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
+       AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > $2)
+     ORDER BY o.id LIMIT $3";
+
+fn outbox_from(r: &Row) -> Result<OutboxEvent, StoreError> {
+    Ok(OutboxEvent {
+        pos: OutboxPos(get::<i64>(r, 0)? as u64),
+        feed: FeedId(get(r, 1)?),
+        tenant: get_id(r, 2, TenantId::from_slice, "tenant id")?,
+        space: get_id(r, 3, SpaceId::from_slice, "space id")?,
+        seq: get_seq(r, 4)?,
+        created_ms: get(r, 5)?,
+        state: OutboxState::from_code(get(r, 6)?).ok_or_else(|| corrupt("outbox state"))?,
+        attempts: get::<i32>(r, 7)? as u32,
+        last_error: get(r, 8)?,
+        payload: get(r, 9)?,
+    })
+}
+
+/// Writes outbox events about space `s` (nil: none); `seq` gives the seq each carries.
+async fn insert_events<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    events: &[NewOutboxEvent],
+    seq: impl Fn(&NewOutboxEvent) -> Seq,
+) -> Result<(), StoreError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let feeds: Vec<&str> = events.iter().map(|e| e.feed.0.as_str()).collect();
+    let seqs: Vec<i64> = events.iter().map(|e| seq(e).0 as i64).collect();
+    let at: Vec<i64> = events.iter().map(|e| e.at_ms).collect();
+    let payloads: Vec<&[u8]> = events.iter().map(|e| e.payload.as_slice()).collect();
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO outbox (feed, tenant_id, space_id, seq, created_ms, next_ms, payload)
+             SELECT u.feed, $1, $2, u.seq, u.at, u.at, u.payload
+             FROM UNNEST($3::text[], $4::bigint[], $5::bigint[], $6::bytea[]) WITH ORDINALITY AS u(feed, seq, at, payload, ord)
+             ORDER BY u.ord",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &feeds, &seqs, &at, &payloads]).await.pg()?;
+    Ok(())
 }
 
 async fn read_space<C: GenericClient>(
@@ -268,7 +323,12 @@ impl SyncStore for PgStore {
         Ok(epoch)
     }
 
-    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+    async fn create_space_with(
+        &self,
+        t: TenantId,
+        space: NewSpace,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let parent = space.parent.as_ref().map(|p| &p.as_bytes()[..]);
@@ -298,6 +358,7 @@ impl SyncStore for PgStore {
             return Err(StoreError::SpaceExists);
         }
         upsert_members(&tx, t, space.id, &space.members).await?;
+        insert_events(&tx, t, space.id, &events, |_| Seq::ZERO).await?;
         tx.commit().await.pg()
     }
 
@@ -502,6 +563,7 @@ impl SyncStore for PgStore {
         sign_key: [u8; 32],
         cert: Vec<u8>,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
     ) -> Result<DeviceRegistration, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
@@ -555,6 +617,9 @@ impl SyncStore for PgStore {
                         .pg()?
                         .get::<_, Vec<u8>>(0)
                         == sign_key;
+                if n == 1 {
+                    insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+                }
                 if won { DeviceRegistration::Registered } else { DeviceRegistration::KeyChanged }
             }
         };
@@ -792,7 +857,7 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         // The space row's lock orders key appends like change commits.
-        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let space_head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
         let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
         let indexes: Vec<i64> = batch.events.iter().filter_map(|e| e.member_index.map(|i| i as i64)).collect();
         if !indexes.is_empty() {
@@ -849,6 +914,7 @@ impl SyncStore for PgStore {
             seqs.push(Seq(seq as u64));
         }
         upsert_members(&tx, t, s, &batch.members).await?;
+        insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
         tx.commit().await.pg()?;
         Ok(KeyAppend::Appended(seqs))
     }
@@ -931,9 +997,17 @@ impl SyncStore for PgStore {
         )
     }
 
-    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
+    async fn device_revoke(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        d: DeviceId,
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let n = tx
             .execute(
                 "UPDATE devices SET revoked_ms = $4
                  WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND revoked_ms IS NULL",
@@ -941,6 +1015,10 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
+        if n > 0 {
+            insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+        }
+        tx.commit().await.pg()?;
         Ok(n > 0)
     }
 
@@ -1111,11 +1189,16 @@ impl SyncStore for PgStore {
         rows.iter().map(member_from).collect()
     }
 
-    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+    async fn space_delete(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<Vec<[u8; 16]>, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         // The row lock waits for a commit in flight; writers that come after find no space.
-        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
         let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
         let orphans = tx
             .query(
@@ -1131,6 +1214,7 @@ impl SyncStore for PgStore {
         for table in SPACE_TABLES {
             tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
         }
+        insert_events(&tx, t, s, &events, |_| head).await?;
         tx.commit().await.pg()?;
         Ok(orphans)
     }
@@ -1204,34 +1288,151 @@ impl SyncStore for PgStore {
         rows.iter().map(member_from).collect()
     }
 
-    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
+    async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
         let client = self.client().await?;
-        let stmt = client
-            .prepare_cached(
-                "SELECT id, tenant_id, space_id, seq, payload FROM outbox WHERE feed = $1 AND id > $2
-                 ORDER BY id LIMIT $3",
+        client
+            .execute(
+                "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES ($1, $2, $3)
+                 ON CONFLICT (feed) DO UPDATE SET spec = excluded.spec, updated_ms = excluded.updated_ms",
+                &[&feed.0, &spec, &now_ms],
             )
             .await
-            .pg()?;
-        let rows = client.query(&stmt, &[&feed.0, &(after.0 as i64), &i64::from(limit)]).await.pg()?;
+            .pg()
+            .map(drop)
+    }
+
+    async fn feed_delete(&self, feed: &FeedId) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let n = tx.execute("DELETE FROM event_feeds WHERE feed = $1", &[&feed.0]).await.pg()?;
+        tx.execute("DELETE FROM outbox WHERE feed = $1", &[&feed.0]).await.pg()?;
+        tx.commit().await.pg()?;
+        Ok(n > 0)
+    }
+
+    async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
+        let client = self.client().await?;
+        let rows = client.query("SELECT feed, spec, updated_ms FROM event_feeds ORDER BY feed", &[]).await.pg()?;
         rows.iter()
-            .map(|r| {
-                Ok(OutboxEvent {
-                    pos: OutboxPos(get::<i64>(r, 0)? as u64),
-                    feed: feed.clone(),
-                    tenant: get_id(r, 1, TenantId::from_slice, "tenant id")?,
-                    space: get_id(r, 2, SpaceId::from_slice, "space id")?,
-                    seq: get_seq(r, 3)?,
-                    payload: get(r, 4)?,
-                })
-            })
+            .map(|r| Ok(StoredFeed { feed: FeedId(get(r, 0)?), spec: get(r, 1)?, updated_ms: get(r, 2)? }))
             .collect()
     }
 
-    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
+    async fn outbox_read(
+        &self,
+        feed: &FeedId,
+        state: OutboxState,
+        after: OutboxPos,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        let client = self.client().await?;
+        let sql =
+            format!("SELECT {OUTBOX_COLS} FROM outbox WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4");
+        let stmt = client.prepare_cached(&sql).await.pg()?;
+        let rows = client.query(&stmt, &[&feed.0, &state.code(), &(after.0 as i64), &i64::from(limit)]).await.pg()?;
+        rows.iter().map(outbox_from).collect()
+    }
+
+    async fn outbox_lease(
+        &self,
+        feed: &FeedId,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        // The feed's row serialises leases: each one sees the leases before it.
+        if tx.query_opt("SELECT 1 FROM event_feeds WHERE feed = $1 FOR UPDATE", &[&feed.0]).await.pg()?.is_none() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLS}"
+        );
+        let stmt = tx.prepare_cached(&sql).await.pg()?;
+        let until = now_ms.saturating_add(lease_ms);
+        let rows = tx.query(&stmt, &[&feed.0, &now_ms, &i64::from(limit), &until]).await.pg()?;
+        tx.commit().await.pg()?;
+        let mut out = rows.iter().map(outbox_from).collect::<Result<Vec<_>, _>>()?;
+        out.sort_unstable_by_key(|e| e.pos);
+        Ok(out)
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
         let ids: Vec<i64> = events.iter().map(|p| p.0 as i64).collect();
         let client = self.client().await?;
-        client.execute("DELETE FROM outbox WHERE feed = $1 AND id = ANY($2)", &[&feed.0, &ids]).await.pg()
+        client
+            .execute(
+                "UPDATE outbox SET state = 1, done_ms = $3 WHERE feed = $1 AND id = ANY($2) AND state = 0",
+                &[&feed.0, &ids, &now_ms],
+            )
+            .await
+            .pg()
+    }
+
+    async fn outbox_fail(
+        &self,
+        feed: &FeedId,
+        events: &[OutboxPos],
+        retry_at_ms: Option<i64>,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let ids: Vec<i64> = events.iter().map(|p| p.0 as i64).collect();
+        let error = outbox_error(error);
+        let client = self.client().await?;
+        let (sql, at) = match retry_at_ms {
+            Some(at) => {
+                ("UPDATE outbox SET next_ms = $3, last_error = $4 WHERE feed = $1 AND id = ANY($2) AND state = 0", at)
+            }
+            None => (
+                "UPDATE outbox SET state = 2, done_ms = $3, last_error = $4 WHERE feed = $1 AND id = ANY($2) AND state = 0",
+                now_ms,
+            ),
+        };
+        client.execute(sql, &[&feed.0, &ids, &at, &error]).await.pg()
+    }
+
+    async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE feed = $1 AND state = 2",
+                &[&feed.0, &now_ms],
+            )
+            .await
+            .pg()
+    }
+
+    async fn outbox_purge(
+        &self,
+        feed: &FeedId,
+        delivered_before_ms: i64,
+        dead_before_ms: i64,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE feed = $1
+                   AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)",
+                &[&feed.0, &delivered_before_ms, &dead_before_ms, &i64::from(limit)],
+            )
+            .await
+            .pg()
+    }
+
+    async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query("SELECT feed, state, count(*), min(created_ms) FROM outbox GROUP BY feed, state", &[])
+            .await
+            .pg()?;
+        let rows = rows
+            .iter()
+            .map(|r| Ok((get::<String>(r, 0)?, get::<i16>(r, 1)?, get::<i64>(r, 2)? as u64, get(r, 3)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(feed_stats(rows))
     }
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
@@ -1435,19 +1636,7 @@ impl PgWrite {
             c.execute(&stmt, &[&tb, &sb, &colls, &ids, &deleted, &bodies, &(plan.head.0 as i64)]).await.pg()?;
         }
         upsert_members(c, t, s, &batch.members).await?;
-        if !batch.outbox.is_empty() {
-            let feeds: Vec<&str> = batch.outbox.iter().map(|e| e.feed.0.as_str()).collect();
-            let payloads: Vec<&[u8]> = batch.outbox.iter().map(|e| e.payload.as_slice()).collect();
-            let stmt = c
-                .prepare_cached(
-                    "INSERT INTO outbox (feed, tenant_id, space_id, seq, payload)
-                     SELECT u.feed, $1, $2, $3, u.payload
-                     FROM UNNEST($4::text[], $5::bytea[]) WITH ORDINALITY AS u(feed, payload, ord) ORDER BY u.ord",
-                )
-                .await
-                .pg()?;
-            c.execute(&stmt, &[&tb, &sb, &(plan.head.0 as i64), &feeds, &payloads]).await.pg()?;
-        }
+        insert_events(c, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         c.batch_execute("COMMIT").await.pg()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
