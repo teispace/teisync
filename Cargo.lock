@@ -3087,6 +3087,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-codegen"
+version = "0.1.0"
+dependencies = [
+ "teisync-merge",
+ "teisync-schema",
+ "thiserror",
+]
+
+[[package]]
 name = "teisync-crypto"
 version = "0.1.0"
 dependencies = [
