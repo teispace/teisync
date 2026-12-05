@@ -7,7 +7,7 @@ use std::hash::BuildHasher;
 use teisync_foundation::{DeviceId, DeviceSeq, Seq};
 
 use crate::error::StoreError;
-use crate::types::{BatchEntry, CommitBatch, StoreCaps};
+use crate::types::{BatchEntry, CommitBatch, NewOutboxEvent, StoreCaps};
 
 /// What a commit will write, worked out before writing.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -82,9 +82,19 @@ pub fn plan_commit<H: BuildHasher>(
             BatchEntry::Reject(_) => None,
         });
     }
+    if batch.outbox.iter().any(|ev| ev.entry.is_some_and(|i| !matches!(seqs.get(i as usize), Some(Some(_))))) {
+        return Err(StoreError::Invalid("an outbox event names an entry that isn't accepted".into()));
+    }
     let mut device_seqs: Vec<_> = devices.into_iter().collect();
     device_seqs.sort_unstable();
     Ok(CommitPlan { seqs, head: next, accepted: next.0 - head.0, device_seqs })
+}
+
+impl CommitPlan {
+    /// The seq an outbox event of the planned batch carries: its entry's, else the head after the commit.
+    pub fn event_seq(&self, event: &NewOutboxEvent) -> Seq {
+        event.entry.and_then(|i| self.seqs.get(i as usize).copied().flatten()).unwrap_or(self.head)
+    }
 }
 
 impl CommitBatch {
@@ -138,6 +148,9 @@ mod tests {
         assert_eq!(p.accepted, 2);
         assert_eq!(p.device_seqs.len(), 2);
         assert_eq!(batch.devices().len(), 2);
+        let ev = |entry| NewOutboxEvent { feed: crate::FeedId("f".into()), entry, at_ms: 0, payload: vec![] };
+        assert_eq!((p.event_seq(&ev(Some(2))), p.event_seq(&ev(None))), (Seq(12), Seq(12)));
+        assert_eq!(p.event_seq(&ev(Some(0))), Seq(11));
     }
 
     #[test]
@@ -152,6 +165,12 @@ mod tests {
         let e = accept(a, 1);
         let twice = CommitBatch { entries: vec![e.clone(), e], ..CommitBatch::default() };
         assert!(matches!(plan_commit(Seq(0), &twice, &HashMap::new(), &caps), Err(StoreError::Invalid(_))));
+        let stray = CommitBatch {
+            entries: vec![accept(a, 1)],
+            outbox: vec![NewOutboxEvent { feed: crate::FeedId("f".into()), entry: Some(1), at_ms: 0, payload: vec![] }],
+            ..CommitBatch::default()
+        };
+        assert!(matches!(plan_commit(Seq(0), &stray, &HashMap::new(), &caps), Err(StoreError::Invalid(_))));
         let small = StoreCaps { max_value_bytes: 2, ..StoreCaps::default() };
         assert!(matches!(plan_commit(Seq(0), &repeat, &HashMap::new(), &small), Err(StoreError::TooLarge(_))));
     }

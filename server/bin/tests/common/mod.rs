@@ -96,11 +96,13 @@ pub(crate) struct Options<'a> {
     pub(crate) rust_log: &'a str,
     /// Capture standard error for [`Running::stop_and_logs`].
     pub(crate) logs: bool,
+    /// More environment variables for the server.
+    pub(crate) env: &'a [(&'a str, &'a str)],
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { extra: "", rust_log: "warn", logs: false }
+        Self { extra: "", rust_log: "warn", logs: false, env: &[] }
     }
 }
 
@@ -164,6 +166,7 @@ listen = "{metrics}"
     cmd.arg(dir.join("teisync.toml"))
         .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
         .env("RUST_LOG", opts.rust_log)
+        .envs(opts.env.iter().copied())
         .kill_on_drop(true);
     if opts.logs {
         cmd.stderr(std::process::Stdio::piped());

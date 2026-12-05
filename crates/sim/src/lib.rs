@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use teisync_client::{Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
-use teisync_crypto::keys::{AccountKeys, DeviceCert};
+use teisync_crypto::keys::{AccountKeys, DeviceCert, Secret};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, Clock, CollectionId, RecordId, Seq, SpaceId, TenantId, Value,
 };
@@ -419,8 +419,15 @@ impl Sim {
             cfg,
         };
         sim.start_server()?;
+        // Root keys from the seed, not the OS: the order of what is keyed by identity (a rekey's wraps, so how the
+        // server splits its deliveries) is then the same on every run of a seed.
+        let mut roots = Rng::new(sim.cfg.seed ^ 0x5eed_0fac_c0de_0001_u64);
         for id in account_ids {
-            let keys = Arc::new(AccountKeys::generate().map_err(err("account keys"))?);
+            let mut root = [0u8; 32];
+            for c in root.chunks_mut(8) {
+                c.copy_from_slice(&roots.next_u64().to_le_bytes());
+            }
+            let keys = Arc::new(AccountKeys::from_root(Secret::from_bytes(root)));
             sim.accounts.push((id, keys));
         }
         sim.create_spaces()?;

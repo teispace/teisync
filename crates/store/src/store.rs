@@ -1,12 +1,12 @@
 //! The store: opening, the write path, applying server results, and rebuilding records.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, Stamp};
-use teisync_merge::{ChangeSet, KvEntry, Op, Record};
+use teisync_merge::{ChangeSet, Counted, KvEntry, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
@@ -270,8 +270,9 @@ impl Store {
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
         let mut touched = std::mem::replace(&mut cs.ops, ops);
         let stamp = Stamp::new(cs.hlc, cs.device_id);
+        let mut counted = CountedIn::new();
         for op in &cs.ops {
-            apply_base(&tx, &self.schema, space, op, stamp, cs.change_id)?;
+            apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
         }
         mark_applied(&tx, space, change, seq, false)?;
         touched.extend(cs.ops);
@@ -416,15 +417,20 @@ fn apply_one(
     }
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     let stamp = Stamp::new(cs.hlc, cs.device_id);
+    let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     for op in &cs.ops {
-        apply_base(conn, schema, space, op, stamp, cs.change_id)?;
+        apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
-            apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags)?;
+            apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
         }
     }
     mark_applied(conn, space, cs.change_id, seq, advance)?;
     Ok(tags)
 }
+
+/// The counter fields one change has counted so far, per record, while its ops apply one at a time to one state
+/// (base or visible): a change counts once per counter field, as the sum of its contributions.
+pub(crate) type CountedIn = BTreeMap<(CollectionId, RecordId), Counted>;
 
 /// Every device skips an op that can't apply in the same way, so a refused op isn't an error here.
 fn apply_base(
@@ -434,6 +440,7 @@ fn apply_base(
     op: &Op,
     stamp: Stamp,
     change: ChangeId,
+    counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
     match op {
         Op::KvPut { coll, key, value, expires_at } => {
@@ -445,12 +452,13 @@ fn apply_base(
             let coll = op.collection();
             let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             let (kind_of, policy) = kinds(schema, coll);
-            let _ = rec.apply(op, stamp, change, &kind_of, policy);
+            let _ = rec.apply_op(op, stamp, change, &kind_of, policy, counted.entry((coll, id)).or_default());
             save_base(conn, space, &rec)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_visible(
     conn: &Connection,
     schema: &Schema,
@@ -459,6 +467,7 @@ pub(crate) fn apply_visible(
     stamp: Stamp,
     change: ChangeId,
     tags: &mut ChangeTags,
+    counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
     match op {
         Op::KvPut { coll, key, value, expires_at } => {
@@ -474,7 +483,7 @@ pub(crate) fn apply_visible(
             let coll = op.collection();
             let mut rec = load_visible(conn, schema, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             let (kind_of, policy) = kinds(schema, coll);
-            let _ = rec.apply(op, stamp, change, &kind_of, policy);
+            let _ = rec.apply_op(op, stamp, change, &kind_of, policy, counted.entry((coll, id)).or_default());
             flush_visible(conn, schema, space, &rec)?;
             tags.record(space, coll, id);
         }
@@ -643,9 +652,7 @@ pub(crate) fn rebuild_records(
         let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
         let (kind_of, policy) = kinds(schema, coll);
         for cs in pending {
-            for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
-                let _ = rec.apply(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, &kind_of, policy);
-            }
+            rec.apply_change(cs, &kind_of, policy);
         }
         flush_visible(conn, schema, space, &rec)?;
         tags.record(space, coll, id);

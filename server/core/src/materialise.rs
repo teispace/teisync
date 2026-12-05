@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use teisync_foundation::{ErrorKind, FieldTag, Stamp};
-use teisync_merge::{ChangeSet, Op, Record};
+use teisync_merge::{ChangeSet, Counted, Op, Record};
 use teisync_schema::{CollectionKind, Schema, Stream};
 use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
 
@@ -86,14 +86,17 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
     }
     for cs in accepted {
         let stamp = Stamp::new(cs.hlc, cs.device_id);
+        // A change counts once per counter field of a record, as the sum of its contributions.
+        let mut counted: BTreeMap<RecordKey, Counted> = BTreeMap::new();
         for op in &cs.ops {
             let Some(rec) = op.record() else { continue };
+            let key = RecordKey { coll: op.collection(), rec };
             let coll = schema.by_id(op.collection());
             let kind_of = |t: FieldTag| coll.and_then(|c| c.merge_kind(t));
             let policy = coll.map(|c| c.delete).unwrap_or_default();
-            if let Some(r) = records.get_mut(&RecordKey { coll: op.collection(), rec }) {
+            if let Some(r) = records.get_mut(&key) {
                 // An op that can't apply is skipped the same way on every device.
-                let _ = r.apply(op, stamp, cs.change_id, &kind_of, policy);
+                let _ = r.apply_op(op, stamp, cs.change_id, &kind_of, policy, counted.entry(key).or_default());
             }
         }
     }

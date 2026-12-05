@@ -113,7 +113,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
 | `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
-| `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
+| `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
@@ -637,7 +637,7 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError>;
     async fn snapshot_page(&self, t: TenantId, s: SpaceId, page: PageToken) -> Result<SnapshotPage, StoreError>;
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError>;
-    async fn outbox_claim(&self, feed: FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError>;
+    async fn outbox_lease(&self, feed: &FeedId, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<OutboxEvent>, StoreError>;
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
 }
@@ -721,6 +721,93 @@ On the device (the engine and the Rust SDK; the bindings sit on top of them):
 | `Client::changes()` and `Client::ephemeral()` | 256 events per receiver | A receiver further behind gets `Lagged` and goes on from the oldest kept; with no receivers nothing is kept |
 | Presence | the latest unexpired message per device, space and channel | Expired messages are dropped as new ones arrive |
 | A file chunk or manifest being downloaded | 8 MiB | Refused (no stored object is larger); direct files stream to disk and stop past their size |
+
+### 8.5 Events for the app's backend
+
+Apps run teisync beside their own backend (accounts, business logic). The backend learns what happened in teisync
+from **events**, so it can notify, index, moderate, count and audit.
+
+- **Durable outbox.** Every accepted change, membership change (role and state, from the admin API or a private
+  space's key log), device registered or removed, and space created or deleted writes its events to the `outbox`
+  table **in the same transaction** as the write. An event is never lost and never written for a write that rolled
+  back (a refused change, a failed commit, a full `block` feed). A retried push that was already accepted emits
+  nothing new.
+- **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
+  storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
+  space kinds and collections. Each feed gets its own row per event it takes, with its own delivery state
+  (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
+- **Content.** Each event is JSON: a unique `id` (UUIDv7, the same across feeds; consumers de-duplicate by it),
+  `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
+  `collection`, `record` (or a kv entry's `key`), `change`, the actor's `account` and `device`, and `seq` (the
+  change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
+  `change.accepted`, `member.changed`, `space.created`, `space.deleted`, `device.registered`, `device.revoked`.
+  Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
+  limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
+  seq), since the server can't read them.
+- **Order and leases.** Within a space, outbox positions follow the commit order (the space lock is held while they
+  are allocated). A consumer *leases* due events of a feed in position order; a lease skips every event that has an
+  earlier pending event of its space that is not due (leased elsewhere, or waiting for a retry). So any number of
+  nodes or consumers deliver one space's events in order, never two at once. Leases of one feed are serialised by
+  its `event_feeds` row.
+- **Bounded storage.** Each feed holds at most `max_pending` undelivered events (a server default, or per feed).
+  The server reads the backlog every few seconds; a full feed either misses new events (`on_full = "drop"`, the
+  default: counted, logged and exported as a metric) or makes the writes that would emit to it fail with `retry`
+  until it drains (`"block"`: nothing missed, devices wait). Delivered events are kept for a retention period, then
+  purged; dead ones longer. Deleting a space deletes its pending events with it (deletion is total) and writes
+  `space.deleted`.
+- **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, key appends and
+  commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
+  `outbox_requeue`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
+  `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
+- **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
+  them as `{"events": [...]}` (each with its `seq`) and acknowledges them on a 2xx. The post carries
+  `teisync-feed: <name>` and `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` keyed
+  with the feed's secret; the receiver checks it in constant time and refuses an old `t` (replay). Anything but a
+  2xx (or no answer within `timeout_secs`) fails the whole post: each event is retried after 1 s, doubling, with
+  jitter, up to `max_backoff_secs` (a `Retry-After` is honoured), and after `max_attempts` it becomes a dead letter.
+  After a failure the feed sends one event at a time until one goes through, so a broken receiver costs one request
+  per backoff. A post that went through but whose acknowledgement was lost is sent again when its lease ends:
+  delivery is **at least once**, and receivers de-duplicate by `id`.
+- **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
+  at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
+  and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
+  Metrics, labelled by feed name (operator-chosen, a handful): `teisync_events_pending`, `teisync_events_dead`,
+  `teisync_events_oldest_pending_seconds`, `teisync_events_delivered_total`,
+  `teisync_events_delivery_failures_total`, `teisync_events_dead_lettered_total`, `teisync_events_dropped_total` and
+  `teisync_event_delivery_seconds`.
+- **Configuration.** `[events]` holds the worker's settings and `[[events.feeds]]` the feeds (the secret inline or
+  from `secret_env`). At start the server writes them to storage marked `origin = "config"` and removes config
+  feeds no longer listed, with their events.
+
+A receiver in Node (NestJS shown; any framework that keeps the raw body works):
+
+```ts
+import { Controller, Headers, HttpCode, Post, RawBodyRequest, Req, UnauthorizedException } from '@nestjs/common';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { Request } from 'express';
+
+// main.ts: NestFactory.create(AppModule, { rawBody: true })
+@Controller('teisync')
+export class TeisyncEvents {
+  @Post('events')
+  @HttpCode(204)
+  async receive(@Req() req: RawBodyRequest<Request>, @Headers('teisync-signature') sig = '') {
+    const { t, v1 } = Object.fromEntries(sig.split(',').map((kv) => kv.split('=', 2)));
+    const want = createHmac('sha256', process.env.TEISYNC_WEBHOOK_SECRET!)
+      .update(`${t}.`).update(req.rawBody!).digest();
+    const got = Buffer.from(v1 ?? '', 'hex');
+    const fresh = Math.abs(Date.now() / 1000 - Number(t)) < 300;
+    if (!fresh || got.length !== want.length || !timingSafeEqual(got, want)) throw new UnauthorizedException();
+    for (const event of JSON.parse(req.rawBody!.toString('utf8')).events) {
+      // Skip event.id if already handled (at least once); one space's events arrive in seq order.
+      await this.handle(event);
+    }
+  }
+
+  private async handle(event: { id: string; kind: string; space: string; seq: number }) {}
+}
+```
 
 ---
 
@@ -1066,10 +1153,12 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed; device outbox batches bounded in bytes, app messages coalesced, stalled sends dropped | Bound memory everywhere (#45, T1) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.5: events for the app's backend: a durable outbox per feed, written with each write; signed webhooks with retries, dead letters, retention and per-feed metrics | The backend must learn reliably what happened (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §7.3: revoking a device moves the account to a random box key (`AccountBox`, `SetBox`) and starts a new epoch in its spaces; members may rotate after their own `SetBox` | A revoked device holds the ARK, so the ABK can't leave it out (#45, T5) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
+| 2026-12-05 | §4.2: a change counts once per counter field as the sum of all its contributions (a create's value, a second create, adds), whether it arrives recent or already folded | The simulator found devices holding different totals (#99) |
 | 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
 | 2026-12-05 | §7.4: link from a trusted device: commitment, six-digit code, ARK sealed to the new device and signed by the AIK; `/v1/links`; at most three open, five minutes, audited | Recovery from a trusted device (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

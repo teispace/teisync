@@ -23,7 +23,7 @@ use teisync_blobstore::BlobStore;
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, Hlc, SpaceId, SpaceStatus, TenantId};
 use teisync_gateway::{Gateway, RequestId};
-use teisync_server_core::{CoreError, account_key, ops_from_json};
+use teisync_server_core::{Actor, CoreError, account_key, ops_from_json};
 use teisync_storage::{
     AuditEntry, CommitBatch, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceWrite, StoreError,
     SyncStore,
@@ -210,8 +210,7 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
             a.audit(rid, Some(tenant), "window.put", stream, detail).await;
             (StatusCode::OK, Json(serde_json::json!({ "version": version }))).into_response()
         }
-        Err(CoreError::Store(e)) => store_fail(&e),
-        Err(e) => fail(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => core_fail(&e),
     }
 }
 
@@ -246,8 +245,7 @@ async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
             a.audit(rid, Some(tenant), "changes.write", space, serde_json::json!({ "seq": seq })).await;
             (StatusCode::CREATED, Json(serde_json::json!({ "seq": seq }))).into_response()
         }
-        Err(CoreError::Store(e)) => store_fail(&e),
-        Err(e) => fail(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => core_fail(&e),
     }
 }
 
@@ -258,6 +256,19 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 /// Parses an id given as text (UUID form).
 fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, Response> {
     text.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, format!("{what} is not a valid id")))
+}
+
+/// A core refusal: a full event feed (`retry`) is 503 with `Retry-After`; storage errors as [`store_fail`].
+fn core_fail(e: &CoreError) -> Response {
+    match e {
+        CoreError::Store(e) => store_fail(e),
+        e if e.kind() == teisync_foundation::ErrorKind::Retry => {
+            let mut r = fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+            r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+            r
+        }
+        e => fail(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 fn store_fail(e: &StoreError) -> Response {
@@ -366,7 +377,11 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let detail = serde_json::json!({ "kind": body.kind, "mode": body.mode, "members": members.len() });
     let ns = NewSpace { id, kind: body.kind, mode, parent, created_ms: now_ms() as i64, members: members.clone() };
-    match a.store.create_space(tenant, ns).await {
+    let events = match a.gw.server.events().space_created(tenant, &ns, Actor::admin(), now_ms()) {
+        Ok(e) => e,
+        Err(e) => return core_fail(&e),
+    };
+    match a.store.create_space_with(tenant, ns, events).await {
         Ok(()) => {
             a.gw.publish_members(tenant, id, &members).await;
             a.audit(rid, Some(tenant), "space.create", id, detail).await;
@@ -396,23 +411,25 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
         Err(r) => return r,
     };
     let result = async {
-        let w = a.store.begin_write(tenant, space).await?;
-        w.commit(CommitBatch { members: members.clone(), ..CommitBatch::default() }).await
+        let w = a.store.begin_write(tenant, space).await.map_err(CoreError::from)?;
+        let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
+        let outbox = a.gw.server.events().members(tenant, &space_ref, Actor::admin(), &members, now_ms())?;
+        w.commit(CommitBatch { members: members.clone(), outbox, ..CommitBatch::default() })
+            .await
+            .map_err(CoreError::from)
     }
     .await;
-    match result {
-        Ok(_) => {
-            // Removed members' open connections leave the space at once; added ones join it.
-            a.gw.publish_members(tenant, space, &members).await;
-            let changed: Vec<_> = members
-                .iter()
-                .map(|m| serde_json::json!({ "account": m.account.to_string(), "role": m.role, "state": state_name(m.state) }))
-                .collect();
-            a.audit(rid, Some(tenant), "members.set", space, serde_json::json!({ "members": changed })).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(e) => store_fail(&e),
+    if let Err(e) = result {
+        return core_fail(&e);
     }
+    // Removed members' open connections leave the space at once; added ones join it.
+    a.gw.publish_members(tenant, space, &members).await;
+    let changed: Vec<_> = members
+        .iter()
+        .map(|m| serde_json::json!({ "account": m.account.to_string(), "role": m.role, "state": state_name(m.state) }))
+        .collect();
+    a.audit(rid, Some(tenant), "members.set", space, serde_json::json!({ "members": changed })).await;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn now_ms() -> u64 {
@@ -541,11 +558,20 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
         Err(r) => return r,
     };
     // Read before the delete: afterwards nobody knows who was in it.
+    let info = match a.store.space(tenant, space).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
+        Err(e) => return store_fail(&e),
+    };
     let members = match a.store.members(tenant, space).await {
         Ok(m) => m,
         Err(e) => return store_fail(&e),
     };
-    let orphans = match a.store.space_delete(tenant, space).await {
+    let events = match a.gw.server.events().space_deleted(tenant, &info, Actor::admin(), now_ms()) {
+        Ok(e) => e,
+        Err(e) => return core_fail(&e),
+    };
+    let orphans = match a.store.space_delete(tenant, space, events).await {
         Ok(o) => o,
         Err(e) => return store_fail(&e),
     };

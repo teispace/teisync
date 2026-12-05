@@ -242,7 +242,9 @@ impl<S: SyncStore> Server<S> {
             created_ms: i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX),
             members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
         };
-        match self.store.create_space(tenant, ns).await {
+        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let events = self.events.space_created(tenant, &ns, actor, self.clock.now_ms())?;
+        match self.store.create_space_with(tenant, ns, events).await {
             Ok(()) => Ok(true),
             Err(StoreError::SpaceExists) => {
                 let info = self.store.space(tenant, space).await?;
@@ -414,6 +416,9 @@ impl<S: SyncStore> Server<S> {
             batch.events.push(ev);
         }
 
+        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let space_ref = crate::events::SpaceRef::from(&info);
+        batch.outbox = self.events.members(tenant, &space_ref, actor, &batch.members, self.clock.now_ms())?;
         let changed = batch.members.clone();
         let recipients: Vec<Option<AccountId>> = batch.events.iter().map(|e| e.recipient).collect();
         let payloads: Vec<Vec<u8>> = batch.events.iter().map(|e| e.payload.clone()).collect();
