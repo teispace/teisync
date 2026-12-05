@@ -9,9 +9,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use teisync_auth::TenantAuthenticator;
+use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus};
 use teisync_foundation::{Clock, SystemClock};
-use teisync_gateway::Gateway;
+use teisync_gateway::{Files, Gateway, files_router};
 use teisync_schema::Schema;
 use teisync_server_core::Server;
 use teisync_storage::SyncStore;
@@ -87,11 +88,26 @@ async fn serve<S: SyncStore, B: Bus>(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
     let issuers: HashMap<_, _> = tenants.iter().map(|t| (t.tenant, t.issuer.clone())).collect();
-    let auth = TenantAuthenticator::new(tenants)?;
+    let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()));
-    let gw = Arc::new(Gateway { server, auth: Arc::new(auth), bus: Arc::new(bus), clock });
+    let gw = Arc::new(Gateway { server, auth: auth.clone(), bus: Arc::new(bus), clock: clock.clone() });
     let mut app = teisync_gateway::router(gw);
+    match &config.files {
+        Some(config::Files::Fs { dir, public_url, secret }) => {
+            let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
+            let files = Files { store: store.clone(), auth: auth.clone(), blobs: fs.clone(), clock: clock.clone() };
+            app = app.merge(files_router(Arc::new(files))).merge(fs_routes(fs));
+            info!(dir = %dir.display(), "files on the local disk");
+        }
+        Some(config::Files::S3 { bucket }) => {
+            let s3 = Arc::new(S3BlobStore::from_env(bucket)?);
+            let files = Files { store: store.clone(), auth: auth.clone(), blobs: s3, clock: clock.clone() };
+            app = app.merge(files_router(Arc::new(files)));
+            info!(bucket, "files in S3");
+        }
+        None => info!("files API off (no [files])"),
+    }
     if let Some(token) = config.admin.token.clone() {
         app = app.merge(admin::routes(Arc::new(admin::Admin { store, token, issuers })));
     } else {

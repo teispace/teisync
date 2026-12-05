@@ -21,7 +21,7 @@ use teisync_storage::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Schema migrations, applied in order; `PRAGMA user_version` records the last one.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("0002_blobs.sql")];
 
 type Shared = Arc<Mutex<Connection>>;
 type Guard = OwnedMutexGuard<Connection>;
@@ -390,6 +390,55 @@ impl SyncStore for SqliteStore {
                     Ok((id(s, SpaceId::from_slice, "space id")?, member(a.as_bytes(), *role, *state)?))
                 })
                 .collect()
+        })
+        .await
+    }
+
+    async fn blob_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        size: u64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT DO NOTHING",
+                params![t.as_bytes(), blob, s.as_bytes(), size as i64, now_ms],
+            )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT space_id FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 ORDER BY space_id")
+                .db()?;
+            let raw: Vec<Vec<u8>> = stmt
+                .query_map(params![t.as_bytes(), blob], |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.iter().map(|s| id(s, SpaceId::from_slice, "space id")).collect()
+        })
+        .await
+    }
+
+    async fn space_blob_bytes(&self, t: TenantId, s: SpaceId) -> Result<u64, StoreError> {
+        call(&self.reader, move |conn| {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT coalesce(sum(size), 0) FROM blobs WHERE tenant_id = ?1 AND space_id = ?2",
+                    params![t.as_bytes(), s.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(n as u64)
         })
         .await
     }

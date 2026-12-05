@@ -99,6 +99,30 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send;
 
+    /// Records that `space` holds the file `blob` of `size` bytes. Idempotent; a file may be in several spaces.
+    fn blob_attach(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        blob: [u8; 16],
+        size: u64,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The spaces holding the file `blob` (members of any of them may read it).
+    fn blob_spaces(
+        &self,
+        tenant: TenantId,
+        blob: [u8; 16],
+    ) -> impl Future<Output = Result<Vec<SpaceId>, StoreError>> + Send;
+
+    /// The bytes of files a space holds (for quotas).
+    fn space_blob_bytes(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Every member of a space, by account id.
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;

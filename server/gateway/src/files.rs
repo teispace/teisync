@@ -1,0 +1,263 @@
+//! The files API (design §9): devices ask for presigned URLs, move the bytes themselves, then commit.
+//!
+//! `POST /v1/files/batch` and `POST /v1/files/commit`, with the same bearer token as sync.
+//! - **Upload** needs write access to the space; objects already stored get no URL (chunks are content-addressed,
+//!   so a retry or a duplicate costs nothing).
+//! - **Commit** checks every object is stored, then records that the space holds the file.
+//! - **Download** needs membership of any space that holds the file.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use serde::{Deserialize, Serialize};
+use teisync_auth::{Authenticator, Principal};
+use teisync_blobs::{Addr, BlobId, ObjectKind, object_key};
+use teisync_blobstore::{BlobStore, Presigned};
+use teisync_foundation::{Clock, SpaceId};
+use teisync_server_core::{ROLE_ADMIN, ROLE_WRITER};
+use teisync_storage::{MemberState, SyncStore};
+
+/// How long presigned URLs work.
+pub const URL_TTL: Duration = Duration::from_secs(15 * 60);
+/// The largest chunk or manifest object (a 4 MiB chunk plus encryption overhead, with room).
+pub const MAX_CHUNK_BYTES: u64 = 8 << 20;
+/// The largest direct object or variant.
+pub const MAX_DIRECT_BYTES: u64 = 5 << 30;
+/// Objects per request.
+pub const MAX_OBJECTS: usize = 1000;
+
+/// The files API's parts.
+pub struct Files<S, A, BS> {
+    /// Membership and the file registry.
+    pub store: Arc<S>,
+    /// Checks tokens.
+    pub auth: Arc<A>,
+    /// Where bytes live.
+    pub blobs: Arc<BS>,
+    /// The wall clock.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl<S, A, BS> std::fmt::Debug for Files<S, A, BS> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Files").finish_non_exhaustive()
+    }
+}
+
+/// One object of a file.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectIn {
+    /// `c` chunk, `m` manifest, `d` direct bytes, `v` variant.
+    pub kind: String,
+    /// The chunk or manifest address (64 hex), or the variant name; empty for `d`.
+    #[serde(default)]
+    pub name: String,
+    /// Bytes (uploads).
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchIn {
+    /// `upload` or `download`.
+    operation: String,
+    /// The space (uploads).
+    #[serde(default)]
+    space: String,
+    /// The file's id (32 hex).
+    blob: String,
+    objects: Vec<ObjectIn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitIn {
+    space: String,
+    blob: String,
+    /// The file's size, for quotas.
+    size: u64,
+    objects: Vec<ObjectIn>,
+}
+
+#[derive(Serialize)]
+struct ObjectOut {
+    key: String,
+    /// What to do; `null` when the object is already stored (upload).
+    action: Option<Presigned>,
+}
+
+/// The routes: `POST /v1/files/batch` and `POST /v1/files/commit`.
+pub fn files_router<S: SyncStore, A: Authenticator, BS: BlobStore>(files: Arc<Files<S, A, BS>>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/files/batch", post(batch::<S, A, BS>))
+        .route("/v1/files/commit", post(commit::<S, A, BS>))
+        .with_state(files)
+}
+
+fn fail(status: StatusCode, msg: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The object's key, and whether its size is allowed.
+fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, bool), Response> {
+    let bad = || fail(StatusCode::BAD_REQUEST, "bad object");
+    let (kind, max) = match o.kind.as_str() {
+        "c" => (ObjectKind::Chunk(Addr(unhex(&o.name).ok_or_else(bad)?)), MAX_CHUNK_BYTES),
+        "m" => (ObjectKind::Manifest(Addr(unhex(&o.name).ok_or_else(bad)?)), MAX_CHUNK_BYTES),
+        "d" => (ObjectKind::Direct, MAX_DIRECT_BYTES),
+        "v" => (ObjectKind::Variant(&o.name), MAX_DIRECT_BYTES),
+        _ => return Err(bad()),
+    };
+    let key = object_key(p.tenant, blob, kind).map_err(|_| bad())?;
+    Ok((key, o.size <= max))
+}
+
+impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
+    async fn principal(&self, headers: &HeaderMap) -> Result<Principal, Response> {
+        let token = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
+        self.auth
+            .authenticate(token, self.clock.now_ms())
+            .await
+            .map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))
+    }
+
+    async fn can_write(&self, p: &Principal, space: &str) -> Result<SpaceId, Response> {
+        let space: SpaceId = space.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, "bad space"))?;
+        let m = self
+            .store
+            .membership(p.tenant, space, p.account)
+            .await
+            .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again"))?;
+        if m.is_some_and(|m| m.state == MemberState::Active && matches!(m.role, ROLE_ADMIN | ROLE_WRITER)) {
+            Ok(space)
+        } else {
+            Err(fail(StatusCode::FORBIDDEN, "no write access to this space"))
+        }
+    }
+
+    async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
+        let busy = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
+        let holders = self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
+        for s in holders {
+            if self
+                .store
+                .membership(p.tenant, s, p.account)
+                .await
+                .map_err(busy)?
+                .is_some_and(|m| m.state == MemberState::Active)
+            {
+                return Ok(());
+            }
+        }
+        Err(fail(StatusCode::NOT_FOUND, "no such file"))
+    }
+}
+
+async fn batch<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    State(f): State<Arc<Files<S, A, BS>>>,
+    headers: HeaderMap,
+    Json(body): Json<BatchIn>,
+) -> Response {
+    let p = match f.principal(&headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(blob) = unhex::<16>(&body.blob).map(BlobId::from_bytes) else {
+        return fail(StatusCode::BAD_REQUEST, "bad blob");
+    };
+    if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
+        return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
+    }
+    let upload = match body.operation.as_str() {
+        "upload" => true,
+        "download" => false,
+        _ => return fail(StatusCode::BAD_REQUEST, "operation must be upload or download"),
+    };
+    let allowed = if upload { f.can_write(&p, &body.space).await.map(|_| ()) } else { f.can_read(&p, blob).await };
+    if let Err(r) = allowed {
+        return r;
+    }
+    let mut out = Vec::with_capacity(body.objects.len());
+    for o in &body.objects {
+        let (key, size_ok) = match key_of(&p, blob, o) {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        let action = if upload {
+            if !size_ok {
+                return fail(StatusCode::PAYLOAD_TOO_LARGE, "object too large");
+            }
+            match f.blobs.head(&key).await {
+                Ok(Some(_)) => None,
+                Ok(None) => f.blobs.presign_put(&key, o.size, URL_TTL).await.ok(),
+                Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+            }
+        } else {
+            f.blobs.presign_get(&key, URL_TTL).await.ok()
+        };
+        if action.is_none() && !upload {
+            return fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
+        }
+        out.push(ObjectOut { key, action });
+    }
+    Json(serde_json::json!({ "objects": out })).into_response()
+}
+
+async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    State(f): State<Arc<Files<S, A, BS>>>,
+    headers: HeaderMap,
+    Json(body): Json<CommitIn>,
+) -> Response {
+    let p = match f.principal(&headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let space = match f.can_write(&p, &body.space).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(blob) = unhex::<16>(&body.blob).map(BlobId::from_bytes) else {
+        return fail(StatusCode::BAD_REQUEST, "bad blob");
+    };
+    if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
+        return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
+    }
+    for o in &body.objects {
+        let key = match key_of(&p, blob, o) {
+            Ok((k, _)) => k,
+            Err(r) => return r,
+        };
+        match f.blobs.head(&key).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return fail(StatusCode::CONFLICT, "an object isn't uploaded yet"),
+            Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+        }
+    }
+    let now = f.clock.now_ms() as i64;
+    match f.store.blob_attach(p.tenant, space, *blob.as_bytes(), body.size, now).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+    }
+}

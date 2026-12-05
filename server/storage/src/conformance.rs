@@ -91,6 +91,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     outbox_claim_and_ack(&*store).await;
     status_blocks_writes(&*store).await;
     tenants_are_isolated(&*store).await;
+    blobs_attach_to_spaces(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -360,6 +361,25 @@ pub async fn membership<S: SyncStore>(store: &S) {
     assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), want);
     assert_eq!(store.account_spaces(t, guest).await.unwrap(), vec![]);
     assert_eq!(store.account_spaces(TenantId::new_random(), owner.account).await.unwrap(), vec![]);
+}
+
+/// Files are attached to spaces, idempotently, per tenant.
+pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let blob = [7u8; 16];
+    assert_eq!(store.blob_spaces(t, blob).await.unwrap(), vec![]);
+    store.blob_attach(t, s, blob, 100, NOW_MS).await.unwrap();
+    store.blob_attach(t, s, blob, 100, NOW_MS).await.unwrap();
+    store.blob_attach(t, s2, blob, 100, NOW_MS).await.unwrap();
+    store.blob_attach(t, s, [8u8; 16], 5, NOW_MS).await.unwrap();
+    let mut want = vec![s, s2];
+    want.sort_unstable();
+    assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
+    assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 105);
+    assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

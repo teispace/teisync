@@ -18,6 +18,17 @@ url = "redis://valkey:6379"
 # Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
 # token = "..."
 
+[files]
+# Where file bytes live. "fs": a directory this server serves through signed URLs (one node).
+store = "fs"
+dir = "/var/lib/teisync/files"
+public_url = "https://sync.example.com"
+# 64 hex characters; TEISYNC_FILES_SECRET overrides.
+# secret = "..."
+# Or an S3-compatible bucket (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT):
+# store = "s3"
+# bucket = "teisync-files"
+
 [[tenants]]
 id = "0193a1b2-0000-7000-8000-000000000001"
 issuer = "https://auth.example.com"
