@@ -390,6 +390,10 @@ message Ephemeral {
   bytes payload = 4;
   // Milliseconds after which receivers drop it.
   uint32 ttl_ms = 5;
+  // S to C: the sending account (16 bytes), stamped by the server like device_id.
+  bytes account_id = 6;
+  // C to S: chosen by the client, echoed in an Error that refuses this message.
+  uint64 request_id = 7;
 }
 
 // S to C: a scope has reached seq (also the silent-push payload).

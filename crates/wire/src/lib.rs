@@ -15,7 +15,9 @@
 use std::collections::BTreeMap;
 
 use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value,
+};
 use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
 use teisync_proto::{PROTO_VERSION, ProtoError};
@@ -169,8 +171,14 @@ impl ClientCodec {
         self.requests.clear();
     }
 
-    /// A new request id for `about`, replacing an older request of the same kind and space.
+    /// A new request id for `about`, replacing an older request of the same kind and space. Ephemeral messages
+    /// are many in flight and never answered unless refused, so a space's all share one id that stays.
     fn request(&mut self, about: About) -> u64 {
+        if matches!(about, About::Ephemeral(_))
+            && let Some((&id, _)) = self.requests.iter().find(|(_, a)| **a == about)
+        {
+            return id;
+        }
         self.requests.retain(|_, a| *a != about);
         self.next_request += 1;
         self.requests.insert(self.next_request, about);
@@ -226,6 +234,15 @@ impl ClientCodec {
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
+            Outgoing::Ephemeral { space, channel, payload, ttl_ms } => Body::Ephemeral(pb::Ephemeral {
+                request_id: self.request(About::Ephemeral(space)),
+                space_id: space.as_bytes().to_vec(),
+                channel,
+                device_id: Vec::new(),
+                payload,
+                ttl_ms,
+                account_id: Vec::new(),
+            }),
             Outgoing::Subscribe { id, stream, params } => Body::Subscribe(pb::Subscribe {
                 subscription_id: id,
                 stream,
@@ -283,10 +300,21 @@ impl ClientCodec {
                 payload: k.payload,
             },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
+            Body::Ephemeral(e) => Incoming::Ephemeral {
+                space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
+                channel: e.channel,
+                device: DeviceId::from_bytes(id16(&e.device_id, "ephemeral.device_id")?),
+                account: AccountId::from_bytes(id16(&e.account_id, "ephemeral.account_id")?),
+                payload: e.payload,
+                ttl_ms: e.ttl_ms,
+            },
             Body::Error(e) => Incoming::Error {
                 kind: error_kind(e.code),
                 message: e.message,
-                about: if e.request_id == 0 { None } else { self.requests.remove(&e.request_id) },
+                about: match self.requests.get(&e.request_id).copied() {
+                    Some(a @ About::Ephemeral(_)) => Some(a),
+                    _ => self.requests.remove(&e.request_id),
+                },
             },
             Body::StreamStatus(st) => match st.error {
                 Some(e) => {
@@ -371,6 +399,16 @@ impl ServerCodec {
                 ClientFrame::Msg(Outgoing::Pull { space, after: cursor_seq(&f.page_token) })
             }
             Body::Ping(_) => ClientFrame::Msg(Outgoing::Ping),
+            Body::Ephemeral(e) => {
+                let space = SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?);
+                self.requests.insert(About::Ephemeral(space), e.request_id);
+                ClientFrame::Msg(Outgoing::Ephemeral {
+                    space,
+                    channel: e.channel,
+                    payload: e.payload,
+                    ttl_ms: e.ttl_ms,
+                })
+            }
             Body::Subscribe(sub) => ClientFrame::Msg(Outgoing::Subscribe {
                 id: sub.subscription_id,
                 stream: sub.stream,
@@ -423,6 +461,17 @@ impl ServerCodec {
                 payload,
                 prev_seq: prev.0,
             }),
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
+                Body::Ephemeral(pb::Ephemeral {
+                    space_id: space.as_bytes().to_vec(),
+                    channel,
+                    device_id: device.as_bytes().to_vec(),
+                    payload,
+                    ttl_ms,
+                    account_id: account.as_bytes().to_vec(),
+                    request_id: 0,
+                })
+            }
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })
             }

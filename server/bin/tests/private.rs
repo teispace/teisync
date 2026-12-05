@@ -16,6 +16,7 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" } }
+[channels.location]
 "#;
 const SECRET: &str = "a dev-only secret of at least thirty-two bytes";
 const TENANT: &str = "0193a1b2-0000-7000-8000-000000000002";
@@ -64,11 +65,13 @@ async fn two_accounts_share_a_private_space() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     let server_db = dir.join("server.db");
+    std::fs::write(dir.join("schema.toml"), SCHEMA).unwrap();
     std::fs::write(
         dir.join("teisync.toml"),
         format!(
             r#"
 listen = "{addr}"
+schema = "{schema}"
 [storage]
 url = "sqlite:{db}"
 [[tenants]]
@@ -77,7 +80,8 @@ issuer = "{ISSUER}"
 audiences = ["teisync"]
 hs256_dev_secret = "{SECRET}"
 "#,
-            db = server_db.display()
+            db = server_db.display(),
+            schema = dir.join("schema.toml").display()
         ),
     )
     .unwrap();
@@ -157,6 +161,11 @@ hs256_dev_secret = "{SECRET}"
     eventually("alice reads bob's reply", || body(&a, space, reply) == Some(Value::from("bringing the spare tube")))
         .await;
 
+    // Live location is sealed too: the server routes ciphertext that only members open.
+    a.send(space, "location", Value::from("27.70,85.32"), 0);
+    let seen = |c: &Client| c.presence(space, "location").first().and_then(|e| e.value.clone());
+    eventually("bob sees alice's location", || seen(&b) == Some(Value::from("27.70,85.32"))).await;
+
     // The server holds ciphertext only; the devices never store the account root key.
     let server = db_bytes(&server_db);
     assert!(contains(&server, b"notes"), "the scan sees the space it stored");
@@ -177,6 +186,9 @@ hs256_dev_secret = "{SECRET}"
     let (late, _) = b.write(space, |w| w.create("note", [("body", "can I still write?".into())])).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(body(&a, space, late), None, "the server refuses a removed member's writes");
+    a.send(space, "location", Value::from("27.71,85.30"), 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(seen(&b), Some(Value::from("27.71,85.30")), "bob can't open the new epoch's location");
 
     // Alice's keys survive a restart: the same root key opens the stored keyring.
     drop(a);
