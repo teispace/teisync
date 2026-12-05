@@ -428,6 +428,20 @@ pub struct StoredDevice {
     pub revoked_ms: Option<i64>,
 }
 
+/// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the
+/// devices it keeps).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountDevice {
+    /// The device.
+    pub device: DeviceId,
+    /// Its certificate, as the device sent it.
+    pub cert: Vec<u8>,
+    /// When it registered (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it was revoked; `None` while active.
+    pub revoked_ms: Option<i64>,
+}
+
 /// A list of records the app's backend published for a stream (design §6.4): a ranked feed, a post's comments.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StoredWindow {

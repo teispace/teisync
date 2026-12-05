@@ -3,6 +3,9 @@
 //! - `POST /v1/devices` `{"cert": "<hex of the postcard DeviceCert>", "card": "<hex of the AccountCard>"}`:
 //!   registers this device's signing key, and publishes the account's card (its box key, signed by the same
 //!   identity) when given (204). Do it once after sign-in, before pushing to or joining private spaces.
+//! - `GET /v1/devices`: the account's devices, oldest first: `{"devices": [{"device", "cert": "<hex>",
+//!   "created_ms", "revoked_ms"}]}`. The account checks each certificate itself (they are signed by its
+//!   identity); a device that revokes another hands the account's new box key to the active ones.
 //! - `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone): its key stops working,
 //!   its open connections close, and it can't connect again (204, or 404 when it wasn't active).
 
@@ -21,7 +24,7 @@ use teisync_server_core::CoreError;
 use teisync_storage::SyncStore;
 
 use crate::Gateway;
-use crate::rest::{fail, principal, unhex_vec};
+use crate::rest::{fail, hex, principal, unhex_vec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +37,7 @@ struct CertIn {
 /// The routes, on the gateway's state.
 pub fn devices_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> axum::Router {
     axum::Router::new()
-        .route("/v1/devices", post(register::<S, A, B>))
+        .route("/v1/devices", post(register::<S, A, B>).get(list::<S, A, B>))
         .route("/v1/devices/{device}", delete(remove::<S, A, B>))
         .with_state(gw)
 }
@@ -71,6 +74,33 @@ async fn register<S: SyncStore, A: Authenticator, B: Bus>(
         return refusal(&e);
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn list<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match gw.server.devices(p.tenant, p.account).await {
+        Ok(list) => {
+            let devices: Vec<_> = list
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "device": d.device.to_string(),
+                        "cert": hex(&d.cert),
+                        "created_ms": d.created_ms,
+                        "revoked_ms": d.revoked_ms,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "devices": devices })).into_response()
+        }
+        Err(e) => refusal(&e),
+    }
 }
 
 async fn remove<S: SyncStore, A: Authenticator, B: Bus>(

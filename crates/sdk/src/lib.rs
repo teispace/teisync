@@ -48,6 +48,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub use ephemeral::Ephemeral;
 #[cfg(feature = "files")]
 pub use files::{FileMode, FilesConfig};
+#[cfg(feature = "private")]
+pub use private::AccountDevice;
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
@@ -655,6 +657,29 @@ impl Client {
     pub async fn decline(&self, space: SpaceId) -> Result<(), Error> {
         let events = self.ring()?.answer_events(space, false, self.clock.0.now_ms())?;
         self.keys()?.post(space, events).await
+    }
+
+    /// This account's devices as the server lists them, oldest first, revoked ones included (each certificate
+    /// checked against the account's identity). Show them so the user can revoke one they don't recognise.
+    #[cfg(feature = "private")]
+    pub async fn devices(&self) -> Result<Vec<AccountDevice>, Error> {
+        self.keys()?.devices().await
+    }
+
+    /// Revokes one of this account's devices (a lost phone) and moves the account's keys on, so it can't read
+    /// anything written from now on (design §7.3):
+    ///
+    /// - the server removes the device;
+    /// - the account moves to a new box key, sealed only to its active devices;
+    /// - every private space it is in starts a new key epoch, wrapped to box keys the revoked device doesn't hold.
+    ///
+    /// The devices that remain keep every older key, so history stays readable. Needs the network; when part of it
+    /// fails, the error is returned and the background task finishes the rest. The revoked device keeps the
+    /// account root key, so it must also lose its sign-in (end its sessions at the identity provider): one that
+    /// can still sign in as the account could register itself again.
+    #[cfg(feature = "private")]
+    pub async fn revoke_device(&self, device: DeviceId) -> Result<(), Error> {
+        self.keys()?.revoke(device).await
     }
 
     /// Removes an account by its id (its card names its identity).

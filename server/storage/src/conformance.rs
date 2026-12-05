@@ -425,6 +425,17 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.device(t, a, d1).await.unwrap(), Some(revoked), "the first revocation's time stays");
     assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Revoked);
     assert_eq!(store.device_key(t, a, d2).await.unwrap(), Some([21; 32]));
+
+    let mut listed = store.account_devices(t, a).await.unwrap();
+    listed.sort_by_key(|d| d.device);
+    let mut want = vec![
+        crate::AccountDevice { device: d1, cert: vec![1], created_ms: NOW_MS, revoked_ms: Some(NOW_MS) },
+        crate::AccountDevice { device: d2, cert: vec![2], created_ms: NOW_MS, revoked_ms: None },
+    ];
+    want.sort_by_key(|d| d.device);
+    assert_eq!(listed, want, "every device, the revoked one marked");
+    assert_eq!(store.account_devices(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
+    assert_eq!(store.account_devices(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.

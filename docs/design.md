@@ -344,6 +344,7 @@ connected members and are never stored, logged or replayed: a device that is off
 Account Root Key ARK: 32 random bytes per account; never derived from a password
 ├─ HKDF → AIK  Ed25519  account identity: certifies devices and recovery records
 ├─ HKDF → ABK  X25519   account box: HPKE recipient for invites and epoch keys
+│        (after a device is revoked: a random box key, generation n, sealed to each remaining device)
 └─ HKDF → AVK  32 B     wraps the account's key-ring backup
 Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient),
    sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key for the local database
@@ -379,6 +380,42 @@ signed.
   Old data is not re-encrypted.
 - A backward key chain gives new members history, if the space's policy allows.
 - A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- **Revoking a device** (`Client::revoke_device`) moves the account's keys on, so the device reads nothing
+  written afterwards. Every device of an account holds the ARK, and the ABK derives from it, so a new epoch
+  wrapped to the ABK would still open on the revoked device. Instead:
+  1. The server removes the device (`DELETE /v1/devices/{id}`).
+  2. The revoking device makes a **random box key** (generation n+1, not derived from the ARK) and posts an
+     `AccountBox` (`PUT /v1/account/box`, with the new card): every generation's seed so far, HPKE-sealed to each
+     active device's own box key (DBK, from the certificates `GET /v1/devices` lists), signed by the AIK. The
+     server checks the signature against the pinned identity, that the card names the same box key, and that the
+     generation doesn't go down; from then on a card with another box key doesn't replace it.
+  3. In every private space the account is in, it posts `SetBox` (its own member entry; the server takes only the
+     box key the account published) and, as a member, `Rotate` with the new epoch key wrapped to every member and
+     invitee at the box key the log names. A member that isn't an admin may rotate only right after its own
+     `SetBox`, and only an admin or the epoch's rotator may hand out its key (devices and the server check both).
+     Invitees only move their box.
+  4. The posting device holds the space until its events are applied (as for a removal, #64, #66), so it seals
+     nothing more with the old epoch. A remaining device seals with the old epoch until the rotation reaches it,
+     as after any rotation.
+
+  Devices keep every box generation and every epoch key, so history stays readable. A device that sees a wrap to
+  a box key it doesn't hold parks it and fetches the account box (`GET /v1/account/box`); a device that joined
+  after the box moved (with a recovery code, say) has no grant yet, and another device of the account adds one
+  (same generation) when it sees the new device's certificate. A failed or interrupted revoke is finished by the
+  background task: the box key is kept as pending until the server has it, and a space whose log names an older
+  box is rekeyed.
+
+  *Threat model.* The adversary is the revoked device, keeping everything it had: the ARK, every key it opened,
+  its device keys, and every ciphertext the server holds. Data sealed under an epoch started by the revocation is
+  safe from it: that epoch's key is wrapped only to other accounts' box keys and to this account's new box key,
+  whose seed is sealed only to devices it isn't. The server sees seeds and keys only sealed. Limits: (a) it holds
+  the AIK, so it must also lose its sign-in (session revocation at the server and the identity provider): one that
+  can still sign in as the account can register a new device certificate, which the next grant would include, or
+  publish a box key of its own; only a new ARK ("lock everything") removes the AIK, and that is later work. (b)
+  Writes a remaining device seals before the rotation reaches it use the old epoch. (c) The server can withhold a
+  grant or a rotation (availability, not secrecy), and a server colluding with the revoked device can replay its
+  old AIK signatures; members can't tell a box move from the account's own. (d) A recovery code restores the ARK
+  only; box keys made after the code was saved come from another device of the account.
 - **Invitations** need an answer. An admin signs `Invite` (account, box key, role) and wraps keys to the invitee
   at once, so no admin has to be online later. The invitee signs `Accept` or `Decline`; an admin can take an
   invitation back with `Remove`. The server mirrors it as an invited membership: the invitee pulls the key log,
@@ -869,4 +906,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
+| 2026-12-05 | §7.3: revoking a device moves the account to a random box key (`AccountBox`, `SetBox`) and starts a new epoch in its spaces; members may rotate after their own `SetBox` | A revoked device holds the ARK, so the ABK can't leave it out (#45, T5) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

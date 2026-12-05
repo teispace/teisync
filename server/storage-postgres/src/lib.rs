@@ -17,11 +17,11 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
-    StoredWindow, SyncStore, plan_commit,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome,
+    DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -915,6 +915,25 @@ impl SyncStore for PgStore {
             <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))
         })
         .transpose()
+    }
+
+    async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT device_id, cert, created_ms, revoked_ms FROM devices
+                 WHERE tenant_id = $1 AND account_id = $2 ORDER BY created_ms, device_id",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter()
+            .map(|r| {
+                let device =
+                    DeviceId::from_bytes(<[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("device id"))?);
+                Ok(AccountDevice { device, cert: get(r, 1)?, created_ms: get(r, 2)?, revoked_ms: get(r, 3)? })
+            })
+            .collect()
     }
 
     async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {

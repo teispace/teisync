@@ -25,7 +25,10 @@
 //! - **convergence:** each device's stored state equals a fresh device that only read the server's log, and the
 //!   server's materialised records in readable spaces; in the private space every device holds the same state and
 //!   the server only ever held ciphertext;
-//! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine.
+//! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine;
+//! - **revocation:** when the run revokes one of the first account's devices, the account moves to a new box key
+//!   and the private space to a new epoch; every other device opens it, and the revoked device, even fed the
+//!   whole key log, holds no key of that epoch or after.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -33,8 +36,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use teisync_client::{Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine};
-use teisync_crypto::delivery::AccountCard;
-use teisync_crypto::keys::AccountKeys;
+use teisync_crypto::delivery::{AccountBox, AccountCard};
+use teisync_crypto::keys::{AccountKeys, DeviceCert};
 use teisync_foundation::{AccountId, ChangeId, Clock, CollectionId, RecordId, Seq, SpaceId, TenantId, Value};
 use teisync_merge::Record;
 use teisync_schema::Schema;
@@ -96,6 +99,8 @@ pub struct Config {
     pub pull_rows: u32,
     /// Chance that new changes go out as a poke (the device pulls) instead of inline.
     pub poke: f64,
+    /// Whether the first account revokes one of its devices (needs the private space and a second device).
+    pub revoke: bool,
 }
 
 impl Config {
@@ -117,7 +122,15 @@ impl Config {
             clock_ahead_ms: if r.chance(0.2) { r.below(9 * 60_000) } else { 0 },
             pull_rows: [3, 10, 500][r.below(3) as usize],
             poke: r.unit() * 0.5,
+            revoke: false,
         }
+        .with_revoke(&mut r)
+    }
+
+    fn with_revoke(mut self, r: &mut Rng) -> Self {
+        // Drawn last, so the other knobs stay what they were for every seed.
+        self.revoke = self.private && self.devices >= 3 && r.chance(0.6);
+        self
     }
 }
 
@@ -142,6 +155,8 @@ pub struct Report {
     pub duplicates: u64,
     /// Virtual time from healing to quiet, in ms.
     pub settle_ms: u64,
+    /// Devices revoked (and the private space rekeyed).
+    pub revoked: u64,
 }
 
 /// A failed run: what broke, and the last things that happened.
@@ -263,6 +278,15 @@ struct Device {
     id: teisync_foundation::DeviceId,
 }
 
+/// A device revoked during the run.
+#[derive(Default)]
+struct Revocation {
+    /// The revoked device, once the first account revoked one.
+    device: Option<usize>,
+    /// The first account's new box key isn't on the server yet.
+    box_pending: bool,
+}
+
 /// One simulated world.
 pub struct Sim {
     cfg: Config,
@@ -285,6 +309,7 @@ pub struct Sim {
     private_id: SpaceId,
     /// Whether the second account was added to the private space yet.
     second_added: bool,
+    revocation: Revocation,
     trace: VecDeque<String>,
     report: Report,
     healing: bool,
@@ -309,6 +334,7 @@ impl std::fmt::Debug for Sim {
 
 impl Sim {
     /// Builds the world for `cfg`: the server database, the accounts, the spaces and the devices.
+    #[allow(clippy::too_many_lines)] // one world's setup, in order
     pub fn new(cfg: Config) -> R<Self> {
         let rng = Rng::new(cfg.seed);
         let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
@@ -348,6 +374,7 @@ impl Sim {
             private: None,
             private_id,
             second_added: false,
+            revocation: Revocation::default(),
             trace: VecDeque::new(),
             report: Report::default(),
             healing: false,
@@ -855,6 +882,7 @@ impl Sim {
                 self.post_keys(i, s, &[e])?;
             }
         }
+        self.revocation()?;
         if !self.second_added && self.devs[0].online && self.devs[0].ring.current(space).is_some() {
             let server = self.server.as_ref().ok_or("no server")?;
             let other = self.accounts[1].0;
@@ -872,8 +900,88 @@ impl Sim {
         Ok(())
     }
 
+    /// Revoking a device, as `Client::revoke_device` and the SDK's background task do it: once the second account
+    /// joined, device 0 revokes the first account's last other device, publishes a new box key for the devices
+    /// left, and rekeys the private space; the other devices fetch the box key when wraps wait for it.
+    fn revocation(&mut self) -> R<()> {
+        if !self.cfg.revoke || self.server.is_none() {
+            return Ok(());
+        }
+        let account = self.accounts[0].0;
+        if self.revocation.device.is_none() && self.second_added && (self.healing || self.rng.chance(0.1)) {
+            let i = (1..self.devs.len()).rev().find(|i| self.devs[*i].account == 0).ok_or("no second device")?;
+            self.devs[i].online = false;
+            self.reset(i, "revoked")?;
+            let server = self.server.as_ref().ok_or("no server")?;
+            self.rt.block_on(server.revoke_device(self.tenant, account, self.devs[i].id)).map_err(err("revoke"))?;
+            self.revocation.device = Some(i);
+            self.report.revoked += 1;
+            self.revocation.box_pending = true;
+            self.log(format!("dev{i} revoked"));
+        }
+        if self.revocation.box_pending && self.devs[0].online {
+            let server = self.server.as_ref().ok_or("no server")?;
+            let listed = self.rt.block_on(server.devices(self.tenant, account)).map_err(err("devices"))?;
+            let keep: Vec<_> = listed
+                .iter()
+                .filter(|d| d.revoked_ms.is_none())
+                .filter_map(|d| DeviceCert::from_bytes(&d.cert).ok()?.verify().ok())
+                .map(|(d, public)| (d, public.boxk))
+                .collect();
+            let d = &mut self.devs[0];
+            let ab = if d.ring.box_pending() {
+                d.ring.account_box(&keep).map_err(err("account box"))?.ok_or("no box")?
+            } else {
+                d.ring.set_box_pending(&mut d.store, true).map_err(err("box pending"))?;
+                d.ring.rotate_box(&mut d.store, &keep).map_err(err("rotate box"))?
+            };
+            let card = d.ring.card().map_err(err("card"))?.to_bytes().map_err(err("card"))?;
+            let ab = ab.to_bytes().map_err(err("account box"))?;
+            match self.rt.block_on(server.set_account_box(self.tenant, account, &card, &ab)) {
+                Ok(()) => {
+                    let d = &mut self.devs[0];
+                    d.ring.set_box_pending(&mut d.store, false).map_err(err("box pending"))?;
+                    self.revocation.box_pending = false;
+                    self.log("dev0 published a new box key");
+                }
+                Err(e) => self.log(format!("dev0 box refused: {e}")),
+            }
+        }
+        if !self.revocation.box_pending && self.devs[0].online && !self.devs[0].ring.stale_spaces().is_empty() {
+            let server = self.server.as_ref().ok_or("no server")?;
+            let listed = self.rt.block_on(server.devices(self.tenant, account)).map_err(err("devices"))?;
+            let certs: Vec<DeviceCert> = listed.iter().filter_map(|d| DeviceCert::from_bytes(&d.cert).ok()).collect();
+            for s in self.devs[0].ring.stale_spaces() {
+                if let Some(rekey) = self.devs[0].ring.rekey_events(s).map_err(err("rekey"))? {
+                    // The revoked device's certificate too, when it never announced itself: it may have pushed.
+                    let mut events = self.devs[0].ring.missing_certs(s, &certs).map_err(err("certs"))?;
+                    events.extend(rekey);
+                    self.post_keys(0, s, &events)?;
+                }
+            }
+        }
+        for i in 0..self.devs.len() {
+            if Some(i) == self.revocation.device || !self.devs[i].online || !self.devs[i].ring.wants_box() {
+                continue;
+            }
+            let server = self.server.as_ref().ok_or("no server")?;
+            let Some(b) = self.rt.block_on(server.account_box(self.tenant, account)).map_err(err("box"))? else {
+                continue;
+            };
+            let ab = AccountBox::from_bytes(&b).map_err(err("account box"))?;
+            let d = &mut self.devs[i];
+            if d.ring.add_box(&mut d.store, &ab).map_err(err("add box"))? {
+                self.event(i, Event::KeysChanged)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One random local transaction on device `i`.
     fn write(&mut self, i: usize) -> R<()> {
+        if Some(i) == self.revocation.device {
+            return Ok(());
+        }
         let d = &self.devs[i];
         let mut spaces = vec![self.shared, self.personal[d.account]];
         if let Some(p) = self.private
@@ -987,7 +1095,7 @@ impl Sim {
             }
             if self.rng.chance(self.cfg.flap) {
                 let i = self.rng.below(n) as usize;
-                self.devs[i].online = !self.devs[i].online;
+                self.devs[i].online = !self.devs[i].online && Some(i) != self.revocation.device;
                 self.log(format!("dev{i} {}", if self.devs[i].online { "online" } else { "offline" }));
                 if !self.devs[i].online {
                     self.reset(i, "went offline")?;
@@ -1033,7 +1141,7 @@ impl Sim {
             self.start_server().map_err(|e| self.fail(e))?;
         }
         for i in 0..self.devs.len() {
-            self.devs[i].online = true;
+            self.devs[i].online = Some(i) != self.revocation.device;
             self.reset(i, "heal").map_err(|e| self.fail(e))?;
         }
         loop {
@@ -1048,6 +1156,7 @@ impl Sim {
         }
         self.report.settle_ms = self.now() - healed_at;
         self.check().map_err(|e| self.fail(e))?;
+        self.check_revoked().map_err(|e| self.fail(e))?;
         Ok(self.report.clone())
     }
 
@@ -1069,9 +1178,22 @@ impl Sim {
         if self.private.is_some() && !self.second_added {
             return Ok(false);
         }
+        if self.cfg.revoke
+            && (self.revocation.device.is_none()
+                || self.revocation.box_pending
+                || !self.devs[0].ring.stale_spaces().is_empty())
+        {
+            return Ok(false);
+        }
         let server = self.server.as_ref().ok_or("no server")?;
         for i in 0..self.devs.len() {
+            if Some(i) == self.revocation.device {
+                continue;
+            }
             let d = &self.devs[i];
+            if d.ring.wants_box() {
+                return Ok(false);
+            }
             if d.conn.is_none() || d.engine.status() != teisync_client::SyncStatus::Live {
                 return Ok(false);
             }
@@ -1155,6 +1277,10 @@ impl Sim {
             if let Some(c) = d.acked.iter().find(|c| !logged.contains(c)) {
                 return Err(format!("dev{i}: change {c} was acknowledged but is not in the server's log"));
             }
+            // A revoked device's unsent writes are lost with it.
+            if Some(i) == self.revocation.device {
+                continue;
+            }
             if let Some(c) = d.committed.iter().find(|c| !logged.contains(c)) {
                 return Err(format!("dev{i}: change {c} was committed locally but never reached the server"));
             }
@@ -1174,7 +1300,8 @@ impl Sim {
                 return Err(format!("space {s}: the server's materialised records differ from the log's"));
             }
             for (i, d) in self.devs.iter().enumerate() {
-                if !self.spaces_of(i).contains(&s) {
+                // A revoked device stopped syncing.
+                if !self.spaces_of(i).contains(&s) || Some(i) == self.revocation.device {
                     continue;
                 }
                 if state(&d.store, s)? != want {
@@ -1186,6 +1313,9 @@ impl Sim {
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
             for (i, d) in self.devs.iter().enumerate() {
+                if Some(i) == self.revocation.device {
+                    continue;
+                }
                 if d.ring.current(p).is_none() {
                     return Err(format!("dev{i} never got the private space's key"));
                 }
@@ -1198,6 +1328,40 @@ impl Sim {
                     Some(_) => {}
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// After a revocation: the space moved to an epoch the first account started after its `SetBox`; every other
+    /// device holds its key; the revoked device, fed every key event the server holds for its account (as a
+    /// server that leaks would), opens no key of that epoch or after, and has no grant of the new box key.
+    fn check_revoked(&mut self) -> R<()> {
+        let (Some(p), Some(r)) = (self.private, self.revocation.device) else { return Ok(()) };
+        let me = self.accounts[0].1.identity_public();
+        let log = self.devs[0].ring.log(p).ok_or("no log")?;
+        let epoch = (1..=log.epoch()).rev().find(|e| log.rotator(*e) == Some(me)).ok_or("the space never rotated")?;
+        for (i, d) in self.devs.iter().enumerate() {
+            if Some(i) != self.revocation.device && d.ring.epoch(p, epoch).is_none() {
+                return Err(format!("dev{i} never got the key of epoch {epoch}"));
+            }
+        }
+        let server = self.server.as_ref().ok_or("no server")?;
+        let account = self.accounts[0].0;
+        let page = self
+            .rt
+            .block_on(server.store().key_events_after(self.tenant, p, account, Seq::ZERO, 100_000))
+            .map_err(err("key events"))?;
+        let b = self.rt.block_on(server.account_box(self.tenant, account)).map_err(err("box"))?.ok_or("no box")?;
+        let ab = AccountBox::from_bytes(&b).map_err(err("account box"))?;
+        let d = &mut self.devs[r];
+        for e in page.events {
+            d.ring.receive(&mut d.store, p, e.seq, &e.payload).map_err(err("receive"))?;
+        }
+        if d.ring.add_box(&mut d.store, &ab).is_ok() {
+            return Err(format!("dev{r} opened the account box after it was revoked"));
+        }
+        if let Some(e) = (epoch..=log.epoch()).find(|e| d.ring.epoch(p, *e).is_some()) {
+            return Err(format!("dev{r} opened the key of epoch {e} after it was revoked"));
         }
         Ok(())
     }

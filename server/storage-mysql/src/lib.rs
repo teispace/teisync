@@ -21,11 +21,11 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
-    StoredWindow, SyncStore, plan_commit,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome,
+    DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -319,6 +319,9 @@ fn statements(sql: &str) -> impl Iterator<Item = String> + '_ {
         .map(|s| s.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n"))
         .filter(|s| !s.trim().is_empty())
 }
+
+/// A `devices` row: id, certificate, created, revoked.
+type DeviceRow = (Vec<u8>, Vec<u8>, i64, Option<i64>);
 
 impl SyncStore for MyStore {
     type Write<'a> = MyWrite;
@@ -943,6 +946,25 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("device key"))).transpose()
+    }
+
+    async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<DeviceRow> = c
+            .exec(
+                "SELECT device_id, cert, created_ms, revoked_ms FROM devices
+                 WHERE tenant_id = ? AND account_id = ? ORDER BY created_ms, device_id",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+        rows.into_iter()
+            .map(|(d, cert, created_ms, revoked_ms)| {
+                let device =
+                    DeviceId::from_bytes(<[u8; 16]>::try_from(d.as_slice()).map_err(|_| corrupt("device id"))?);
+                Ok(AccountDevice { device, cert, created_ms, revoked_ms })
+            })
+            .collect()
     }
 
     async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
