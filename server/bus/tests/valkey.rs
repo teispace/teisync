@@ -31,6 +31,7 @@ async fn fans_out_across_nodes() {
     let Some(url) = url() else { return };
     let node_a = ValkeyBus::connect(&url).await.unwrap();
     let node_b = ValkeyBus::connect(&url).await.unwrap();
+    node_a.ping().await.unwrap();
     let t = fresh_topic();
     let mut a1 = node_a.subscribe(&t).await.unwrap();
     let mut a2 = node_a.subscribe(&t).await.unwrap();

@@ -3,8 +3,8 @@
 //! - `POST /v1/devices` `{"cert": "<hex of the postcard DeviceCert>", "card": "<hex of the AccountCard>"}`:
 //!   registers this device's signing key, and publishes the account's card (its box key, signed by the same
 //!   identity) when given (204). Do it once after sign-in, before pushing to or joining private spaces.
-//! - `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone); its key stops working at
-//!   its next handshake (204, or 404 when it wasn't active).
+//! - `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone): its key stops working,
+//!   its open connections close, and it can't connect again (204, or 404 when it wasn't active).
 
 use std::sync::Arc;
 
@@ -52,7 +52,7 @@ async fn register<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<CertIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -78,13 +78,16 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
     Path(device): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
     let Ok(device) = device.parse::<DeviceId>() else { return fail(StatusCode::BAD_REQUEST, "bad device") };
     match gw.server.revoke_device(p.tenant, p.account, device).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            gw.publish_device_removed(p.tenant, p.account, device).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => fail(StatusCode::NOT_FOUND, "no such active device"),
         Err(e) => refusal(&e),
     }

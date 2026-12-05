@@ -545,7 +545,7 @@ fn two_engines_sync_through_the_gateway() {
             members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
         };
         server.store().create_space(tenant, ns).await.unwrap();
-        let gw = Arc::new(Gateway { server, auth: Arc::new(auth), bus: Arc::new(MemoryBus::new()), clock });
+        let gw = Arc::new(Gateway::new(server, Arc::new(auth), Arc::new(MemoryBus::new()), clock));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(gw)).await });

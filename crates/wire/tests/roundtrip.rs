@@ -82,14 +82,30 @@ fn every_message_survives_the_wire() {
     assert_eq!(to_server(&mut c, &mut s, pull_keys.clone()), ClientFrame::Msg(pull_keys));
     // An error about a request comes back tagged with it, so only that request fails.
     for about in [About::Pull(space), About::PullKeys(space)] {
-        let m = Incoming::Error { kind: ErrorKind::Forbidden, message: "not a member".into(), about: Some(about) };
+        let m = Incoming::Error {
+            kind: ErrorKind::Forbidden,
+            message: "not a member".into(),
+            about: Some(about),
+            retry_after_ms: 0,
+        };
         assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
     }
     to_server(&mut c, &mut s, Outgoing::Pull { space, after: Seq(7) });
-    let m = Incoming::Error { kind: ErrorKind::NotFound, message: "gone".into(), about: Some(About::Pull(space)) };
+    let m = Incoming::Error {
+        kind: ErrorKind::NotFound,
+        message: "gone".into(),
+        about: Some(About::Pull(space)),
+        retry_after_ms: 0,
+    };
     assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
-    let late = Incoming::Error { kind: ErrorKind::NotFound, message: "gone".into(), about: Some(About::Pull(space)) };
-    let untagged = Incoming::Error { kind: ErrorKind::NotFound, message: "gone".into(), about: None };
+    let late = Incoming::Error {
+        kind: ErrorKind::NotFound,
+        message: "gone".into(),
+        about: Some(About::Pull(space)),
+        retry_after_ms: 0,
+    };
+    let untagged =
+        Incoming::Error { kind: ErrorKind::NotFound, message: "gone".into(), about: None, retry_after_ms: 0 };
     assert_eq!(to_client(&mut c, &mut s, late), untagged, "an answered request isn't matched twice");
     for m in [
         Incoming::Changes { space, after: Seq(7), changes: vec![(Seq(8), Envelope::Plain(cs))] },
@@ -99,7 +115,8 @@ fn every_message_survives_the_wire() {
         Incoming::KeyEvent { space, seq: Seq(6), prev: Seq(4), payload: vec![1, 2, 3] },
         Incoming::KeyEvent { space, seq: Seq(9), prev: Seq(6), payload: vec![] },
         Incoming::Pong { server_ms: 5 },
-        Incoming::Error { kind: ErrorKind::Unauthorized, message: "expired".into(), about: None },
+        Incoming::Error { kind: ErrorKind::Unauthorized, message: "expired".into(), about: None, retry_after_ms: 0 },
+        Incoming::Error { kind: ErrorKind::Quota, message: "slow down".into(), about: None, retry_after_ms: 1500 },
     ] {
         assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
     }

@@ -43,6 +43,8 @@ pub struct KeyPosted {
     pub seqs: Vec<Seq>,
     /// Per account: the `KeyEvent`s for its connections (members, and accounts this post removed).
     pub deliveries: Vec<(AccountId, Vec<Incoming>)>,
+    /// The membership changes the post made (accounts added, re-roled or removed), for open connections.
+    pub members: Vec<Member>,
 }
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
@@ -140,6 +142,12 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<bool, CoreError> {
         if kind.is_empty() || kind.len() > 64 {
             return Err(invalid("a space kind is 1 to 64 bytes"));
+        }
+        let max = self.config.limits.max_spaces_per_account;
+        let mine = self.store.account_spaces(tenant, account).await?;
+        // A retry of a create that went through is not a new space.
+        if mine.len() >= max && !mine.iter().any(|(s, _)| *s == space) {
+            return Err(refused(ErrorKind::Quota, format!("an account is in at most {max} spaces")));
         }
         let ns = NewSpace {
             id: space,
@@ -309,6 +317,7 @@ impl<S: SyncStore> Server<S> {
             batch.events.push(ev);
         }
 
+        let changed = batch.members.clone();
         let recipients: Vec<Option<AccountId>> = batch.events.iter().map(|e| e.recipient).collect();
         let payloads: Vec<Vec<u8>> = batch.events.iter().map(|e| e.payload.clone()).collect();
         let seqs = match self.store.key_append(tenant, space, batch).await? {
@@ -344,7 +353,7 @@ impl<S: SyncStore> Server<S> {
                 (a, key_run(space, first, mine, last, false))
             })
             .collect();
-        Ok(KeyPosted { space, seqs, deliveries })
+        Ok(KeyPosted { space, seqs, deliveries, members: changed })
     }
 
     /// The key events after `after` for this session's account, closed by an empty event; a `KeyPoke` follows

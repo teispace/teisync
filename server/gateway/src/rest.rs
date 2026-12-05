@@ -1,20 +1,39 @@
-//! What the HTTP routes share: JSON errors, the bearer token, hex.
+//! What the HTTP routes share: JSON errors, the bearer token and its rate limit, hex.
 
 use axum::Json;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use teisync_auth::{Authenticator, Principal};
-use teisync_foundation::Clock;
+use teisync_foundation::{Clock, ErrorKind};
+use teisync_server_core::{Limited, Limiter, Refusal};
+use teisync_telemetry::metrics;
 
 /// A JSON error: `{"error": msg}`.
 pub(crate) fn fail(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
-/// The signed-in principal from `Authorization: Bearer <token>`.
+/// A JSON error with its kind: `{"error": msg, "kind": kind}`.
+pub(crate) fn fail_kind(status: StatusCode, kind: ErrorKind, msg: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": msg, "kind": kind.code() }))).into_response()
+}
+
+/// `429 Too Many Requests` with `Retry-After` (whole seconds, rounded up) and
+/// `{"error", "kind": "quota", "retry_after_ms"}`.
+pub(crate) fn limited(r: &Refusal) -> Response {
+    metrics().limited(r.op.name(), r.scope);
+    metrics().error(ErrorKind::Quota);
+    let body = serde_json::json!({ "error": r.message(), "kind": ErrorKind::Quota.code(), "retry_after_ms": r.retry_after_ms });
+    let mut res = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(r.retry_after_ms.div_ceil(1000).max(1)));
+    res
+}
+
+/// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate.
 pub(crate) async fn principal<A: Authenticator>(
     auth: &A,
     clock: &dyn Clock,
+    limiter: &Limiter,
     headers: &HeaderMap,
 ) -> Result<Principal, Response> {
     let token = headers
@@ -22,7 +41,12 @@ pub(crate) async fn principal<A: Authenticator>(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
-    auth.authenticate(token, clock.now_ms()).await.map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))
+    let p = auth
+        .authenticate(token, clock.now_ms())
+        .await
+        .map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
+    limiter.check(Limited::Http, None, p.tenant, Some(p.account)).map_err(|r| limited(&r))?;
+    Ok(p)
 }
 
 /// Bytes from lowercase or uppercase hex.

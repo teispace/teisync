@@ -14,10 +14,11 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
-    KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
-    RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
+    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
+    NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore,
+    plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -29,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0004_windows.sql"),
     include_str!("0005_keys.sql"),
     include_str!("0006_recovery.sql"),
+    include_str!("0007_audit.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -135,6 +137,8 @@ where
 
 type OutboxRaw = (i64, Vec<u8>, Vec<u8>, i64, Vec<u8>);
 type SpaceRaw = (String, i16, i16, Option<Vec<u8>>, i64, i64, i64);
+/// id, at_ms, tenant_id, action, target, request_id, detail.
+type AuditRaw = (i64, i64, Option<Vec<u8>>, String, String, Option<String>, String);
 
 fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
     let raw: Option<SpaceRaw> = conn
@@ -147,8 +151,14 @@ fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<Space
         })
         .optional()
         .db()?;
-    let Some((kind, mode, status, parent, seq, floor, created)) = raw else { return Ok(None) };
-    Ok(Some(SpaceInfo {
+    raw.map(|raw| space_info(s, raw)).transpose()
+}
+
+fn space_info(
+    s: SpaceId,
+    (kind, mode, status, parent, seq, floor, created): SpaceRaw,
+) -> Result<SpaceInfo, StoreError> {
+    Ok(SpaceInfo {
         id: s,
         kind,
         mode: SpaceMode::from_code(mode).ok_or_else(|| corrupt("space mode"))?,
@@ -157,8 +167,12 @@ fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<Space
         seq: Seq(seq as u64),
         floor: Seq(floor as u64),
         created_ms: created,
-    }))
+    })
 }
+
+/// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
+const SPACE_TABLES: [&str; 10] =
+    ["changes", "dedupe", "device_seqs", "members", "records", "key_events", "windows", "outbox", "blobs", "spaces"];
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
     conn.prepare_cached(
@@ -211,6 +225,10 @@ impl SyncStore for SqliteStore {
         .await?;
         let _ = self.epoch.set(epoch);
         Ok(())
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        call(&self.reader, |conn| conn.query_row("SELECT 1", [], |_| Ok(())).db()).await
     }
 
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
@@ -514,6 +532,25 @@ impl SyncStore for SqliteStore {
                 .db()?;
             key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into())))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
+        call(&self.reader, move |conn| {
+            let row: Option<(Vec<u8>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .db()?;
+            row.map(|(key, revoked_ms)| {
+                let sign_key = <[u8; 32]>::try_from(key.as_slice()).map_err(|_| corrupt("device key"))?;
+                Ok(StoredDevice { sign_key, revoked_ms })
+            })
+            .transpose()
         })
         .await
     }
@@ -853,6 +890,146 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        call(&self.reader, move |conn| {
+            // The primary key orders a tenant's rows by blob, so each file's rows are adjacent.
+            let n: i64 = conn
+                .query_row(
+                    "SELECT coalesce(sum(size), 0) FROM
+                       (SELECT max(size) AS size FROM blobs WHERE tenant_id = ?1 GROUP BY blob_id)",
+                    params![t.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn spaces_page(&self, t: TenantId, after: Option<SpaceId>, limit: u32) -> Result<Vec<SpaceInfo>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT space_id, kind, mode, status, parent, seq, floor, created FROM spaces
+                     WHERE tenant_id = ?1 AND space_id > ?2 ORDER BY space_id LIMIT ?3",
+                )
+                .db()?;
+            let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
+            let raw: Vec<(Vec<u8>, SpaceRaw)> = stmt
+                .query_map(params![t.as_bytes(), after, limit], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                })
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter().map(|(s, raw)| space_info(id(&s, SpaceId::from_slice, "space id")?, raw)).collect()
+        })
+        .await
+    }
+
+    async fn members_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<Member>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT account_id, role, state FROM members
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND account_id > ?3 ORDER BY account_id LIMIT ?4",
+                )
+                .db()?;
+            let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
+            let raw: Vec<(Vec<u8>, i64, i16)> = stmt
+                .query_map(params![t.as_bytes(), s.as_bytes(), after, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.iter().map(|(a, role, state)| member(a, *role, *state)).collect()
+        })
+        .await
+    }
+
+    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let key = params![t.as_bytes(), s.as_bytes()];
+            let orphans: Vec<Vec<u8>> = tx
+                .prepare(
+                    "SELECT b.blob_id FROM blobs b WHERE b.tenant_id = ?1 AND b.space_id = ?2 AND NOT EXISTS
+                       (SELECT 1 FROM blobs o WHERE o.tenant_id = ?1 AND o.blob_id = b.blob_id AND o.space_id <> ?2)",
+                )
+                .db()?
+                .query_map(key, |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            for table in SPACE_TABLES {
+                tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
+            }
+            tx.commit().db()?;
+            orphans.iter().map(|b| <[u8; 16]>::try_from(b.as_slice()).map_err(|_| corrupt("blob id"))).collect()
+        })
+        .await
+    }
+
+    async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM records WHERE tenant_id = ?1 AND deleted AND EXISTS
+                       (SELECT 1 FROM changes c WHERE c.tenant_id = records.tenant_id AND c.space_id = records.space_id
+                          AND c.seq = records.seq AND c.hlc < ?2)",
+                    params![t.as_bytes(), before.as_u64() as i64],
+                )
+                .db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn audit_append(&self, e: AuditEntry) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO admin_audit (at_ms, tenant_id, action, target, request_id, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![e.at_ms, e.tenant.map(|t| t.as_bytes().to_vec()), e.action, e.target, e.request_id, e.detail],
+            )
+            .db()?;
+            Ok(conn.last_insert_rowid() as u64)
+        })
+        .await
+    }
+
+    async fn audit_page(&self, t: Option<TenantId>, after: u64, limit: u32) -> Result<Vec<AuditRecord>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, at_ms, tenant_id, action, target, request_id, detail FROM admin_audit
+                     WHERE id > ?1 AND (?2 IS NULL OR tenant_id = ?2) ORDER BY id LIMIT ?3",
+                )
+                .db()?;
+            let raw: Vec<AuditRaw> = stmt
+                .query_map(params![after as i64, t.map(|t| t.as_bytes().to_vec()), limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter()
+                .map(|(id_, at_ms, tenant, action, target, request_id, detail)| {
+                    let tenant = tenant.map(|b| id(&b, TenantId::from_slice, "tenant id")).transpose()?;
+                    let entry = AuditEntry { at_ms, tenant, action, target, request_id, detail };
+                    Ok(AuditRecord { id: id_ as u64, entry })
+                })
+                .collect()
         })
         .await
     }

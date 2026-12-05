@@ -677,6 +677,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dtoa"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2070,6 +2076,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-client"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
+dependencies = [
+ "dtoa",
+ "itoa",
+ "parking_lot",
+ "prometheus-client-derive-encode",
+]
+
+[[package]]
+name = "prometheus-client-derive-encode"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01e34894696ff94f64a20c2c373a6440903e9c2789a303d68ec6e6f953f890e4"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3216,6 +3245,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "futures-util",
  "jsonwebtoken",
  "postcard",
  "serde",
@@ -3233,8 +3263,11 @@ dependencies = [
  "teisync-server-core",
  "teisync-storage",
  "teisync-storage-sqlite",
+ "teisync-telemetry",
  "teisync-wire",
  "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
  "uuid",
 ]
 
@@ -3292,6 +3325,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "futures-util",
  "jsonwebtoken",
  "postcard",
  "prost",
@@ -3299,6 +3333,7 @@ dependencies = [
  "serde_json",
  "teisync",
  "teisync-auth",
+ "teisync-blobs",
  "teisync-blobstore",
  "teisync-bus",
  "teisync-capi",
@@ -3306,12 +3341,14 @@ dependencies = [
  "teisync-crypto",
  "teisync-foundation",
  "teisync-gateway",
+ "teisync-proto",
  "teisync-schema",
  "teisync-server-core",
  "teisync-storage",
  "teisync-storage-mysql",
  "teisync-storage-postgres",
  "teisync-storage-sqlite",
+ "teisync-telemetry",
  "thiserror",
  "tokio",
  "toml",
@@ -3397,6 +3434,18 @@ dependencies = [
  "teisync-merge",
  "teisync-schema",
  "thiserror",
+]
+
+[[package]]
+name = "teisync-telemetry"
+version = "0.1.0"
+dependencies = [
+ "prometheus-client",
+ "teisync-foundation",
+ "teisync-storage",
+ "teisync-storage-sqlite",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3728,6 +3777,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+ "valuable",
+]
+
+[[package]]
+name = "tracing-serde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+dependencies = [
+ "serde",
+ "tracing-core",
 ]
 
 [[package]]
@@ -3740,10 +3800,13 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "thread_local",
  "tracing",
  "tracing-core",
+ "tracing-serde",
 ]
 
 [[package]]
@@ -3884,6 +3947,12 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcpkg"
