@@ -234,6 +234,20 @@ pub trait SyncStore: Send + Sync + 'static {
         bytes: Option<u64>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
+    /// card, recovery envelopes, sessions, device links, file quota and the windows published under `window_key`.
+    /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
+    /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
+    /// any row here), and only then writes `events` (about no space, seq 0).
+    fn account_erase(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        window_key: String,
+        existed: bool,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// The spaces holding the file `blob`, released ones too until they are purged (members of any of them may
     /// read it).
     fn blob_spaces(

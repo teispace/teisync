@@ -22,6 +22,18 @@ mod types;
 pub use error::StoreError;
 pub use plan::{CommitPlan, plan_commit};
 pub use store::{SpaceWrite, SyncStore};
+
+/// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
+/// deletes its rows from each.
+pub const ACCOUNT_TABLES: [&str; 7] = [
+    "account_identities",
+    "devices",
+    "account_cards",
+    "account_recovery",
+    "sessions",
+    "device_links",
+    "account_quotas",
+];
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,

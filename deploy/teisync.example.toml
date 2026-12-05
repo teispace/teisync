@@ -136,7 +136,8 @@ listen = "0.0.0.0:9464"
 # max_changes_per_space = 10000   # per space and pass, so no pass holds a long transaction
 
 [admin]
-# Bearer token for /v1/admin (spaces, members, export, delete, Trash, audit log); at least 32 characters.
+# Bearer token for /v1/admin (spaces, members, export, delete, Trash, account erasure, audit log); at least 32
+# characters.
 # Leave out to disable.
 # token = "..."
 
@@ -174,8 +175,9 @@ require_kid = true                # the key is picked by `kid`; an unknown kid r
 token_types = ["at+jwt"]          # `typ` header (RFC 9068), so an ID token can't stand in for an access token
 tenant_claim = "tid"              # the token must name this tenant id
 required_claims = ["tid"]         # present and not null, besides iss, sub, aud and exp
-# device_claim = "did"            # when tokens carry the teisync device id (UUID); then it must match Hello
+device_claim = "did"              # the teisync device id (UUID) the token was issued to; must match Hello
 subject_is_account = true         # `sub` is the account id (a UUID); only when this is the tenant's only issuer
+# Headers that carry or point to keys (jwk, jku, x5c, x5u) and `crit` are always refused: keys come from here only.
 # leeway_secs = 60                # clock skew for exp, nbf and iat
 # Or static keys instead of JWKS:
 # ed25519_public_keys = ["base64..."]

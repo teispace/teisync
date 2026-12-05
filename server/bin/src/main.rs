@@ -150,9 +150,10 @@ async fn serve<S: SyncStore, B: Bus>(
 ) -> Result<(), BoxError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
-    let mut issuers: HashMap<_, Vec<String>> = HashMap::new();
+    let mut issuers: HashMap<_, Vec<admin::Issuer>> = HashMap::new();
     for t in &tenants {
-        issuers.entry(t.tenant).or_default().push(t.issuer.clone());
+        let issuer = admin::Issuer { name: t.issuer.clone(), subject_is_account: t.subject_is_account };
+        issuers.entry(t.tenant).or_default().push(issuer);
     }
     let sessions = config.sessions.as_ref().map(|s| s.build(&config.tenants)).transpose()?.map(Arc::new);
     if let Some(s) = &sessions {
