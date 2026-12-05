@@ -45,13 +45,17 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it.
+    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it. Every commit is
+    /// durable before it returns (WAL, `synchronous = FULL`).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let p = path.clone();
         let (writer, reader) = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
             let writer = connect(&p)?;
             writer.pragma_update(None, "journal_mode", "WAL").db()?;
+            // A server acknowledges a push only once it is durable: with WAL, NORMAL can lose the last commits on
+            // power loss or an OS crash (never corrupt). FULL syncs the log at each commit.
+            writer.pragma_update(None, "synchronous", "FULL").db()?;
             Ok((writer, connect(&p)?))
         })
         .await
