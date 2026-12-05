@@ -474,3 +474,16 @@ pub struct SnapshotPage {
     /// Where the next page starts, if any.
     pub next: Option<RecordId>,
 }
+
+/// What registering a device's key did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceRegistration {
+    /// The key is registered (or already was).
+    Registered,
+    /// The account's devices are certified by another identity key (pinned at its first device).
+    OtherIdentity,
+    /// The device is registered with another signing key.
+    KeyChanged,
+    /// The device was removed or locked; it can't come back.
+    Revoked,
+}

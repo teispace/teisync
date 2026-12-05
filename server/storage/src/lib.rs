@@ -23,7 +23,8 @@ pub use error::StoreError;
 pub use plan::{CommitPlan, plan_commit};
 pub use store::{SpaceWrite, SyncStore};
 pub use types::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewChange, NewOutboxEvent, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, RecordUpsert,
-    Rejection, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredChange,
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
+    KnownOutcome, Limit, Member, MemberState, NewChange, NewOutboxEvent, NewSpace, OutboxEvent, OutboxPos, RecordKey,
+    RecordRow, RecordUpsert, Rejection, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps,
+    StoredChange,
 };

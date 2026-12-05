@@ -1,33 +1,27 @@
 //! Device signing keys, for checking sealed changes without any space key (design §4.5, §7.2).
+//!
+//! A device registers a certificate signed by its account's identity key; the identity is pinned at the
+//! account's first device. Each session loads its device's key at the handshake, and every sealed change it pushes
+//! must verify under that key.
 
 use teisync_crypto::CryptoError;
-use teisync_crypto::keys::SignPublic;
+use teisync_crypto::keys::{DeviceCert, SignPublic};
 use teisync_crypto::sealed::{SUITE_1, SealedChange, VERSION};
-use teisync_foundation::{AccountId, DeviceId, TenantId};
+use teisync_foundation::{DeviceId, ErrorKind};
 
-/// Where the server finds a device's certified signing key.
-pub trait DeviceRegistry: Send + Sync {
-    /// The device's signing key, if registered for this account.
-    fn signing_key(&self, tenant: TenantId, account: AccountId, device: DeviceId) -> Option<SignPublic>;
-
-    /// Whether a device without a registered key is refused. Only [`UnregisteredDevices`] says no.
-    fn required(&self) -> bool {
-        true
+/// Checks a device certificate (postcard bytes, as the device sent them) for `account`'s device: its signature,
+/// and that it names the device the token was issued to, if any. Returns the identity, device and signing key.
+pub fn check_cert(
+    bytes: &[u8],
+    token_device: Option<DeviceId>,
+) -> Result<(SignPublic, DeviceId, SignPublic), (ErrorKind, String)> {
+    let bad = |why: &str| (ErrorKind::Invalid, format!("device certificate: {why}"));
+    let cert: DeviceCert = postcard::from_bytes(bytes).map_err(|_| bad("can't be read"))?;
+    let (device, public) = cert.verify().map_err(|_| bad("the signature doesn't verify"))?;
+    if token_device.is_some_and(|d| d != device) {
+        return Err((ErrorKind::Forbidden, "the certificate is for another device".into()));
     }
-}
-
-/// No registry yet (#29): sealed changes are checked for shape only (version, suite, signature length).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UnregisteredDevices;
-
-impl DeviceRegistry for UnregisteredDevices {
-    fn signing_key(&self, _: TenantId, _: AccountId, _: DeviceId) -> Option<SignPublic> {
-        None
-    }
-
-    fn required(&self) -> bool {
-        false
-    }
+    Ok((cert.account, device, public.sign))
 }
 
 /// The checks that need no key: a version and suite this server knows (the signature's length is in the type).

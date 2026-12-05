@@ -41,7 +41,7 @@ async fn http(addr: &str, method: &str, path: &str, auth: &str, body: &str) -> (
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::too_many_lines)] // one story: admin, sync, backend writes, files
+#[allow(clippy::too_many_lines)] // one story: admin, devices, sync, backend writes, files
 async fn the_binary_serves_sync_and_admin() {
     let dir = std::env::temp_dir().join(format!("teisync-smoke-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -98,6 +98,24 @@ secret = "{FILES_SECRET}"
     assert_eq!(status, 201, "{body}");
     let id: serde_json::Value = serde_json::from_str(&body).unwrap();
     let space: SpaceId = id["id"].as_str().unwrap().parse().unwrap();
+
+    // A device registers its signing key (certified by the account identity); it can be removed.
+    let (me, device) = (teisync_crypto::keys::AccountKeys::generate().unwrap(), teisync::DeviceId::new_random());
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let hex = postcard::to_stdvec(&cert).unwrap().iter().fold(String::new(), |mut h, b| {
+        use std::fmt::Write;
+        let _ = write!(h, "{b:02x}");
+        h
+    });
+    let body = format!(r#"{{"cert":"{hex}"}}"#);
+    assert_eq!(http(&addr, "POST", "/v1/devices", "wrong", &body).await.0, 401);
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), &body).await.0, 204);
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), &body).await.0, 204, "idempotent");
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), r#"{"cert":"00"}"#).await.0, 400);
+    let gone = format!("/v1/devices/{device}");
+    assert_eq!(http(&addr, "DELETE", &gone, &token("rider-1"), "").await.0, 204);
+    assert_eq!(http(&addr, "DELETE", &gone, &token("rider-1"), "").await.0, 404);
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), &body).await.0, 403, "removed for good");
 
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let url = format!("ws://{addr}/v1/sync");

@@ -17,16 +17,21 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
-    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore, plan_commit,
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
+    KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore,
+    plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
 use tokio_postgres::{IsolationLevel, Row};
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql"), include_str!("migrations/0002_blobs.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_init.sql"),
+    include_str!("migrations/0002_blobs.sql"),
+    include_str!("migrations/0003_devices.sql"),
+];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
 const MIGRATE_LOCK: i64 = 0x0074_6569_7379_6e63;
@@ -452,6 +457,92 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(())
+    }
+
+    async fn device_register(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        d: DeviceId,
+        sign_key: [u8; 32],
+        cert: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<DeviceRegistration, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &d.as_bytes()[..]);
+        tx.execute(
+            "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES ($1, $2, $3, $4)
+             ON CONFLICT DO NOTHING",
+            &[&tb, &ab, &&identity[..], &now_ms],
+        )
+        .await
+        .pg()?;
+        let pinned: Vec<u8> = tx
+            .query_one("SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+            .await
+            .pg()?
+            .get(0);
+        if pinned != identity {
+            return Ok(DeviceRegistration::OtherIdentity);
+        }
+        let known = tx
+            .query_opt(
+                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3
+                 FOR UPDATE",
+                &[&tb, &ab, &db],
+            )
+            .await
+            .pg()?
+            .map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, Option<i64>>(1)));
+        let out = match known {
+            Some((_, Some(_))) => DeviceRegistration::Revoked,
+            Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
+            Some(_) => DeviceRegistration::Registered,
+            None => {
+                tx.execute(
+                    "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                    &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
+                )
+                .await
+                .pg()?;
+                DeviceRegistration::Registered
+            }
+        };
+        tx.commit().await.pg()?;
+        Ok(out)
+    }
+
+    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE devices SET revoked_ms = $4
+                 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND revoked_ms IS NULL",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT sign_key FROM devices
+                 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND revoked_ms IS NULL",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        row.map(|r| {
+            let k: Vec<u8> = r.get(0);
+            <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))
+        })
+        .transpose()
     }
 
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {

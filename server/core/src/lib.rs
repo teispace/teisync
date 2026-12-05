@@ -11,7 +11,7 @@
 //! 4. commit: each accepted change gets the next seq; refusals are remembered so a retry gets the same answer.
 //!
 //! Private spaces take sealed changes only (design §7.2): the server reads the cleartext header (space, device,
-//! device seq, clock, key epoch), checks the device's signature with a [`DeviceRegistry`], and stores the sealed
+//! device seq, clock, key epoch), checks the signature under the device's registered key ([`Server::register_device`]), and stores the sealed
 //! bytes as the change body. It never sees or materialises the ops. Readable and server spaces take plain
 //! changes only.
 //!
@@ -28,11 +28,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
-pub use devices::{DeviceRegistry, UnregisteredDevices};
+pub use devices::check_cert;
 pub use error::CoreError;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
+use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
     AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId, within_drift,
@@ -53,11 +54,14 @@ pub struct Config {
     pub pull_bytes: u32,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
+    /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
+    /// local development).
+    pub require_device_keys: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { pull_rows: 500, pull_bytes: 1 << 20, inline_publish_bytes: 4096 }
+        Self { pull_rows: 500, pull_bytes: 1 << 20, inline_publish_bytes: 4096, require_device_keys: true }
     }
 }
 
@@ -72,6 +76,8 @@ pub struct Session {
     pub device: DeviceId,
     /// The spaces the account was a member of at the handshake.
     pub spaces: Vec<SpaceId>,
+    /// The device's registered signing key, loaded at the handshake.
+    pub sign_key: Option<SignPublic>,
 }
 
 /// What a push produced.
@@ -93,7 +99,6 @@ pub struct Server<S> {
     schema: Option<Arc<Schema>>,
     clock: Arc<dyn Clock>,
     access: Arc<dyn Access>,
-    devices: Arc<dyn DeviceRegistry>,
     intents: Arc<dyn Intents>,
     config: Config,
 }
@@ -124,17 +129,9 @@ impl<S: SyncStore> Server<S> {
             schema,
             clock,
             access: Arc::new(MemberAccess),
-            devices: Arc::new(UnregisteredDevices),
             intents: Arc::new(IntentMap::new()),
             config: Config::default(),
         }
-    }
-
-    /// Replaces the device key registry that checks sealed changes' signatures.
-    #[must_use]
-    pub fn with_devices(mut self, devices: Arc<dyn DeviceRegistry>) -> Self {
-        self.devices = devices;
-        self
     }
 
     /// Sets the mutation handlers (design §6.4).
@@ -184,7 +181,8 @@ impl<S: SyncStore> Server<S> {
         }
         let spaces: Vec<SpaceId> =
             self.store.account_spaces(tenant, account).await?.into_iter().map(|(s, _)| s).collect();
-        let session = Session { tenant, account, device: *device, spaces: spaces.clone() };
+        let sign_key = self.store.device_key(tenant, account, *device).await?.map(SignPublic);
+        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), spaces: spaces.clone() }];
         for space in spaces {
             let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
@@ -368,6 +366,39 @@ impl<S: SyncStore> Server<S> {
         Ok(Pushed { reply, space, accepted: vec![(seq, e)], head: out.head })
     }
 
+    /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the
+    /// sign-in token names, if any. The device's next handshake uses the key.
+    pub async fn register_device(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        token_device: Option<DeviceId>,
+        cert: &[u8],
+    ) -> Result<(), CoreError> {
+        use teisync_storage::DeviceRegistration as R;
+        let (identity, device, key) =
+            devices::check_cert(cert, token_device).map_err(|(k, why)| CoreError::Refused(k, why))?;
+        let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
+        let refused = |why: &str| Err(CoreError::Refused(ErrorKind::Forbidden, why.into()));
+        match self.store.device_register(tenant, account, identity.0, device, key.0, cert.to_vec(), now).await? {
+            R::Registered => Ok(()),
+            R::OtherIdentity => refused("the certificate isn't signed by this account's identity"),
+            R::KeyChanged => refused("this device is registered with another key"),
+            R::Revoked => refused("this device was removed"),
+        }
+    }
+
+    /// Removes a device; its key stops verifying at its next handshake. Returns whether it was active.
+    pub async fn revoke_device(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+    ) -> Result<bool, CoreError> {
+        let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
+        Ok(self.store.device_revoke(tenant, account, device, now).await?)
+    }
+
     /// The schema, when the server has one.
     pub fn schema(&self) -> Option<&Arc<Schema>> {
         self.schema.as_ref()
@@ -490,10 +521,9 @@ impl<S: SyncStore> Server<S> {
     /// A sealed change's signature, checked with the writer's registered key and no space key.
     fn check_sealed(&self, session: &Session, s: &SealedChange) -> Result<(), (ErrorKind, String)> {
         let bad = |_| (ErrorKind::Invalid, "the sealed change's signature doesn't verify".to_owned());
-        match self.devices.signing_key(session.tenant, session.account, session.device) {
-            Some(key) => s.verify(&key).map_err(bad),
-            // TODO(#29): with no registry the envelope is only checked for shape; refuse unknown devices then.
-            None if !self.devices.required() => devices::well_formed(s).map_err(bad),
+        match &session.sign_key {
+            Some(key) => s.verify(key).map_err(bad),
+            None if !self.config.require_device_keys => devices::well_formed(s).map_err(bad),
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
         }
     }
