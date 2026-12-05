@@ -39,6 +39,38 @@ enum Method {
   METHOD_CHANGES = 11;
   // CloseRequest -> CloseReply. Only through tsync_v1_close, never tsync_v1_call.
   METHOD_CLOSE = 12;
+  // SubscribeRequest -> SubscribeReply. Windows (design §6.4).
+  METHOD_SUBSCRIBE = 13;
+  // RefreshRequest -> RefreshReply.
+  METHOD_REFRESH = 14;
+  // UnsubscribeRequest -> UnsubscribeReply.
+  METHOD_UNSUBSCRIBE = 15;
+  // WindowRequest -> WindowReply.
+  METHOD_WINDOW = 16;
+  // AttachRequest -> AttachReply. Files (design §9); needs OpenRequest.files.
+  METHOD_ATTACH = 17;
+  // FetchRequest -> FetchReply. May download.
+  METHOD_FETCH = 18;
+  // UploadStateRequest -> UploadStateReply.
+  METHOD_UPLOAD_STATE = 19;
+  // AccountCardRequest -> AccountCardReply. Private spaces (design §7); need OpenRequest.account_root.
+  METHOD_ACCOUNT_CARD = 20;
+  // MembersRequest -> MembersReply.
+  METHOD_MEMBERS = 21;
+  // HasKeyRequest -> HasKeyReply.
+  METHOD_HAS_KEY = 22;
+  // CreatePrivateSpaceRequest -> CreatePrivateSpaceReply. Needs the network and OpenRequest.api_url.
+  METHOD_CREATE_PRIVATE_SPACE = 23;
+  // StartPrivateSpaceRequest -> StartPrivateSpaceReply. Needs the network and OpenRequest.api_url.
+  METHOD_START_PRIVATE_SPACE = 24;
+  // AddMemberRequest -> AddMemberReply. Needs the network and OpenRequest.api_url.
+  METHOD_ADD_MEMBER = 25;
+  // RemoveMemberRequest -> RemoveMemberReply. Needs the network and OpenRequest.api_url.
+  METHOD_REMOVE_MEMBER = 26;
+  // DeriveIdRequest -> DeriveIdReply. Ids every device derives the same way.
+  METHOD_DERIVE_ID = 27;
+  // KvEntriesRequest -> KvEntriesReply.
+  METHOD_KV_ENTRIES = 28;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -84,6 +116,22 @@ message OpenRequest {
   string build = 5;
   // The sync endpoint, such as `wss://sync.example.com/v1/sync`; empty to stay local.
   string server_url = 6;
+  // The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+  // of private spaces, and files unless `files.url` is set.
+  string api_url = 7;
+  // Turns on files (attach, fetch, background uploads); absent to leave them off.
+  FilesConfig files = 8;
+  // The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+  // platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+  bytes account_root = 9;
+}
+
+// Where the files API is and where files are kept on this device.
+message FilesConfig {
+  // The server's base URL (`https://sync.example.com`); empty for OpenRequest.api_url.
+  string url = 1;
+  // A directory for staged uploads and the download cache.
+  string dir = 2;
 }
 
 // How the schema text is written.
@@ -419,6 +467,337 @@ message Touched {
   string collection = 2;
   // The changed records (16 bytes each); empty for kv collections.
   repeated bytes ids = 3;
+}
+
+// Subscribes to a server stream, such as a ranked feed or a post's comments. The window is kept on this device and
+// read with WINDOW, offline too; the CHANGES stream tells when it changes. The same stream and params give the same
+// id.
+message SubscribeRequest {
+  // The stream's name.
+  string stream = 1;
+  // Its parameters.
+  map<string, teisync.sync.v1.ValueMsg> params = 2;
+}
+
+// The subscription.
+message SubscribeReply {
+  // Its id, for REFRESH, UNSUBSCRIBE and WINDOW.
+  uint64 id = 1;
+}
+
+// Asks the server for a subscription's window again (pull to refresh).
+message RefreshRequest {
+  // The subscription.
+  uint64 id = 1;
+}
+
+// The refresh was asked for.
+message RefreshReply {}
+
+// Ends a subscription.
+message UnsubscribeRequest {
+  // The subscription.
+  uint64 id = 1;
+}
+
+// The subscription ended.
+message UnsubscribeReply {}
+
+// Reads a subscription's window as this device has it.
+message WindowRequest {
+  // The subscription.
+  uint64 id = 1;
+}
+
+// The window, if the subscription exists.
+message WindowReply {
+  // Absent when there is no such subscription.
+  Window window = 1;
+}
+
+// A subscription's window: its records in order, when it was loaded, any error.
+message Window {
+  // The subscription.
+  uint64 id = 1;
+  // The stream's name.
+  string stream = 2;
+  // Its parameters.
+  map<string, teisync.sync.v1.ValueMsg> params = 3;
+  // The space its records are in (16 bytes); empty before the server's first answer.
+  bytes space = 4;
+  // The list's version (0 before the first answer).
+  uint64 list_version = 5;
+  // When the list was last received (Unix ms; 0 before the first answer).
+  uint64 updated_ms = 6;
+  // Why the server refused the subscription, if it did.
+  optional string error = 7;
+  // The records, in order, as visible on this device (records not on the device are skipped).
+  repeated Row rows = 8;
+}
+
+// How a file is stored.
+enum FileMode {
+  // Sealed.
+  FILE_MODE_UNSPECIFIED = 0;
+  // Inside the record (16 KiB or less).
+  FILE_MODE_INLINE = 1;
+  // As it is, readable by the server (media the server processes or serves through a CDN).
+  FILE_MODE_DIRECT = 2;
+  // End-to-end encrypted in 4 MiB chunks (the default for private data).
+  FILE_MODE_SEALED = 3;
+}
+
+// Attaches a file: stages the bytes on this device and uploads them in the background.
+message AttachRequest {
+  // The space the record that holds the file is in (16 bytes).
+  bytes space = 1;
+  // The file's bytes.
+  bytes data = 2;
+  // How to store it.
+  FileMode mode = 3;
+  // Its media type, such as `image/jpeg`.
+  string media_type = 4;
+  // Its name, if it has one.
+  optional string name = 5;
+}
+
+// The file is staged.
+message AttachReply {
+  // The value for a `blob` field; write it in the same space.
+  teisync.sync.v1.ValueMsg value = 1;
+}
+
+// Reads a file's bytes: inline, staged or cached on this device, or downloaded and checked.
+message FetchRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+}
+
+// The file's bytes.
+message FetchReply {
+  // The bytes.
+  bytes data = 1;
+}
+
+// Where this device's upload of a file stands.
+message UploadStateRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+}
+
+// The upload's state.
+message UploadStateReply {
+  // Absent when the file wasn't uploaded from this device.
+  UploadState state = 1;
+}
+
+// Where an upload stands.
+message UploadState {
+  // The phase.
+  UploadPhase phase = 1;
+  // Failed attempts so far (QUEUED).
+  uint32 attempts = 2;
+  // The last failure (QUEUED), or why it was refused for good (FAILED).
+  optional string error = 3;
+}
+
+// The phase of an upload.
+enum UploadPhase {
+  UPLOAD_PHASE_UNSPECIFIED = 0;
+  // Waiting for the network (or a retry).
+  UPLOAD_PHASE_QUEUED = 1;
+  // Stored and committed; other devices can fetch it.
+  UPLOAD_PHASE_DONE = 2;
+  // Refused for good (no access, too large).
+  UPLOAD_PHASE_FAILED = 3;
+}
+
+// A member's role in a private space. The numbers are the membership log's.
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  // Manages members; reads and writes.
+  ROLE_ADMIN = 1;
+  // Reads and writes.
+  ROLE_WRITER = 2;
+  // Reads only.
+  ROLE_READER = 3;
+}
+
+// An account's card: its identity and box key, signed. Share it (a link, a QR code) so others can add the account
+// to their private spaces.
+message AccountCardRequest {
+  // The account (16 bytes): its card from the server, checked. Empty for this account's own card.
+  bytes account = 1;
+}
+
+// The card.
+message AccountCardReply {
+  // The encoded card, for AddMemberRequest.card.
+  bytes card = 1;
+  // The account's identity key (32 bytes), for RemoveMemberRequest.identity.
+  bytes identity = 2;
+}
+
+// The members of a private space and their roles, from its membership log on this device.
+message MembersRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The members.
+message MembersReply {
+  // The members, by identity key.
+  repeated Member members = 1;
+}
+
+// A member of a private space.
+message Member {
+  // Their identity key (32 bytes).
+  bytes identity = 1;
+  // Their box key (32 bytes).
+  bytes box_key = 2;
+  // Their role.
+  Role role = 3;
+}
+
+// Whether this device holds a key for a space (it can read and write it).
+message HasKeyRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// Whether it does.
+message HasKeyReply {
+  // True when it does.
+  bool has_key = 1;
+}
+
+// Creates an end-to-end encrypted space with this account as its only member and admin. Writes to it wait on this
+// device until its first key is back from the server (at once when connected).
+message CreatePrivateSpaceRequest {
+  // The app-defined kind.
+  string kind = 1;
+}
+
+// The space was created.
+message CreatePrivateSpaceReply {
+  // Its id (16 bytes).
+  bytes space = 1;
+}
+
+// Starts the key log of a private space the app's backend created with this account as an admin member.
+message StartPrivateSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The key log started.
+message StartPrivateSpaceReply {}
+
+// Adds an account to a private space and gives it every key this device holds for the space, so it reads the
+// history too. Only an admin can. Fails with CONFLICT when another admin changed the members first; try again once
+// their change has synced.
+message AddMemberRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Who.
+  oneof who {
+    // Their card (AccountCardReply.card).
+    bytes card = 2;
+    // Their account id (16 bytes); their card is looked up on the server.
+    bytes account = 3;
+  }
+  // Their role.
+  Role role = 4;
+}
+
+// The member was added.
+message AddMemberReply {}
+
+// Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
+// account keeps what it could already read, and can't read anything new.
+message RemoveMemberRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Who.
+  oneof who {
+    // Their identity key (32 bytes).
+    bytes identity = 2;
+    // Their account id (16 bytes); their card is looked up on the server.
+    bytes account = 3;
+  }
+}
+
+// The member was removed.
+message RemoveMemberReply {}
+
+// Derives an id every device and the server derive the same way (design §14.1).
+message DeriveIdRequest {
+  // Which id.
+  oneof kind {
+    // An account's id.
+    AccountOf account = 1;
+    // An account's personal space.
+    PersonalSpaceOf personal_space = 2;
+    // The one record for a key in a collection of a space.
+    RecordOf record = 3;
+  }
+
+  // The account for `subject` at `issuer` in `tenant`.
+  message AccountOf {
+    // The tenant (16 bytes).
+    bytes tenant = 1;
+    // The token issuer.
+    string issuer = 2;
+    // The token subject.
+    string subject = 3;
+  }
+
+  // The personal space of `account` in `tenant`.
+  message PersonalSpaceOf {
+    // The tenant (16 bytes).
+    bytes tenant = 1;
+    // The account (16 bytes).
+    bytes account = 2;
+  }
+
+  // The record for `key` in `collection` of `space`.
+  message RecordOf {
+    // The space (16 bytes).
+    bytes space = 1;
+    // The collection.
+    string collection = 2;
+    // The key.
+    bytes key = 3;
+  }
+}
+
+// The id.
+message DeriveIdReply {
+  // 16 bytes.
+  bytes id = 1;
+}
+
+// Every live entry of a kv collection in a space.
+message KvEntriesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The kv collection.
+  string collection = 2;
+}
+
+// The entries.
+message KvEntriesReply {
+  // By key, in key order.
+  repeated KvEntry entries = 1;
+}
+
+// One kv entry.
+message KvEntry {
+  // The key.
+  bytes key = 1;
+  // The value.
+  teisync.sync.v1.ValueMsg value = 2;
 }
 
 // Closes the engine.

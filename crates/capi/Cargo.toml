@@ -13,6 +13,7 @@ repository.workspace = true
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+futures-util.workspace = true
 prost.workspace = true
 teisync.workspace = true
 teisync-client-proto.workspace = true

@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use prost::Message;
-use teisync::{BoxFuture, Client, Config, Link, Schema, Transport, WsTransport};
+use teisync::{BoxFuture, Client, Config, FilesConfig, Link, Schema, Transport, WsTransport};
 use teisync_client_proto::pb::{self, Method};
 use teisync_foundation::ErrorKind;
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::{AbortHandle, JoinError};
 
-use crate::convert::{self, Fail, Op, invalid};
+use crate::convert::{self, Fail, invalid};
+use crate::methods;
 use crate::sink::{Completer, StreamSink};
 
 /// How long `close` waits for work in flight before it lets the runtime go.
@@ -85,6 +87,19 @@ impl Engine {
         if !req.build.is_empty() {
             config = config.build(req.build);
         }
+        if !req.api_url.is_empty() {
+            config = config.server(req.api_url.clone());
+        }
+        if !req.account_root.is_empty() {
+            config = config.account_root(convert::array(&req.account_root, "account_root")?);
+        }
+        if let Some(files) = req.files {
+            let url = if files.url.is_empty() { req.api_url } else { files.url };
+            if url.is_empty() || files.dir.is_empty() {
+                return Err(invalid("files need a url (files.url or api_url) and a dir"));
+            }
+            config = config.files(FilesConfig { url, dir: files.dir.into() });
+        }
         let opened = {
             let _in_rt = rt.enter();
             if req.server_url.is_empty() {
@@ -112,11 +127,21 @@ impl Engine {
         let mut tasks = self.registry.lock();
         let Some(done) = done.take() else { return };
         let handle = self.rt.spawn(async move {
-            let work = tokio::task::spawn_blocking(move || {
-                catch_unwind(AssertUnwindSafe(|| unary(&client, method, &req)))
-                    .unwrap_or_else(|_| Err(pb::Error::new(ErrorKind::Internal, "the engine panicked")))
-            });
-            let joined = work.await;
+            // Methods that wait on the network run on the runtime; the rest touch the database and run on the
+            // blocking pool. Either way a panic is an INTERNAL error, not an unwind.
+            let joined = match methods::remote(method) {
+                Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, m, &req))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(panicked()))),
+                None => {
+                    tokio::task::spawn_blocking(move || {
+                        catch_unwind(AssertUnwindSafe(|| methods::call_local(&client, method, &req)))
+                            .unwrap_or_else(|_| Err(panicked()))
+                    })
+                    .await
+                }
+            };
             registry.lock().remove(&id);
             done.settle(outcome(joined));
         });
@@ -195,109 +220,13 @@ fn outcome(joined: Result<Result<Vec<u8>, Fail>, JoinError>) -> Option<Result<Ve
     match joined {
         Ok(reply) => Some(reply),
         Err(e) if e.is_cancelled() => None,
-        Err(_) => Some(Err(pb::Error::new(ErrorKind::Internal, "the engine panicked"))),
+        Err(_) => Some(Err(panicked())),
     }
 }
 
-/// Runs one unary method.
-fn unary(client: &Client, method: u32, req: &[u8]) -> Result<Vec<u8>, Fail> {
-    fn decode<M: Message + Default>(req: &[u8]) -> Result<M, Fail> {
-        M::decode(req).map_err(|e| invalid(format!("{}: {e}", std::any::type_name::<M>())))
-    }
-    let store = |e: teisync::Error| pb::Error::new(e.kind(), e.to_string());
-    Ok(match Method::try_from(method as i32) {
-        Ok(Method::Start) => {
-            decode::<pb::StartRequest>(req)?;
-            client.start();
-            pb::StartReply {}.encode_to_vec()
-        }
-        Ok(Method::Stop) => {
-            decode::<pb::StopRequest>(req)?;
-            client.stop();
-            pb::StopReply {}.encode_to_vec()
-        }
-        Ok(Method::SetToken) => {
-            client.set_token(decode::<pb::SetTokenRequest>(req)?.token);
-            pb::SetTokenReply {}.encode_to_vec()
-        }
-        Ok(Method::Write) => write(client, decode(req)?)?.encode_to_vec(),
-        Ok(Method::Get) => {
-            let r: pb::GetRequest = decode(req)?;
-            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
-            let row = client.read(|s| s.get(space, &r.collection, id)).map_err(store)?;
-            pb::GetReply { row: row.map(convert::row) }.encode_to_vec()
-        }
-        Ok(Method::List) => {
-            let r: pb::ListRequest = decode(req)?;
-            let space = convert::space(&r.space)?;
-            let rows = client.read(|s| s.list(space, &r.collection, r.trash)).map_err(store)?;
-            pb::ListReply { rows: rows.into_iter().map(convert::row).collect() }.encode_to_vec()
-        }
-        Ok(Method::KvGet) => {
-            let r: pb::KvGetRequest = decode(req)?;
-            let space = convert::space(&r.space)?;
-            let value = client.read(|s| s.kv_get(space, &r.collection, &r.key)).map_err(store)?;
-            pb::KvGetReply { value: value.map(Into::into) }.encode_to_vec()
-        }
-        Ok(Method::Query) => {
-            let r: pb::QueryRequest = decode(req)?;
-            let args = r.args.into_iter().map(|v| convert::value(Some(v))).collect::<Result<Vec<_>, _>>()?;
-            let rows = client.read(|s| s.query(&r.sql, &args)).map_err(store)?;
-            let rows =
-                rows.into_iter().map(|r| pb::QueryRow { values: r.into_iter().map(Into::into).collect() }).collect();
-            pb::QueryReply { rows }.encode_to_vec()
-        }
-        Ok(Method::Open | Method::Close) => {
-            return Err(invalid("open and close go through tsync_v1_open and tsync_v1_close"));
-        }
-        Ok(Method::Status | Method::Changes) => return Err(invalid("a stream method needs tsync_v1_stream_open")),
-        Ok(Method::Unspecified) | Err(_) => {
-            return Err(pb::Error::new(ErrorKind::Unsupported, format!("unknown method {method}")));
-        }
-    })
-}
-
-/// Applies a write in one transaction.
-fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail> {
-    let space = convert::space(&req.space)?;
-    let ops = req.ops.into_iter().map(Op::try_from).collect::<Result<Vec<_>, _>>()?;
-    let mutation = req.mutation.map(|m| Ok::<_, Fail>((m.name, m.version, convert::value(m.args)?))).transpose()?;
-    let (created, change) = client
-        .write(space, move |w| {
-            let mut created = Vec::new();
-            for op in ops {
-                match op {
-                    Op::Create { coll, id: Some(id), fields } => {
-                        w.create_with_id(&coll, id, fields.iter().map(|(n, v)| (n.as_str(), v.clone())))?;
-                        created.push(id);
-                    }
-                    Op::Create { coll, id: None, fields } => {
-                        created.push(w.create(&coll, fields.iter().map(|(n, v)| (n.as_str(), v.clone())))?);
-                    }
-                    Op::Set { coll, id, field, value } => w.set(&coll, id, &field, value)?,
-                    Op::Resolve { coll, id, field, value } => w.resolve(&coll, id, &field, value)?,
-                    Op::Add { coll, id, field, delta } => w.add(&coll, id, &field, delta)?,
-                    Op::SetAdd { coll, id, field, elem } => w.set_add(&coll, id, &field, elem)?,
-                    Op::SetRemove { coll, id, field, elem } => w.set_remove(&coll, id, &field, elem)?,
-                    Op::Put { coll, id, field, key, value } => w.put(&coll, id, &field, &key, value)?,
-                    Op::Del { coll, id, field, key } => w.del_key(&coll, id, &field, &key)?,
-                    Op::Delete { coll, id } => w.delete(&coll, id)?,
-                    Op::Restore { coll, id } => w.restore(&coll, id)?,
-                    Op::KvPut { coll, key, value, expires_at } => w.kv_put(&coll, &key, value, expires_at)?,
-                    Op::KvDel { coll, key } => w.kv_del(&coll, &key)?,
-                    Op::Append { coll, items } => created.push(w.append(&coll, items)?),
-                }
-            }
-            if let Some((name, version, args)) = mutation {
-                w.mutation(&name, version, args);
-            }
-            Ok(created)
-        })
-        .map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
-    Ok(pb::WriteReply {
-        created: created.iter().map(|id| id.as_bytes().to_vec()).collect(),
-        change_id: change.map(|c| c.as_bytes().to_vec()).unwrap_or_default(),
-    })
+/// The error of a method that panicked.
+fn panicked() -> Fail {
+    pb::Error::new(ErrorKind::Internal, "the engine panicked")
 }
 
 /// Takes one unit of credit; `false` when the stream is being torn down.

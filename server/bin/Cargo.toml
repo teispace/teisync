@@ -35,6 +35,9 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 jsonwebtoken.workspace = true
 postcard.workspace = true
+prost.workspace = true
+teisync-capi.workspace = true
+teisync-client-proto.workspace = true
 teisync-crypto.workspace = true
 teisync.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process"] }

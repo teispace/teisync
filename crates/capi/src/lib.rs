@@ -20,6 +20,7 @@
 
 mod convert;
 mod engine;
+mod methods;
 mod sink;
 
 use std::ffi::{c_char, c_void};
