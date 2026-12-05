@@ -10,6 +10,11 @@
 //!   sender's own identity. Membership entries are replayed against the space's log (signatures, chain, admin
 //!   rights; the first one only from the space's admin) and mirrored into the space's members, so the server
 //!   enforces the log without being able to write it. A wrapped key goes to its account only.
+//! - **An account moves to a random box key when it revokes a device** ([`Server::set_account_box`]): the
+//!   device that revokes posts the account's new card and an `AccountBox` that seals the new box key to each
+//!   device the account keeps. The server checks both are signed by the pinned identity and that the
+//!   generation goes up, and keeps them; from then on a card with another box key doesn't replace it, and a
+//!   member's `SetBox` entry must name it.
 //! - **Members receive them** in key seq order: at the handshake a `KeyPoke` per space, then `PullKeys`
 //!   ([`Server::pull_keys`]), and live after each post ([`KeyPosted::deliveries`]). Each event names the seq it
 //!   follows for its receiver (`prev`), and an empty event closes every run, so a device can tell a skipped event
@@ -18,7 +23,7 @@
 use std::collections::HashMap;
 
 use teisync_client::Incoming;
-use teisync_crypto::delivery::{AccountCard, KeyPayload};
+use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::Envelope;
@@ -53,6 +58,11 @@ fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
 
 /// The largest recovery envelope a server keeps (a code envelope is about 170 bytes).
 pub const MAX_ENVELOPE_BYTES: usize = 1024;
+/// The largest account box (a grant per device of every box generation's seed; it fits a MySQL `BLOB`).
+pub const MAX_ACCOUNT_BOX_BYTES: usize = 48 * 1024;
+/// Where the account box is kept: next to the recovery envelopes, under a name no recovery method can have
+/// (it is the same kind of thing: account keys sealed to secrets the server never sees, signed by the account).
+const ACCOUNT_BOX: &str = "_box";
 
 /// A recovery method's name: 1 to 32 of `a-z`, `0-9` and `-` (`code`, `passkey`, …).
 fn check_method(method: &str) -> Result<(), CoreError> {
@@ -83,9 +93,16 @@ pub(crate) fn key_run(space: SpaceId, prev: Seq, events: Vec<(Seq, Vec<u8>)>, up
 
 impl<S: SyncStore> Server<S> {
     /// Publishes `account`'s card (postcard bytes of an `AccountCard`). Its identity must be the one pinned when
-    /// the account registered its first device.
+    /// the account registered its first device. Once the account moved to a random box key
+    /// ([`Server::set_account_box`]), a card with another box key is ignored: it comes from a device that hasn't
+    /// caught up, and only an account box moves the card.
     pub async fn register_card(&self, tenant: TenantId, account: AccountId, card: &[u8]) -> Result<(), CoreError> {
         let c = AccountCard::from_bytes(card).map_err(|_| invalid("account card: the signature doesn't verify"))?;
+        if let Some(b) = self.account_box_checked(tenant, account).await?
+            && b.boxk() != c.boxk()
+        {
+            return Ok(());
+        }
         if self.store.account_card_set(tenant, account, c.identity().0, card.to_vec()).await? {
             Ok(())
         } else {
@@ -124,6 +141,67 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<Option<Vec<u8>>, CoreError> {
         check_method(method)?;
         Ok(self.store.recovery(tenant, account, method).await?)
+    }
+
+    /// `account`'s devices, active and revoked, oldest first (each with the certificate it registered).
+    pub async fn devices(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> Result<Vec<teisync_storage::AccountDevice>, CoreError> {
+        Ok(self.store.account_devices(tenant, account).await?)
+    }
+
+    /// Moves `account` to a random box key (design §7.3, revoking a device): `card` (an `AccountCard`) names the
+    /// new box key and `account_box` (an `AccountBox`) seals it to the devices the account keeps. Both must be
+    /// signed by the account's pinned identity and name the same box key; the generation must not go down, and
+    /// the same generation must keep its box key (a device that joined later gets its grant that way). The
+    /// server can't open a grant.
+    pub async fn set_account_box(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        card: &[u8],
+        account_box: &[u8],
+    ) -> Result<(), CoreError> {
+        if account_box.len() > MAX_ACCOUNT_BOX_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "an account box is at most 48 KiB"));
+        }
+        let c = AccountCard::from_bytes(card).map_err(|_| invalid("account card: the signature doesn't verify"))?;
+        let b =
+            AccountBox::from_bytes(account_box).map_err(|_| invalid("account box: the signature doesn't verify"))?;
+        if c.identity() != b.identity() || c.boxk() != b.boxk() {
+            return Err(invalid("the card and the account box name different keys"));
+        }
+        if let Some(old) = self.account_box_checked(tenant, account).await? {
+            let ok = b.generation() > old.generation() || b.generation() == old.generation() && b.boxk() == old.boxk();
+            if !ok {
+                return Err(refused(ErrorKind::Conflict, "the account has a newer box key: fetch it and try again"));
+            }
+        }
+        let forbidden = || refused(ErrorKind::Forbidden, "register a device first: the box must be the account's");
+        // The grants first: a card naming a box no device can open would lock the account's devices out.
+        if !self.store.recovery_set(tenant, account, b.identity().0, ACCOUNT_BOX, account_box.to_vec()).await? {
+            return Err(forbidden());
+        }
+        if !self.store.account_card_set(tenant, account, c.identity().0, card.to_vec()).await? {
+            return Err(forbidden());
+        }
+        Ok(())
+    }
+
+    /// `account`'s account box (postcard bytes of an `AccountBox`), if it moved to a random box key.
+    pub async fn account_box(&self, tenant: TenantId, account: AccountId) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(self.store.recovery(tenant, account, ACCOUNT_BOX).await?)
+    }
+
+    async fn account_box_checked(&self, tenant: TenantId, account: AccountId) -> Result<Option<AccountBox>, CoreError> {
+        self.account_box(tenant, account)
+            .await?
+            .map(|b| {
+                AccountBox::from_bytes(&b).map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "account box".into()))
+            })
+            .transpose()
     }
 
     /// An account's card, if it published one.
@@ -226,9 +304,8 @@ impl<S: SyncStore> Server<S> {
         let card = self.store.account_card(tenant, account).await?.ok_or_else(|| {
             refused(ErrorKind::Forbidden, "this account has no card yet: register the device with its card")
         })?;
-        let identity =
-            AccountCard::from_bytes(&card).map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "card".into()))?;
-        let identity = identity.identity();
+        let card = AccountCard::from_bytes(&card).map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "card".into()))?;
+        let identity = card.identity();
 
         let mut entries = Vec::new();
         for p in self.store.membership_log(tenant, space).await? {
@@ -257,7 +334,8 @@ impl<S: SyncStore> Server<S> {
             };
             if invited
                 && !matches!(&p, KeyPayload::Device(_))
-                && !matches!(&p, KeyPayload::Member(e) if matches!(e.action(), Action::Accept | Action::Decline))
+                && !matches!(&p, KeyPayload::Member(e)
+                    if matches!(e.action(), Action::Accept | Action::Decline | Action::SetBox { .. }))
             {
                 return Err(refused(ErrorKind::Forbidden, "an invited account only accepts or declines"));
             }
@@ -268,6 +346,12 @@ impl<S: SyncStore> Server<S> {
                     }
                     if log.is_empty() && me.is_none_or(|m| m.role != ROLE_ADMIN) {
                         return Err(refused(ErrorKind::Forbidden, "only the space's admin starts its log"));
+                    }
+                    // A member moves only to the box key its account published with an account box.
+                    if let Action::SetBox { boxk } = e.action()
+                        && *boxk != card.boxk()
+                    {
+                        return Err(refused(ErrorKind::Forbidden, "a box key the account didn't publish"));
                     }
                     if e.index() < log.len() as u64 {
                         return Err(refused(
@@ -317,6 +401,12 @@ impl<S: SyncStore> Server<S> {
                     let recipient = log.member(&w.to()).or_else(|| log.invitation(&w.to()));
                     if w.space() != space || w.epoch() > log.epoch() || recipient.is_none() {
                         return Err(invalid("a wrapped key for another space, a future epoch or a non-member"));
+                    }
+                    if !log.may_wrap(&identity, w.epoch()) {
+                        return Err(refused(
+                            ErrorKind::Forbidden,
+                            "only an admin or the epoch's rotator hands out keys",
+                        ));
                     }
                     ev.kind = KeyEventKind::Epoch;
                     ev.recipient = Some(self.account_of(tenant, &mut accounts, w.to().0).await?);

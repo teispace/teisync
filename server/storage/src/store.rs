@@ -11,10 +11,10 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
-    CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
+    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange,
+    Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
+    RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps,
     StoredDevice, StoredFeed, StoredWindow,
 };
 
@@ -197,6 +197,13 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         device: DeviceId,
     ) -> impl Future<Output = Result<Option<StoredDevice>, StoreError>> + Send;
+
+    /// An account's devices, active and revoked, oldest first.
+    fn account_devices(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<AccountDevice>, StoreError>> + Send;
 
     /// Publishes a window: the list of records stream `stream` shows under `key` (an account, a post, or `""` for
     /// everyone). Returns its new version.

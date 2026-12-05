@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::SpaceId;
 
 use crate::CryptoError;
-use crate::keys::{AccountKeys, BoxKem, BoxPublic, BoxSecret, DeviceKeys, EpochKey};
+use crate::keys::{AccountKeys, BoxKem, BoxKeys, BoxPublic, BoxSecret, DeviceKeys, EpochKey};
 use crate::prim::Secret32;
 
 type Encapped = <BoxKem as hpke::Kem>::EncappedKey;
@@ -79,8 +79,16 @@ pub fn wrap_epoch(key: &EpochKey, member: BoxPublic) -> Result<Sealed, CryptoErr
 
 /// Unwraps an epoch key sealed to this account.
 pub fn unwrap_epoch(keys: &AccountKeys, space: SpaceId, epoch: u32, s: &Sealed) -> Result<EpochKey, CryptoError> {
-    let b = open_for_account(keys, s, "wrap", &epoch_ctx(space, epoch))?;
-    let arr = <[u8; 32]>::try_from(b.as_slice()).map_err(|_| CryptoError::Malformed("epoch key"))?;
+    epoch_from(&open_for_account(keys, s, "wrap", &epoch_ctx(space, epoch))?, space, epoch)
+}
+
+/// Unwraps an epoch key sealed to one of the account's random box keys.
+pub fn unwrap_epoch_box(keys: &BoxKeys, space: SpaceId, epoch: u32, s: &Sealed) -> Result<EpochKey, CryptoError> {
+    epoch_from(&open_with(keys.secret(), s, "wrap", &epoch_ctx(space, epoch))?, space, epoch)
+}
+
+fn epoch_from(b: &[u8], space: SpaceId, epoch: u32) -> Result<EpochKey, CryptoError> {
+    let arr = <[u8; 32]>::try_from(b).map_err(|_| CryptoError::Malformed("epoch key"))?;
     Ok(EpochKey::from_bytes(space, epoch, Secret32::from_bytes(arr)))
 }
 

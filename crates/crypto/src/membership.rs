@@ -58,6 +58,14 @@ pub enum Action {
     Accept,
     /// The author declines its invitation.
     Decline,
+    /// The author (a member or an invitee) moves to a new account box key: epoch keys from now on are wrapped to
+    /// it. An account does this when it revokes one of its devices, which holds the old one (design §7.3). A
+    /// member that isn't an admin may follow it with one `Rotate`, so the space leaves the epoch the revoked
+    /// device holds.
+    SetBox {
+        /// The new box key.
+        boxk: BoxPublic,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -120,6 +128,9 @@ pub struct Log {
     members: BTreeMap<[u8; 32], Member>,
     invited: BTreeMap<[u8; 32], Member>,
     epoch: u32,
+    /// Who started each epoch (an admin, or a member right after its own `SetBox`): wraps for an epoch count only
+    /// from an admin or from its rotator.
+    rotators: BTreeMap<u32, SignPublic>,
 }
 
 impl Log {
@@ -172,8 +183,22 @@ impl Log {
         let self_add =
             matches!(&b.action, Action::Add { account, role, .. } if *account == b.author && *role == ROLE_ADMIN);
         let answer = matches!(b.action, Action::Accept | Action::Decline);
-        let allowed =
-            if answer { self.invited.contains_key(&b.author.0) } else { author_is_admin || genesis && self_add };
+        let own_box = matches!(b.action, Action::SetBox { .. });
+        // A member that isn't an admin rotates only right after moving its own box (it revoked a device).
+        let after_own_box = self.members.contains_key(&b.author.0)
+            && self
+                .entries
+                .last()
+                .is_some_and(|l| l.body.author == b.author && matches!(l.body.action, Action::SetBox { .. }));
+        let allowed = if answer {
+            self.invited.contains_key(&b.author.0)
+        } else if own_box {
+            self.members.contains_key(&b.author.0) || self.invited.contains_key(&b.author.0)
+        } else if matches!(b.action, Action::Rotate { .. }) {
+            author_is_admin || after_own_box
+        } else {
+            author_is_admin || genesis && self_add
+        };
         if !allowed {
             return Err(CryptoError::Chain("author may not change membership"));
         }
@@ -212,6 +237,12 @@ impl Log {
                     return Err(CryptoError::Chain("epoch must increase"));
                 }
                 self.epoch = *epoch;
+                self.rotators.insert(*epoch, b.author);
+            }
+            Action::SetBox { boxk } => {
+                if let Some(m) = self.members.get_mut(&b.author.0).or_else(|| self.invited.get_mut(&b.author.0)) {
+                    m.boxk = *boxk;
+                }
             }
         }
         if !self.members.values().any(|m| m.role == ROLE_ADMIN) {
@@ -244,6 +275,17 @@ impl Log {
     /// The current key epoch.
     pub fn epoch(&self) -> u32 {
         self.epoch
+    }
+
+    /// Who started `epoch` with a `Rotate` (`None` for epoch 0, or an epoch the log hasn't reached).
+    pub fn rotator(&self, epoch: u32) -> Option<SignPublic> {
+        self.rotators.get(&epoch).copied()
+    }
+
+    /// Whether `author` may hand out keys for `epoch`: an admin, or the member that started the epoch.
+    pub fn may_wrap(&self, author: &SignPublic, epoch: u32) -> bool {
+        self.members.get(&author.0).is_some_and(|m| m.role == ROLE_ADMIN)
+            || self.members.contains_key(&author.0) && self.rotator(epoch) == Some(*author)
     }
 
     /// How many entries it holds (the next entry's index).
@@ -293,6 +335,49 @@ mod tests {
         assert!(Log::replay(space, dropped).is_err());
         let last_admin_leaves = log.sign(&alice, Action::Remove { account: alice.identity_public() }).unwrap();
         assert!(log.apply(last_admin_leaves).is_err());
+    }
+
+    #[test]
+    fn members_move_their_box_and_then_may_rotate_once() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob, carol) =
+            (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        for (who, role) in [(&bob, 2), (&carol, 2)] {
+            let e =
+                log.sign(&alice, Action::Add { account: who.identity_public(), boxk: who.box_public(), role }).unwrap();
+            log.apply(e).unwrap();
+        }
+        let fresh = crate::keys::BoxKeys::generate().unwrap().public();
+
+        // Bob isn't an admin: he can't rotate on his own, nor move someone else's box.
+        assert!(log.clone().apply(log.sign(&bob, Action::Rotate { epoch: 1 }).unwrap()).is_err());
+        let set = log.sign(&bob, Action::SetBox { boxk: fresh }).unwrap();
+        log.apply(set).unwrap();
+        assert_eq!(log.member(&bob.identity_public()).unwrap().boxk, fresh, "only his own box moves");
+        assert_eq!(log.member(&carol.identity_public()).unwrap().boxk, carol.box_public());
+
+        // Right after his own SetBox he may start one epoch, and hand out its key; Carol may not.
+        assert!(log.clone().apply(log.sign(&carol, Action::Rotate { epoch: 1 }).unwrap()).is_err());
+        let rot = log.sign(&bob, Action::Rotate { epoch: 1 }).unwrap();
+        log.apply(rot).unwrap();
+        assert_eq!((log.epoch(), log.rotator(1)), (1, Some(bob.identity_public())));
+        assert!(log.may_wrap(&bob.identity_public(), 1) && log.may_wrap(&alice.identity_public(), 1));
+        assert!(!log.may_wrap(&carol.identity_public(), 1) && !log.may_wrap(&bob.identity_public(), 0));
+        assert!(log.clone().apply(log.sign(&bob, Action::Rotate { epoch: 2 }).unwrap()).is_err(), "only once");
+
+        // An invitee moves its box too; an outsider can't.
+        let dave = AccountKeys::generate().unwrap();
+        let e = log
+            .sign(&alice, Action::Invite { account: dave.identity_public(), boxk: dave.box_public(), role: 2 })
+            .unwrap();
+        log.apply(e).unwrap();
+        let e = log.sign(&dave, Action::SetBox { boxk: fresh }).unwrap();
+        log.apply(e).unwrap();
+        assert_eq!(log.invitation(&dave.identity_public()).unwrap().boxk, fresh);
+        let outsider = AccountKeys::generate().unwrap();
+        assert!(log.clone().apply(log.sign(&outsider, Action::SetBox { boxk: fresh }).unwrap()).is_err());
+        assert_eq!(Log::replay(space, log.entries().to_vec()).unwrap().rotator(1), Some(bob.identity_public()));
     }
 
     #[test]

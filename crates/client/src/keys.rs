@@ -9,6 +9,13 @@
 //! [`Log`], device certificates must come from a member account, and an epoch key counts only when it is wrapped
 //! to this account and signed by an admin for an epoch the log has reached. Anything else is skipped.
 //!
+//! **Revoking a device.** Every device of an account holds its root key, so the box key derived from it can't
+//! leave a revoked device out. [`StoreKeyring::rotate_box`] makes a random box key (the next generation) and an
+//! [`AccountBox`] that seals every generation's seed to the devices the account keeps; then, per space,
+//! [`StoreKeyring::rekey_events`] moves this account's box in the log and starts a new epoch wrapped only to box
+//! keys the revoked device doesn't have. A wrap to a box key this device doesn't hold yet is parked until
+//! [`StoreKeyring::add_box`] brings it.
+//!
 //! The same type builds the events a member sends: [`StoreKeyring::create_events`],
 //! [`StoreKeyring::add_events`], [`StoreKeyring::remove_events`] and [`StoreKeyring::device_event`]. Nothing it
 //! builds changes local state: the events take effect when the server relays them back.
@@ -17,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use teisync_crypto::CryptoError;
-use teisync_crypto::delivery::{AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
-use teisync_crypto::keys::{AccountKeys, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
+use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
+use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Log, Member, ROLE_ADMIN};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 use teisync_store::{KeyringUpdate, Store, StoreError};
@@ -53,6 +60,14 @@ struct State {
     /// Spaces whose posted key events this device hasn't applied yet (a removal's new epoch): no sealing until
     /// the cursor reaches the seq.
     holds: BTreeMap<SpaceId, Seq>,
+    /// The account's random box keys, generations 1 to n (empty: the box derived from the root key).
+    boxes: Vec<BoxKeys>,
+    /// Checked wraps to a box key of this account that this device doesn't hold yet.
+    parked: Vec<(SpaceId, Vec<u8>)>,
+    /// Another device of this account announced itself: it may need a grant of the account box.
+    top_up: bool,
+    /// A box key made here that the server doesn't have yet.
+    box_pending: bool,
 }
 
 /// An invitation to a private space this account hasn't answered.
@@ -81,6 +96,35 @@ impl std::fmt::Debug for StoreKeyring {
 }
 
 const DEVICE_SECRET: &str = "device";
+const BOXES: &str = "boxes";
+const PARKED: &str = "parked";
+const BOX_PENDING: &str = "box-pending";
+/// The most wraps kept waiting for a box key.
+const MAX_PARKED: usize = 4096;
+
+fn parked_bytes(parked: &[(SpaceId, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (space, p) in parked {
+        out.extend_from_slice(space.as_bytes());
+        out.extend_from_slice(&u32::try_from(p.len()).unwrap_or(u32::MAX).to_be_bytes());
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+fn parked_from(mut b: &[u8]) -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
+    let bad = || KeysError::Crypto(CryptoError::Malformed("parked wraps"));
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let (space, rest) = b.split_first_chunk::<16>().ok_or_else(bad)?;
+        let (len, rest) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
+        let len = u32::from_be_bytes(*len) as usize;
+        let p = rest.get(..len).ok_or_else(bad)?;
+        out.push((SpaceId::from_bytes(*space), p.to_vec()));
+        b = &rest[len..];
+    }
+    Ok(out)
+}
 
 fn epoch_ctx(space: SpaceId, epoch: u32) -> Vec<u8> {
     [space.as_bytes().as_slice(), &epoch.to_be_bytes()].concat()
@@ -138,6 +182,15 @@ impl StoreKeyring {
         for (space, upto) in store.key_holds()? {
             st.holds.insert(space, upto);
         }
+        if let Some(sealed) = store.keyring_secret(BOXES)? {
+            let seeds = open_at_rest(&vault, "account-boxes", &[], &sealed).map_err(|_| KeysError::OtherAccount)?;
+            st.boxes = seeds.chunks(32).map(|c| secret32(c).map(BoxKeys::from_seed)).collect::<Result<_, _>>()?;
+        }
+        if let Some(b) = store.keyring_secret(PARKED)? {
+            st.parked = parked_from(&b)?;
+        }
+        st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
+        st.top_up = !st.boxes.is_empty();
         Ok(Self { account, device: Arc::new(device), device_id, state: RwLock::new(st) })
     }
 
@@ -161,9 +214,218 @@ impl StoreKeyring {
         self.account.certify(self.device_id, &self.device.public(), now_ms)
     }
 
-    /// This account's card (its identity and box key), for others to add it to spaces.
+    /// This account's card (its identity and current box key), for others to add it to spaces.
     pub fn card(&self) -> Result<AccountCard, KeysError> {
-        Ok(AccountCard::new(&self.account)?)
+        Ok(AccountCard::with_box(&self.account, self.box_public())?)
+    }
+
+    /// The account's current box key: the newest random one, or the one derived from the root key.
+    pub fn box_public(&self) -> BoxPublic {
+        self.read(|s| s.boxes.last().map(BoxKeys::public)).flatten().unwrap_or_else(|| self.account.box_public())
+    }
+
+    /// The generation of the account's box key this device holds (0: the one derived from the root key).
+    pub fn box_generation(&self) -> u32 {
+        self.read(|s| u32::try_from(s.boxes.len()).unwrap_or(u32::MAX)).unwrap_or(0)
+    }
+
+    /// The account's random box keys, oldest first (for a device link).
+    pub fn boxes(&self) -> Vec<BoxKeys> {
+        self.read(|s| s.boxes.clone()).unwrap_or_default()
+    }
+
+    /// Whether this device is behind on the account's box key (wraps wait for one it doesn't hold, or a log names
+    /// one): fetch the account box and [`Self::add_box`].
+    pub fn wants_box(&self) -> bool {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            !s.parked.is_empty()
+                || s.logs.values().any(|log| {
+                    log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| !self.knows_box(s, m.boxk))
+                })
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether `boxk` is one of this account's box keys this device holds.
+    fn knows_box(&self, s: &State, boxk: BoxPublic) -> bool {
+        boxk == self.account.box_public() || s.boxes.iter().any(|b| b.public() == boxk)
+    }
+
+    /// Whether a log naming `boxk` for this account is behind this device: a box key it holds, but not the newest.
+    fn older_box(&self, s: &State, boxk: BoxPublic) -> bool {
+        let newest = s.boxes.last().map_or_else(|| self.account.box_public(), BoxKeys::public);
+        boxk != newest && self.knows_box(s, boxk)
+    }
+
+    /// Whether a box key made here still has to reach the server ([`Self::set_box_pending`]).
+    pub fn box_pending(&self) -> bool {
+        self.read(|s| s.box_pending).unwrap_or(false)
+    }
+
+    /// Notes that the box key made here is (or isn't yet) on the server. Survives a restart.
+    pub fn set_box_pending(&self, store: &mut Store, pending: bool) -> Result<(), StoreError> {
+        store.set_keyring_secret(BOX_PENDING, &[u8::from(pending)])?;
+        self.write(|s| s.box_pending = pending);
+        Ok(())
+    }
+
+    /// Whether another device of this account showed up since the last call (at open: whether the account has a
+    /// random box key): check that the account box has a grant for each active device.
+    pub fn take_top_up(&self) -> bool {
+        let mut out = false;
+        self.write(|s| out = std::mem::take(&mut s.top_up) && !s.boxes.is_empty());
+        out
+    }
+
+    /// Asks for another [`Self::take_top_up`] check (the last one failed).
+    pub fn want_top_up(&self) {
+        self.write(|s| s.top_up = true);
+    }
+
+    /// This device's id.
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    fn save_boxes(&self, store: &mut Store, boxes: &[BoxKeys]) -> Result<(), KeysError> {
+        let seeds: Vec<u8> = boxes.iter().flat_map(|b| *b.seed().expose()).collect();
+        let sealed = seal_at_rest(self.account.vault(), "account-boxes", &[], &seeds)?;
+        store.set_keyring_secret(BOXES, &sealed)?;
+        Ok(())
+    }
+
+    /// Makes the account's next box key, keeps it here, and returns the [`AccountBox`] that hands every
+    /// generation to `devices` (id and device box key; this device is added). Publish it, then post
+    /// [`Self::rekey_events`] in each space. Until those land, epoch keys are still wrapped to the old box.
+    pub fn rotate_box(&self, store: &mut Store, devices: &[(DeviceId, BoxPublic)]) -> Result<AccountBox, KeysError> {
+        let mut boxes = self.boxes();
+        boxes.push(BoxKeys::generate()?);
+        self.save_boxes(store, &boxes)?;
+        self.write(|s| s.boxes.clone_from(&boxes));
+        self.account_box(devices)?.ok_or(KeysError::Membership("no box key"))
+    }
+
+    /// The [`AccountBox`] of the current generation for `devices` (this device is added), to hand it to a device
+    /// that has none yet. `None` while the account uses the box derived from the root key.
+    pub fn account_box(&self, devices: &[(DeviceId, BoxPublic)]) -> Result<Option<AccountBox>, KeysError> {
+        let boxes = self.boxes();
+        if boxes.is_empty() {
+            return Ok(None);
+        }
+        let mut to = devices.to_vec();
+        if !to.iter().any(|(d, _)| *d == self.device_id) {
+            to.push((self.device_id, self.device.public().boxk));
+        }
+        Ok(Some(AccountBox::new(&self.account, &boxes, &to)?))
+    }
+
+    /// Takes the account's box keys from `ab` (this device's grant) and opens the wraps that waited for them.
+    /// Skipped when it is older than what this device holds, or names the box key it has. The same generation
+    /// with another key replaces this device's: two devices rotated at once, and the server kept the other's.
+    /// Returns whether keys changed.
+    pub fn add_box(&self, store: &mut Store, ab: &AccountBox) -> Result<bool, KeysError> {
+        if ab.generation() < self.box_generation() || ab.boxk() == self.box_public() {
+            return Ok(false);
+        }
+        let boxes = ab.open(&self.account, self.device_id, &self.device)?;
+        self.save_boxes(store, &boxes)?;
+        self.write(|s| s.boxes.clone_from(&boxes));
+        let parked = self.read(|s| s.parked.clone()).unwrap_or_default();
+        let mut waiting = Vec::new();
+        let mut opened = Vec::new();
+        for (space, payload) in parked {
+            let key = match KeyPayload::from_bytes(&payload) {
+                Ok(KeyPayload::Epoch(w)) => {
+                    let Some(b) = boxes.iter().find(|b| b.public() == w.recipient()) else {
+                        waiting.push((space, payload));
+                        continue;
+                    };
+                    w.open_box(b).ok()
+                }
+                _ => None,
+            };
+            if let Some(k) = key {
+                let sealed =
+                    seal_at_rest(self.account.vault(), "epoch-key", &epoch_ctx(space, k.epoch), k.secret().expose())?;
+                store.keyring_update(
+                    space,
+                    &KeyringUpdate { epoch: Some((k.epoch, sealed)), ..KeyringUpdate::default() },
+                )?;
+                opened.push(k);
+            }
+        }
+        store.set_keyring_secret(PARKED, &parked_bytes(&waiting))?;
+        let changed = !opened.is_empty();
+        self.write(|s| {
+            s.parked = waiting;
+            for k in opened {
+                s.epochs.insert((k.space, k.epoch), k);
+            }
+        });
+        Ok(changed)
+    }
+
+    /// The events that move this account to its current box key in `space`, or `None` when the space's log has it
+    /// already. A member also starts a new epoch, wrapped to every member and invitee at the box keys the log
+    /// names (its own new one included), so devices that hold only older box keys can't read what comes next. An
+    /// invitee only moves its box.
+    pub fn rekey_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        let me = self.account.identity_public();
+        let boxk = self.box_public();
+        let Some(mut log) = self.log(space) else { return Ok(None) };
+        let member = log.member(&me);
+        let current = member.or_else(|| log.invitation(&me));
+        // Only forward: a log that names a box key this device doesn't hold is ahead of it.
+        if !current.is_some_and(|m| self.read(|s| self.older_box(s, m.boxk)).unwrap_or(false)) {
+            return Ok(None);
+        }
+        let set = log.sign(&self.account, Action::SetBox { boxk })?;
+        log.apply(set.clone())?;
+        let mut out = vec![KeyPayload::Member(set).to_bytes()?];
+        if member.is_none() {
+            return Ok(Some(out));
+        }
+        let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
+        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
+        log.apply(rotate.clone())?;
+        out.push(KeyPayload::Member(rotate).to_bytes()?);
+        let key = EpochKey::generate(space, epoch)?;
+        for (identity, m) in log.members().chain(log.invited()) {
+            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
+        }
+        Ok(Some(out))
+    }
+
+    /// The certificates of this account's devices (`certs`, revoked ones included) that `space`'s key log doesn't
+    /// have yet, as key events. A rekey posts them first: a device revoked before it announced itself may have
+    /// pushed changes the server accepted, which members can only check with its certificate.
+    pub fn missing_certs(&self, space: SpaceId, certs: &[DeviceCert]) -> Result<Vec<Vec<u8>>, KeysError> {
+        let me = self.account.identity_public();
+        let mut out = Vec::new();
+        for c in certs {
+            let Ok((device, _)) = c.verify() else { continue };
+            if c.account == me && self.device_public(space, device).is_none() {
+                out.push(KeyPayload::Device(c.clone()).to_bytes()?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The spaces whose log names an older box key of this account than its current one (see
+    /// [`Self::rekey_events`]).
+    pub fn stale_spaces(&self) -> Vec<SpaceId> {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            s.logs
+                .iter()
+                .filter(|(_, log)| {
+                    log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| self.older_box(s, m.boxk))
+                })
+                .map(|(space, _)| *space)
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// A space's membership log, as this device has it.
@@ -380,12 +642,22 @@ impl StoreKeyring {
             }
             KeyPayload::Epoch(w) => {
                 let log = st.logs.get(&space)?;
-                let admin = log.member(&w.author()).is_some_and(|m| m.role == ROLE_ADMIN);
                 // An invitee takes its keys before it accepts; the server sends it the space only once it does.
-                if w.space() != space || w.to() != self.account.identity_public() || !admin || w.epoch() > log.epoch() {
+                if w.space() != space
+                    || w.to() != self.account.identity_public()
+                    || !log.may_wrap(&w.author(), w.epoch())
+                    || w.epoch() > log.epoch()
+                {
                     return None;
                 }
-                let key = w.open(&self.account).ok()?;
+                let key = if w.recipient() == self.account.box_public() {
+                    w.open(&self.account).ok()?
+                } else if let Some(b) = st.boxes.iter().find(|b| b.public() == w.recipient()) {
+                    w.open_box(b).ok()?
+                } else {
+                    // Wrapped to a newer box key of this account: it waits for the account box.
+                    return (st.parked.len() < MAX_PARKED).then(|| Applied::Parked(KeyPayload::Epoch(w)));
+                };
                 let sealed = seal_at_rest(
                     self.account.vault(),
                     "epoch-key",
@@ -404,6 +676,7 @@ enum Applied {
     Member(u64, Vec<u8>, Log),
     Device(DeviceId, SignPublic),
     Epoch(EpochKey, Vec<u8>),
+    Parked(KeyPayload),
 }
 
 fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
@@ -465,9 +738,16 @@ impl Keyring for StoreKeyring {
                 u.private = true;
                 u.epoch = Some((k.epoch, sealed.clone()));
             }
+            Some(Applied::Parked(p)) => {
+                let mut parked = self.read(|s| s.parked.clone()).unwrap_or_default();
+                parked.push((space, p.to_bytes().map_err(|_| StoreError::Corrupt("key event".into()))?));
+                store.set_keyring_secret(PARKED, &parked_bytes(&parked))?;
+            }
             None => {}
         }
         store.keyring_update(space, &u)?;
+        let own = matches!(KeyPayload::from_bytes(payload), Ok(KeyPayload::Device(c))
+            if c.account == self.account.identity_public());
         let mut changed = applied.is_some();
         let mut lifted = false;
         self.write(|s| {
@@ -484,11 +764,19 @@ impl Keyring for StoreKeyring {
                     s.logs.insert(space, log);
                 }
                 Some(Applied::Device(d, k)) => {
+                    if d != self.device_id && own {
+                        s.top_up = true;
+                    }
                     s.devices.insert((space, d), k);
                 }
                 Some(Applied::Epoch(k, _)) => {
                     s.private.insert(space);
                     s.epochs.insert((space, k.epoch), k);
+                }
+                Some(Applied::Parked(p)) => {
+                    if let Ok(b) = p.to_bytes() {
+                        s.parked.push((space, b));
+                    }
                 }
                 None => {}
             }
@@ -522,6 +810,72 @@ mod tests {
             k.receive(store, space, Seq(seq), e).unwrap();
         }
         seq
+    }
+
+    #[test]
+    fn a_revoked_device_gets_no_key_of_the_next_epoch() {
+        // Bob's space; Alice is a writer with three devices, and revokes the third.
+        let (mut sb, mut s1, mut s2, mut s3) = (store(), store(), store(), store());
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let alice = Arc::new(AccountKeys::generate().unwrap());
+        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        let d2 = StoreKeyring::open(&mut s2, alice.clone()).unwrap();
+        let d3 = StoreKeyring::open(&mut s3, alice.clone()).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log: Vec<Vec<u8>> = bob.create_events(space, 1).unwrap();
+        feed(&bob, &mut sb, space, &log, 0);
+        let add = bob.add_events(space, &d1.card().unwrap(), 2).unwrap();
+        feed(&bob, &mut sb, space, &add, log.len() as u64);
+        log.extend(add);
+        for (k, st) in [(&d1, &mut s1), (&d2, &mut s2), (&d3, &mut s3)] {
+            feed(k, st, space, &log, 0);
+            assert_eq!(k.current(space).unwrap().epoch, 0);
+        }
+        let old = d1.current(space).unwrap();
+
+        // Alice isn't an admin: she moves her box and starts epoch 1 herself.
+        let ab = d1.rotate_box(&mut s1, &[(s2.device_id(), d2.device.public().boxk)]).unwrap();
+        assert_eq!((ab.generation(), d1.box_generation()), (1, 1));
+        assert_eq!(d1.card().unwrap().boxk(), ab.boxk());
+        assert_eq!(d1.stale_spaces(), vec![space]);
+        let rekey = d1.rekey_events(space).unwrap().unwrap();
+        let from = log.len() as u64;
+        log.extend(rekey.iter().cloned());
+        for (k, st) in [(&bob, &mut sb), (&d1, &mut s1), (&d2, &mut s2), (&d3, &mut s3)] {
+            feed(k, st, space, &rekey, from);
+        }
+        assert!(d1.rekey_events(space).unwrap().is_none(), "done");
+        assert_eq!(d1.current(space).unwrap().epoch, 1);
+        assert_eq!(bob.current(space).unwrap().secret(), d1.current(space).unwrap().secret(), "bob gets it");
+
+        // The device Alice kept waits for her box, then opens the new epoch; the revoked one never does.
+        assert!(d2.wants_box() && d2.current(space).unwrap().epoch == 0);
+        assert!(d2.stale_spaces().is_empty() && d2.rekey_events(space).unwrap().is_none(), "behind, not stale");
+        assert!(d2.add_box(&mut s2, &ab).unwrap());
+        assert!(!d2.wants_box());
+        assert_eq!(d2.current(space).unwrap().secret(), d1.current(space).unwrap().secret());
+        assert!(d3.add_box(&mut s3, &ab).is_err(), "no grant for the revoked device");
+        assert_eq!(d3.current(space).unwrap().epoch, 0);
+        assert!(d3.epoch(space, 1).is_none());
+        // Old history stays readable on the devices that remain.
+        assert_eq!(d2.epoch(space, 0).unwrap().secret(), old.secret());
+
+        // Bob rotates later (he removes nobody but invites without history): his wrap goes to Alice's new box.
+        let carol = AccountKeys::generate().unwrap();
+        let inv = bob.invite_events(space, &AccountCard::new(&carol).unwrap(), 2, false).unwrap();
+        let from = log.len() as u64;
+        for (k, st) in [(&bob, &mut sb), (&d2, &mut s2), (&d3, &mut s3)] {
+            feed(k, st, space, &inv, from);
+        }
+        assert_eq!(d2.current(space).unwrap().epoch, 2);
+        assert_eq!(d3.current(space).unwrap().epoch, 0, "the revoked device can't open it either");
+
+        // A restart keeps the box keys; a wrap waiting for a box survives one too.
+        let again = StoreKeyring::open(&mut s2, alice.clone()).unwrap();
+        assert_eq!((again.box_generation(), again.box_public()), (1, ab.boxk()));
+        assert_eq!(again.current(space).unwrap().epoch, 2);
+        let reopened = StoreKeyring::open(&mut s3, alice).unwrap();
+        assert!(reopened.wants_box(), "the parked wraps are stored");
     }
 
     #[test]

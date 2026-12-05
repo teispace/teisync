@@ -128,7 +128,9 @@ pub(crate) async fn start_with(schema: &str, opts: &Options<'_>) -> Running {
     let dir = std::env::temp_dir().join(format!("teisync-bin-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("schema.toml"), schema).unwrap();
-    let (addr, metrics) = (free_addr(), free_addr());
+    let addr = free_addr();
+    // Two lookups can hand back the same free port, and the server refuses one address for both.
+    let metrics = std::iter::repeat_with(free_addr).find(|m| *m != addr).unwrap();
     std::fs::write(
         dir.join("teisync.toml"),
         format!(

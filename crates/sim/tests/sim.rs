@@ -44,6 +44,7 @@ fn seeds_converge_without_losing_writes() {
                             t.server_restarts += r.server_restarts;
                             t.duplicates += r.duplicates;
                             t.settle_ms = t.settle_ms.max(r.settle_ms);
+                            t.revoked += r.revoked;
                         }
                         Err(f) => failures.lock().unwrap().push(f.to_string()),
                     }
@@ -53,7 +54,7 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private, {} to a space synced by rules; {} tasks held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} to a space synced by rules; {} tasks held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
@@ -65,6 +66,7 @@ fn seeds_converge_without_losing_writes() {
         t.device_restarts,
         t.server_restarts,
         t.duplicates,
+        t.revoked,
         t.settle_ms
     );
     let failures = failures.into_inner().unwrap();

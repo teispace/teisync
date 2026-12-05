@@ -7,11 +7,11 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
-    CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
+    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange,
+    Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
+    RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -274,6 +274,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
         timed("device_key", self.0.device_key(t, a, d)).await
+    }
+
+    async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
+        timed("account_devices", self.0.account_devices(t, a)).await
     }
 
     async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {

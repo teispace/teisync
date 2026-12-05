@@ -8,6 +8,11 @@
 //!   another admin changed the membership first: pull the space's keys and build the change again).
 //! - `GET /v1/accounts/{account}/card`: an account's card, `{"card": "<hex>"}` (404 when it has none). Members
 //!   use it to add the account to a space.
+//! - `PUT /v1/account/box` `{"card": "<hex>", "box": "<hex>"}`: moves the caller's account to a random box key
+//!   after it revoked a device (design §7.3): the new card and the `AccountBox` that seals the key to each device
+//!   the account keeps (204; 409 when the account already has a newer one).
+//! - `GET /v1/account/box`: the caller's account box, `{"box": "<hex>"}` (404 while the account has none). A
+//!   device takes its grant from it.
 //! - `PUT /v1/recovery/{method}` `{"envelope": "<hex>"}`: stores the caller's recovery envelope for a method
 //!   (design §7.4): the account root key sealed under a secret the server never sees, signed by the account.
 //! - `GET /v1/recovery/{method}`: the caller's envelope, `{"envelope": "<hex>"}` (404 when it has none). A new
@@ -46,6 +51,14 @@ struct EnvelopeIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BoxIn {
+    card: String,
+    #[serde(rename = "box")]
+    account_box: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeysIn {
     events: Vec<String>,
 }
@@ -56,6 +69,7 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/spaces", post(create::<S, A, B>))
         .route("/v1/spaces/{space}/keys", post(post_keys::<S, A, B>))
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
+        .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
         .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
         .with_state(gw)
 }
@@ -132,6 +146,39 @@ async fn card<S: SyncStore, A: Authenticator, B: Bus>(
     match gw.server.account_card(p.tenant, account).await {
         Ok(Some(card)) => Json(serde_json::json!({ "card": hex(&card) })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "no card for this account"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn put_box<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+    Json(body): Json<BoxIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (Some(card), Some(account_box)) = (unhex_vec(&body.card), unhex_vec(&body.account_box)) else {
+        return fail(StatusCode::BAD_REQUEST, "card and box must be hex");
+    };
+    match gw.server.set_account_box(p.tenant, p.account, &card, &account_box).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn get_box<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match gw.server.account_box(p.tenant, p.account).await {
+        Ok(Some(b)) => Json(serde_json::json!({ "box": hex(&b) })).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "this account has no account box"),
         Err(e) => keys_refusal(&e),
     }
 }

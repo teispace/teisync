@@ -5,6 +5,8 @@
 //! ├─ identity: Ed25519, certifies devices, signs recovery and membership records
 //! ├─ box:      X25519 HPKE key pair, receives wrapped epoch keys and invites
 //! └─ vault:    32 bytes, wraps the account's key-ring backup
+//! BoxKeys (after a device is revoked): a random X25519 box key pair that replaces the derived box, delivered
+//!    only to the account's remaining devices
 //! DeviceKeys (per install): Ed25519 signing key, X25519 HPKE key pair
 //! EpochKey (per space epoch): change, snapshot, ephemeral, wrap, prev, push, link subkeys; collection blinding
 //! ```
@@ -147,6 +149,56 @@ impl AccountKeys {
     }
 }
 
+/// An account box key made at random, not derived from the root key (design §7.3, revoking a device).
+///
+/// Every device of an account holds the root key, so a box derived from it can't leave a revoked device out.
+/// When a device is revoked the account moves to one of these: its seed reaches the remaining devices only
+/// (sealed to each one's device box key), and epoch keys from then on are wrapped to it.
+pub struct BoxKeys {
+    seed: Secret32,
+    secret: BoxSecret,
+    public: BoxPublic,
+}
+
+impl std::fmt::Debug for BoxKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoxKeys").field("public", &self.public).finish_non_exhaustive()
+    }
+}
+
+impl Clone for BoxKeys {
+    fn clone(&self) -> Self {
+        Self::from_seed(self.seed.clone())
+    }
+}
+
+impl BoxKeys {
+    /// A new random box key.
+    pub fn generate() -> Result<Self, CryptoError> {
+        Ok(Self::from_seed(Secret32::random()?))
+    }
+
+    /// The box key of a stored seed.
+    pub fn from_seed(seed: Secret32) -> Self {
+        let (secret, public) = box_pair(&seed);
+        Self { seed, secret, public }
+    }
+
+    /// The seed, for sealing at rest and to the account's devices only.
+    pub fn seed(&self) -> &Secret32 {
+        &self.seed
+    }
+
+    /// The public key (members wrap epoch keys to it).
+    pub fn public(&self) -> BoxPublic {
+        self.public
+    }
+
+    pub(crate) fn secret(&self) -> &BoxSecret {
+        &self.secret
+    }
+}
+
 /// One install's keys. The host seals the seeds with the Secure Enclave or Android Keystore.
 pub struct DeviceKeys {
     sign_seed: Secret32,
@@ -234,6 +286,11 @@ impl DeviceCert {
     /// The postcard bytes (what `POST /v1/devices` takes).
     pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
         postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("device certificate"))
+    }
+
+    /// Reads [`DeviceCert::to_bytes`] (check it with [`DeviceCert::verify`]).
+    pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
+        postcard::from_bytes(b).map_err(|_| CryptoError::Malformed("device certificate"))
     }
 
     /// Checks the certificate and returns the device's public keys.

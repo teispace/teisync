@@ -11,6 +11,13 @@
 //! batch, so a removal and its new epoch key land together. Every member's devices receive the events on their
 //! sync connection, in order; so does this one, which is how its own changes take effect.
 //!
+//! **Revoking a device** ([`Client::revoke_device`](crate::Client::revoke_device)) removes it on the server, then
+//! moves the account to a new random box key that only the remaining devices get (`PUT /v1/account/box`), and in
+//! each private space moves this account's box in the log and starts a new epoch wrapped to box keys the revoked
+//! device doesn't hold. The background task finishes what a failure or a restart left undone: it publishes a
+//! box key made here, rekeys spaces whose log names an older box, fetches the account box when wraps wait for
+//! it, and grants the box to a device of the account that joined later.
+//!
 //! **Who may create:** any signed-in account can create a private space through `POST /v1/spaces`; it starts as
 //! the space's only member and admin. Members are then managed only through the signed membership log, which the
 //! server mirrors into its member table. The admin API still creates readable and server spaces, and can create a
@@ -23,9 +30,10 @@ use std::time::Duration;
 
 use serde_json::json;
 use teisync_client::{Keyring, StoreKeyring};
-use teisync_crypto::delivery::AccountCard;
+use teisync_crypto::delivery::{AccountBox, AccountCard};
+use teisync_crypto::keys::{BoxPublic, DeviceCert};
 use teisync_crypto::recovery::{Envelope, RecoveryCode};
-use teisync_foundation::{AccountId, Clock, Seq, SpaceId};
+use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
 use teisync_store::Store;
 use tokio::sync::{Notify, mpsc};
 
@@ -36,6 +44,24 @@ use crate::{Cmd, Error};
 const IDLE: Duration = Duration::from_secs(30);
 /// How long it waits after a failure.
 const RETRY: Duration = Duration::from_secs(5);
+/// While wraps wait for a box key this device has no grant of yet (it joined after the account's box moved), it
+/// asks for the account box again after this, doubling up to [`BOX_RETRY_MAX`]: another device of the account
+/// adds a grant once it sees this one announce itself.
+const BOX_RETRY: Duration = Duration::from_secs(1);
+const BOX_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// One of the account's devices, as the server lists it (its certificate checked against the account identity).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountDevice {
+    /// The device.
+    pub device: DeviceId,
+    /// When it registered (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it was revoked; `None` while active.
+    pub revoked_ms: Option<i64>,
+    /// Its box key (the account box is sealed to it).
+    pub(crate) boxk: BoxPublic,
+}
 
 /// The keys half of a client: device registration, announcements, and membership changes.
 pub(crate) struct Keys {
@@ -49,6 +75,10 @@ pub(crate) struct Keys {
     pub(crate) changed: Arc<Notify>,
     registered: tokio::sync::Mutex<bool>,
     on: AtomicBool,
+    /// One rekey at a time (an explicit revoke and the background task).
+    rekeying: tokio::sync::Mutex<()>,
+    /// When to ask for the account box again while wraps wait, and the wait after that.
+    box_retry: Mutex<(std::time::Instant, Duration)>,
 }
 
 impl std::fmt::Debug for Keys {
@@ -81,6 +111,8 @@ impl Keys {
             changed: p.changed,
             registered: tokio::sync::Mutex::new(false),
             on: AtomicBool::new(false),
+            rekeying: tokio::sync::Mutex::new(()),
+            box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
         })
     }
 
@@ -115,7 +147,167 @@ impl Keys {
         json(self.http.post(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).json(&body).send().await)
             .await?;
         *done = true;
+        drop(done);
+        // Catch up with a box key the account moved to while this device was away.
+        self.sync_box().await?;
         Ok(())
+    }
+
+    /// Takes the account's newest box keys from the server, when it has newer ones than this device.
+    async fn sync_box(&self) -> Result<(), Error> {
+        let Some(ab) = self.fetch_box().await? else { return Ok(()) };
+        // No grant for this device yet: another device of the account adds one when it sees this one.
+        if ab.generation() < self.ring.box_generation()
+            || ab.boxk() == self.ring.box_public()
+            || !ab.devices().any(|d| d == self.ring.device_id())
+        {
+            return Ok(());
+        }
+        let changed = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.add_box(&mut store, &ab)?
+        };
+        if changed {
+            let _ = self.cmds.send(Cmd::KeysChanged);
+        }
+        Ok(())
+    }
+
+    async fn fetch_box(&self) -> Result<Option<AccountBox>, Error> {
+        let url = format!("{}/v1/account/box", self.url);
+        match json(self.http.get(url).bearer_auth(self.token()).send().await).await {
+            Ok(out) => {
+                let bytes = out.get("box").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| Error::Server {
+                    status: 502,
+                    message: "the server sent no box".into(),
+                    kind: None,
+                })?;
+                Ok(Some(AccountBox::from_bytes(&bytes).map_err(keys_err)?))
+            }
+            Err(Error::Server { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn publish_box(&self, ab: &AccountBox) -> Result<(), Error> {
+        let card = self.ring.card()?.to_bytes().map_err(keys_err)?;
+        let body = json!({ "card": hex(&card), "box": hex(&ab.to_bytes().map_err(keys_err)?) });
+        let url = format!("{}/v1/account/box", self.url);
+        json(self.http.put(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        Ok(())
+    }
+
+    /// The account's devices, as the server lists them; certificates that don't verify against this account's
+    /// identity are left out.
+    pub(crate) async fn devices(&self) -> Result<Vec<AccountDevice>, Error> {
+        Ok(self.listed().await?.into_iter().map(|(d, _)| d).collect())
+    }
+
+    /// [`Keys::devices`] with their certificates.
+    async fn listed(&self) -> Result<Vec<(AccountDevice, DeviceCert)>, Error> {
+        let out =
+            json(self.http.get(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).send().await).await?;
+        let me = self.ring.account().identity_public();
+        let list = out.get("devices").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|d| {
+                let cert = DeviceCert::from_bytes(&unhex(d.get("cert")?.as_str()?)?).ok()?;
+                let (device, public) = cert.verify().ok()?;
+                let ok = cert.account == me && d.get("device")?.as_str()?.parse::<DeviceId>().ok()? == device;
+                ok.then(|| {
+                    let listed = AccountDevice {
+                        device,
+                        created_ms: d.get("created_ms").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                        revoked_ms: d.get("revoked_ms").and_then(serde_json::Value::as_i64),
+                        boxk: public.boxk,
+                    };
+                    (listed, cert)
+                })
+            })
+            .collect())
+    }
+
+    /// Removes `device` on the server, then moves the account's keys on (see [`Keys::rekey`]).
+    pub(crate) async fn revoke(&self, device: DeviceId) -> Result<(), Error> {
+        if device == self.ring.device_id() {
+            return Err(Error::NotConfigured("a device can't revoke itself"));
+        }
+        self.ensure_registered().await?;
+        let url = format!("{}/v1/devices/{device}", self.url);
+        match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
+            // 404: it was revoked already; the keys still move on.
+            Ok(_) | Err(Error::Server { status: 404, .. }) => {}
+            Err(e) => return Err(e),
+        }
+        self.rekey(true).await
+    }
+
+    /// Moves the account to a new box key that only its active devices get, then rekeys every private space
+    /// whose log names an older one. With `rotate` false, only finishes what is pending.
+    pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
+        let _one = self.rekeying.lock().await;
+        if rotate {
+            self.sync_box().await?;
+        }
+        let listed = self.listed().await?;
+        let keep: Vec<(DeviceId, BoxPublic)> =
+            listed.iter().filter(|(d, _)| d.revoked_ms.is_none()).map(|(d, _)| (d.device, d.boxk)).collect();
+        let certs: Vec<DeviceCert> = listed.into_iter().map(|(_, c)| c).collect();
+        if rotate {
+            let ab = {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.set_box_pending(&mut store, true)?;
+                self.ring.rotate_box(&mut store, &keep)?
+            };
+            self.publish_or_adopt(&ab).await?;
+        } else if self.ring.box_pending() {
+            let ab = self.ring.account_box(&keep)?.ok_or(Error::NotConfigured("no box key"))?;
+            self.publish_or_adopt(&ab).await?;
+        }
+        let mut first = None;
+        for space in self.ring.stale_spaces() {
+            let Some(rekey) = self.ring.rekey_events(space)? else { continue };
+            let mut events = self.ring.missing_certs(space, &certs)?;
+            events.extend(rekey);
+            // A conflict (another member changed the log first) is tried again once its keys synced.
+            if let Err(e) = self.post(space, events).await {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Publishes a box key made here. When another device of the account published one of the same or a later
+    /// generation first (409), takes that one instead: it was sealed to this device too.
+    async fn publish_or_adopt(&self, ab: &AccountBox) -> Result<(), Error> {
+        match self.publish_box(ab).await {
+            Ok(()) => {}
+            Err(Error::Server { status: 409, .. }) => self.sync_box().await?,
+            Err(e) => return Err(e),
+        }
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.ring.set_box_pending(&mut store, false)?)
+    }
+
+    async fn active_boxes(&self) -> Result<Vec<(DeviceId, BoxPublic)>, Error> {
+        Ok(self.devices().await?.into_iter().filter(|d| d.revoked_ms.is_none()).map(|d| (d.device, d.boxk)).collect())
+    }
+
+    /// Grants the account box to active devices of the account that have no grant yet (they joined after the box
+    /// key moved, with a recovery code say).
+    async fn top_up(&self) -> Result<(), Error> {
+        let Some(current) = self.fetch_box().await? else { return Ok(()) };
+        if current.generation() != self.ring.box_generation() {
+            return Ok(());
+        }
+        let keep = self.active_boxes().await?;
+        if keep.iter().all(|(d, _)| current.devices().any(|g| g == *d)) {
+            return Ok(());
+        }
+        let _one = self.rekeying.lock().await;
+        let ab = self.ring.account_box(&keep)?.ok_or(Error::NotConfigured("no box key"))?;
+        self.publish_box(&ab).await
     }
 
     /// The background task: registers after sign-in and announces this device in spaces it joined.
@@ -123,6 +315,10 @@ impl Keys {
         loop {
             let wait = if self.on.load(Ordering::Relaxed) {
                 match self.announce().await {
+                    Ok(()) if self.ring.wants_box() => {
+                        let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
+                        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), IDLE)
+                    }
                     Ok(()) => IDLE,
                     Err(_) => RETRY,
                 }
@@ -138,6 +334,32 @@ impl Keys {
 
     async fn announce(&self) -> Result<(), Error> {
         self.ensure_registered().await?;
+        if self.ring.box_pending() || !self.ring.stale_spaces().is_empty() {
+            self.rekey(false).await?;
+        }
+        if self.ring.wants_box() {
+            let due = {
+                let mut r = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = std::time::Instant::now();
+                let due = now >= r.0;
+                if due {
+                    *r = (now + r.1, (r.1 * 2).min(BOX_RETRY_MAX));
+                }
+                due
+            };
+            if due {
+                self.sync_box().await?;
+            }
+            if !self.ring.wants_box() {
+                *self.box_retry.lock().unwrap_or_else(PoisonError::into_inner) = (std::time::Instant::now(), BOX_RETRY);
+            }
+        }
+        if self.ring.take_top_up()
+            && let Err(e) = self.top_up().await
+        {
+            self.ring.want_top_up();
+            return Err(e);
+        }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
             self.post(space, vec![event]).await?;
