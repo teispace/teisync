@@ -103,11 +103,18 @@ async fn the_binary_serves_sync_and_admin() {
     }
     assert!(ok, "a got the backend's note");
 
-    // Files: a sealed photo (two chunks) and a direct clip; the record syncs at once, the bytes follow.
+    // Files: a sealed photo (two chunks) and a direct clip, both attached from disk without reading them into
+    // memory (and the clip uploaded as a stream); the record syncs at once, the bytes follow.
     let photo: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
-    let clip = b"not really a video".to_vec();
-    let p = a.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("ride.jpg".into())).unwrap();
-    let c = a.attach(space, &clip, FileMode::Direct, "video/mp4", None).unwrap();
+    let clip: Vec<u8> = (0..3_000_000u32).map(|i| (i % 241) as u8).collect();
+    let files = std::env::temp_dir().join(format!("teisync-smoke-files-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("ride.jpg"), &photo).unwrap();
+    std::fs::write(files.join("clip.mp4"), &clip).unwrap();
+    let p =
+        a.attach_path(space, &files.join("ride.jpg"), FileMode::Sealed, "image/jpeg", Some("ride.jpg".into())).unwrap();
+    let c = a.attach_path(space, &files.join("clip.mp4"), FileMode::Direct, "video/mp4", None).unwrap();
+    let _ = std::fs::remove_dir_all(&files);
     let (rec, _) = a
         .write(space, |w| w.create("note", [("body", "with files".into()), ("photo", p.clone()), ("clip", c.clone())]))
         .unwrap();
@@ -134,6 +141,16 @@ async fn the_binary_serves_sync_and_admin() {
     assert_eq!(b.fetch(&row.get("photo")).await.unwrap(), photo, "b downloaded and opened the sealed photo");
     assert_eq!(b.fetch(&row.get("clip")).await.unwrap(), clip, "b downloaded the direct clip");
     assert_eq!(b.fetch(&row.get("clip")).await.unwrap(), clip, "and again from its cache");
+    // Large files go straight to disk, checked chunk by chunk.
+    let out = std::env::temp_dir().join(format!("teisync-smoke-out-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out).unwrap();
+    // From the network, not b's cache.
+    let _ = std::fs::remove_dir_all(dir.join("b-files").join("cache"));
+    b.fetch_to_path(&row.get("photo"), &out.join("photo")).await.unwrap();
+    assert_eq!(std::fs::read(out.join("photo")).unwrap(), photo);
+    b.fetch_to_path(&row.get("clip"), &out.join("clip")).await.unwrap();
+    assert_eq!(std::fs::read(out.join("clip")).unwrap(), clip);
+    let _ = std::fs::remove_dir_all(&out);
 
     drop((a, b));
     drop(server);

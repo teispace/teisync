@@ -55,6 +55,17 @@ struct State {
     holds: BTreeMap<SpaceId, Seq>,
 }
 
+/// An invitation to a private space this account hasn't answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invitation {
+    /// The space.
+    pub space: SpaceId,
+    /// The role it offers.
+    pub role: u16,
+    /// The admin who invited (an account identity).
+    pub by: SignPublic,
+}
+
 /// A keyring stored in the device database.
 pub struct StoreKeyring {
     account: Arc<AccountKeys>,
@@ -219,6 +230,50 @@ impl StoreKeyring {
             return Err(KeysError::Membership("already a member"));
         }
         let entry = log.sign(&self.account, Action::Add { account: card.identity(), boxk: card.boxk(), role })?;
+        self.with_history(space, entry, card)
+    }
+
+    /// The events that invite the account of `card` with `role`: the log entry, then the space's keys wrapped to
+    /// it, so it can read once it accepts without an admin online. With `history` it gets every epoch key this
+    /// device holds; without, a new epoch starts and it gets only that key, so it reads nothing written before.
+    pub fn invite_events(
+        &self,
+        space: SpaceId,
+        card: &AccountCard,
+        role: u16,
+        history: bool,
+    ) -> Result<Vec<Vec<u8>>, KeysError> {
+        card.verify()?;
+        let log = self.admin_log(space)?;
+        if log.member(&card.identity()).is_some() || log.invitation(&card.identity()).is_some() {
+            return Err(KeysError::Membership("already a member or invited"));
+        }
+        let entry = log.sign(&self.account, Action::Invite { account: card.identity(), boxk: card.boxk(), role })?;
+        if history {
+            return self.with_history(space, entry, card);
+        }
+        // No history: a new epoch starts with the invitation. Everyone in the space, and the invitee, gets its key;
+        // the invitee gets no earlier one, so it opens nothing written before.
+        let mut log = log;
+        log.apply(entry.clone())?;
+        let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
+        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
+        log.apply(rotate.clone())?;
+        let key = EpochKey::generate(space, epoch)?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?, KeyPayload::Member(rotate).to_bytes()?];
+        for (identity, m) in log.members().chain(log.invited()) {
+            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
+        }
+        Ok(out)
+    }
+
+    /// `entry`, then every epoch key this device holds for the space wrapped to the account of `card`.
+    fn with_history(
+        &self,
+        space: SpaceId,
+        entry: teisync_crypto::membership::Entry,
+        card: &AccountCard,
+    ) -> Result<Vec<Vec<u8>>, KeysError> {
         let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
         let keys: Vec<EpochKey> = self
             .read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
@@ -230,6 +285,40 @@ impl StoreKeyring {
             out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, k, card.identity(), card.boxk())?).to_bytes()?);
         }
         Ok(out)
+    }
+
+    /// The events that answer this account's invitation to `space`: accepting also announces this device, so
+    /// members can check its writes.
+    pub fn answer_events(&self, space: SpaceId, accept: bool, now_ms: u64) -> Result<Vec<Vec<u8>>, KeysError> {
+        let log = self.log(space).ok_or(KeysError::Membership("no invitation to this space"))?;
+        if log.invitation(&self.account.identity_public()).is_none() {
+            return Err(KeysError::Membership("no invitation to this space"));
+        }
+        let entry = log.sign(&self.account, if accept { Action::Accept } else { Action::Decline })?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
+        if accept {
+            out.push(self.device_event(now_ms)?);
+        }
+        Ok(out)
+    }
+
+    /// The spaces this account is invited to and hasn't answered, with the role each offers and who invited it.
+    pub fn invitations(&self) -> Vec<Invitation> {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            s.logs
+                .iter()
+                .filter_map(|(space, log)| {
+                    let offer = log.invitation(&me)?;
+                    let by = log.entries().iter().rev().find_map(|e| match e.action() {
+                        Action::Invite { account, .. } if *account == me => Some(e.author()),
+                        _ => None,
+                    })?;
+                    Some(Invitation { space: *space, role: offer.role, by })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// The events that remove `member` and move the space to a new epoch: the removal, the rotation, and the new
@@ -247,7 +336,8 @@ impl StoreKeyring {
         log.apply(rotate.clone())?;
         let key = EpochKey::generate(space, epoch)?;
         let mut out = vec![KeyPayload::Member(remove).to_bytes()?, KeyPayload::Member(rotate).to_bytes()?];
-        for (identity, m) in log.members() {
+        // Open invitations get the new key too, so they read the space when they accept.
+        for (identity, m) in log.members().chain(log.invited()) {
             out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
         }
         Ok(out)
@@ -291,6 +381,7 @@ impl StoreKeyring {
             KeyPayload::Epoch(w) => {
                 let log = st.logs.get(&space)?;
                 let admin = log.member(&w.author()).is_some_and(|m| m.role == ROLE_ADMIN);
+                // An invitee takes its keys before it accepts; the server sends it the space only once it does.
                 if w.space() != space || w.to() != self.account.identity_public() || !admin || w.epoch() > log.epoch() {
                     return None;
                 }

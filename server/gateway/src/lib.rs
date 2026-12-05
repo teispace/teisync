@@ -35,7 +35,7 @@ use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing};
 use teisync_foundation::{Clock, ErrorKind, SpaceId, Value, fingerprint};
 use teisync_server_core::{KeyPosted, Pushed, Server, Session};
-use teisync_storage::SyncStore;
+use teisync_storage::{MemberState, SyncStore};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -238,8 +238,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     async fn on_account_event(&self, conn: &mut Conn, session: &Session, d: Delivery, subs: &mut Subs<'_>) -> bool {
         match d {
             Delivery::Event(BusEvent { payload: Some(p), .. }) => {
+                // A space this connection doesn't follow yet: follow it once the account is a member (an
+                // invitation alone brings the key log, not the space's changes).
                 if let Some(space) = key_event_space(&p)
                     && !subs.set.contains(&space)
+                    && self
+                        .server
+                        .store()
+                        .membership(session.tenant, space, session.account)
+                        .await
+                        .is_ok_and(|m| m.is_some_and(|m| m.state == MemberState::Active))
                 {
                     let topic = Topic::space(session.tenant, space);
                     if self.forward(&topic, Some(space), subs.tx, subs.forwarders).await {

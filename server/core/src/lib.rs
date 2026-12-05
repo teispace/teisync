@@ -248,6 +248,13 @@ impl<S: SyncStore> Server<S> {
                 out.push(Incoming::KeyPoke { space, seq: keys });
             }
         }
+        // Open invitations: the device pulls their key logs to learn of them (no data until it accepts).
+        for (space, _) in self.store.account_spaces_in(tenant, account, MemberState::Invited).await? {
+            let keys = self.store.key_head(tenant, space).await?;
+            if keys > Seq::ZERO {
+                out.push(Incoming::KeyPoke { space, seq: keys });
+            }
+        }
         Ok((session, out))
     }
 

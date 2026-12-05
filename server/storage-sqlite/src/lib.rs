@@ -45,13 +45,17 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it.
+    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it. Every commit is
+    /// durable before it returns (WAL, `synchronous = FULL`).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let p = path.clone();
         let (writer, reader) = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
             let writer = connect(&p)?;
             writer.pragma_update(None, "journal_mode", "WAL").db()?;
+            // A server acknowledges a push only once it is durable: with WAL, NORMAL can lose the last commits on
+            // power loss or an OS crash (never corrupt). FULL syncs the log at each commit.
+            writer.pragma_update(None, "synchronous", "FULL").db()?;
             Ok((writer, connect(&p)?))
         })
         .await
@@ -378,7 +382,12 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -387,9 +396,7 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             let raw: Vec<(Vec<u8>, i64, i16)> = stmt
-                .query_map(params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_map(params![t.as_bytes(), a.as_bytes(), state.code()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;

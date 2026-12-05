@@ -255,6 +255,8 @@ message FieldStateMsg {
     ValueMsg value = 1;
     StampMsg stamp = 2;
     repeated Conflict conflicts = 3;
+    // The newest resolve: values written before it are settled (absent: nothing resolved yet).
+    StampMsg resolved = 4;
   }
   // One change's delta to a counter.
   message Delta {
@@ -269,8 +271,10 @@ message FieldStateMsg {
   message Element {
     ValueMsg value = 1;
     repeated bytes adds = 2;
+    // Adds a remove observed, kept so an add arriving after its remove stays removed.
+    repeated bytes removed = 3;
   }
-  // set: the live elements.
+  // set: the elements, live and removed.
   message Set {
     repeated Element elements = 1;
   }
