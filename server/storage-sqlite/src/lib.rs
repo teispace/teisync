@@ -14,10 +14,10 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
-    KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredWindow,
-    SyncStore, plan_commit,
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
+    KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
+    RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0002_blobs.sql"),
     include_str!("0003_devices.sql"),
     include_str!("0004_windows.sql"),
+    include_str!("0005_keys.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -559,6 +560,38 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn account_card_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        card: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let pinned: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
+                params![t.as_bytes(), a.as_bytes(), card],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
     async fn records(&self, t: TenantId, s: SpaceId, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
         let keys = keys.to_vec();
         call(&self.reader, move |conn| {
@@ -577,6 +610,162 @@ impl SyncStore for SqliteStore {
                     .db()
                 })
                 .collect()
+        })
+        .await
+    }
+
+    async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
+        call(&self.reader, move |conn| {
+            conn.query_row(
+                "SELECT card FROM account_cards WHERE tenant_id = ?1 AND account_id = ?2",
+                params![t.as_bytes(), a.as_bytes()],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()
+        })
+        .await
+    }
+
+    async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
+        call(&self.reader, move |conn| {
+            let a: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT account_id FROM account_identities WHERE tenant_id = ?1 AND identity = ?2
+                     ORDER BY created_ms LIMIT 1",
+                    params![t.as_bytes(), identity],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            a.map(|a| id(&a, AccountId::from_slice, "account id")).transpose()
+        })
+        .await
+    }
+
+    async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let (tb, sb) = (t.as_bytes(), s.as_bytes());
+            for e in &batch.events {
+                if let Some(i) = e.member_index {
+                    let taken: Option<i64> = tx
+                        .query_row(
+                            "SELECT seq FROM key_events WHERE tenant_id = ?1 AND space_id = ?2 AND member_index = ?3",
+                            params![tb, sb, i as i64],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .db()?;
+                    if taken.is_some() {
+                        return Ok(KeyAppend::IndexTaken);
+                    }
+                }
+            }
+            let head: i64 = tx
+                .query_row(
+                    "SELECT coalesce(max(seq), 0) FROM key_events WHERE tenant_id = ?1 AND space_id = ?2",
+                    params![tb, sb],
+                    |r| r.get(0),
+                )
+                .db()?;
+            let mut seqs = Vec::with_capacity(batch.events.len());
+            for (n, e) in batch.events.iter().enumerate() {
+                let seq = head + 1 + n as i64;
+                tx.prepare_cached(
+                    "INSERT INTO key_events
+                     (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )
+                .db()?
+                .execute(params![
+                    tb,
+                    sb,
+                    seq,
+                    e.kind.code(),
+                    e.member_index.map(|i| i as i64),
+                    e.recipient.as_ref().map(AccountId::as_bytes),
+                    e.sender.as_bytes(),
+                    i64::from(e.epoch),
+                    e.payload,
+                    e.created_ms
+                ])
+                .db()?;
+                seqs.push(Seq(seq as u64));
+            }
+            for m in &batch.members {
+                upsert_member(&tx, t, s, m)?;
+            }
+            tx.commit().db()?;
+            Ok(KeyAppend::Appended(seqs))
+        })
+        .await
+    }
+
+    async fn key_events_after(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        a: AccountId,
+        after: Seq,
+        limit: u32,
+    ) -> Result<KeyPage, StoreError> {
+        call(&self.reader, move |conn| {
+            let (tb, sb) = (t.as_bytes(), s.as_bytes());
+            let tx = conn.transaction().db()?;
+            // The head first: events committed after it are left for the next read.
+            let head: i64 = tx
+                .query_row(
+                    "SELECT coalesce(max(seq), 0) FROM key_events WHERE tenant_id = ?1 AND space_id = ?2",
+                    params![tb, sb],
+                    |r| r.get(0),
+                )
+                .db()?;
+            let raw: Vec<(i64, i16, i64, Vec<u8>)> = tx
+                .prepare_cached(
+                    "SELECT seq, kind, epoch, payload FROM key_events
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND seq > ?3 AND seq <= ?4
+                       AND (recipient IS NULL OR recipient = ?5)
+                     ORDER BY seq LIMIT ?6",
+                )
+                .db()?
+                .query_map(params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit) + 1], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            key_page(raw, limit, Seq((head as u64).max(after.0)))
+        })
+        .await
+    }
+
+    async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
+        call(&self.reader, move |conn| {
+            conn.prepare_cached(
+                "SELECT payload FROM key_events WHERE tenant_id = ?1 AND space_id = ?2 AND member_index IS NOT NULL
+                 ORDER BY member_index",
+            )
+            .db()?
+            .query_map(params![t.as_bytes(), s.as_bytes()], |r| r.get(0))
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()
+        })
+        .await
+    }
+
+    async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
+        call(&self.reader, move |conn| {
+            let head: i64 = conn
+                .query_row(
+                    "SELECT coalesce(max(seq), 0) FROM key_events WHERE tenant_id = ?1 AND space_id = ?2",
+                    params![t.as_bytes(), s.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(Seq(head as u64))
         })
         .await
     }
@@ -695,6 +884,26 @@ impl SyncStore for SqliteStore {
         })
         .await
     }
+}
+
+/// A page of key events from rows read with `limit + 1`: when the extra row is there, the page ends at the last
+/// row kept; otherwise it reaches `head`.
+fn key_page(raw: Vec<(i64, i16, i64, Vec<u8>)>, limit: u32, head: Seq) -> Result<KeyPage, StoreError> {
+    let has_more = raw.len() > limit as usize;
+    let events = raw
+        .into_iter()
+        .take(limit as usize)
+        .map(|(seq, kind, epoch, payload)| {
+            Ok(StoredKeyEvent {
+                seq: Seq(seq as u64),
+                kind: KeyEventKind::from_code(kind).ok_or_else(|| corrupt("key event kind"))?,
+                epoch: u32::try_from(epoch).map_err(|_| corrupt("key epoch"))?,
+                payload,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
+    Ok(KeyPage { events, upto, has_more })
 }
 
 /// An open SQLite write: holds the writer connection, which is the lock.

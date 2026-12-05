@@ -1,7 +1,8 @@
 //! Device keys over HTTP (design §7.2), with the same bearer token as sync:
 //!
-//! - `POST /v1/devices` `{"cert": "<hex of the postcard DeviceCert>"}`: registers this device's signing key
-//!   (204). Do it once after sign-in, before pushing to private spaces.
+//! - `POST /v1/devices` `{"cert": "<hex of the postcard DeviceCert>", "card": "<hex of the AccountCard>"}`:
+//!   registers this device's signing key, and publishes the account's card (its box key, signed by the same
+//!   identity) when given (204). Do it once after sign-in, before pushing to or joining private spaces.
 //! - `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone); its key stops working at
 //!   its next handshake (204, or 404 when it wasn't active).
 
@@ -26,6 +27,8 @@ use crate::rest::{fail, principal, unhex_vec};
 #[serde(deny_unknown_fields)]
 struct CertIn {
     cert: String,
+    #[serde(default)]
+    card: Option<String>,
 }
 
 /// The routes, on the gateway's state.
@@ -36,7 +39,7 @@ pub fn devices_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S,
         .with_state(gw)
 }
 
-fn refusal(e: &CoreError) -> Response {
+pub(crate) fn refusal(e: &CoreError) -> Response {
     match e {
         CoreError::Refused(ErrorKind::Forbidden, why) => fail(StatusCode::FORBIDDEN, why),
         CoreError::Refused(_, why) => fail(StatusCode::BAD_REQUEST, why),
@@ -54,10 +57,20 @@ async fn register<S: SyncStore, A: Authenticator, B: Bus>(
         Err(r) => return r,
     };
     let Some(cert) = unhex_vec(&body.cert) else { return fail(StatusCode::BAD_REQUEST, "cert must be hex") };
-    match gw.server.register_device(p.tenant, p.account, p.device, &cert).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refusal(&e),
+    let card = match body.card.as_deref().map(unhex_vec) {
+        Some(None) => return fail(StatusCode::BAD_REQUEST, "card must be hex"),
+        Some(Some(c)) => Some(c),
+        None => None,
+    };
+    if let Err(e) = gw.server.register_device(p.tenant, p.account, p.device, &cert).await {
+        return refusal(&e);
     }
+    if let Some(card) = card
+        && let Err(e) = gw.server.register_card(p.tenant, p.account, &card).await
+    {
+        return refusal(&e);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn remove<S: SyncStore, A: Authenticator, B: Bus>(

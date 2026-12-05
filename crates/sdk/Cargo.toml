@@ -10,11 +10,15 @@ keywords = ["sync", "local-first", "offline", "sqlite", "crdt"]
 categories = ["database", "asynchronous"]
 
 [features]
-default = ["ws", "files"]
+default = ["ws", "files", "private"]
 ## A built-in WebSocket transport (rustls, webpki roots).
 ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
-## Files: attach, upload in the background, fetch (reqwest, rustls with ring).
-files = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:teisync-blobs", "dep:serde", "dep:serde_json", "tokio/fs"]
+## The server's HTTP API (reqwest, rustls with ring), shared by files and private spaces.
+http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde_json"]
+## Files: attach, upload in the background, fetch.
+files = ["http", "dep:teisync-blobs", "tokio/fs"]
+## Private spaces: register this device, create spaces, add and remove members.
+private = ["http"]
 
 [dependencies]
 futures-util = { workspace = true, optional = true, features = ["sink"] }
@@ -25,6 +29,7 @@ serde_json = { workspace = true, optional = true }
 teisync-blobs = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 teisync-client.workspace = true
+teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-proto.workspace = true

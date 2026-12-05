@@ -15,13 +15,17 @@
 //! bytes as the change body. It never sees or materialises the ops. Readable and server spaces take plain
 //! changes only.
 //!
-//! Not yet: re-running named mutations on the server, quotas and rates, a stored device key registry (#29).
+//! Private spaces' keys travel through the server as key events it stores and relays but can't read or forge
+//! (design §7.3, the `keys` module): [`Server::post_keys`], [`Server::pull_keys`], [`Server::register_card`].
+//!
+//! Not yet: re-running named mutations on the server, quotas and rates.
 
 mod access;
 mod devices;
 mod error;
 mod intents;
 mod json;
+mod keys;
 mod materialise;
 
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +36,7 @@ pub use devices::check_cert;
 pub use error::CoreError;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json};
+pub use keys::{KeyPosted, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
@@ -223,6 +228,10 @@ impl<S: SyncStore> Server<S> {
         for space in spaces {
             let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
             out.extend(self.pull(&session, space, after).await?);
+            let keys = self.store.key_head(tenant, space).await?;
+            if keys > Seq::ZERO {
+                out.push(Incoming::KeyPoke { space, seq: keys });
+            }
         }
         Ok((session, out))
     }
@@ -236,6 +245,7 @@ impl<S: SyncStore> Server<S> {
                 Ok((vec![pushed.reply.clone()], Some(pushed)))
             }
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
+            Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
             Outgoing::Subscribe { id, stream, params } => {
                 Ok((vec![self.subscribe(session, id, &stream, &params).await?], None))
@@ -330,6 +340,15 @@ impl<S: SyncStore> Server<S> {
 
     /// Accepts what it can of one device's changes to one space (§4.5).
     pub async fn push(&self, session: &Session, space: SpaceId, changes: Vec<Envelope>) -> Result<Pushed, CoreError> {
+        // A device that registered its key after the handshake (sign-in, then registration) gets it now.
+        let fresh;
+        let session = if session.sign_key.is_none() && changes.iter().any(|e| matches!(e, Envelope::Sealed(_))) {
+            let key = self.store.device_key(session.tenant, session.account, session.device).await?;
+            fresh = Session { sign_key: key.map(SignPublic), ..session.clone() };
+            &fresh
+        } else {
+            session
+        };
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
         let mut w = self.store.begin_write(t, space).await?;

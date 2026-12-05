@@ -9,9 +9,9 @@ use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq,
 
 use crate::error::StoreError;
 use crate::types::{
-    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange, Limit, Member,
-    NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
-    StoredWindow,
+    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage,
+    KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceStatus, StoreCaps, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -174,6 +174,61 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
         keys: &[RecordKey],
     ) -> impl Future<Output = Result<Vec<Option<RecordRow>>, StoreError>> + Send;
+
+    /// Stores an account's card (its signed box key, design §7.3) next to its pinned identity. Returns `false`
+    /// when the account has no pinned identity or another one (register a device first).
+    fn account_card_set(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        identity: [u8; 32],
+        card: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An account's card, as it was stored.
+    fn account_card(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// The account whose pinned identity key is `identity`.
+    fn account_by_identity(
+        &self,
+        tenant: TenantId,
+        identity: [u8; 32],
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
+
+    /// Appends key events to a space's key log (design §7.3) and applies their membership changes, in one
+    /// transaction that holds the space's lock. Events get the next key seqs in order. Fails with
+    /// [`StoreError::SpaceNotFound`].
+    fn key_append(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        batch: KeyBatch,
+    ) -> impl Future<Output = Result<KeyAppend, StoreError>> + Send;
+
+    /// The key events after `after` that `account` may see (those for every member and those addressed to it),
+    /// at most `limit`.
+    fn key_events_after(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+        after: Seq,
+        limit: u32,
+    ) -> impl Future<Output = Result<KeyPage, StoreError>> + Send;
+
+    /// The space's membership log entries (payloads), by index.
+    fn membership_log(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<Vec<u8>>, StoreError>> + Send;
+
+    /// The last key seq of a space (0: none yet).
+    fn key_head(&self, tenant: TenantId, space: SpaceId) -> impl Future<Output = Result<Seq, StoreError>> + Send;
 
     /// The bytes of files a space holds (for quotas).
     fn space_blob_bytes(

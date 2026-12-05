@@ -525,3 +525,98 @@ pub fn window_ids_from(b: &[u8]) -> Result<Vec<RecordKey>, crate::StoreError> {
         })
         .collect()
 }
+
+/// What a key event is (design §7.3). The server reads membership entries and certificates; wrapped keys are
+/// opaque to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyEventKind {
+    /// An entry of the space's membership log.
+    Member,
+    /// A member device's certificate.
+    Device,
+    /// An epoch key wrapped to one account.
+    Epoch,
+}
+
+impl KeyEventKind {
+    /// The stored number.
+    pub const fn code(self) -> i16 {
+        match self {
+            Self::Member => 1,
+            Self::Device => 2,
+            Self::Epoch => 3,
+        }
+    }
+
+    /// The kind for a stored number.
+    pub const fn from_code(code: i16) -> Option<Self> {
+        match code {
+            1 => Some(Self::Member),
+            2 => Some(Self::Device),
+            3 => Some(Self::Epoch),
+            _ => None,
+        }
+    }
+}
+
+/// A key event to store.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NewKeyEvent {
+    /// What it is.
+    pub kind: KeyEventKind,
+    /// For membership entries: the entry's index in the log. A taken index fails the whole append.
+    pub member_index: Option<u64>,
+    /// For wrapped keys: the only account that receives it. `None`: every member.
+    pub recipient: Option<AccountId>,
+    /// The account that sent it.
+    pub sender: AccountId,
+    /// The key epoch it concerns.
+    pub epoch: u32,
+    /// The signed event (opaque bytes).
+    pub payload: Vec<u8>,
+    /// Server time in Unix milliseconds.
+    pub created_ms: i64,
+}
+
+/// Key events to append to one space in one transaction, with the membership changes they make.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct KeyBatch {
+    /// The events, in order; they get the space's next key seqs.
+    pub events: Vec<NewKeyEvent>,
+    /// Membership changes, applied in the same transaction.
+    pub members: Vec<Member>,
+}
+
+/// What appending key events did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum KeyAppend {
+    /// Stored at these key seqs, in order.
+    Appended(Vec<Seq>),
+    /// Another writer took one of the membership indexes first; nothing was stored.
+    IndexTaken,
+}
+
+/// A stored key event.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredKeyEvent {
+    /// Its place in the space's key log (its own sequence, separate from changes).
+    pub seq: Seq,
+    /// What it is.
+    pub kind: KeyEventKind,
+    /// The key epoch it concerns.
+    pub epoch: u32,
+    /// The signed event.
+    pub payload: Vec<u8>,
+}
+
+/// One page of the key events an account may see.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct KeyPage {
+    /// Events for every member, and those addressed to the account, in seq order.
+    pub events: Vec<StoredKeyEvent>,
+    /// How far this page read: the account has seen everything meant for it up to here.
+    pub upto: Seq,
+    /// Whether more events follow.
+    pub has_more: bool,
+}

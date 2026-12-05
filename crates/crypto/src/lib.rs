@@ -5,11 +5,13 @@
 //!   and an Ed25519 signature the server can check without any key.
 //! - [`wrap`]: epoch keys wrapped to member accounts with HPKE (RFC 9180).
 //! - [`membership`]: the signed, ordered membership log of a space.
+//! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>`. Secrets are zeroised on drop
 //! and never printed.
 
+pub mod delivery;
 mod error;
 pub mod keys;
 pub mod membership;

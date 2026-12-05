@@ -14,6 +14,7 @@ mod codec;
 mod engine;
 mod error;
 mod files;
+mod keys;
 mod read;
 mod store;
 mod tags;
@@ -22,6 +23,7 @@ mod write;
 
 pub use error::StoreError;
 pub use files::{FileObject, NewUpload, Upload, UploadState, staged_name};
+pub use keys::{KeyringRows, KeyringUpdate};
 pub use read::Row;
 pub use store::{Quarantined, Store};
 pub use tags::ChangeTags;

@@ -1,0 +1,177 @@
+//! Key delivery: who may post which key events, what the server mirrors, and who receives what.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use teisync_client::{Incoming, Keyring, Outgoing, StoreKeyring};
+use teisync_crypto::delivery::{AccountCard, KeyPayload, SignedWrap};
+use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
+use teisync_crypto::membership::{Action, Log};
+use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, SystemClock, TenantId};
+use teisync_schema::Schema;
+use teisync_server_core::{CoreError, KeyPosted, ROLE_ADMIN, ROLE_WRITER, Server};
+use teisync_storage::{MemberState, SyncStore};
+use teisync_storage_sqlite::SqliteStore;
+use teisync_store::Store;
+
+struct Who {
+    account: AccountId,
+    keys: Arc<AccountKeys>,
+}
+
+async fn register(server: &Server<SqliteStore>, tenant: TenantId, keys: AccountKeys) -> Who {
+    let account = AccountId::new_random();
+    let device = DeviceId::new_random();
+    let cert = keys.certify(device, &DeviceKeys::generate().unwrap().public(), 1);
+    server.register_device(tenant, account, None, &cert.to_bytes().unwrap()).await.unwrap();
+    server.register_card(tenant, account, &AccountCard::new(&keys).unwrap().to_bytes().unwrap()).await.unwrap();
+    Who { account, keys: Arc::new(keys) }
+}
+
+fn refused<T: std::fmt::Debug>(r: Result<T, CoreError>) -> ErrorKind {
+    match r {
+        Err(CoreError::Refused(kind, _)) => kind,
+        other => panic!("refusal expected: {other:?}"),
+    }
+}
+
+fn seqs_for(posted: &KeyPosted, account: AccountId) -> Vec<(u64, u64, bool)> {
+    posted
+        .deliveries
+        .iter()
+        .find(|(a, _)| *a == account)
+        .map(|(_, m)| {
+            m.iter()
+                .map(|i| match i {
+                    Incoming::KeyEvent { seq, prev, payload, .. } => (seq.0, prev.0, payload.is_empty()),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: create, add, conflict, remove, pull
+async fn members_post_signed_key_events_and_each_gets_its_own() {
+    let path = std::env::temp_dir().join(format!("teisync-keys-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock));
+    let tenant = TenantId::new_random();
+    let alice = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let bob = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let carol = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let mut store_a = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let ring = StoreKeyring::open(&mut store_a, alice.keys.clone()).unwrap();
+
+    // Alice creates the space; a retry is fine, someone else's id isn't.
+    let space = SpaceId::new_v7(1);
+    assert!(server.create_private_space(tenant, alice.account, space, "notes").await.unwrap());
+    assert!(!server.create_private_space(tenant, alice.account, space, "notes").await.unwrap());
+    assert_eq!(refused(server.create_private_space(tenant, bob.account, space, "notes").await), ErrorKind::Conflict);
+    assert_eq!(
+        refused(server.create_private_space(tenant, bob.account, SpaceId::new_v7(2), "").await),
+        ErrorKind::Invalid
+    );
+
+    // Only members post, and every event must be signed by the sender itself.
+    let created = ring.create_events(space, 1).unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, created.clone()).await), ErrorKind::Forbidden);
+    let posted = server.post_keys(tenant, alice.account, space, created.clone()).await.unwrap();
+    assert_eq!(posted.seqs, vec![Seq(1), Seq(2), Seq(3)]);
+    assert_eq!(seqs_for(&posted, alice.account), vec![(1, 0, false), (2, 1, false), (3, 2, false)]);
+    for (i, e) in created.iter().enumerate() {
+        ring.receive(&mut store_a, space, Seq(i as u64 + 1), e).unwrap();
+    }
+    let replay = server.post_keys(tenant, alice.account, space, vec![created[0].clone()]).await;
+    assert_eq!(refused(replay), ErrorKind::Conflict, "the log's index moved on");
+
+    // Adding Bob: the server mirrors him in; his key goes to him alone.
+    let add = ring.add_events(space, &AccountCard::new(&bob.keys).unwrap(), ROLE_WRITER).unwrap();
+    let posted = server.post_keys(tenant, alice.account, space, add.clone()).await.unwrap();
+    assert_eq!(posted.seqs, vec![Seq(4), Seq(5)]);
+    let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
+    assert_eq!((m.role, m.state), (ROLE_WRITER, MemberState::Active));
+    assert_eq!(seqs_for(&posted, bob.account), vec![(4, 3, false), (5, 4, false)]);
+    assert_eq!(seqs_for(&posted, alice.account), vec![(4, 3, false), (5, 4, true)], "bob's key isn't hers");
+    for (i, e) in add.iter().enumerate() {
+        ring.receive(&mut store_a, space, Seq(i as u64 + 4), e).unwrap();
+    }
+    // A change made on a stale copy of the log (another admin got there first) is a conflict; nothing is stored.
+    let mut stale = Log::replay(space, ring.log(space).unwrap().entries()[..1].to_vec()).unwrap();
+    let late = stale
+        .sign(
+            &alice.keys,
+            Action::Add { account: carol.keys.identity_public(), boxk: carol.keys.box_public(), role: 3 },
+        )
+        .unwrap();
+    stale.apply(late.clone()).unwrap();
+    let late = KeyPayload::Member(late).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, alice.account, space, vec![late]).await), ErrorKind::Conflict);
+    assert_eq!(server.store().membership(tenant, space, carol.account).await.unwrap(), None);
+
+    // Bob, a writer, can't change members or hand out keys of his own making.
+    let log = ring.log(space).unwrap();
+    let sneaky =
+        log.sign(&bob.keys, Action::SetRole { account: bob.keys.identity_public(), role: ROLE_ADMIN }).unwrap();
+    let sneaky = KeyPayload::Member(sneaky).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![sneaky]).await), ErrorKind::Invalid);
+    let forged = log.sign(&alice.keys, Action::Remove { account: alice.keys.identity_public() }).unwrap();
+    let forged = KeyPayload::Member(forged).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![forged]).await), ErrorKind::Forbidden);
+    let to_carol = SignedWrap::new(
+        &bob.keys,
+        &EpochKey::generate(space, 0).unwrap(),
+        carol.keys.identity_public(),
+        carol.keys.box_public(),
+    )
+    .unwrap();
+    let to_carol = KeyPayload::Epoch(to_carol).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![to_carol]).await), ErrorKind::Invalid);
+
+    // Removing Bob: he hears of it, but not the new key; the server stops serving him.
+    let remove = ring.remove_events(space, bob.keys.identity_public()).unwrap();
+    let posted = server.post_keys(tenant, alice.account, space, remove).await.unwrap();
+    assert_eq!(posted.seqs, vec![Seq(6), Seq(7), Seq(8)]);
+    assert_eq!(seqs_for(&posted, bob.account), vec![(6, 5, false), (7, 6, false), (8, 7, true)]);
+    let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
+    assert_eq!(m.state, MemberState::Removed);
+
+    // Pulls: everything for the account after its cursor, closed by an empty event at the head.
+    let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![] };
+    let (sa, welcome) = server.hello(tenant, alice.account, &hello(DeviceId::new_random())).await.unwrap();
+    assert!(welcome.contains(&Incoming::KeyPoke { space, seq: Seq(8) }));
+    let pulled = server.pull_keys(&sa, space, Seq(3)).await.unwrap();
+    let got: Vec<(u64, u64, bool)> = pulled
+        .iter()
+        .map(|m| match m {
+            Incoming::KeyEvent { seq, prev, payload, .. } => (seq.0, prev.0, payload.is_empty()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(got, vec![(4, 3, false), (6, 4, false), (7, 6, false), (8, 7, false), (8, 8, true)]);
+    let (sb, _) = server.hello(tenant, bob.account, &hello(DeviceId::new_random())).await.unwrap();
+    assert_eq!(refused(server.pull_keys(&sb, space, Seq::ZERO).await), ErrorKind::Forbidden);
+    assert_eq!(
+        server.account_card(tenant, bob.account).await.unwrap(),
+        Some(AccountCard::new(&bob.keys).unwrap().to_bytes().unwrap())
+    );
+    assert_eq!(
+        refused(
+            server
+                .register_card(tenant, bob.account, &AccountCard::new(&carol.keys).unwrap().to_bytes().unwrap())
+                .await
+        ),
+        ErrorKind::Forbidden,
+        "a card must match the pinned identity"
+    );
+
+    drop(server);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}

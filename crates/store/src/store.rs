@@ -319,11 +319,11 @@ fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
     set_meta(conn, "hlc", &enc(&(clock.last().as_u64(), clock.offset_ms()))?)
 }
 
-fn meta(conn: &Connection, k: &str) -> Result<Option<Vec<u8>>, StoreError> {
+pub(crate) fn meta(conn: &Connection, k: &str) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(conn.query_row("SELECT v FROM _ts_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
 }
 
-fn set_meta(conn: &Connection, k: &str, v: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn set_meta(conn: &Connection, k: &str, v: &[u8]) -> Result<(), StoreError> {
     conn.execute("INSERT OR REPLACE INTO _ts_meta (k, v) VALUES (?1, ?2)", params![k, v])?;
     Ok(())
 }

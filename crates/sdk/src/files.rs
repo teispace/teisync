@@ -17,6 +17,7 @@ use teisync_store::{FileObject, NewUpload, Store, Upload, staged_name};
 use tokio::sync::Notify;
 
 use crate::Error;
+use crate::http::hex;
 
 /// How a file is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,14 +65,6 @@ enum Fail {
     Never(String),
 }
 
-fn hex(b: &[u8]) -> String {
-    use std::fmt::Write;
-    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
-        let _ = write!(s, "{x:02x}");
-        s
-    })
-}
-
 fn invalid(e: impl std::fmt::Display) -> Error {
     Error::Store(teisync_store::StoreError::Invalid(e.to_string()))
 }
@@ -93,17 +86,6 @@ struct BatchOut {
     objects: Vec<ObjectOut>,
 }
 
-/// A rustls client config with ring and the webpki roots (works the same on every platform).
-fn tls() -> rustls::ClientConfig {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_or_else(
-        |_| rustls::ClientConfig::builder().with_root_certificates(roots.clone()).with_no_client_auth(),
-        |b| b.with_root_certificates(roots.clone()).with_no_client_auth(),
-    )
-}
-
 impl Files {
     pub(crate) fn new(
         config: FilesConfig,
@@ -111,12 +93,7 @@ impl Files {
         store: Arc<Mutex<Store>>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, Error> {
-        let http = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls())
-            .user_agent(concat!("teisync/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .map_err(invalid)?;
+        let http = crate::http::client()?;
         std::fs::create_dir_all(config.dir.join("up")).map_err(invalid)?;
         std::fs::create_dir_all(config.dir.join("cache")).map_err(invalid)?;
         Ok(Self {

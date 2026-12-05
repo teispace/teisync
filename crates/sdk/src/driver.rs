@@ -48,16 +48,16 @@ impl Driver {
         store: Arc<Mutex<Store>>,
         transport: Arc<dyn Transport>,
         clock: Arc<dyn Clock>,
+        engine: SyncEngine,
         token: &str,
         build: &str,
-        seed: u64,
         status: watch::Sender<SyncStatus>,
     ) -> Self {
         Self {
             store,
             transport,
             clock,
-            engine: SyncEngine::new(seed),
+            engine,
             codec: ClientCodec::new(token, build),
             link: None,
             connect_at: None,
@@ -77,6 +77,7 @@ impl Driver {
                     Some(Cmd::Wrote(space)) => Event::LocalWrite(space),
                     Some(Cmd::Subscribed(id)) => Event::Subscribed(id),
                     Some(Cmd::Unsubscribed(id)) => Event::Unsubscribed(id),
+                    Some(Cmd::KeysChanged) => Event::KeysChanged,
                     Some(Cmd::Token(t)) => { self.codec.auth_token = t; continue }
                 },
                 frame = recv(&mut self.link) => match frame.map(|b| decode_frame(&b).and_then(|f| self.codec.decode(f))) {

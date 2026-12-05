@@ -37,3 +37,12 @@ pub(crate) fn unhex_vec(s: &str) -> Option<Vec<u8>> {
 pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     unhex_vec(s)?.try_into().ok()
 }
+
+/// Lowercase hex.
+pub(crate) fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}

@@ -1,0 +1,176 @@
+//! The device keyring's tables (design §7.3): which spaces are private, each space's key cursor, epoch keys,
+//! membership log entries and member devices' signing keys.
+//!
+//! The store keeps bytes only. Secrets arrive sealed by the caller (under the account's vault key), so the
+//! database never holds an epoch key or a device seed in the clear, and the account root key is never stored.
+
+use rusqlite::{OptionalExtension, params};
+use teisync_foundation::{DeviceId, Seq, SpaceId};
+
+use crate::store::{meta, set_meta};
+use crate::{Store, StoreError};
+
+/// Everything the keyring keeps, as stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyringRows {
+    /// Per space: whether it is private, and the last key seq applied.
+    pub spaces: Vec<(SpaceId, bool, Seq)>,
+    /// Sealed epoch keys by space and epoch.
+    pub epochs: Vec<(SpaceId, u32, Vec<u8>)>,
+    /// Membership log entries by space and index.
+    pub members: Vec<(SpaceId, u64, Vec<u8>)>,
+    /// Member devices' signing keys by space.
+    pub devices: Vec<(SpaceId, DeviceId, [u8; 32])>,
+}
+
+/// What one applied key event changes, written in one transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyringUpdate {
+    /// Marks the space private (never unmarks).
+    pub private: bool,
+    /// Moves the space's key cursor.
+    pub cursor: Option<Seq>,
+    /// A sealed epoch key.
+    pub epoch: Option<(u32, Vec<u8>)>,
+    /// A membership log entry at its index.
+    pub member: Option<(u64, Vec<u8>)>,
+    /// A member device's signing key.
+    pub device: Option<(DeviceId, [u8; 32])>,
+}
+
+fn space_of(b: &[u8]) -> Result<SpaceId, StoreError> {
+    SpaceId::from_slice(b).ok_or_else(|| StoreError::Corrupt("space id".into()))
+}
+
+impl Store {
+    /// Reads the whole keyring.
+    pub fn keyring_rows(&self) -> Result<KeyringRows, StoreError> {
+        let c = &self.conn;
+        let spaces = c
+            .prepare("SELECT space, private, cursor FROM _ts_key_space ORDER BY space")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?
+            .map(|r| {
+                let (s, p, q) = r?;
+                Ok((space_of(&s)?, p, Seq(q as u64)))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        let epochs = c
+            .prepare("SELECT space, epoch, sealed FROM _ts_key_epoch ORDER BY space, epoch")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get(2)?)))?
+            .map(|r| {
+                let (s, e, k) = r?;
+                Ok((space_of(&s)?, u32::try_from(e).map_err(|_| StoreError::Corrupt("epoch".into()))?, k))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        let members = c
+            .prepare("SELECT space, idx, entry FROM _ts_key_member ORDER BY space, idx")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get(2)?)))?
+            .map(|r| {
+                let (s, i, e) = r?;
+                Ok((space_of(&s)?, i as u64, e))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        let devices = c
+            .prepare("SELECT space, device, sign FROM _ts_key_device ORDER BY space, device")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+            .map(|r| {
+                let (s, d, k) = r?;
+                let device = DeviceId::from_slice(&d).ok_or_else(|| StoreError::Corrupt("device id".into()))?;
+                let key = <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))?;
+                Ok((space_of(&s)?, device, key))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok(KeyringRows { spaces, epochs, members, devices })
+    }
+
+    /// Applies one key event's changes to `space` in one transaction.
+    pub fn keyring_update(&mut self, space: SpaceId, u: &KeyringUpdate) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let s = space.as_bytes();
+        tx.execute("INSERT INTO _ts_key_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
+        if u.private {
+            tx.execute("UPDATE _ts_key_space SET private = 1 WHERE space = ?1", [s])?;
+        }
+        if let Some(c) = u.cursor {
+            tx.execute("UPDATE _ts_key_space SET cursor = max(cursor, ?2) WHERE space = ?1", params![s, c.0 as i64])?;
+        }
+        if let Some((e, k)) = &u.epoch {
+            tx.execute(
+                "INSERT OR REPLACE INTO _ts_key_epoch (space, epoch, sealed) VALUES (?1, ?2, ?3)",
+                params![s, i64::from(*e), k],
+            )?;
+        }
+        if let Some((i, e)) = &u.member {
+            tx.execute(
+                "INSERT OR REPLACE INTO _ts_key_member (space, idx, entry) VALUES (?1, ?2, ?3)",
+                params![s, *i as i64, e],
+            )?;
+        }
+        if let Some((d, k)) = &u.device {
+            tx.execute(
+                "INSERT OR REPLACE INTO _ts_key_device (space, device, sign) VALUES (?1, ?2, ?3)",
+                params![s, d.as_bytes(), &k[..]],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A sealed keyring secret by name (this device's key seeds).
+    pub fn keyring_secret(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        meta(&self.conn, &format!("key:{name}"))
+    }
+
+    /// Stores a sealed keyring secret.
+    pub fn set_keyring_secret(&mut self, name: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        set_meta(&self.conn, &format!("key:{name}"), sealed)
+    }
+
+    /// The key cursor of `space` (0 when none).
+    pub fn key_cursor(&self, space: SpaceId) -> Result<Seq, StoreError> {
+        let q: Option<i64> = self
+            .conn
+            .query_row("SELECT cursor FROM _ts_key_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .optional()?;
+        Ok(Seq(q.unwrap_or(0) as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::sync::Arc;
+
+    use teisync_foundation::SystemClock;
+    use teisync_schema::Schema;
+
+    use super::*;
+
+    #[test]
+    fn keyring_rows_round_trip() {
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let (s, d) = (SpaceId::new_v7(1), DeviceId::new_random());
+        assert_eq!(store.keyring_rows().unwrap(), KeyringRows::default());
+        store.keyring_update(s, &KeyringUpdate { private: true, ..KeyringUpdate::default() }).unwrap();
+        let u = KeyringUpdate {
+            private: false,
+            cursor: Some(Seq(3)),
+            epoch: Some((1, vec![1])),
+            member: Some((0, vec![2])),
+            device: Some((d, [3; 32])),
+        };
+        store.keyring_update(s, &u).unwrap();
+        store.keyring_update(s, &KeyringUpdate { cursor: Some(Seq(2)), ..KeyringUpdate::default() }).unwrap();
+        let rows = store.keyring_rows().unwrap();
+        assert_eq!(rows.spaces, vec![(s, true, Seq(3))], "private stays, the cursor never goes back");
+        assert_eq!(rows.epochs, vec![(s, 1, vec![1])]);
+        assert_eq!(rows.members, vec![(s, 0, vec![2])]);
+        assert_eq!(rows.devices, vec![(s, d, [3; 32])]);
+        assert_eq!(store.key_cursor(s).unwrap(), Seq(3));
+        assert_eq!(store.key_cursor(SpaceId::new_v7(2)).unwrap(), Seq::ZERO);
+        assert_eq!(store.keyring_secret("device").unwrap(), None);
+        store.set_keyring_secret("device", &[9]).unwrap();
+        assert_eq!(store.keyring_secret("device").unwrap(), Some(vec![9]));
+    }
+}

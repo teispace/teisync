@@ -20,9 +20,9 @@ use teisync_foundation::{
 };
 
 use crate::{
-    BatchEntry, CommitBatch, CommitOutcome, FeedId, KnownOutcome, Limit, Member, MemberState, NewChange,
-    NewOutboxEvent, NewSpace, OutboxPos, RecordKey, RecordUpsert, Rejection, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreError, SyncStore,
+    BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, Member,
+    MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSpace, OutboxPos, RecordKey, RecordUpsert, Rejection,
+    SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -94,6 +94,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     blobs_attach_to_spaces(&*store).await;
     devices_register_and_revoke(&*store).await;
     windows_publish_and_read(&*store).await;
+    account_cards(&*store).await;
+    key_events_append_and_deliver(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -433,6 +435,90 @@ pub async fn windows_publish_and_read<S: SyncStore>(store: &S) {
         got.iter().map(|r| r.as_ref().map(|r| r.body.clone())).collect::<Vec<_>>(),
         vec![None, Some(vec![7]), None]
     );
+}
+
+/// Account cards sit next to the pinned identity and find their account by identity.
+pub async fn account_cards<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let id = [3u8; 32];
+    assert!(!store.account_card_set(t, a, id, vec![1]).await.unwrap(), "no pinned identity yet");
+    assert_eq!(store.account_by_identity(t, id).await.unwrap(), None);
+    store.device_register(t, a, id, DeviceId::new_random(), [4; 32], vec![1], NOW_MS).await.unwrap();
+    assert!(!store.account_card_set(t, a, [9; 32], vec![1]).await.unwrap(), "another identity");
+    assert!(store.account_card_set(t, a, id, vec![1]).await.unwrap());
+    assert!(store.account_card_set(t, a, id, vec![2]).await.unwrap(), "replaced");
+    assert_eq!(store.account_card(t, a).await.unwrap(), Some(vec![2]));
+    assert_eq!(store.account_card(TenantId::new_random(), a).await.unwrap(), None, "per tenant");
+    assert_eq!(store.account_by_identity(t, id).await.unwrap(), Some(a));
+    assert_eq!(store.account_by_identity(TenantId::new_random(), id).await.unwrap(), None);
+}
+
+fn key_event(kind: KeyEventKind, index: Option<u64>, to: Option<AccountId>, from: AccountId, b: u8) -> NewKeyEvent {
+    NewKeyEvent {
+        kind,
+        member_index: index,
+        recipient: to,
+        sender: from,
+        epoch: u32::from(b),
+        payload: vec![b; 3],
+        created_ms: NOW_MS,
+    }
+}
+
+/// Key events: their own gap-free seq per space, membership indexes taken once, members applied with them,
+/// wrapped keys only for their account, pages that say how far they read.
+pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
+    use KeyEventKind::{Device, Epoch, Member as M};
+    let t = TenantId::new_random();
+    let (alice, bob, carol) = (AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let ns = new_space(SpaceMode::Private, vec![Member { account: alice, role: 1, state: MemberState::Active }]);
+    let s = ns.id;
+    store.create_space(t, ns).await.unwrap();
+    assert_eq!(store.key_head(t, s).await.unwrap(), Seq::ZERO);
+    let missing = store.key_append(t, SpaceId::new_v7(1), KeyBatch::default()).await;
+    assert!(matches!(missing, Err(StoreError::SpaceNotFound)));
+
+    let batch = KeyBatch {
+        events: vec![
+            key_event(M, Some(0), None, alice, 1),
+            key_event(M, Some(1), None, alice, 2),
+            key_event(Epoch, None, Some(alice), alice, 3),
+            key_event(Epoch, None, Some(bob), alice, 4),
+        ],
+        members: vec![Member { account: bob, role: 2, state: MemberState::Active }],
+    };
+    assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended(vec![Seq(1), Seq(2), Seq(3), Seq(4)]));
+    assert_eq!(store.membership(t, s, bob).await.unwrap().map(|m| m.role), Some(2));
+
+    // Index 1 is taken: nothing of the batch is stored, members included.
+    let clash = KeyBatch {
+        events: vec![key_event(Device, None, None, bob, 5), key_event(M, Some(1), None, alice, 6)],
+        members: vec![Member { account: carol, role: 2, state: MemberState::Active }],
+    };
+    assert_eq!(store.key_append(t, s, clash).await.unwrap(), KeyAppend::IndexTaken);
+    assert_eq!(store.membership(t, s, carol).await.unwrap(), None);
+    assert_eq!(store.key_head(t, s).await.unwrap(), Seq(4));
+
+    let more = KeyBatch { events: vec![key_event(Device, None, None, bob, 7)], members: vec![] };
+    assert_eq!(store.key_append(t, s, more).await.unwrap(), KeyAppend::Appended(vec![Seq(5)]));
+    assert_eq!(store.membership_log(t, s).await.unwrap(), vec![vec![1; 3], vec![2; 3]]);
+
+    let seqs = |p: &crate::KeyPage| p.events.iter().map(|e| e.seq.0).collect::<Vec<_>>();
+    let all = store.key_events_after(t, s, alice, Seq::ZERO, 100).await.unwrap();
+    assert_eq!((seqs(&all), all.upto, all.has_more), (vec![1, 2, 3, 5], Seq(5), false), "not bob's key");
+    assert_eq!((all.events[2].kind, all.events[2].epoch, &all.events[2].payload), (Epoch, 3, &vec![3; 3]));
+    let b = store.key_events_after(t, s, bob, Seq(2), 100).await.unwrap();
+    assert_eq!((seqs(&b), b.upto), (vec![4, 5], Seq(5)));
+    let first = store.key_events_after(t, s, carol, Seq::ZERO, 1).await.unwrap();
+    assert_eq!((seqs(&first), first.upto, first.has_more), (vec![1], Seq(1), true));
+    let rest = store.key_events_after(t, s, carol, first.upto, 1).await.unwrap();
+    assert_eq!((seqs(&rest), rest.upto, rest.has_more), (vec![2], Seq(2), true));
+    let tail = store.key_events_after(t, s, carol, Seq(2), 1).await.unwrap();
+    assert_eq!((seqs(&tail), tail.upto, tail.has_more), (vec![5], Seq(5), false), "skips others' keys");
+    let none = store.key_events_after(t, s, carol, Seq(9), 10).await.unwrap();
+    assert_eq!((none.events.len(), none.upto), (0, Seq(9)));
+    let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, 10).await.unwrap();
+    assert!(other.events.is_empty(), "per tenant");
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

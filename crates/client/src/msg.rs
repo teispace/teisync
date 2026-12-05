@@ -54,6 +54,13 @@ pub enum Outgoing {
         /// The last seq we have.
         after: Seq,
     },
+    /// Asks for a space's key events after `after` (design §7.3).
+    PullKeys {
+        /// The space.
+        space: SpaceId,
+        /// The last key seq we have.
+        after: Seq,
+    },
     /// Keepalive.
     Ping,
     /// Subscribes to a named stream (design §6.3), such as a ranked feed.
@@ -105,6 +112,27 @@ pub enum Incoming {
         space: SpaceId,
         /// Its head.
         seq: Seq,
+    },
+    /// A space's key log reached `seq` (pull if behind).
+    KeyPoke {
+        /// The space.
+        space: SpaceId,
+        /// The key log's head.
+        seq: Seq,
+    },
+    /// One key event of a space, for this account: a membership entry, a device certificate, or an epoch key
+    /// wrapped to this account. Events in between that aren't for this account are skipped: `prev` is the key seq
+    /// this one follows, so a device that hasn't reached `prev` missed something and pulls. An empty payload only
+    /// moves the device to `seq`.
+    KeyEvent {
+        /// The space.
+        space: SpaceId,
+        /// Its key seq.
+        seq: Seq,
+        /// The key seq it follows for this account.
+        prev: Seq,
+        /// The signed event (`teisync_crypto::delivery::KeyPayload`), or empty.
+        payload: Vec<u8>,
     },
     /// Keepalive answer.
     Pong {
