@@ -370,6 +370,20 @@ fn calls_queued_at_close_end_cancelled_not_internal() {
     assert!(ctx.rx.recv_timeout(Duration::from_millis(50)).is_err(), "each call completes exactly once");
 }
 
+#[test]
+fn streams_open_at_close_always_end_cancelled() {
+    // Closing drops the stream's source too; the stream must still end CANCELLED, never END.
+    for _ in 0..50 {
+        let e = Engine::local();
+        let ctx = Ctx::new();
+        let s = e.stream(Method::Status, &ctx);
+        e.credit(s, 2);
+        assert_eq!(ctx.next().0, TsyncStatus::Item);
+        drop(e);
+        assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
+    }
+}
+
 // ---- two engines through the real gateway ----
 
 const SECRET: &[u8] = b"a dev-only secret of at least thirty-two bytes";

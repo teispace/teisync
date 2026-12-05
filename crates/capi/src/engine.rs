@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -33,6 +33,8 @@ struct Task {
 #[derive(Debug, Default)]
 struct Registry {
     tasks: Mutex<HashMap<u64, Task>>,
+    /// Set when the engine starts closing: a stream whose source ends from then on was cut short by the close.
+    closing: AtomicBool,
 }
 
 impl Registry {
@@ -147,7 +149,12 @@ impl Engine {
                 Err(e) => (sink, Err(e)),
             };
             registry.lock().remove(&id);
-            sink.finish(end);
+            if registry.closing.load(Ordering::Acquire) {
+                // Its source ended because the engine is closing (the abort lost the race): CANCELLED, not END.
+                drop(sink);
+            } else {
+                sink.finish(end);
+            }
         });
         tasks.insert(id, Task { abort: handle.abort_handle(), credit: Some(credit) });
     }
@@ -169,6 +176,7 @@ impl Engine {
     /// Cancels everything in flight and shuts the runtime down. Pending callbacks fire with `CANCELLED`.
     pub(crate) fn close(self) {
         let Self { rt, client, registry, .. } = self;
+        registry.closing.store(true, Ordering::Release);
         for (_, t) in registry.lock().drain() {
             t.abort.abort();
         }
