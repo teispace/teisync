@@ -87,6 +87,7 @@ listen = "0.0.0.0:9464"
 # t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>" with the feed's secret>. Check it, reject an old t
 # (replay), and de-duplicate by each event's `id`: delivery is at least once. A 2xx takes the whole post; anything
 # else is retried with backoff (Retry-After is honoured), one space's events always in order.
+# Feeds can also be defined, pulled, acknowledged and redelivered through /v1/admin/events (design §8.5).
 # max_pending = 1000000          # undelivered events a feed holds before its on_full applies
 # max_values_bytes = 65536       # field values per event; larger ones carry "fields_omitted": true
 # poll_ms = 500                  # how often each node looks for events to post

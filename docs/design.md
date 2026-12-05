@@ -741,6 +741,21 @@ from **events**, so it can notify, index, moderate, count and audit.
   `teisync_events_oldest_pending_seconds`, `teisync_events_delivered_total`,
   `teisync_events_delivery_failures_total`, `teisync_events_dead_lettered_total`, `teisync_events_dropped_total` and
   `teisync_event_delivery_seconds`.
+- **Admin and pull API** (`/v1/admin/events`, the admin token). `GET feeds` lists every feed with its backlog
+  (`pending`, `delivered`, `dead`, `oldest_pending_ms`, `full`, `dropped`); secrets are never shown. `PUT
+  feeds/{name}` creates or replaces a feed (a webhook given no secret keeps its old one, or gets a new one, shown
+  in that answer only); `DELETE feeds/{name}` removes it with its events. Feeds from the configuration file are
+  read-only here (409). A backend pulls a `pull` feed in one of two ways:
+  - **Cursor:** `GET {name}?after=&limit=` returns pending events in position order with `next`; the backend
+    handles them and `POST {name}/ack {"events": [pos, …]}`. Acknowledged events leave the pending list, so reading
+    again from the start never skips one that committed late.
+  - **Leases**, for several consumers at once: `POST {name}/lease {"limit", "lease_secs"}` hands out due events
+    the same way the worker does (one space's in order, never to two consumers at once); events not acknowledged
+    within the lease come again with `attempts` raised.
+
+  Either way delivery is at least once and `id` de-duplicates. `GET {name}?state=dead` (or `delivered`) lists a
+  feed's dead letters with their `last_error`, and `POST {name}/redeliver` makes them pending again. Feed changes
+  and redeliveries are in the audit log (without secrets); reads and acknowledgements are delivery and aren't.
 - **Configuration.** `[events]` holds the worker's settings and `[[events.feeds]]` the feeds (the secret inline or
   from `secret_env`). At start the server writes them to storage marked `origin = "config"` and removes config
   feeds no longer listed, with their events.
@@ -1118,7 +1133,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed; device outbox batches bounded in bytes, app messages coalesced, stalled sends dropped | Bound memory everywhere (#45, T1) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
-| 2026-12-05 | §8.5: events for the app's backend: a durable outbox per feed, written with each write; signed webhooks with retries, dead letters, retention and per-feed metrics | The backend must learn reliably what happened (#45, T4) |
+| 2026-12-05 | §8.5: events for the app's backend: a durable outbox per feed, written with each write; signed webhooks with retries, dead letters, retention and per-feed metrics; admin and pull API | The backend must learn reliably what happened (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §7.3: revoking a device moves the account to a random box key (`AccountBox`, `SetBox`) and starts a new epoch in its spaces; members may rotate after their own `SetBox` | A revoked device holds the ARK, so the ABK can't leave it out (#45, T5) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
