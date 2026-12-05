@@ -1,0 +1,49 @@
+[package]
+name = "teisync-jni"
+description = "teisync's JNI shim for the Kotlin SDK (sdk/kotlin): the tsync_v1 C ABI as native methods, callbacks as JNI calls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# cdylib is libteisync_jni.so (Android, cargo-ndk) and the host library the Kotlin JVM tests load; rlib lets a host
+# core link the shim and export the Java_* symbols from its own library, as it does with teisync-capi.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni.workspace = true
+teisync-capi.workspace = true
+
+[dev-dependencies]
+prost.workspace = true
+teisync-client-proto.workspace = true
+teisync-proto.workspace = true
+
+# The workspace denies `unsafe_code`. This crate is an FFI crate like teisync-capi: it hands raw callback contexts to
+# the C ABI and reads the bytes the C ABI gives back. Every `unsafe` block carries a SAFETY comment. The other
+# workspace lints are repeated here unchanged.
+[lints.rust]
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+doc_markdown = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+undocumented_unsafe_blocks = "deny"
