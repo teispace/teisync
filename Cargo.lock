@@ -3168,6 +3168,7 @@ dependencies = [
  "teisync-client-proto",
  "teisync-foundation",
  "teisync-gateway",
+ "teisync-merge",
  "teisync-proto",
  "teisync-schema",
  "teisync-server-core",

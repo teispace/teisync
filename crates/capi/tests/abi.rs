@@ -510,6 +510,191 @@ fn streams_open_at_close_always_end_cancelled() {
     }
 }
 
+#[test]
+fn ephemeral_grants_and_recovery_codes_locally() {
+    let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), window_ttl_ms: Some(1_000), ..Default::default() })
+        .unwrap()
+        .0;
+    let space = SpaceId::new_v7(1).as_bytes().to_vec();
+
+    // Never connected: no grants, no account, nobody present. A send while offline is dropped, not an error.
+    assert_eq!(e.call::<pb::SpacesReply>(Method::Spaces, &pb::SpacesRequest {}).unwrap().spaces.len(), 0);
+    assert_eq!(e.call::<pb::AccountReply>(Method::Account, &pb::AccountRequest {}).unwrap().account.len(), 0);
+    let send = pb::SendRequest {
+        space: space.clone(),
+        channel: "location".into(),
+        value: Some(Value::from("27.7,85.3").into()),
+        ttl_ms: 0,
+    };
+    let _: pb::SendReply = e.call(Method::Send, &send).unwrap();
+    let bad = pb::SendRequest { space: vec![1; 3], ..send };
+    assert_eq!(e.call::<pb::SendReply>(Method::Send, &bad).unwrap_err().code(), ErrorCode::Invalid);
+    let presence = pb::PresenceRequest { space: space.clone(), channel: "location".into() };
+    assert_eq!(e.call::<pb::PresenceReply>(Method::Presence, &presence).unwrap().messages.len(), 0);
+    // The ephemeral stream is a stream, not a call; it delivers nothing while offline and ends CANCELLED at close.
+    let err = e.call::<pb::EphemeralItem>(Method::Ephemeral, &pb::EphemeralRequest {}).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let heard = Ctx::new();
+    let s = e.stream(Method::Ephemeral, &heard);
+    e.credit(s, 10);
+    assert!(heard.rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+    // Recovery codes: a new one reads back the same however it is typed; garbage is INVALID.
+    let code = e.call::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).unwrap().code;
+    assert_eq!(code.len(), 26 + 6, "{code}");
+    let typed = code.replace('-', " ").to_lowercase();
+    let parsed =
+        e.call::<pb::RecoveryCodeReply>(Method::ParseRecoveryCode, &pb::ParseRecoveryCodeRequest { text: typed });
+    assert_eq!(parsed.unwrap().code, code);
+    let garbage = pb::ParseRecoveryCodeRequest { text: "not a code".into() };
+    let err = e.call::<pb::RecoveryCodeReply>(Method::ParseRecoveryCode, &garbage).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+
+    // Saving needs an account and a server; recovering needs a url.
+    let save = pb::SaveRecoveryRequest { code: code.clone() };
+    assert_eq!(e.call::<pb::SaveRecoveryReply>(Method::SaveRecovery, &save).unwrap_err().code(), ErrorCode::Invalid);
+    let recover = pb::RecoverRequest { code: code.clone(), token: "t".into(), url: String::new() };
+    assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &recover).unwrap_err().code(), ErrorCode::Invalid);
+    let wrong = pb::RecoverRequest { code: "x".into(), ..recover };
+    assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &wrong).unwrap_err().code(), ErrorCode::Invalid);
+
+    drop(e);
+    assert_eq!(heard.next().0, TsyncStatus::Cancelled);
+}
+
+#[test]
+fn invitations_say_what_they_need() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1).as_bytes().to_vec();
+    let err = e.call::<pb::InvitationsReply>(Method::Invitations, &pb::InvitationsRequest {}).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "private spaces need an account");
+    let accept = pb::AcceptRequest { space: space.clone() };
+    assert_eq!(e.call::<pb::AcceptReply>(Method::Accept, &accept).unwrap_err().code(), ErrorCode::Invalid);
+
+    let req = pb::OpenRequest { schema: SCHEMA.into(), account_root: vec![7; 32], ..Default::default() };
+    let e = Engine::open(&req).unwrap().0;
+    assert_eq!(
+        e.call::<pb::InvitationsReply>(Method::Invitations, &pb::InvitationsRequest {}).unwrap().invitations.len(),
+        0
+    );
+    let card = e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default()).unwrap();
+    let invite = pb::InviteRequest {
+        space: space.clone(),
+        who: Some(pb::invite_request::Who::Card(card.card)),
+        role: pb::Role::Reader.into(),
+        history: false,
+    };
+    // No server to post to (and no key for the space).
+    assert_eq!(e.call::<pb::InviteReply>(Method::Invite, &invite).unwrap_err().code(), ErrorCode::Invalid);
+    let nobody = pb::InviteRequest { who: None, ..invite.clone() };
+    assert_eq!(e.call::<pb::InviteReply>(Method::Invite, &nobody).unwrap_err().code(), ErrorCode::Invalid);
+    let no_role = pb::InviteRequest { role: 0, ..invite };
+    assert_eq!(e.call::<pb::InviteReply>(Method::Invite, &no_role).unwrap_err().code(), ErrorCode::Invalid);
+    let decline = pb::DeclineRequest { space };
+    assert_eq!(e.call::<pb::DeclineReply>(Method::Decline, &decline).unwrap_err().code(), ErrorCode::Invalid);
+}
+
+#[test]
+fn the_outbox_and_what_didnt_sync() {
+    let eng = Engine::local();
+    let (notes, prefs) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let id = eng.create(notes, "one");
+    eng.create(notes, "two");
+    let kv = pb::WriteRequest {
+        space: prefs.as_bytes().to_vec(),
+        ops: vec![pb::WriteOp {
+            op: Some(write_op::Op::KvPut(write_op::KvPut {
+                collection: "prefs".into(),
+                key: b"theme".to_vec(),
+                value: Some(Value::from("dark").into()),
+                expires_at_ms: None,
+            })),
+        }],
+        mutation: Some(pb::MutationCall { name: "prefs.set".into(), version: 2, args: Some(Value::from(1).into()) }),
+    };
+    let wrote: pb::WriteReply = eng.call(Method::Write, &kv).unwrap();
+
+    let pending = |space: Option<SpaceId>, limit| {
+        let req = pb::PendingRequest { space: space.map(|s| s.as_bytes().to_vec()).unwrap_or_default(), limit };
+        eng.call::<pb::PendingReply>(Method::Pending, &req).unwrap().changes
+    };
+    let all = pending(None, 0);
+    assert_eq!(all.len(), 3);
+    let first = pending(Some(notes), 1);
+    assert_eq!(first.len(), 1);
+    let change = &first[0];
+    assert_eq!(
+        (change.space.as_slice(), change.device_seq, change.mutation.as_ref()),
+        (notes.as_bytes().as_slice(), 1, None)
+    );
+    assert_eq!(change.change_id.len(), 16);
+    assert!(change.hlc > 0);
+    assert_eq!(change.records.len(), 1);
+    assert_eq!((change.records[0].collection.as_str(), &change.records[0].ids), ("note", &vec![id]));
+    let kv_change = &pending(Some(prefs), 0)[0];
+    assert_eq!(kv_change.change_id, wrote.change_id);
+    assert_eq!(kv_change.records.len(), 0);
+    assert_eq!(kv_change.kv.iter().map(|t| t.collection.as_str()).collect::<Vec<_>>(), ["prefs"]);
+    let call = kv_change.mutation.as_ref().unwrap();
+    assert_eq!((call.name.as_str(), call.version), ("prefs.set", 2));
+    let bad = pb::PendingRequest { space: vec![0; 2], limit: 0 };
+    assert_eq!(eng.call::<pb::PendingReply>(Method::Pending, &bad).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Nothing was refused or quarantined.
+    assert_eq!(
+        eng.call::<pb::CouldntSyncReply>(Method::CouldntSync, &pb::CouldntSyncRequest {}).unwrap().changes.len(),
+        0
+    );
+    assert_eq!(
+        eng.call::<pb::QuarantinedReply>(Method::Quarantined, &pb::QuarantinedRequest {}).unwrap().changes.len(),
+        0
+    );
+}
+
+#[test]
+fn attach_from_and_fetch_to_a_path() {
+    let dir = std::env::temp_dir().join(format!("teisync-capi-files-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("clip.bin");
+    let clip: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&file, &clip).unwrap();
+    let space = SpaceId::new_v7(1).as_bytes().to_vec();
+    let req = pb::AttachPathRequest {
+        space: space.clone(),
+        path: file.display().to_string(),
+        mode: pb::FileMode::Sealed.into(),
+        media_type: "video/mp4".into(),
+        name: Some("clip.bin".into()),
+    };
+    // Files off.
+    let e = Engine::local();
+    assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &req).unwrap_err().code(), ErrorCode::Invalid);
+    drop(e);
+
+    // Never started, so the file stays staged and reads back from this device.
+    let files =
+        Some(pb::FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files").display().to_string() });
+    let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), files, ..Default::default() }).unwrap().0;
+    let value = e.call::<pb::AttachReply>(Method::AttachPath, &req).unwrap().value;
+    let back = e.call::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value: value.clone() }).unwrap();
+    assert_eq!(back.data, clip);
+    let copy = dir.join("copy.bin");
+    let to_path = pb::FetchToPathRequest { value: value.clone(), path: copy.display().to_string() };
+    let _: pb::FetchToPathReply = e.call(Method::FetchToPath, &to_path).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), clip);
+    let nowhere = pb::FetchToPathRequest { value, path: String::new() };
+    assert_eq!(e.call::<pb::FetchToPathReply>(Method::FetchToPath, &nowhere).unwrap_err().code(), ErrorCode::Invalid);
+    let not_a_file = pb::FetchToPathRequest { value: Some(Value::from("text").into()), path: to_path.path };
+    let err = e.call::<pb::FetchToPathReply>(Method::FetchToPath, &not_a_file).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let missing = pb::AttachPathRequest { path: dir.join("nope").display().to_string(), ..req.clone() };
+    assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &missing).unwrap_err().code(), ErrorCode::Invalid);
+    let empty = pb::AttachPathRequest { path: String::new(), ..req };
+    assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &empty).unwrap_err().code(), ErrorCode::Invalid);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---- two engines through the real gateway ----
 
 const SECRET: &[u8] = b"a dev-only secret of at least thirty-two bytes";

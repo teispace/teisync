@@ -51,6 +51,8 @@ pub(crate) struct Engine {
     rt: Runtime,
     client: Client,
     schema: Arc<Schema>,
+    /// OpenRequest.api_url, for RECOVER's default.
+    api_url: Arc<str>,
     registry: Arc<Registry>,
     next: AtomicU64,
 }
@@ -92,6 +94,10 @@ impl Engine {
         if !req.api_url.is_empty() {
             config = config.server(req.api_url.clone());
         }
+        if let Some(ms) = req.window_ttl_ms {
+            config = config.window_ttl(Duration::from_millis(ms));
+        }
+        let api_url: Arc<str> = req.api_url.as_str().into();
         if !req.account_root.is_empty() {
             config = config.account_root(convert::array(&req.account_root, "account_root")?);
         }
@@ -112,7 +118,7 @@ impl Engine {
         };
         let client = opened.map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
         let device_id = client.read(|s| Ok(s.device_id())).map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
-        let engine = Self { rt, client, schema, registry: Arc::default(), next: AtomicU64::new(1) };
+        let engine = Self { rt, client, schema, api_url, registry: Arc::default(), next: AtomicU64::new(1) };
         Ok((engine, pb::OpenReply { device_id: device_id.as_bytes().to_vec() }))
     }
 
@@ -126,19 +132,20 @@ impl Engine {
     pub(crate) fn call(&self, id: u64, method: u32, req: Vec<u8>, done: &mut Option<Completer>) {
         let registry = self.registry.clone();
         let client = self.client.clone();
+        let (schema, api_url) = (self.schema.clone(), self.api_url.clone());
         let mut tasks = self.registry.lock();
         let Some(done) = done.take() else { return };
         let handle = self.rt.spawn(async move {
             // Methods that wait on the network run on the runtime; the rest touch the database and run on the
             // blocking pool. Either way a panic is an INTERNAL error, not an unwind.
             let joined = match methods::remote(method) {
-                Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, m, &req))
+                Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, &api_url, m, &req))
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|_| Err(panicked()))),
                 None => {
                     tokio::task::spawn_blocking(move || {
-                        catch_unwind(AssertUnwindSafe(|| methods::call_local(&client, method, &req)))
+                        catch_unwind(AssertUnwindSafe(|| methods::call_local(&client, &schema, method, &req)))
                             .unwrap_or_else(|_| Err(panicked()))
                     })
                     .await
@@ -162,6 +169,9 @@ impl Engine {
             Ok(Method::Changes) => pb::ChangesRequest::decode(req)
                 .map(|_| Source::Changes(self.client.changes(), self.schema.clone()))
                 .map_err(|e| invalid(format!("ChangesRequest: {e}"))),
+            Ok(Method::Ephemeral) => pb::EphemeralRequest::decode(req)
+                .map(|_| Source::Ephemeral(self.client.ephemeral()))
+                .map_err(|e| invalid(format!("EphemeralRequest: {e}"))),
             _ => Err(pb::Error::new(ErrorKind::Unsupported, format!("method {method} is not a stream"))),
         };
         let mut tasks = self.registry.lock();
@@ -171,6 +181,7 @@ impl Engine {
             let (sink, end) = match source {
                 Ok(Source::Status(rx)) => status_stream(rx, gate, sink).await,
                 Ok(Source::Changes(rx, schema)) => changes_stream(rx, schema, gate, sink).await,
+                Ok(Source::Ephemeral(rx)) => ephemeral_stream(rx, gate, sink).await,
                 Err(e) => (sink, Err(e)),
             };
             registry.lock().remove(&id);
@@ -220,6 +231,7 @@ impl Engine {
 enum Source {
     Status(tokio::sync::watch::Receiver<teisync::SyncStatus>),
     Changes(broadcast::Receiver<teisync::ChangeTags>, Arc<Schema>),
+    Ephemeral(broadcast::Receiver<teisync::Ephemeral>),
 }
 
 /// How a call's blocking work ended: its reply, or `None` when the runtime dropped the work before it ran (the
@@ -280,6 +292,25 @@ async fn changes_stream(
         let item = match rx.recv().await {
             Ok(tags) => convert::changes(&schema, &tags),
             Err(broadcast::error::RecvError::Lagged(_)) => pb::ChangesItem { lagged: true, ..Default::default() },
+            Err(broadcast::error::RecvError::Closed) => return (sink, Ok(())),
+        };
+        sink.item(&item.encode_to_vec());
+    }
+}
+
+/// Every ephemeral message, once per credit; a reader that falls behind gets one `lagged` item.
+async fn ephemeral_stream(
+    mut rx: broadcast::Receiver<teisync::Ephemeral>,
+    credit: Arc<Semaphore>,
+    mut sink: StreamSink,
+) -> (StreamSink, Result<(), Fail>) {
+    loop {
+        if !take(&credit).await {
+            return (sink, Ok(()));
+        }
+        let item = match rx.recv().await {
+            Ok(e) => pb::EphemeralItem { message: Some(convert::ephemeral(e)), lagged: false },
+            Err(broadcast::error::RecvError::Lagged(_)) => pb::EphemeralItem { message: None, lagged: true },
             Err(broadcast::error::RecvError::Closed) => return (sink, Ok(())),
         };
         sink.item(&item.encode_to_vec());

@@ -244,6 +244,150 @@ public enum Method
    * <code>METHOD_KV_ENTRIES = 28;</code>
    */
   METHOD_KV_ENTRIES(28),
+  /**
+   * <pre>
+   * SendRequest -&gt; SendReply. Ephemeral channels (design §6.6).
+   * </pre>
+   *
+   * <code>METHOD_SEND = 29;</code>
+   */
+  METHOD_SEND(29),
+  /**
+   * <pre>
+   * Stream: EphemeralRequest -&gt; EphemeralItem, other devices' ephemeral messages as they arrive.
+   * </pre>
+   *
+   * <code>METHOD_EPHEMERAL = 30;</code>
+   */
+  METHOD_EPHEMERAL(30),
+  /**
+   * <pre>
+   * PresenceRequest -&gt; PresenceReply.
+   * </pre>
+   *
+   * <code>METHOD_PRESENCE = 31;</code>
+   */
+  METHOD_PRESENCE(31),
+  /**
+   * <pre>
+   * SpacesRequest -&gt; SpacesReply. The handshake's grants, as of the last connection.
+   * </pre>
+   *
+   * <code>METHOD_SPACES = 32;</code>
+   */
+  METHOD_SPACES(32),
+  /**
+   * <pre>
+   * AccountRequest -&gt; AccountReply.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT = 33;</code>
+   */
+  METHOD_ACCOUNT(33),
+  /**
+   * <pre>
+   * NewRecoveryCodeRequest -&gt; RecoveryCodeReply. Recovery (design §7.4).
+   * </pre>
+   *
+   * <code>METHOD_NEW_RECOVERY_CODE = 34;</code>
+   */
+  METHOD_NEW_RECOVERY_CODE(34),
+  /**
+   * <pre>
+   * ParseRecoveryCodeRequest -&gt; RecoveryCodeReply.
+   * </pre>
+   *
+   * <code>METHOD_PARSE_RECOVERY_CODE = 35;</code>
+   */
+  METHOD_PARSE_RECOVERY_CODE(35),
+  /**
+   * <pre>
+   * SaveRecoveryRequest -&gt; SaveRecoveryReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_RECOVERY = 36;</code>
+   */
+  METHOD_SAVE_RECOVERY(36),
+  /**
+   * <pre>
+   * RecoverRequest -&gt; RecoverReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVER = 37;</code>
+   */
+  METHOD_RECOVER(37),
+  /**
+   * <pre>
+   * InviteRequest -&gt; InviteReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_INVITE = 38;</code>
+   */
+  METHOD_INVITE(38),
+  /**
+   * <pre>
+   * InvitationsRequest -&gt; InvitationsReply.
+   * </pre>
+   *
+   * <code>METHOD_INVITATIONS = 39;</code>
+   */
+  METHOD_INVITATIONS(39),
+  /**
+   * <pre>
+   * AcceptRequest -&gt; AcceptReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ACCEPT = 40;</code>
+   */
+  METHOD_ACCEPT(40),
+  /**
+   * <pre>
+   * DeclineRequest -&gt; DeclineReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DECLINE = 41;</code>
+   */
+  METHOD_DECLINE(41),
+  /**
+   * <pre>
+   * CouldntSyncRequest -&gt; CouldntSyncReply. The outbox and what didn't sync.
+   * </pre>
+   *
+   * <code>METHOD_COULDNT_SYNC = 42;</code>
+   */
+  METHOD_COULDNT_SYNC(42),
+  /**
+   * <pre>
+   * QuarantinedRequest -&gt; QuarantinedReply.
+   * </pre>
+   *
+   * <code>METHOD_QUARANTINED = 43;</code>
+   */
+  METHOD_QUARANTINED(43),
+  /**
+   * <pre>
+   * PendingRequest -&gt; PendingReply.
+   * </pre>
+   *
+   * <code>METHOD_PENDING = 44;</code>
+   */
+  METHOD_PENDING(44),
+  /**
+   * <pre>
+   * AttachPathRequest -&gt; AttachReply. Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_PATH = 45;</code>
+   */
+  METHOD_ATTACH_PATH(45),
+  /**
+   * <pre>
+   * FetchToPathRequest -&gt; FetchToPathReply. May download.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_TO_PATH = 46;</code>
+   */
+  METHOD_FETCH_TO_PATH(46),
   UNRECOGNIZED(-1),
   ;
 
@@ -475,6 +619,150 @@ public enum Method
    * <code>METHOD_KV_ENTRIES = 28;</code>
    */
   public static final int METHOD_KV_ENTRIES_VALUE = 28;
+  /**
+   * <pre>
+   * SendRequest -&gt; SendReply. Ephemeral channels (design §6.6).
+   * </pre>
+   *
+   * <code>METHOD_SEND = 29;</code>
+   */
+  public static final int METHOD_SEND_VALUE = 29;
+  /**
+   * <pre>
+   * Stream: EphemeralRequest -&gt; EphemeralItem, other devices' ephemeral messages as they arrive.
+   * </pre>
+   *
+   * <code>METHOD_EPHEMERAL = 30;</code>
+   */
+  public static final int METHOD_EPHEMERAL_VALUE = 30;
+  /**
+   * <pre>
+   * PresenceRequest -&gt; PresenceReply.
+   * </pre>
+   *
+   * <code>METHOD_PRESENCE = 31;</code>
+   */
+  public static final int METHOD_PRESENCE_VALUE = 31;
+  /**
+   * <pre>
+   * SpacesRequest -&gt; SpacesReply. The handshake's grants, as of the last connection.
+   * </pre>
+   *
+   * <code>METHOD_SPACES = 32;</code>
+   */
+  public static final int METHOD_SPACES_VALUE = 32;
+  /**
+   * <pre>
+   * AccountRequest -&gt; AccountReply.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT = 33;</code>
+   */
+  public static final int METHOD_ACCOUNT_VALUE = 33;
+  /**
+   * <pre>
+   * NewRecoveryCodeRequest -&gt; RecoveryCodeReply. Recovery (design §7.4).
+   * </pre>
+   *
+   * <code>METHOD_NEW_RECOVERY_CODE = 34;</code>
+   */
+  public static final int METHOD_NEW_RECOVERY_CODE_VALUE = 34;
+  /**
+   * <pre>
+   * ParseRecoveryCodeRequest -&gt; RecoveryCodeReply.
+   * </pre>
+   *
+   * <code>METHOD_PARSE_RECOVERY_CODE = 35;</code>
+   */
+  public static final int METHOD_PARSE_RECOVERY_CODE_VALUE = 35;
+  /**
+   * <pre>
+   * SaveRecoveryRequest -&gt; SaveRecoveryReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_RECOVERY = 36;</code>
+   */
+  public static final int METHOD_SAVE_RECOVERY_VALUE = 36;
+  /**
+   * <pre>
+   * RecoverRequest -&gt; RecoverReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVER = 37;</code>
+   */
+  public static final int METHOD_RECOVER_VALUE = 37;
+  /**
+   * <pre>
+   * InviteRequest -&gt; InviteReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_INVITE = 38;</code>
+   */
+  public static final int METHOD_INVITE_VALUE = 38;
+  /**
+   * <pre>
+   * InvitationsRequest -&gt; InvitationsReply.
+   * </pre>
+   *
+   * <code>METHOD_INVITATIONS = 39;</code>
+   */
+  public static final int METHOD_INVITATIONS_VALUE = 39;
+  /**
+   * <pre>
+   * AcceptRequest -&gt; AcceptReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ACCEPT = 40;</code>
+   */
+  public static final int METHOD_ACCEPT_VALUE = 40;
+  /**
+   * <pre>
+   * DeclineRequest -&gt; DeclineReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DECLINE = 41;</code>
+   */
+  public static final int METHOD_DECLINE_VALUE = 41;
+  /**
+   * <pre>
+   * CouldntSyncRequest -&gt; CouldntSyncReply. The outbox and what didn't sync.
+   * </pre>
+   *
+   * <code>METHOD_COULDNT_SYNC = 42;</code>
+   */
+  public static final int METHOD_COULDNT_SYNC_VALUE = 42;
+  /**
+   * <pre>
+   * QuarantinedRequest -&gt; QuarantinedReply.
+   * </pre>
+   *
+   * <code>METHOD_QUARANTINED = 43;</code>
+   */
+  public static final int METHOD_QUARANTINED_VALUE = 43;
+  /**
+   * <pre>
+   * PendingRequest -&gt; PendingReply.
+   * </pre>
+   *
+   * <code>METHOD_PENDING = 44;</code>
+   */
+  public static final int METHOD_PENDING_VALUE = 44;
+  /**
+   * <pre>
+   * AttachPathRequest -&gt; AttachReply. Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_PATH = 45;</code>
+   */
+  public static final int METHOD_ATTACH_PATH_VALUE = 45;
+  /**
+   * <pre>
+   * FetchToPathRequest -&gt; FetchToPathReply. May download.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_TO_PATH = 46;</code>
+   */
+  public static final int METHOD_FETCH_TO_PATH_VALUE = 46;
 
 
   @java.lang.Override
@@ -526,6 +814,24 @@ public enum Method
       case 26: return METHOD_REMOVE_MEMBER;
       case 27: return METHOD_DERIVE_ID;
       case 28: return METHOD_KV_ENTRIES;
+      case 29: return METHOD_SEND;
+      case 30: return METHOD_EPHEMERAL;
+      case 31: return METHOD_PRESENCE;
+      case 32: return METHOD_SPACES;
+      case 33: return METHOD_ACCOUNT;
+      case 34: return METHOD_NEW_RECOVERY_CODE;
+      case 35: return METHOD_PARSE_RECOVERY_CODE;
+      case 36: return METHOD_SAVE_RECOVERY;
+      case 37: return METHOD_RECOVER;
+      case 38: return METHOD_INVITE;
+      case 39: return METHOD_INVITATIONS;
+      case 40: return METHOD_ACCEPT;
+      case 41: return METHOD_DECLINE;
+      case 42: return METHOD_COULDNT_SYNC;
+      case 43: return METHOD_QUARANTINED;
+      case 44: return METHOD_PENDING;
+      case 45: return METHOD_ATTACH_PATH;
+      case 46: return METHOD_FETCH_TO_PATH;
       default: return null;
     }
   }
