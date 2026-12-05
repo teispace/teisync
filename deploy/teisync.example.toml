@@ -40,6 +40,8 @@ listen = "0.0.0.0:9464"
 # max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
 # max_change_bytes = 1048576        # larger changes are refused for good (too_large)
 # max_spaces_per_account = 10000    # spaces an account may be in when it creates one
+# max_private_spaces_per_account = 1000   # private spaces an account may administer when it creates one (no default limit)
+# max_private_space_bytes = 1073741824     # change bytes a private space stores; a push past it waits (quota)
 # max_tenant_file_bytes = 107374182400
 # [limits.push]
 # connection = { per_sec = 20, burst = 100 }

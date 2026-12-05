@@ -280,6 +280,8 @@ pub(crate) struct Limits {
     pub max_frame_bytes: Option<usize>,
     pub max_change_bytes: Option<usize>,
     pub max_spaces_per_account: Option<usize>,
+    pub max_private_spaces_per_account: Option<usize>,
+    pub max_private_space_bytes: Option<u64>,
     pub max_tenant_file_bytes: Option<u64>,
 }
 
@@ -344,6 +346,16 @@ impl Limits {
             }
             l.max_spaces_per_account = n;
         }
+        if self.max_private_spaces_per_account == Some(0) {
+            return Err(ConfigError::Invalid("limits.max_private_spaces_per_account must be at least 1".into()));
+        }
+        l.max_private_spaces_per_account = self.max_private_spaces_per_account;
+        if self.max_private_space_bytes.is_some_and(|n| n < l.max_change_bytes as u64) {
+            return Err(ConfigError::Invalid(
+                "limits.max_private_space_bytes must be at least max_change_bytes".into(),
+            ));
+        }
+        l.max_private_space_bytes = self.max_private_space_bytes;
         l.max_tenant_file_bytes = self.max_tenant_file_bytes;
         Ok(l)
     }

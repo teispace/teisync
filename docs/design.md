@@ -531,10 +531,16 @@ Change capture from an app's existing database (Postgres logical replication, My
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
   token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
-  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant stores.
+  held per node; the largest frame and change; the spaces an account may create; the private spaces an account
+  administers (`max_private_spaces_per_account`) and the bytes of changes each private space stores
+  (`max_private_space_bytes`); the file bytes a tenant stores.
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
-  device's other changes go on. Cluster-wide limits (a Valkey script) are later.
+  device's other changes go on. A push past a private space's size waits (`quota`, retryable): the first change
+  that doesn't fit and everything after it stay on the device, in order, and go up when there is room (the limit
+  is raised, or the log is pruned). The server counts sealed bytes only, which it stores anyway; the count and size
+  reveal nothing new. The space count is checked before the create, so creates racing on several nodes can pass it
+  by a few. Cluster-wide limits (a Valkey script) are later.
 
 ### 8.4 Bounds and back-pressure
 
@@ -900,4 +906,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
+| 2026-12-05 | §8.3: quotas on private spaces: how many an account administers and the change bytes each stores (`spaces.bytes`, kept by commit and prune); a push past the size waits | Spaces devices create can't grow without bound (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
