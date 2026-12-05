@@ -762,10 +762,31 @@ pub(crate) struct Tenant {
     pub device_claim: Option<String>,
     pub tenant_claim: Option<String>,
     pub leeway_secs: Option<u64>,
+    /// How long past its cache time the last good JWKS serves while the issuer is unreachable.
+    #[serde(default = "default_max_stale")]
+    pub jwks_max_stale_secs: u64,
+    /// Accepted `alg` values (say `["EdDSA"]`); empty: whatever the key allows.
+    #[serde(default)]
+    pub algorithms: Vec<String>,
+    #[serde(default)]
+    pub require_kid: bool,
+    /// Accepted `typ` header values (say `["at+jwt"]`); empty: any.
+    #[serde(default)]
+    pub token_types: Vec<String>,
+    /// Claims that must be present besides `iss`, `sub`, `aud` and `exp`.
+    #[serde(default)]
+    pub required_claims: Vec<String>,
+    /// `sub` is the account id itself (a UUID). Only for an issuer that is the tenant's sole issuer.
+    #[serde(default)]
+    pub subject_is_account: bool,
 }
 
 fn default_refresh() -> u64 {
     3600
+}
+
+fn default_max_stale() -> u64 {
+    teisync_auth::JWKS_DEFAULT_MAX_STALE_SECS
 }
 
 impl Config {
@@ -820,11 +841,26 @@ impl Config {
         if c.tenants.is_empty() {
             return Err(ConfigError::Invalid("at least one [[tenants]] entry is required".into()));
         }
+        check_tenants(&c.tenants)?;
         if c.admin.token.as_ref().is_some_and(|t| t.len() < 32) {
             return Err(ConfigError::Invalid("the admin token must be at least 32 characters".into()));
         }
         Ok(c)
     }
+}
+
+/// Rules across `[[tenants]]` entries; each entry's own rules are checked when its auth config is built.
+fn check_tenants(tenants: &[Tenant]) -> Result<(), ConfigError> {
+    // An issuer that names accounts directly could name any account of another issuer in the same tenant.
+    for t in tenants.iter().filter(|t| t.subject_is_account) {
+        if tenants.iter().filter(|o| o.id == t.id).count() > 1 {
+            return Err(ConfigError::Invalid(format!(
+                "tenant {}: subject_is_account needs the issuer to be the tenant's only issuer",
+                t.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Tenant {
@@ -834,7 +870,11 @@ impl Tenant {
 
     pub(crate) fn auth(&self) -> Result<TenantConfig, ConfigError> {
         let keys = if let Some(url) = &self.jwks_url {
-            KeySource::Jwks { url: url.clone(), refresh_secs: self.jwks_refresh_secs }
+            KeySource::Jwks {
+                url: url.clone(),
+                refresh_secs: self.jwks_refresh_secs,
+                max_stale_secs: self.jwks_max_stale_secs,
+            }
         } else {
             let mut keys = Vec::new();
             for k in &self.ed25519_public_keys {
@@ -867,6 +907,18 @@ impl Tenant {
         if let Some(l) = self.leeway_secs {
             t.leeway_secs = l;
         }
+        t.algorithms = self
+            .algorithms
+            .iter()
+            .map(|a| {
+                a.parse::<teisync_auth::Algorithm>()
+                    .map_err(|_| ConfigError::Invalid(format!("tenant {}: unknown algorithm {a:?}", self.id)))
+            })
+            .collect::<Result<_, _>>()?;
+        t.require_kid = self.require_kid;
+        t.token_types.clone_from(&self.token_types);
+        t.required_claims.clone_from(&self.required_claims);
+        t.subject_is_account = self.subject_is_account;
         Ok(t)
     }
 }
@@ -891,6 +943,33 @@ mod tests {
         assert_eq!(c.limits.body_bytes().unwrap(), DEFAULT_BODY_BYTES);
         assert!(c.events.check().is_ok());
         assert_eq!(c.events.feeds.len(), 0);
+        assert!(check_tenants(&c.tenants).is_ok());
+        let t = c.tenants[0].auth().unwrap();
+        assert_eq!(t.algorithms, vec![teisync_auth::Algorithm::EdDSA]);
+        assert!(t.require_kid && t.subject_is_account);
+        assert_eq!((t.token_types.as_slice(), t.tenant_claim.as_deref()), (&["at+jwt".to_owned()][..], Some("tid")));
+        assert!(matches!(t.keys, KeySource::Jwks { refresh_secs: 300, max_stale_secs: 86_400, .. }));
+    }
+
+    #[test]
+    fn issuer_rules_are_checked() {
+        let tenant = |extra: &str| -> Tenant {
+            toml::from_str(&format!(
+                "id = \"0193a1b2-0000-7000-8000-000000000001\"\nissuer = \"https://a.example\"\naudiences = [\"x\"]\n\
+                 jwks_url = \"https://a.example/jwks\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        assert!(tenant("algorithms = [\"EdDSA\", \"ES256\"]").auth().is_ok());
+        assert!(tenant("algorithms = [\"none\"]").auth().is_err());
+        assert!(tenant("required_claims = [\"\"]").auth().is_ok(), "checked by the authenticator");
+        assert!(
+            teisync_auth::TenantAuthenticator::new(vec![tenant("required_claims = [\" \"]").auth().unwrap()]).is_err()
+        );
+        let mut other = tenant("");
+        other.issuer = "https://b.example".into();
+        assert!(check_tenants(&[tenant("subject_is_account = true")]).is_ok());
+        assert!(check_tenants(&[tenant("subject_is_account = true"), other]).is_err());
     }
 
     #[test]

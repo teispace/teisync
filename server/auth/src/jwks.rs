@@ -1,12 +1,13 @@
 //! An issuer's JWKS, fetched over HTTPS and cached by key id.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::jwk::Jwk;
 use reqwest::header::CACHE_CONTROL;
 
-use crate::config::{JWKS_MAX_CACHE_SECS, JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS};
+use crate::config::{JWKS_MAX_CACHE_SECS, JWKS_MAX_KEYS, JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS};
 use crate::error::AuthError;
 use crate::keys::VerifyKey;
 
@@ -21,6 +22,8 @@ pub(crate) struct KeySet {
     pub(crate) keys: Vec<VerifyKey>,
     /// When the set should be refreshed (Unix ms). Zero for the empty set before the first fetch.
     expires_at_ms: u64,
+    /// When the set stops serving if no refresh has succeeded by then (Unix ms): fail closed.
+    stale_until_ms: u64,
 }
 
 impl KeySet {
@@ -39,6 +42,11 @@ impl KeySet {
     fn fresh_for(&self, kid: Option<&str>, now_ms: u64) -> bool {
         now_ms < self.expires_at_ms && self.knows(kid)
     }
+
+    /// Whether the set may still answer for `kid`, fresh or stale within its bound.
+    fn usable_for(&self, kid: Option<&str>, now_ms: u64) -> bool {
+        now_ms < self.stale_until_ms && self.knows(kid)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -51,14 +59,17 @@ struct FetchState {
 pub(crate) struct Jwks {
     url: reqwest::Url,
     default_ttl_secs: u64,
+    max_stale_ms: u64,
     client: reqwest::Client,
     current: RwLock<Arc<KeySet>>,
     /// Held while fetching, so concurrent requests share one fetch.
     fetch: tokio::sync::Mutex<FetchState>,
+    /// A background refresh is running.
+    refreshing: AtomicBool,
 }
 
 impl Jwks {
-    pub(crate) fn new(url: &str, refresh_secs: u64) -> Result<Self, AuthError> {
+    pub(crate) fn new(url: &str, refresh_secs: u64, max_stale_secs: u64) -> Result<Self, AuthError> {
         let url = reqwest::Url::parse(url).map_err(|_| AuthError::Config("the JWKS URL is invalid".into()))?;
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
@@ -74,9 +85,11 @@ impl Jwks {
         Ok(Self {
             url,
             default_ttl_secs: refresh_secs,
+            max_stale_ms: max_stale_secs.saturating_mul(1000),
             client,
             current: RwLock::new(Arc::new(KeySet::default())),
             fetch: tokio::sync::Mutex::new(FetchState::default()),
+            refreshing: AtomicBool::new(false),
         })
     }
 
@@ -84,15 +97,42 @@ impl Jwks {
         Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The keys to check a token with key id `kid`, refreshing when the cache is stale or doesn't know `kid`.
+    /// The keys to check a token with key id `kid`.
+    ///
+    /// - Fresh and knows `kid`: answered from memory.
+    /// - Stale (within its bound) and knows `kid`: answered from memory while one refresh runs in the background.
+    /// - Unknown `kid`, nothing cached, or past the stale bound: the request waits for a refresh.
     ///
     /// A refresh is attempted at most once per [`JWKS_MIN_REFETCH_SECS`]. When it fails, the last good set keeps
-    /// serving; [`AuthError::KeysUnavailable`] only when nothing usable is cached.
-    pub(crate) async fn keys_for(&self, kid: Option<&str>, now_ms: u64) -> Result<Arc<KeySet>, AuthError> {
+    /// serving within its stale bound; [`AuthError::KeysUnavailable`] when nothing usable is cached.
+    pub(crate) async fn keys_for(self: &Arc<Self>, kid: Option<&str>, now_ms: u64) -> Result<Arc<KeySet>, AuthError> {
         let current = self.snapshot();
         if current.fresh_for(kid, now_ms) {
             return Ok(current);
         }
+        if current.usable_for(kid, now_ms) {
+            self.refresh_in_background(now_ms);
+            return Ok(current);
+        }
+        self.refresh(kid, now_ms).await
+    }
+
+    /// Starts one refresh on the current runtime unless one is running (none outside a runtime: the next request
+    /// past the stale bound refreshes inline).
+    fn refresh_in_background(self: &Arc<Self>, now_ms: u64) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        rt.spawn(async move {
+            // A failure leaves the stale set serving; the error is for foreground callers only.
+            let _ = this.refresh(None, now_ms).await;
+            this.refreshing.store(false, Ordering::Release);
+        });
+    }
+
+    async fn refresh(&self, kid: Option<&str>, now_ms: u64) -> Result<Arc<KeySet>, AuthError> {
         let mut fetch = self.fetch.lock().await;
         // Another request may have refreshed while this one waited.
         let current = self.snapshot();
@@ -101,8 +141,9 @@ impl Jwks {
         }
         let may_fetch = fetch.last_attempt_ms.is_none_or(|t| now_ms.saturating_sub(t) >= JWKS_MIN_REFETCH_SECS * 1000);
         if !may_fetch {
-            // Rate limited: answer from what is cached (an unknown kid then fails as UnknownKey).
-            return if current.loaded() { Ok(current) } else { Err(AuthError::KeysUnavailable) };
+            // Rate limited: answer from what is cached and still within its bound (an unknown kid then fails as
+            // UnknownKey); nothing usable is a temporary failure.
+            return if current.usable_for(None, now_ms) { Ok(current) } else { Err(AuthError::KeysUnavailable) };
         }
         fetch.last_attempt_ms = Some(now_ms);
         if let Some(set) = self.fetch_set(now_ms).await {
@@ -111,7 +152,7 @@ impl Jwks {
             return Ok(set);
         }
         // The fetch failed: keep serving the last good set when it can answer.
-        if current.knows(kid) { Ok(current) } else { Err(AuthError::KeysUnavailable) }
+        if current.usable_for(kid, now_ms) { Ok(current) } else { Err(AuthError::KeysUnavailable) }
     }
 
     /// Fetches and parses the set; `None` on any failure (network, status, size, JSON, no usable key).
@@ -133,7 +174,8 @@ impl Jwks {
         }
         let keys = parse_jwks(&body)?;
         let ttl_secs = max_age.unwrap_or(self.default_ttl_secs).clamp(JWKS_MIN_CACHE_SECS, JWKS_MAX_CACHE_SECS);
-        Some(KeySet { keys, expires_at_ms: now_ms.saturating_add(ttl_secs * 1000) })
+        let expires_at_ms = now_ms.saturating_add(ttl_secs * 1000);
+        Some(KeySet { keys, expires_at_ms, stale_until_ms: expires_at_ms.saturating_add(self.max_stale_ms) })
     }
 }
 
@@ -145,6 +187,9 @@ fn parse_jwks(body: &[u8]) -> Option<Vec<VerifyKey>> {
         keys: Vec<serde_json::Value>,
     }
     let doc: Doc = serde_json::from_slice(body).ok()?;
+    if doc.keys.len() > JWKS_MAX_KEYS {
+        return None;
+    }
     let keys: Vec<VerifyKey> = doc
         .keys
         .into_iter()
@@ -184,10 +229,10 @@ mod tests {
 
     #[test]
     fn urls_must_be_https_except_loopback() {
-        assert!(Jwks::new("https://issuer.example/.well-known/jwks.json", 300).is_ok());
-        assert!(Jwks::new("http://127.0.0.1:8080/jwks", 300).is_ok());
-        assert!(Jwks::new("http://issuer.example/jwks", 300).is_err());
-        assert!(Jwks::new("not a url", 300).is_err());
+        assert!(Jwks::new("https://issuer.example/.well-known/jwks.json", 300, 0).is_ok());
+        assert!(Jwks::new("http://127.0.0.1:8080/jwks", 300, 0).is_ok());
+        assert!(Jwks::new("http://issuer.example/jwks", 300, 0).is_err());
+        assert!(Jwks::new("not a url", 300, 0).is_err());
     }
 
     #[test]

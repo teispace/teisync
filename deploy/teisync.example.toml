@@ -139,18 +139,32 @@ public_url = "https://sync.example.com"
 # upload_expiry_hours = 24       # bytes uploaded and never committed go after this (1 to 720)
 # gc_interval_secs = 300         # how often each node looks for files to delete (10 to 86400)
 
+# Who may sign tokens for a tenant (design §8.3). This first entry is a first-party identity service that issues
+# short access tokens and publishes its keys as a JWKS: the hardened shape, every rule pinned.
 [[tenants]]
 id = "0193a1b2-0000-7000-8000-000000000001"
-issuer = "https://auth.example.com"
-audiences = ["teisync"]
+issuer = "https://auth.example.com"            # exact `iss`
+audiences = ["teisync"]                         # `aud` must name one
 jwks_url = "https://auth.example.com/.well-known/jwks.json"
+jwks_refresh_secs = 300           # cache time when the response sends no Cache-Control max-age (clamped 60 s to 24 h)
+jwks_max_stale_secs = 86400       # past its cache time the last good set serves this long while the issuer is down,
+                                  # then tokens are refused (retry): fail closed
+algorithms = ["EdDSA"]            # empty: whatever the key allows
+require_kid = true                # the key is picked by `kid`; an unknown kid refetches (at most every 30 s)
+token_types = ["at+jwt"]          # `typ` header (RFC 9068), so an ID token can't stand in for an access token
+tenant_claim = "tid"              # the token must name this tenant id
+required_claims = ["tid"]         # present and not null, besides iss, sub, aud and exp
+# device_claim = "did"            # when tokens carry the teisync device id (UUID); then it must match Hello
+subject_is_account = true         # `sub` is the account id (a UUID); only when this is the tenant's only issuer
+# leeway_secs = 60                # clock skew for exp, nbf and iat
 # Or static keys instead of JWKS:
 # ed25519_public_keys = ["base64..."]
 # rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
 # For local development only (needs TEISYNC_ALLOW_DEV_SECRETS=1):
 # hs256_dev_secret = "at least thirty-two bytes of secret"
 
-# A tenant may trust several issuers: list it once per issuer. The same person at two issuers is two accounts.
+# A tenant may trust several issuers: list it once per issuer (without subject_is_account). The same person at two
+# issuers is two accounts.
 # Sign in with Apple (`aud` is the app's bundle id or Services ID):
 # [[tenants]]
 # id = "0193a1b2-0000-7000-8000-000000000001"
