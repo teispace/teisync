@@ -68,6 +68,11 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// The server's process id.
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id().unwrap()
+    }
+
     /// Sends SIGTERM and waits up to `within` for the process to exit; its exit status, or `None` if still up.
     #[cfg(unix)]
     pub(crate) async fn terminate(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
@@ -98,11 +103,13 @@ pub(crate) struct Options<'a> {
     pub(crate) logs: bool,
     /// More environment variables for the server.
     pub(crate) env: &'a [(&'a str, &'a str)],
+    /// `[storage] max_connections` (the server's default when `None`).
+    pub(crate) pool: Option<usize>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { extra: "", rust_log: "warn", logs: false, env: &[] }
+        Self { extra: "", rust_log: "warn", logs: false, env: &[], pool: None }
     }
 }
 
@@ -139,6 +146,7 @@ listen = "{addr}"
 schema = "{schema}"
 [storage]
 url = "sqlite:{db}"
+{pool}
 [admin]
 token = "{ADMIN}"
 [[tenants]]
@@ -156,6 +164,7 @@ listen = "{metrics}"
 {extra}
 "#,
             extra = opts.extra,
+            pool = opts.pool.map_or_else(String::new, |n| format!("max_connections = {n}")),
             files = dir.join("objects").display(),
             schema = dir.join("schema.toml").display(),
             db = dir.join("data.db").display()

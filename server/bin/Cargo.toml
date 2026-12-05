@@ -36,7 +36,7 @@ teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-telemetry.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -46,10 +46,14 @@ jsonwebtoken.workspace = true
 postcard.workspace = true
 prost.workspace = true
 teisync-capi.workspace = true
+teisync-client.workspace = true
 teisync-client-proto.workspace = true
 teisync-crypto.workspace = true
+teisync-merge.workspace = true
+teisync-wire.workspace = true
 teisync.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
 uuid.workspace = true
 
 [lints]

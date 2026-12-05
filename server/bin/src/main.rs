@@ -36,6 +36,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("probe") {
+        let addr = std::env::args().nth(2).unwrap_or_else(|| "127.0.0.1:9464".to_owned());
+        return probe(&addr).await;
+    }
     let path = std::env::args()
         .nth(1)
         .or_else(|| std::env::var("TEISYNC_CONFIG").ok())
@@ -52,6 +56,24 @@ async fn main() -> ExitCode {
             error!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `teisync-server probe [addr]`: whether the server at `addr` (the metrics listener, by default on 127.0.0.1:9464)
+/// is ready, for container health checks in images with no shell or HTTP client. Exits 0 on `200` from `/readyz`
+/// within two seconds.
+async fn probe(addr: &str) -> ExitCode {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ask = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        s.write_all(format!("GET /readyz HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n").as_bytes()).await?;
+        let mut head = Vec::with_capacity(16);
+        (&mut s).take(12).read_to_end(&mut head).await?;
+        Ok::<_, std::io::Error>(head.starts_with(b"HTTP/1.1 200"))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), ask).await {
+        Ok(Ok(true)) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
 }
 

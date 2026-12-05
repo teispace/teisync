@@ -195,12 +195,42 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p teisync-bus --all-features
 
-  # The server image builds (not pushed).
+  # The server image builds natively on amd64 and arm64 (not pushed), runs as nonroot and reports healthy.
   docker:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t teisync-server:ci .
+      - run: DOCKER_BUILDKIT=1 docker build -t teisync-server:ci .
+      - name: Runs as nonroot and becomes healthy
+        run: |
+          test "$(docker inspect --format '{{.Config.User}}' teisync-server:ci)" = "65532:65532"
+          mkdir -p /tmp/ts && cat > /tmp/ts/teisync.toml <<'TOML'
+          listen = "0.0.0.0:8080"
+          [storage]
+          url = "sqlite:/tmp/teisync.db"
+          [[tenants]]
+          id = "0193a1b2-0000-7000-8000-000000000001"
+          issuer = "https://auth.test"
+          audiences = ["teisync"]
+          hs256_dev_secret = "a dev-only secret of at least thirty-two bytes"
+          [metrics]
+          listen = "127.0.0.1:9464"
+          TOML
+          docker run -d --name ts -e TEISYNC_ALLOW_DEV_SECRETS=1 --read-only --tmpfs /tmp \
+            -v /tmp/ts/teisync.toml:/etc/teisync/teisync.toml:ro teisync-server:ci
+          for i in $(seq 30); do
+            s=$(docker inspect --format '{{.State.Health.Status}}' ts)
+            [ "$s" = healthy ] && break
+            sleep 2
+          done
+          docker logs ts
+          test "$s" = healthy
+          docker stop -t 30 ts
+          test "$(docker inspect --format '{{.State.ExitCode}}' ts)" = 0
 
   deny:
     runs-on: ubuntu-latest
