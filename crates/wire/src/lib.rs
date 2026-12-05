@@ -113,6 +113,11 @@ impl ClientCodec {
         self.backend_epoch
     }
 
+    /// Forgets requests sent on a closed connection (their answers will never come). Keeps the backend epoch.
+    pub fn reset(&mut self) {
+        self.pushes.clear();
+    }
+
     fn cursor(&self, seq: Seq) -> Vec<u8> {
         Cursor::new(self.backend_epoch, seq).encode()
     }

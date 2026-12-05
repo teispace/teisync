@@ -1,0 +1,38 @@
+[package]
+name = "teisync"
+description = "teisync for Rust apps: a local-first database that syncs. Write offline, read instantly, sync when online."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["sync", "local-first", "offline", "sqlite", "crdt"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = ["ws"]
+## A built-in WebSocket transport (rustls, webpki roots).
+ws = ["dep:tokio-tungstenite", "dep:futures-util"]
+
+[dependencies]
+futures-util = { workspace = true, optional = true, features = ["sink"] }
+teisync-client.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-proto.workspace = true
+teisync-schema.workspace = true
+teisync-store.workspace = true
+teisync-wire.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio-tungstenite = { workspace = true, optional = true, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+teisync-server-core.workspace = true
+teisync-storage.workspace = true
+teisync-storage-sqlite.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

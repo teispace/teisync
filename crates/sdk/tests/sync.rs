@@ -1,0 +1,140 @@
+//! Two clients sync through the real server logic over in-process links.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use teisync::{AccountId, BoxFuture, Client, Config, Link, Schema, Seq, SpaceId, SyncStatus, Transport, Value};
+use teisync_client::Incoming;
+use teisync_foundation::{SystemClock, TenantId};
+use teisync_server_core::{ROLE_ADMIN, Server};
+use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
+use teisync_storage_sqlite::SqliteStore;
+use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
+use tokio::sync::broadcast;
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+"#;
+
+static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+/// Each connect starts a server session task; a push pokes every other session.
+struct Loopback {
+    server: Arc<Server<SqliteStore>>,
+    tenant: TenantId,
+    account: AccountId,
+    pokes: broadcast::Sender<(usize, SpaceId, Seq)>,
+}
+
+impl Transport for Loopback {
+    fn connect(&self) -> BoxFuture<'_, std::io::Result<Link>> {
+        Box::pin(async move {
+            let (link, mut far) = Link::pair(64);
+            let (server, tenant, account, pokes) = (self.server.clone(), self.tenant, self.account, self.pokes.clone());
+            let me = NEXT.fetch_add(1, Ordering::Relaxed);
+            let mut inbox = pokes.subscribe();
+            tokio::spawn(async move {
+                let mut codec = ServerCodec::new();
+                let mut session = None;
+                let epoch = server.store().backend_epoch().await.unwrap().0;
+                loop {
+                    let replies = tokio::select! {
+                        f = far.rx.recv() => {
+                            let Some(bytes) = f else { break };
+                            match codec.decode(decode_frame(&bytes).unwrap()).unwrap() {
+                                Some(ClientFrame::Hello { msg, .. }) => {
+                                    let (s, out) = server.hello(tenant, account, &msg).await.unwrap();
+                                    session = Some(s);
+                                    out
+                                }
+                                Some(ClientFrame::Msg(m)) => {
+                                    let (out, pushed) = server.handle(session.as_ref().unwrap(), m).await.unwrap();
+                                    if let Some(p) = pushed.filter(|p| !p.accepted.is_empty()) {
+                                        let _ = pokes.send((me, p.space, p.head));
+                                    }
+                                    out
+                                }
+                                None => vec![],
+                            }
+                        }
+                        p = inbox.recv() => match p {
+                            Ok((from, space, seq)) if from != me && session.is_some() => vec![Incoming::Poke { space, seq }],
+                            Ok(_) => vec![],
+                            Err(_) => break,
+                        },
+                    };
+                    for r in replies {
+                        if far.tx.send(encode_frame(&codec.encode(r, epoch).unwrap())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            Ok(link)
+        })
+    }
+}
+
+async fn eventually(mut f: impl FnMut() -> bool) {
+    for _ in 0..250 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_sync_through_the_server() {
+    let path = std::env::temp_dir().join(format!("teisync-sdk-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)));
+    let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let ns = NewSpace {
+        id: space,
+        kind: "notes".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    let (pokes, _) = broadcast::channel(64);
+    let transport = || Loopback { server: server.clone(), tenant, account, pokes: pokes.clone() };
+
+    let a = Client::open(Config::new(schema.clone()).token("t"), transport()).unwrap();
+    let b = Client::open(Config::new(schema.clone()).token("t"), transport()).unwrap();
+    let mut changes = b.changes();
+    a.start();
+    b.start();
+    a.status().wait_for(|s| *s == SyncStatus::Live).await.unwrap();
+    b.status().wait_for(|s| *s == SyncStatus::Live).await.unwrap();
+
+    let (note, _) = a.write(space, |w| w.create("note", [("body", "hi".into())])).unwrap();
+    eventually(|| b.read(|s| s.get(space, "note", note)).unwrap().is_some()).await;
+    assert_eq!(b.read(|s| s.get(space, "note", note)).unwrap().unwrap().get("body"), Value::from("hi"));
+    assert!(changes.try_recv().is_ok(), "b heard about the change");
+
+    // b edits while stopped; the edit syncs once b starts again.
+    b.stop();
+    b.status().wait_for(|s| *s == SyncStatus::Stopped).await.unwrap();
+    b.write(space, |w| w.set("note", note, "body", "hello")).unwrap();
+    b.start();
+    eventually(|| a.read(|s| s.get(space, "note", note)).unwrap().unwrap().get("body") == Value::from("hello")).await;
+    eventually(|| b.read(|s| s.pending(space, 10)).unwrap().is_empty()).await;
+
+    drop((a, b));
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
