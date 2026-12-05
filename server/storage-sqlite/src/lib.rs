@@ -378,7 +378,12 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -387,9 +392,7 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             let raw: Vec<(Vec<u8>, i64, i16)> = stmt
-                .query_map(params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_map(params![t.as_bytes(), a.as_bytes(), state.code()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;

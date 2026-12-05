@@ -509,13 +509,18 @@ impl SyncStore for MyStore {
         .transpose()
     }
 
-    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         let mut c = self.conn().await?;
         let rows: Vec<Row> = c
             .exec(
                 "SELECT space_id, account_id, role, state FROM members
                  WHERE tenant_id = ? AND account_id = ? AND state = ? ORDER BY space_id",
-                (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code())),
+                (b(t.as_bytes()), b(a.as_bytes()), int(state.code())),
             )
             .await
             .my()?;

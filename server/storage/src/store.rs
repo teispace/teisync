@@ -10,8 +10,8 @@ use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq,
 use crate::error::StoreError;
 use crate::types::{
     BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, StoreCaps, StoredWindow,
+    KnownChange, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceStatus, StoreCaps, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -98,6 +98,16 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         tenant: TenantId,
         account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
+        self.account_spaces_in(tenant, account, MemberState::Active)
+    }
+
+    /// The spaces where an account's membership is in `state` (for example its open invitations).
+    fn account_spaces_in(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        state: MemberState,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send;
 
     /// Records that `space` holds the file `blob` of `size` bytes. Idempotent; a file may be in several spaces.
