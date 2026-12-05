@@ -117,6 +117,27 @@ hs256_dev_secret = "{SECRET}"
     }
     assert!(ok, "b got the note");
 
+    // The app's backend writes through the admin API; connected devices get it live.
+    let rec = "0193a1b2-0000-7000-8000-00000000abcd";
+    let ops = format!(
+        r#"{{"tenant":"{TENANT}","ops":[{{"op":"create","collection":"note","id":"{rec}","fields":{{"body":"from the backend"}}}}]}}"#
+    );
+    let (status, body) = http(&addr, "POST", &format!("/v1/admin/spaces/{space}/changes"), ADMIN, &ops).await;
+    assert_eq!(status, 201, "{body}");
+    let rec: teisync::RecordId = rec.parse().unwrap();
+    let mut ok = false;
+    for _ in 0..250 {
+        if a.read(|s| s.get(space, "note", rec))
+            .unwrap()
+            .is_some_and(|r| r.get("body") == Value::from("from the backend"))
+        {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ok, "a got the backend's note");
+
     drop((a, b));
     child.kill().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();

@@ -10,12 +10,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use serde::Deserialize;
-use teisync_auth::account_id;
+use teisync_auth::{Authenticator, account_id};
+use teisync_bus::Bus;
 use teisync_foundation::{AccountId, SpaceId, TenantId};
+use teisync_gateway::Gateway;
+use teisync_server_core::{CoreError, ops_from_json};
 use teisync_storage::{CommitBatch, Member, MemberState, NewSpace, SpaceMode, SpaceWrite, StoreError, SyncStore};
 
-pub(crate) struct Admin<S> {
+pub(crate) struct Admin<S, A, B> {
     pub store: Arc<S>,
+    /// Writes as the server and publishes to connected devices.
+    pub gw: Arc<Gateway<S, A, B>>,
     pub token: String,
     /// Each tenant's issuer, to turn subjects into accounts.
     pub issuers: HashMap<TenantId, String>,
@@ -52,11 +57,53 @@ pub(crate) struct MembersIn {
     members: Vec<MemberIn>,
 }
 
-pub(crate) fn routes<S: SyncStore>(admin: Arc<Admin<S>>) -> axum::Router {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangesIn {
+    tenant: String,
+    /// Ops in the JSON form of `teisync_server_core::ops_from_json`.
+    ops: serde_json::Value,
+}
+
+pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
     axum::Router::new()
-        .route("/v1/admin/spaces", post(create_space::<S>))
-        .route("/v1/admin/spaces/{space}/members", put(set_members::<S>))
+        .route("/v1/admin/spaces", post(create_space::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .with_state(admin)
+}
+
+/// The app's backend writes into a readable or server space as the server device; connected devices get the
+/// change live.
+async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ChangesIn>,
+) -> Response {
+    if !a.allowed(&headers) {
+        return fail(StatusCode::UNAUTHORIZED, "admin token required");
+    }
+    let parsed = (|| {
+        let tenant: TenantId = parse("tenant", &body.tenant)?;
+        let space: SpaceId = parse("space", &space)?;
+        let schema = a.gw.server.schema().ok_or_else(|| fail(StatusCode::BAD_REQUEST, "the server has no schema"))?;
+        let ops = ops_from_json(schema, &body.ops).map_err(|(_, why)| fail(StatusCode::BAD_REQUEST, why))?;
+        Ok::<_, Response>((tenant, space, ops))
+    })();
+    let (tenant, space, ops) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match a.gw.server.write_as_server(tenant, space, ops).await {
+        Ok(pushed) => {
+            let seq = pushed.head.0;
+            a.gw.publish(tenant, pushed).await;
+            (StatusCode::CREATED, Json(serde_json::json!({ "seq": seq }))).into_response()
+        }
+        Err(CoreError::Store(e)) => store_fail(&e),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -78,7 +125,7 @@ fn store_fail(e: &StoreError) -> Response {
     fail(status, e.to_string())
 }
 
-impl<S> Admin<S> {
+impl<S, A, B> Admin<S, A, B> {
     /// Constant-time comparison of the bearer token.
     fn allowed(&self, headers: &HeaderMap) -> bool {
         let given = headers
@@ -105,8 +152,8 @@ impl<S> Admin<S> {
     }
 }
 
-async fn create_space<S: SyncStore>(
-    State(a): State<Arc<Admin<S>>>,
+async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
     headers: HeaderMap,
     Json(body): Json<SpaceIn>,
 ) -> Response {
@@ -136,8 +183,8 @@ async fn create_space<S: SyncStore>(
     }
 }
 
-async fn set_members<S: SyncStore>(
-    State(a): State<Arc<Admin<S>>>,
+async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
     headers: HeaderMap,
     Json(body): Json<MembersIn>,

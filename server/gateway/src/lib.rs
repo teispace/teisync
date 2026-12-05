@@ -185,7 +185,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok((replies, pushed)) => {
                 let ok = conn.send(replies).await;
                 if let Some(p) = pushed {
-                    self.publish(session, conn.epoch, p).await;
+                    self.publish(session.tenant, p).await;
                 }
                 ok
             }
@@ -196,13 +196,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Tells every other connection in the space about new changes: the changes themselves when small.
-    async fn publish(&self, session: &Session, epoch: [u8; 16], p: Pushed) {
+    /// Tells every connection in the space about new changes: the changes themselves when small. Use it after
+    /// [`Server::write_as_server`] too.
+    pub async fn publish(&self, tenant: teisync_foundation::TenantId, p: Pushed) {
         let Some(first) = p.accepted.first().map(|(s, _)| *s) else { return };
-        let topic = Topic::space(session.tenant, p.space);
+        let Ok(epoch) = self.server.store().backend_epoch().await else { return };
+        let topic = Topic::space(tenant, p.space);
         let msg =
             Incoming::Changes { space: p.space, after: teisync_foundation::Seq(first.0 - 1), changes: p.accepted };
-        let ev = match ServerCodec::new().encode(msg, epoch) {
+        let ev = match ServerCodec::new().encode(msg, epoch.0) {
             Ok(frame) => BusEvent::change(topic, p.head, Bytes::from(encode_frame(&frame))),
             Err(_) => BusEvent::poke(topic, p.head),
         };

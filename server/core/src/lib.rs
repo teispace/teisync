@@ -20,6 +20,8 @@
 mod access;
 mod devices;
 mod error;
+mod intents;
+mod json;
 mod materialise;
 
 use std::collections::HashMap;
@@ -28,12 +30,14 @@ use std::sync::Arc;
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::{DeviceRegistry, UnregisteredDevices};
 pub use error::CoreError;
+pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
+pub use json::{ops_from_json, value as value_from_json};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Seq, SpaceId, TenantId, within_drift,
+    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId, within_drift,
 };
-use teisync_merge::ChangeSet;
+use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
 use teisync_storage::{
     BatchEntry, CommitBatch, KnownOutcome, Limit, MemberState, NewChange, Rejection, SpaceInfo, SpaceMode, SpaceWrite,
@@ -90,6 +94,7 @@ pub struct Server<S> {
     clock: Arc<dyn Clock>,
     access: Arc<dyn Access>,
     devices: Arc<dyn DeviceRegistry>,
+    intents: Arc<dyn Intents>,
     config: Config,
 }
 
@@ -103,8 +108,8 @@ impl<S> std::fmt::Debug for Server<S> {
 enum Verdict {
     /// Already answered: send the same answer again.
     Known(PushOutcome),
-    /// Goes into the log.
-    Accept,
+    /// Goes into the log; with ops when a mutation handler rewrote them.
+    Accept(Option<Vec<Op>>),
     /// Refused for good; remembered.
     Refuse(ErrorKind, String),
     /// Can't be decided now (a gap, a clock ahead): stop here, the device retries this and the rest.
@@ -120,6 +125,7 @@ impl<S: SyncStore> Server<S> {
             clock,
             access: Arc::new(MemberAccess),
             devices: Arc::new(UnregisteredDevices),
+            intents: Arc::new(IntentMap::new()),
             config: Config::default(),
         }
     }
@@ -128,6 +134,13 @@ impl<S: SyncStore> Server<S> {
     #[must_use]
     pub fn with_devices(mut self, devices: Arc<dyn DeviceRegistry>) -> Self {
         self.devices = devices;
+        self
+    }
+
+    /// Sets the mutation handlers (design §6.4).
+    #[must_use]
+    pub fn with_intents(mut self, intents: Arc<dyn Intents>) -> Self {
+        self.intents = intents;
         self
     }
 
@@ -230,12 +243,24 @@ impl<S: SyncStore> Server<S> {
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
         let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
 
-        let verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
+        let mut verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
+        // Rewritten calls are logged with the handler's ops.
+        let changes: Vec<Envelope> = changes
+            .into_iter()
+            .zip(verdicts.iter_mut())
+            .map(|(e, v)| match (e, v) {
+                (Envelope::Plain(mut cs), Verdict::Accept(Some(ops))) => {
+                    cs.ops.clone_from(ops);
+                    Envelope::Plain(cs)
+                }
+                (e, _) => e,
+            })
+            .collect();
 
         let mut batch = CommitBatch::default();
         for (e, v) in changes.iter().zip(&verdicts) {
             match v {
-                Verdict::Accept => batch.entries.push(BatchEntry::Accept(NewChange {
+                Verdict::Accept(_) => batch.entries.push(BatchEntry::Accept(NewChange {
                     change_id: e.change_id(),
                     device_id: e.device(),
                     device_seq: e.device_seq(),
@@ -258,7 +283,7 @@ impl<S: SyncStore> Server<S> {
                 .iter()
                 .zip(&verdicts)
                 .filter_map(|(e, v)| match (e, v) {
-                    (Envelope::Plain(cs), Verdict::Accept) => Some(cs),
+                    (Envelope::Plain(cs), Verdict::Accept(_)) => Some(cs),
                     _ => None,
                 })
                 .collect();
@@ -279,9 +304,12 @@ impl<S: SyncStore> Server<S> {
         for (e, v) in changes.into_iter().zip(verdicts) {
             let outcome = match v {
                 Verdict::Known(o) => o,
-                Verdict::Accept => {
+                Verdict::Accept(rewritten) => {
                     let seq = seqs.next().flatten().ok_or(CoreError::Encode)?;
-                    let o = PushOutcome::Accepted(seq);
+                    let o = match rewritten {
+                        Some(ops) => PushOutcome::Rewritten(seq, ops),
+                        None => PushOutcome::Accepted(seq),
+                    };
                     results.push((e.change_id(), o));
                     accepted.push((seq, e));
                     continue;
@@ -295,6 +323,54 @@ impl<S: SyncStore> Server<S> {
             results.push((e.change_id(), outcome));
         }
         Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head })
+    }
+
+    /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
+    /// handler's follow-up). Publish the result like a device's push.
+    pub async fn write_as_server(&self, tenant: TenantId, space: SpaceId, ops: Vec<Op>) -> Result<Pushed, CoreError> {
+        let device = server_device(tenant);
+        let mut w = self.store.begin_write(tenant, space).await?;
+        let info = w.space().clone();
+        if info.mode == SpaceMode::Private {
+            return Err(CoreError::Refused(ErrorKind::Invalid, "the server can't write into a private space".into()));
+        }
+        let last = w.device_seqs(&[device]).await?.into_iter().next().map_or(DeviceSeq::default(), |(_, s)| s);
+        let next = last.next();
+        let now = self.clock.now_ms();
+        let cs = ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: device,
+            device_seq: next,
+            base_seq: info.seq,
+            // The device sequence orders writes within one millisecond.
+            hlc: Hlc::new(now, (next.0 & 0xffff) as u16),
+            schema: self.schema.as_ref().map_or(0, |s| s.version),
+            mutation: None,
+            ops,
+        };
+        let mut batch = CommitBatch::default();
+        if let Some(schema) = &self.schema {
+            materialise::validate(schema, &cs).map_err(|(k, why)| CoreError::Refused(k, why))?;
+            batch.records = materialise::fold(&mut w, schema, &[&cs]).await?;
+        }
+        let e = Envelope::Plain(cs);
+        batch.entries.push(BatchEntry::Accept(NewChange {
+            change_id: e.change_id(),
+            device_id: device,
+            device_seq: next,
+            hlc: e.hlc(),
+            body: encode_body(&e)?,
+        }));
+        let out = w.commit(batch).await?;
+        let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
+        let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
+        Ok(Pushed { reply, space, accepted: vec![(seq, e)], head: out.head })
+    }
+
+    /// The schema, when the server has one.
+    pub fn schema(&self) -> Option<&Arc<Schema>> {
+        self.schema.as_ref()
     }
 
     /// Decides each change in order; after the first change that must wait, the rest wait too.
@@ -334,13 +410,13 @@ impl<S: SyncStore> Server<S> {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
                 } else {
                     match self.check(session, info, member, space, e) {
-                        Ok(()) => Verdict::Accept,
+                        Ok(ops) => Verdict::Accept(ops),
                         Err((kind, why)) => Verdict::Refuse(kind, why),
                     }
                 }
             };
             match &v {
-                Verdict::Accept | Verdict::Refuse(..) => {
+                Verdict::Accept(_) | Verdict::Refuse(..) => {
                     last.insert(device, device_seq);
                 }
                 Verdict::Later(kind, why) if stopped.is_none() => stopped = Some((*kind, why.clone())),
@@ -360,7 +436,7 @@ impl<S: SyncStore> Server<S> {
         member: Option<&teisync_storage::Member>,
         space: SpaceId,
         e: &Envelope,
-    ) -> Result<(), (ErrorKind, String)> {
+    ) -> Result<Option<Vec<Op>>, (ErrorKind, String)> {
         if e.space() != space {
             return Err((ErrorKind::Invalid, "the change is for another space".into()));
         }
@@ -370,14 +446,44 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err((ErrorKind::Forbidden, "not a member of this space".into()));
         }
+        if let Envelope::Plain(cs) = e
+            && let Some(call) = &cs.mutation
+            && info.mode != SpaceMode::Private
+        {
+            let ctx = IntentCtx {
+                tenant: session.tenant,
+                account: session.account,
+                device: session.device,
+                space,
+                info,
+                change: cs.change_id,
+            };
+            match self.intents.run(&ctx, call) {
+                Some(result) => {
+                    self.access.can_call(info, member, call)?;
+                    let ops = result?;
+                    let rewritten = ChangeSet { ops, ..cs.clone() };
+                    if let Some(schema) = &self.schema {
+                        materialise::validate(schema, &rewritten)?;
+                    }
+                    return Ok(Some(rewritten.ops));
+                }
+                None if info.mode == SpaceMode::Server => {
+                    return Err((ErrorKind::Invalid, format!("no handler for {}@{}", call.name, call.version)));
+                }
+                None => {}
+            }
+        }
         self.access.can_write(info, member, e)?;
         match (info.mode, e) {
-            (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s),
+            (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s).map(|()| None),
             (SpaceMode::Private, Envelope::Plain(_)) => {
                 Err((ErrorKind::Invalid, "a private space takes sealed changes only".into()))
             }
             (_, Envelope::Sealed(_)) => Err((ErrorKind::Invalid, "only private spaces take sealed changes".into())),
-            (_, Envelope::Plain(cs)) => self.schema.as_ref().map_or(Ok(()), |schema| materialise::validate(schema, cs)),
+            (_, Envelope::Plain(cs)) => {
+                self.schema.as_ref().map_or(Ok(()), |schema| materialise::validate(schema, cs)).map(|()| None)
+            }
         }
     }
 
@@ -391,6 +497,19 @@ impl<S: SyncStore> Server<S> {
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
         }
     }
+}
+
+/// The device id the server writes as in `tenant`: the first 16 bytes of
+/// `SHA-256("teisync/v1/server-device" ‖ tenant)`. **Frozen**: devices see it in the log.
+pub fn server_device(tenant: TenantId) -> DeviceId {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"teisync/v1/server-device");
+    h.update(tenant.as_bytes());
+    let d = h.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&d[..16]);
+    DeviceId::from_bytes(id)
 }
 
 /// The stored body: the postcard bytes of the change set, or of the sealed change in private spaces.

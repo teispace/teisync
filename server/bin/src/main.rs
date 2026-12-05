@@ -92,7 +92,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let store = Arc::new(store);
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()));
     let gw = Arc::new(Gateway { server, auth: auth.clone(), bus: Arc::new(bus), clock: clock.clone() });
-    let mut app = teisync_gateway::router(gw);
+    let mut app = teisync_gateway::router(gw.clone());
     match &config.files {
         Some(config::Files::Fs { dir, public_url, secret }) => {
             let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
@@ -109,7 +109,7 @@ async fn serve<S: SyncStore, B: Bus>(
         None => info!("files API off (no [files])"),
     }
     if let Some(token) = config.admin.token.clone() {
-        app = app.merge(admin::routes(Arc::new(admin::Admin { store, token, issuers })));
+        app = app.merge(admin::routes(Arc::new(admin::Admin { store, gw: gw.clone(), token, issuers })));
     } else {
         info!("admin API off (no admin token)");
     }

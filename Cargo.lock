@@ -3040,6 +3040,8 @@ name = "teisync-server-core"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "serde_json",
+ "sha2",
  "teisync-client",
  "teisync-crypto",
  "teisync-foundation",
