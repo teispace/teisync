@@ -1,3 +1,5 @@
 target
 .git
 **/.build
+**/.gradle
+sdk/kotlin/build

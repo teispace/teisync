@@ -2976,6 +2976,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-jni"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "prost",
+ "teisync-capi",
+ "teisync-client-proto",
+ "teisync-proto",
+]
+
+[[package]]
 name = "teisync-merge"
 version = "0.1.0"
 dependencies = [

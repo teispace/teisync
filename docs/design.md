@@ -547,8 +547,8 @@ teisync/
 **Code rules:**
 - **Features are additive.** `cipher`, `e2ee` and `text` add code but never change the wire format or the database
   layout.
-- **No panics across boundaries.** No `unwrap`, `expect` or `panic` outside tests; no `unsafe` outside `capi`, `napi` and
-  `sqlite-sys`.
+- **No panics across boundaries.** No `unwrap`, `expect` or `panic` outside tests; no `unsafe` outside the FFI crates
+  (`capi`, its JNI shim `jni`, `napi` and `sqlite-sys`).
 - **Errors:** `thiserror` per crate. Public enums are `#[non_exhaustive]` and have a `kind()` that returns a stable
   `ErrorKind` (`Retry`, `Conflict`, `NotFound`, `Unauthorized`, `Quota`, `Invalid`, `Corrupt`, `Io`, `Internal`),
   which the wire and every SDK map to codes.

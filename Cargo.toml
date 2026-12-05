@@ -13,6 +13,7 @@ repository = "https://github.com/teispace/teisync"
 
 [workspace.dependencies]
 # Internal crates are added as their first dependent lands (cargo warns about unused ones).
+teisync-capi = { path = "crates/capi", version = "0.1.0" }
 teisync-client = { path = "crates/client", version = "0.1.0" }
 teisync-client-proto = { path = "crates/client-proto", version = "0.1.0" }
 teisync-crypto = { path = "crates/crypto", version = "0.1.0" }
@@ -46,6 +47,7 @@ getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
+jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 object_store = { version = "0.14.2", default-features = false }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
