@@ -10,6 +10,6 @@ mod kv;
 mod record;
 
 pub use change::{ChangeSet, MutationCall, Op};
-pub use field::{FieldState, MergeKind};
+pub use field::{FieldState, MergeKind, SetElement};
 pub use kv::KvEntry;
 pub use record::{ApplyError, DeletePolicy, Record};

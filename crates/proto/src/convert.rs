@@ -8,7 +8,7 @@ use teisync_foundation::{
     BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
     Value,
 };
-use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement};
 
 use crate::error::ProtoError;
 use crate::pb::{
@@ -294,13 +294,14 @@ impl From<FieldState> for FieldStateMsg {
             FieldState::Register { value, stamp } => {
                 State::Register(fs::Register { value: Some(value.into()), stamp: Some(stamp.into()) })
             }
-            FieldState::Review { value, stamp, conflicts } => State::Review(fs::Review {
+            FieldState::Review { value, stamp, conflicts, resolved } => State::Review(fs::Review {
                 value: Some(value.into()),
                 stamp: Some(stamp.into()),
                 conflicts: conflicts
                     .into_iter()
                     .map(|(s, v)| fs::Conflict { stamp: Some(s.into()), value: Some(v.into()) })
                     .collect(),
+                resolved: Some(resolved.into()),
             }),
             FieldState::Counter(deltas) => State::Counter(fs::Counter {
                 deltas: deltas
@@ -311,9 +312,10 @@ impl From<FieldState> for FieldStateMsg {
             FieldState::Set(elements) => State::Set(fs::Set {
                 elements: elements
                     .into_values()
-                    .map(|(v, adds)| fs::Element {
-                        value: Some(v.into()),
-                        adds: adds.iter().map(|c| c.as_bytes().to_vec()).collect(),
+                    .map(|e| fs::Element {
+                        value: Some(e.value.into()),
+                        adds: e.adds.iter().map(|c| c.as_bytes().to_vec()).collect(),
+                        removed: e.removed.iter().map(|c| c.as_bytes().to_vec()).collect(),
                     })
                     .collect(),
             }),
@@ -345,6 +347,8 @@ impl TryFrom<FieldStateMsg> for FieldState {
                     .into_iter()
                     .map(|c| Ok((stamp("Conflict.stamp", c.stamp)?, value("Conflict.value", c.value)?)))
                     .collect::<Result<_, ProtoError>>()?,
+                // Absent from older writers: nothing resolved yet.
+                resolved: r.resolved.map(Stamp::try_from).transpose()?.unwrap_or_default(),
             },
             State::Counter(c) => Self::Counter(
                 c.deltas
@@ -358,7 +362,15 @@ impl TryFrom<FieldStateMsg> for FieldState {
                     let v = value("Element.value", e.value)?;
                     let adds =
                         e.adds.iter().map(|b| change_id("Element.adds", b)).collect::<Result<BTreeSet<_>, _>>()?;
-                    out.insert(v.canonical(), (v, adds));
+                    let removed = e
+                        .removed
+                        .iter()
+                        .map(|b| change_id("Element.removed", b))
+                        .collect::<Result<BTreeSet<_>, _>>()?;
+                    let mut el = SetElement::new(&v);
+                    el.adds = adds;
+                    el.removed = removed;
+                    out.insert(v.canonical(), el);
                 }
                 Self::Set(out)
             }

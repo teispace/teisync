@@ -548,7 +548,10 @@ pub(crate) fn flush_visible(
         return save_base(conn, space, rec);
     };
     let table = sqlite::table_name(c);
-    if rec.created.is_none() && rec.fields.is_empty() && !rec.is_deleted() {
+    // Only a record nothing has touched goes away. One holding just a stamp (a restore that arrived before its
+    // create) keeps its row: dropping it would forget the stamp, and an older delete arriving next would win here
+    // but not on devices that saw the two in the other order.
+    if *rec == Record::new(rec.coll, rec.id) {
         conn.execute(
             &format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"),
             params![space.as_bytes(), rec.id.as_bytes()],

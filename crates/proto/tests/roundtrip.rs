@@ -8,7 +8,7 @@ use teisync_foundation::{
     BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
     Value,
 };
-use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement};
 use teisync_proto::pb::{self, ChangeSetMsg, ErrorCode, Frame, OpMsg, RecordMsg, frame::Body};
 use teisync_proto::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ProtoError, decode_frame, encode_frame};
 
@@ -106,10 +106,18 @@ fn record_state_round_trips() {
     fields.insert(FieldTag(1), FieldState::Register { value: "t".into(), stamp: st(1, 1) });
     fields.insert(
         FieldTag(2),
-        FieldState::Review { value: Value::I64(1), stamp: st(2, 1), conflicts: BTreeMap::from([(st(2, 2), 2.into())]) },
+        FieldState::Review {
+            value: Value::I64(1),
+            stamp: st(2, 1),
+            conflicts: BTreeMap::from([(st(2, 2), 2.into())]),
+            resolved: st(1, 3),
+        },
     );
     fields.insert(FieldTag(3), FieldState::Counter(BTreeMap::from([(c1, 4), (c2, -1)])));
-    fields.insert(FieldTag(4), FieldState::Set(BTreeMap::from([(x.canonical(), (x, BTreeSet::from([c1, c2])))])));
+    let mut el = SetElement::new(&x);
+    el.adds = BTreeSet::from([c1, c2]);
+    el.removed = BTreeSet::from([ChangeId::from_bytes([3; 16])]);
+    fields.insert(FieldTag(4), FieldState::Set(BTreeMap::from([(x.canonical(), el)])));
     fields.insert(
         FieldTag(5),
         FieldState::Map(BTreeMap::from([("a".into(), (st(3, 1), Some(Value::Null))), ("b".into(), (st(4, 1), None))])),
