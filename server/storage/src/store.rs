@@ -92,6 +92,13 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Option<Member>, StoreError>> + Send;
 
+    /// The spaces an account is an active member of, with its membership (the handshake lists them).
+    fn account_spaces(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send;
+
     /// Every member of a space, by account id.
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;

@@ -1,0 +1,27 @@
+[package]
+name = "teisync-server-core"
+description = "teisync server logic: handshake, push acceptance, pull, independent of transport and storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+postcard.workspace = true
+teisync-client.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-schema.workspace = true
+teisync-storage.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+teisync-storage-sqlite.workspace = true
+teisync-store.workspace = true
+teisync-wire.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

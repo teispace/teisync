@@ -61,6 +61,30 @@ impl ErrorKind {
         }
     }
 
+    /// Every kind, in declaration order.
+    pub const ALL: [Self; 15] = [
+        Self::Retry,
+        Self::Conflict,
+        Self::NotFound,
+        Self::Unauthorized,
+        Self::Forbidden,
+        Self::Quota,
+        Self::Invalid,
+        Self::TooLarge,
+        Self::ClockAhead,
+        Self::MustResync,
+        Self::UpgradeRequired,
+        Self::Corrupt,
+        Self::Io,
+        Self::Unsupported,
+        Self::Internal,
+    ];
+
+    /// The kind for a stable code; `None` for codes this build doesn't know.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.code() == code)
+    }
+
     /// Whether retrying the same request later can succeed.
     pub const fn is_retryable(self) -> bool {
         matches!(self, Self::Retry | Self::Conflict | Self::Io | Self::Quota)
@@ -70,5 +94,18 @@ impl ErrorKind {
 impl fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.code())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorKind;
+
+    #[test]
+    fn codes_round_trip() {
+        for k in ErrorKind::ALL {
+            assert_eq!(ErrorKind::from_code(k.code()), Some(k));
+        }
+        assert_eq!(ErrorKind::from_code("nope"), None);
     }
 }

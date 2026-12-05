@@ -1,0 +1,50 @@
+//! Who may read and write a space.
+
+use teisync_foundation::ErrorKind;
+use teisync_merge::ChangeSet;
+use teisync_storage::{Member, MemberState, SpaceInfo, SpaceMode};
+
+/// Manages the space and its members.
+pub const ROLE_ADMIN: u16 = 1;
+/// Reads and writes.
+pub const ROLE_WRITER: u16 = 2;
+/// Reads only.
+pub const ROLE_READER: u16 = 3;
+
+/// Access rules. Apps with their own rules (per collection, per record owner) implement this.
+pub trait Access: Send + Sync {
+    /// Whether this membership (or none) may read the space's log.
+    fn can_read(&self, space: &SpaceInfo, member: Option<&Member>) -> bool;
+    /// Whether an active member may write this change; the error is the refusal sent back.
+    fn can_write(
+        &self,
+        space: &SpaceInfo,
+        member: Option<&Member>,
+        change: &ChangeSet,
+    ) -> Result<(), (ErrorKind, String)>;
+}
+
+/// The default: active members read; admins and writers write; server spaces are written by the server only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemberAccess;
+
+impl Access for MemberAccess {
+    fn can_read(&self, _space: &SpaceInfo, member: Option<&Member>) -> bool {
+        member.is_some_and(|m| m.state == MemberState::Active)
+    }
+
+    fn can_write(
+        &self,
+        space: &SpaceInfo,
+        member: Option<&Member>,
+        _change: &ChangeSet,
+    ) -> Result<(), (ErrorKind, String)> {
+        if space.mode == SpaceMode::Server {
+            return Err((ErrorKind::Forbidden, "only the server writes this space".into()));
+        }
+        match member {
+            Some(m) if m.state == MemberState::Active && matches!(m.role, ROLE_ADMIN | ROLE_WRITER) => Ok(()),
+            _ => Err((ErrorKind::Forbidden, "this role can't write here".into())),
+        }
+    }
+}

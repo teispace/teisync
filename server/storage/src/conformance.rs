@@ -350,6 +350,16 @@ pub async fn membership<S: SyncStore>(store: &S) {
     commit(store, t, s, CommitBatch { members: vec![removed], ..CommitBatch::default() }).await.unwrap();
     assert_eq!(store.membership(t, s, guest).await.unwrap(), Some(removed));
     assert!(store.membership(TenantId::new_random(), s, guest).await.unwrap().is_none());
+
+    // The owner's active spaces list this one; the removed guest's don't.
+    let other = new_space(SpaceMode::Readable, vec![promoted]);
+    let o = other.id;
+    store.create_space(t, other).await.unwrap();
+    let mut want = vec![(s, promoted), (o, promoted)];
+    want.sort_by_key(|(id, _)| *id);
+    assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), want);
+    assert_eq!(store.account_spaces(t, guest).await.unwrap(), vec![]);
+    assert_eq!(store.account_spaces(TenantId::new_random(), owner.account).await.unwrap(), vec![]);
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.
