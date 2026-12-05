@@ -8,7 +8,8 @@
 //! follows active users only. Limits hold per node; a cluster-wide limit is the per-node limit times the nodes.
 //!
 //! **Quotas** ([`Limits`]) cap sizes and counts: a frame, a change, the spaces an account is in when it creates
-//! one, and the file bytes a tenant stores.
+//! one, the private spaces it holds, the bytes of changes a private space stores, and the file bytes a tenant
+//! stores.
 //!
 //! Time comes from the server's [`Clock`], so limits are deterministic in tests and simulation.
 
@@ -106,6 +107,12 @@ pub struct Limits {
     pub max_change_bytes: usize,
     /// The most spaces an account may be an active member of when it creates another.
     pub max_spaces_per_account: usize,
+    /// The most private spaces an account may administer when it creates another (`None`: no limit beyond
+    /// `max_spaces_per_account`).
+    pub max_private_spaces_per_account: Option<usize>,
+    /// The most bytes of changes a private space may store; a push past it waits (`quota`, retried) until there is
+    /// room (`None`: no limit).
+    pub max_private_space_bytes: Option<u64>,
     /// The most file bytes a tenant may store (`None`: no limit).
     pub max_tenant_file_bytes: Option<u64>,
 }
@@ -121,6 +128,8 @@ impl Default for Limits {
             max_frame_bytes: 8 << 20,
             max_change_bytes: 1 << 20,
             max_spaces_per_account: 10_000,
+            max_private_spaces_per_account: None,
+            max_private_space_bytes: None,
             max_tenant_file_bytes: None,
         }
     }

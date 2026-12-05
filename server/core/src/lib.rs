@@ -501,7 +501,7 @@ impl<S: SyncStore> Server<S> {
             })
             .collect();
 
-        let mut batch = self.batch(&changes, &mut verdicts)?;
+        let mut batch = self.batch(&info, &changes, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
@@ -693,19 +693,43 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
-    /// becomes a refusal (`too_large`).
-    fn batch(&self, changes: &[Envelope], verdicts: &mut [Verdict]) -> Result<CommitBatch, CoreError> {
+    /// becomes a refusal (`too_large`). In a private space with a size quota, the first change that doesn't fit and
+    /// everything after it wait (`quota`, retried): nothing is lost, and the device's order holds.
+    fn batch(
+        &self,
+        info: &SpaceInfo,
+        changes: &[Envelope],
+        verdicts: &mut [Verdict],
+    ) -> Result<CommitBatch, CoreError> {
         let mut batch = CommitBatch::default();
         // The store's own cap is the ceiling: past it the whole commit would fail.
         let max = self.config.limits.max_change_bytes.min(self.store.caps().max_value_bytes);
+        let room = self.config.limits.max_private_space_bytes.filter(|_| info.mode == SpaceMode::Private);
+        let mut used = info.bytes;
+        let mut full: Option<String> = None;
         for (e, v) in changes.iter().zip(verdicts.iter_mut()) {
+            if let Some(why) = &full {
+                if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
+                    *v = Verdict::Later(ErrorKind::Quota, why.clone());
+                }
+                continue;
+            }
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
+                let size = body.len() as u64;
                 if body.len() > max {
                     // Refused for good, like any other rule: the device keeps its other changes going.
                     let why = format!("a {}-byte change; the limit is {max} (put large values in files)", body.len());
                     *v = Verdict::Refuse(ErrorKind::TooLarge, why);
+                } else if let Some(room) = room
+                    && used.saturating_add(size) > room
+                {
+                    let why = format!("the space is full: it stores {used} of {room} bytes");
+                    *v = Verdict::Later(ErrorKind::Quota, why.clone());
+                    full = Some(why);
+                    continue;
                 } else {
+                    used = used.saturating_add(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
                         change_id: e.change_id(),
                         device_id: e.device(),

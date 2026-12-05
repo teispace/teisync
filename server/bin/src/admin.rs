@@ -459,6 +459,7 @@ pub(crate) fn space_json(tenant: TenantId, s: &SpaceInfo) -> serde_json::Value {
         "head": s.seq.0,
         "floor": s.floor.0,
         "created_ms": s.created_ms,
+        "bytes": s.bytes,
     })
 }
 

@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0003_audit.sql"),
     include_str!("migrations/0004_sessions.sql"),
     include_str!("migrations/0005_sessions_device.sql"),
+    include_str!("migrations/0006_space_bytes.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
@@ -191,10 +192,10 @@ async fn read_space<Q: Queryable>(
     for_update: bool,
 ) -> Result<Option<SpaceInfo>, StoreError> {
     let sql = if for_update {
-        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces
+        "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces
          WHERE tenant_id = ? AND space_id = ? FOR UPDATE"
     } else {
-        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces WHERE tenant_id = ? AND space_id = ?"
+        "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces WHERE tenant_id = ? AND space_id = ?"
     };
     let Some(r) = q.exec_first::<Row, _, _>(sql, (b(t.as_bytes()), b(s.as_bytes()))).await.my()? else {
         return Ok(None);
@@ -202,7 +203,7 @@ async fn read_space<Q: Queryable>(
     space_from_at(&r, s, 0).map(Some)
 }
 
-/// A space from columns `at…at + 6`: kind, mode, status, parent, seq, floor, created.
+/// A space from columns `at…at + 7`: kind, mode, status, parent, seq, floor, created, bytes.
 fn space_from_at(r: &Row, id: SpaceId, at: usize) -> Result<SpaceInfo, StoreError> {
     Ok(SpaceInfo {
         id,
@@ -215,6 +216,7 @@ fn space_from_at(r: &Row, id: SpaceId, at: usize) -> Result<SpaceInfo, StoreErro
         seq: get_seq(r, at + 4)?,
         floor: get_seq(r, at + 5)?,
         created_ms: get(r, at + 6)?,
+        bytes: u64::try_from(get::<i64>(r, at + 7)?).map_err(|_| corrupt("space bytes"))?,
     })
 }
 
@@ -538,6 +540,25 @@ impl SyncStore for MyStore {
         .as_ref()
         .map(|r| member_from_at(r, 0))
         .transpose()
+    }
+
+    async fn account_space_count(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        mode: SpaceMode,
+        role: u16,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT COUNT(*) FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ? AND m.role = ? AND s.mode = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code()), int(role), int(mode.code())),
+            )
+            .await
+            .my()?;
+        Ok(n.unwrap_or(0) as u64)
     }
 
     async fn account_spaces_in(
@@ -1117,7 +1138,7 @@ impl SyncStore for MyStore {
         let after = after.as_ref().map_or(&[][..], |a| &a.as_bytes()[..]);
         let rows: Vec<Row> = c
             .exec(
-                "SELECT space_id, kind, mode, status, parent, seq, floor, created FROM spaces
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes FROM spaces
                  WHERE tenant_id = ? AND space_id > ? ORDER BY space_id LIMIT ?",
                 (b(t.as_bytes()), b(after), int(limit)),
             )
@@ -1279,12 +1300,24 @@ impl SyncStore for MyStore {
             return Ok(0);
         }
         let key = (b(t.as_bytes()), b(s.as_bytes()), u(before.0));
+        let freed: i64 = tx
+            .exec_first(
+                "SELECT CAST(COALESCE(SUM(LENGTH(body)), 0) AS SIGNED) FROM changes
+                 WHERE tenant_id = ? AND space_id = ? AND seq < ?",
+                key.clone(),
+            )
+            .await
+            .my()?
+            .unwrap_or(0);
         tx.exec_drop("DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
         let n = tx.affected_rows();
         tx.exec_drop("DELETE FROM dedupe WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
-        tx.exec_drop("UPDATE spaces SET floor = ? WHERE tenant_id = ? AND space_id = ?", (key.2, key.0, key.1))
-            .await
-            .my()?;
+        tx.exec_drop(
+            "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
+            (key.2, int(freed), key.0, key.1),
+        )
+        .await
+        .my()?;
         tx.commit().await.my()?;
         Ok(n)
     }
@@ -1341,8 +1374,8 @@ impl MyWrite {
             head.0
         } else {
             tx.exec_drop(
-                "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?) WHERE tenant_id = ? AND space_id = ?",
-                (u(plan.accepted as u64), tb.clone(), sb.clone()),
+                "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?), bytes = bytes + ? WHERE tenant_id = ? AND space_id = ?",
+                (u(plan.accepted as u64), u(batch.change_bytes()), tb.clone(), sb.clone()),
             )
             .await
             .my()?;
