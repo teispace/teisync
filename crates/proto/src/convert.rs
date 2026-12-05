@@ -1,0 +1,472 @@
+//! Lossless conversions between the generated messages and the engine's types. Ids travel as 16 bytes; anything
+//! else is refused with [`ProtoError::IdLength`]. Engine to wire is infallible except for ops this protocol
+//! version can't carry; wire to engine checks every id and required field.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use teisync_foundation::{
+    BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
+    Value,
+};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record};
+
+use crate::error::ProtoError;
+use crate::pb::{
+    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, MutationCallMsg, OpMsg, RecordMsg, StampMsg, ValueList,
+    ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
+};
+
+fn id16(field: &'static str, bytes: &[u8]) -> Result<[u8; 16], ProtoError> {
+    <[u8; 16]>::try_from(bytes).map_err(|_| ProtoError::IdLength { field, len: bytes.len() })
+}
+
+fn record_id(field: &'static str, bytes: &[u8]) -> Result<RecordId, ProtoError> {
+    id16(field, bytes).map(RecordId::from_bytes)
+}
+
+fn change_id(field: &'static str, bytes: &[u8]) -> Result<ChangeId, ProtoError> {
+    id16(field, bytes).map(ChangeId::from_bytes)
+}
+
+fn value(field: &'static str, v: Option<ValueMsg>) -> Result<Value, ProtoError> {
+    v.ok_or(ProtoError::Missing(field))?.try_into()
+}
+
+fn stamp(field: &'static str, s: Option<StampMsg>) -> Result<Stamp, ProtoError> {
+    s.ok_or(ProtoError::Missing(field))?.try_into()
+}
+
+// ---- values ----
+
+impl From<Value> for ValueMsg {
+    fn from(v: Value) -> Self {
+        use value_msg::Kind;
+        let kind = match v {
+            Value::Null => Kind::NullValue(true),
+            Value::Bool(b) => Kind::BoolValue(b),
+            Value::I64(i) => Kind::I64Value(i),
+            Value::F64(f) => Kind::F64Value(f),
+            Value::Text(t) => Kind::TextValue(t),
+            Value::Bytes(b) => Kind::BytesValue(b),
+            Value::Uuid(u) => Kind::UuidValue(u.to_vec()),
+            Value::List(items) => Kind::ListValue(ValueList { items: items.into_iter().map(Into::into).collect() }),
+            Value::Map(m) => Kind::MapValue(ValueMap { entries: m.into_iter().map(|(k, v)| (k, v.into())).collect() }),
+            Value::Blob(b) => Kind::BlobValue(b.0),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl TryFrom<ValueMsg> for Value {
+    type Error = ProtoError;
+
+    fn try_from(m: ValueMsg) -> Result<Self, ProtoError> {
+        use value_msg::Kind;
+        Ok(match m.kind.ok_or(ProtoError::Missing("ValueMsg.kind"))? {
+            Kind::NullValue(_) => Self::Null,
+            Kind::BoolValue(b) => Self::Bool(b),
+            Kind::I64Value(i) => Self::I64(i),
+            Kind::F64Value(f) => Self::F64(f),
+            Kind::TextValue(t) => Self::Text(t),
+            Kind::BytesValue(b) => Self::Bytes(b),
+            Kind::UuidValue(u) => Self::Uuid(id16("ValueMsg.uuid_value", &u)?),
+            Kind::ListValue(l) => Self::List(l.items.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?),
+            Kind::MapValue(m) => Self::Map(
+                m.entries.into_iter().map(|(k, v)| Ok((k, v.try_into()?))).collect::<Result<_, ProtoError>>()?,
+            ),
+            Kind::BlobValue(b) => Self::Blob(BlobRefBytes(b)),
+        })
+    }
+}
+
+// ---- stamps ----
+
+impl From<Stamp> for StampMsg {
+    fn from(s: Stamp) -> Self {
+        Self { hlc: s.hlc.as_u64(), device_id: s.device.as_bytes().to_vec() }
+    }
+}
+
+impl TryFrom<StampMsg> for Stamp {
+    type Error = ProtoError;
+
+    fn try_from(m: StampMsg) -> Result<Self, ProtoError> {
+        Ok(Self::new(Hlc::from_u64(m.hlc), DeviceId::from_bytes(id16("StampMsg.device_id", &m.device_id)?)))
+    }
+}
+
+// ---- mutations and ops ----
+
+impl From<MutationCall> for MutationCallMsg {
+    fn from(m: MutationCall) -> Self {
+        Self { name: m.name, version: m.version, args: Some(m.args.into()) }
+    }
+}
+
+impl TryFrom<MutationCallMsg> for MutationCall {
+    type Error = ProtoError;
+
+    fn try_from(m: MutationCallMsg) -> Result<Self, ProtoError> {
+        Ok(Self { name: m.name, version: m.version, args: value("MutationCallMsg.args", m.args)? })
+    }
+}
+
+impl TryFrom<Op> for OpMsg {
+    type Error = ProtoError;
+
+    #[allow(clippy::too_many_lines)] // one arm per op
+    fn try_from(op: Op) -> Result<Self, ProtoError> {
+        use op_msg::Op as P;
+        let r = |rec: RecordId| rec.as_bytes().to_vec();
+        let op = match op {
+            Op::Create { coll, rec, fields } => P::Create(op_msg::Create {
+                coll: coll.0,
+                rec: r(rec),
+                fields: fields.into_iter().map(|(t, v)| FieldValue { tag: t.0, value: Some(v.into()) }).collect(),
+            }),
+            Op::Set { coll, rec, tag, value } => {
+                P::Set(op_msg::Set { coll: coll.0, rec: r(rec), tag: tag.0, value: Some(value.into()) })
+            }
+            Op::Resolve { coll, rec, tag, value } => {
+                P::Resolve(op_msg::Resolve { coll: coll.0, rec: r(rec), tag: tag.0, value: Some(value.into()) })
+            }
+            Op::Add { coll, rec, tag, delta } => P::Add(op_msg::Add { coll: coll.0, rec: r(rec), tag: tag.0, delta }),
+            Op::SetAdd { coll, rec, tag, elem } => {
+                P::SetAdd(op_msg::SetAdd { coll: coll.0, rec: r(rec), tag: tag.0, elem: Some(elem.into()) })
+            }
+            Op::SetRemove { coll, rec, tag, elem, observed } => P::SetRemove(op_msg::SetRemove {
+                coll: coll.0,
+                rec: r(rec),
+                tag: tag.0,
+                elem: Some(elem.into()),
+                observed: observed.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            }),
+            Op::Put { coll, rec, tag, key, value } => {
+                P::Put(op_msg::Put { coll: coll.0, rec: r(rec), tag: tag.0, key, value: Some(value.into()) })
+            }
+            Op::Del { coll, rec, tag, key } => P::Del(op_msg::Del { coll: coll.0, rec: r(rec), tag: tag.0, key }),
+            Op::Append { coll, rec, items } => P::Append(op_msg::Append {
+                coll: coll.0,
+                rec: r(rec),
+                items: items.into_iter().map(Into::into).collect(),
+            }),
+            Op::Text { coll, rec, tag, update } => {
+                P::Text(op_msg::Text { coll: coll.0, rec: r(rec), tag: tag.0, update })
+            }
+            Op::Delete { coll, rec } => P::Delete(op_msg::Delete { coll: coll.0, rec: r(rec) }),
+            Op::Restore { coll, rec } => P::Restore(op_msg::Restore { coll: coll.0, rec: r(rec) }),
+            Op::Move { coll, rec, to_space } => {
+                P::Move(op_msg::Move { coll: coll.0, rec: r(rec), to_space: to_space.as_bytes().to_vec() })
+            }
+            Op::KvPut { coll, key, value, expires_at } => {
+                P::KvPut(op_msg::KvPut { coll: coll.0, key, value: Some(value.into()), expires_at })
+            }
+            Op::KvDel { coll, key } => P::KvDel(op_msg::KvDel { coll: coll.0, key }),
+            _ => return Err(ProtoError::UnsupportedOp),
+        };
+        Ok(Self { op: Some(op) })
+    }
+}
+
+impl TryFrom<OpMsg> for Op {
+    type Error = ProtoError;
+
+    fn try_from(m: OpMsg) -> Result<Self, ProtoError> {
+        use op_msg::Op as P;
+        let c = CollectionId;
+        let t = FieldTag;
+        Ok(match m.op.ok_or(ProtoError::Missing("OpMsg.op"))? {
+            P::Create(o) => Self::Create {
+                coll: c(o.coll),
+                rec: record_id("Create.rec", &o.rec)?,
+                fields: o
+                    .fields
+                    .into_iter()
+                    .map(|f| Ok((t(f.tag), value("FieldValue.value", f.value)?)))
+                    .collect::<Result<_, ProtoError>>()?,
+            },
+            P::Set(o) => Self::Set {
+                coll: c(o.coll),
+                rec: record_id("Set.rec", &o.rec)?,
+                tag: t(o.tag),
+                value: value("Set.value", o.value)?,
+            },
+            P::Resolve(o) => Self::Resolve {
+                coll: c(o.coll),
+                rec: record_id("Resolve.rec", &o.rec)?,
+                tag: t(o.tag),
+                value: value("Resolve.value", o.value)?,
+            },
+            P::Add(o) => {
+                Self::Add { coll: c(o.coll), rec: record_id("Add.rec", &o.rec)?, tag: t(o.tag), delta: o.delta }
+            }
+            P::SetAdd(o) => Self::SetAdd {
+                coll: c(o.coll),
+                rec: record_id("SetAdd.rec", &o.rec)?,
+                tag: t(o.tag),
+                elem: value("SetAdd.elem", o.elem)?,
+            },
+            P::SetRemove(o) => Self::SetRemove {
+                coll: c(o.coll),
+                rec: record_id("SetRemove.rec", &o.rec)?,
+                tag: t(o.tag),
+                elem: value("SetRemove.elem", o.elem)?,
+                observed: o.observed.iter().map(|b| change_id("SetRemove.observed", b)).collect::<Result<_, _>>()?,
+            },
+            P::Put(o) => Self::Put {
+                coll: c(o.coll),
+                rec: record_id("Put.rec", &o.rec)?,
+                tag: t(o.tag),
+                key: o.key,
+                value: value("Put.value", o.value)?,
+            },
+            P::Del(o) => Self::Del { coll: c(o.coll), rec: record_id("Del.rec", &o.rec)?, tag: t(o.tag), key: o.key },
+            P::Append(o) => Self::Append {
+                coll: c(o.coll),
+                rec: record_id("Append.rec", &o.rec)?,
+                items: o.items.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
+            },
+            P::Text(o) => {
+                Self::Text { coll: c(o.coll), rec: record_id("Text.rec", &o.rec)?, tag: t(o.tag), update: o.update }
+            }
+            P::Delete(o) => Self::Delete { coll: c(o.coll), rec: record_id("Delete.rec", &o.rec)? },
+            P::Restore(o) => Self::Restore { coll: c(o.coll), rec: record_id("Restore.rec", &o.rec)? },
+            P::Move(o) => Self::Move {
+                coll: c(o.coll),
+                rec: record_id("Move.rec", &o.rec)?,
+                to_space: SpaceId::from_bytes(id16("Move.to_space", &o.to_space)?),
+            },
+            P::KvPut(o) => Self::KvPut {
+                coll: c(o.coll),
+                key: o.key,
+                value: value("KvPut.value", o.value)?,
+                expires_at: o.expires_at,
+            },
+            P::KvDel(o) => Self::KvDel { coll: c(o.coll), key: o.key },
+        })
+    }
+}
+
+// ---- change sets ----
+
+impl TryFrom<ChangeSet> for ChangeSetMsg {
+    type Error = ProtoError;
+
+    fn try_from(c: ChangeSet) -> Result<Self, ProtoError> {
+        Ok(Self {
+            change_id: c.change_id.as_bytes().to_vec(),
+            space_id: c.space_id.as_bytes().to_vec(),
+            device_id: c.device_id.as_bytes().to_vec(),
+            device_seq: c.device_seq.0,
+            base_seq: c.base_seq.0,
+            hlc: c.hlc.as_u64(),
+            schema: c.schema,
+            mutation: c.mutation.map(Into::into),
+            ops: c.ops.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl TryFrom<ChangeSetMsg> for ChangeSet {
+    type Error = ProtoError;
+
+    fn try_from(m: ChangeSetMsg) -> Result<Self, ProtoError> {
+        Ok(Self {
+            change_id: change_id("ChangeSetMsg.change_id", &m.change_id)?,
+            space_id: SpaceId::from_bytes(id16("ChangeSetMsg.space_id", &m.space_id)?),
+            device_id: DeviceId::from_bytes(id16("ChangeSetMsg.device_id", &m.device_id)?),
+            device_seq: DeviceSeq(m.device_seq),
+            base_seq: Seq(m.base_seq),
+            hlc: Hlc::from_u64(m.hlc),
+            schema: m.schema,
+            mutation: m.mutation.map(TryInto::try_into).transpose()?,
+            ops: m.ops.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+// ---- record state ----
+
+impl From<FieldState> for FieldStateMsg {
+    fn from(f: FieldState) -> Self {
+        use fs::State;
+        let state = match f {
+            FieldState::Register { value, stamp } => {
+                State::Register(fs::Register { value: Some(value.into()), stamp: Some(stamp.into()) })
+            }
+            FieldState::Review { value, stamp, conflicts } => State::Review(fs::Review {
+                value: Some(value.into()),
+                stamp: Some(stamp.into()),
+                conflicts: conflicts
+                    .into_iter()
+                    .map(|(s, v)| fs::Conflict { stamp: Some(s.into()), value: Some(v.into()) })
+                    .collect(),
+            }),
+            FieldState::Counter(deltas) => State::Counter(fs::Counter {
+                deltas: deltas
+                    .into_iter()
+                    .map(|(c, delta)| fs::Delta { change_id: c.as_bytes().to_vec(), delta })
+                    .collect(),
+            }),
+            FieldState::Set(elements) => State::Set(fs::Set {
+                elements: elements
+                    .into_values()
+                    .map(|(v, adds)| fs::Element {
+                        value: Some(v.into()),
+                        adds: adds.iter().map(|c| c.as_bytes().to_vec()).collect(),
+                    })
+                    .collect(),
+            }),
+            FieldState::Map(entries) => State::Map(fs::Map {
+                entries: entries
+                    .into_iter()
+                    .map(|(k, (s, v))| (k, fs::Entry { stamp: Some(s.into()), value: v.map(Into::into) }))
+                    .collect(),
+            }),
+        };
+        Self { state: Some(state) }
+    }
+}
+
+impl TryFrom<FieldStateMsg> for FieldState {
+    type Error = ProtoError;
+
+    fn try_from(m: FieldStateMsg) -> Result<Self, ProtoError> {
+        use fs::State;
+        Ok(match m.state.ok_or(ProtoError::Missing("FieldStateMsg.state"))? {
+            State::Register(r) => {
+                Self::Register { value: value("Register.value", r.value)?, stamp: stamp("Register.stamp", r.stamp)? }
+            }
+            State::Review(r) => Self::Review {
+                value: value("Review.value", r.value)?,
+                stamp: stamp("Review.stamp", r.stamp)?,
+                conflicts: r
+                    .conflicts
+                    .into_iter()
+                    .map(|c| Ok((stamp("Conflict.stamp", c.stamp)?, value("Conflict.value", c.value)?)))
+                    .collect::<Result<_, ProtoError>>()?,
+            },
+            State::Counter(c) => Self::Counter(
+                c.deltas
+                    .into_iter()
+                    .map(|d| Ok((change_id("Delta.change_id", &d.change_id)?, d.delta)))
+                    .collect::<Result<_, ProtoError>>()?,
+            ),
+            State::Set(s) => {
+                let mut out = BTreeMap::new();
+                for e in s.elements {
+                    let v = value("Element.value", e.value)?;
+                    let adds =
+                        e.adds.iter().map(|b| change_id("Element.adds", b)).collect::<Result<BTreeSet<_>, _>>()?;
+                    out.insert(v.canonical(), (v, adds));
+                }
+                Self::Set(out)
+            }
+            State::Map(m) => Self::Map(
+                m.entries
+                    .into_iter()
+                    .map(|(k, e)| {
+                        let v = e.value.map(Value::try_from).transpose()?;
+                        Ok((k, (stamp("Entry.stamp", e.stamp)?, v)))
+                    })
+                    .collect::<Result<_, ProtoError>>()?,
+            ),
+        })
+    }
+}
+
+impl From<Record> for RecordMsg {
+    fn from(r: Record) -> Self {
+        Self {
+            coll: r.coll.0,
+            id: r.id.as_bytes().to_vec(),
+            created: r.created.map(Into::into),
+            updated: Some(r.updated.into()),
+            deleted: r.deleted.0,
+            deleted_stamp: Some(r.deleted.1.into()),
+            moved_to: r.moved_to.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+            fields: r.fields.into_iter().map(|(t, f)| (t.0, f.into())).collect(),
+        }
+    }
+}
+
+impl TryFrom<RecordMsg> for Record {
+    type Error = ProtoError;
+
+    fn try_from(m: RecordMsg) -> Result<Self, ProtoError> {
+        Ok(Self {
+            coll: CollectionId(m.coll),
+            id: record_id("RecordMsg.id", &m.id)?,
+            created: m.created.map(Stamp::try_from).transpose()?,
+            updated: stamp("RecordMsg.updated", m.updated)?,
+            deleted: (m.deleted, stamp("RecordMsg.deleted_stamp", m.deleted_stamp)?),
+            moved_to: if m.moved_to.is_empty() {
+                None
+            } else {
+                Some(SpaceId::from_bytes(id16("RecordMsg.moved_to", &m.moved_to)?))
+            },
+            fields: m
+                .fields
+                .into_iter()
+                .map(|(t, f)| Ok((FieldTag(t), f.try_into()?)))
+                .collect::<Result<_, ProtoError>>()?,
+        })
+    }
+}
+
+// ---- error codes ----
+
+impl From<ErrorKind> for ErrorCode {
+    fn from(k: ErrorKind) -> Self {
+        match k {
+            ErrorKind::Retry => Self::Retry,
+            ErrorKind::Conflict => Self::Conflict,
+            ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::Unauthorized => Self::Unauthorized,
+            ErrorKind::Forbidden => Self::Forbidden,
+            ErrorKind::Quota => Self::Quota,
+            ErrorKind::Invalid => Self::Invalid,
+            ErrorKind::TooLarge => Self::TooLarge,
+            ErrorKind::ClockAhead => Self::ClockAhead,
+            ErrorKind::MustResync => Self::MustResync,
+            ErrorKind::UpgradeRequired => Self::UpgradeRequired,
+            ErrorKind::Corrupt => Self::Corrupt,
+            ErrorKind::Io => Self::Io,
+            ErrorKind::Unsupported => Self::Unsupported,
+            // A kind newer than this protocol version: the closest honest code.
+            _ => Self::Internal,
+        }
+    }
+}
+
+impl TryFrom<ErrorCode> for ErrorKind {
+    type Error = ProtoError;
+
+    fn try_from(c: ErrorCode) -> Result<Self, ProtoError> {
+        Ok(match c {
+            ErrorCode::Unspecified => return Err(ProtoError::UnknownEnum { field: "ErrorCode", value: 0 }),
+            ErrorCode::Retry => Self::Retry,
+            ErrorCode::Conflict => Self::Conflict,
+            ErrorCode::NotFound => Self::NotFound,
+            ErrorCode::Unauthorized => Self::Unauthorized,
+            ErrorCode::Forbidden => Self::Forbidden,
+            ErrorCode::Quota => Self::Quota,
+            ErrorCode::Invalid => Self::Invalid,
+            ErrorCode::TooLarge => Self::TooLarge,
+            ErrorCode::ClockAhead => Self::ClockAhead,
+            ErrorCode::MustResync => Self::MustResync,
+            ErrorCode::UpgradeRequired => Self::UpgradeRequired,
+            ErrorCode::Corrupt => Self::Corrupt,
+            ErrorCode::Io => Self::Io,
+            ErrorCode::Unsupported => Self::Unsupported,
+            ErrorCode::Internal => Self::Internal,
+        })
+    }
+}
+
+impl ErrorCode {
+    /// The error kind for a raw wire value; unknown values (from newer peers) are an error.
+    pub fn kind_of(raw: i32) -> Result<ErrorKind, ProtoError> {
+        Self::try_from(raw).map_err(|_| ProtoError::UnknownEnum { field: "ErrorCode", value: raw })?.try_into()
+    }
+}

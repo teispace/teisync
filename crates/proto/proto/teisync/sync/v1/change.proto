@@ -1,0 +1,312 @@
+// Change sets, ops, record state and the sealed change envelope (design §4.3, §7.2).
+//
+// Numbering plan [frozen]: numbers are never reused or renumbered. In OpMsg.op, 1-15 are the v1 ops and new ops
+// take 16 and up (design §14.1 G2/G3: merge kinds are additive by tag). In each message, the numbers after the last
+// one used are free for additive fields; nothing is renumbered.
+syntax = "proto3";
+
+package teisync.sync.v1;
+
+import "teisync/sync/v1/value.proto";
+
+// A hybrid logical clock stamp: the clock reading, then the writing device to break ties.
+message StampMsg {
+  // The u64 clock: 48-bit Unix milliseconds, 16-bit counter.
+  fixed64 hlc = 1;
+  // The writing device (16 bytes).
+  bytes device_id = 2;
+}
+
+// A named, versioned intent (ride.finish@2) that a server re-runs in readable and server spaces.
+message MutationCallMsg {
+  // The mutation's name.
+  string name = 1;
+  // Its version.
+  uint32 version = 2;
+  // Its arguments.
+  ValueMsg args = 3;
+}
+
+// One field's value in a create.
+message FieldValue {
+  // The field tag.
+  uint32 tag = 1;
+  // The value.
+  ValueMsg value = 2;
+}
+
+// One deterministic effect. Every record op carries its collection (coll) and record id (rec, 16 bytes).
+message OpMsg {
+  // Creates a record with initial field values.
+  message Create {
+    uint32 coll = 1;
+    bytes rec = 2;
+    repeated FieldValue fields = 3;
+  }
+  // Writes a register field.
+  message Set {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    ValueMsg value = 4;
+  }
+  // Picks a value for a review field.
+  message Resolve {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    ValueMsg value = 4;
+  }
+  // Adds to a counter field.
+  message Add {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    sint64 delta = 4;
+  }
+  // Adds an element to a set field.
+  message SetAdd {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    ValueMsg elem = 4;
+  }
+  // Removes an element from a set field: only the adds (change ids, 16 bytes each) its writer had seen.
+  message SetRemove {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    ValueMsg elem = 4;
+    repeated bytes observed = 5;
+  }
+  // Puts a key in a map field.
+  message Put {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    string key = 4;
+    ValueMsg value = 5;
+  }
+  // Deletes a key from a map field.
+  message Del {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    string key = 4;
+  }
+  // Writes one immutable chunk of an append collection.
+  message Append {
+    uint32 coll = 1;
+    bytes rec = 2;
+    repeated ValueMsg items = 3;
+  }
+  // A collaborative text update.
+  message Text {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    bytes update = 4;
+  }
+  // Moves a record to Trash.
+  message Delete {
+    uint32 coll = 1;
+    bytes rec = 2;
+  }
+  // Brings a deleted record back.
+  message Restore {
+    uint32 coll = 1;
+    bytes rec = 2;
+  }
+  // Moves a record to another space (16-byte space id).
+  message Move {
+    uint32 coll = 1;
+    bytes rec = 2;
+    bytes to_space = 3;
+  }
+  // Puts an entry in a kv collection, with an optional expiry in Unix milliseconds.
+  message KvPut {
+    uint32 coll = 1;
+    bytes key = 2;
+    ValueMsg value = 3;
+    optional uint64 expires_at = 4;
+  }
+  // Deletes an entry from a kv collection.
+  message KvDel {
+    uint32 coll = 1;
+    bytes key = 2;
+  }
+
+  oneof op {
+    Create create = 1;
+    Set set = 2;
+    Resolve resolve = 3;
+    Add add = 4;
+    SetAdd set_add = 5;
+    SetRemove set_remove = 6;
+    Put put = 7;
+    Del del = 8;
+    Append append = 9;
+    Text text = 10;
+    Delete delete = 11;
+    Restore restore = 12;
+    Move move = 13;
+    KvPut kv_put = 14;
+    KvDel kv_del = 15;
+  }
+}
+
+// One local transaction's changes to one space [frozen]. The unit of acceptance, encryption and signature.
+message ChangeSetMsg {
+  // Random; the idempotency key (16 bytes).
+  bytes change_id = 1;
+  // The space written to (16 bytes).
+  bytes space_id = 2;
+  // The writing device (16 bytes).
+  bytes device_id = 3;
+  // The device's count of change sets in this space.
+  uint64 device_seq = 4;
+  // The space sequence the device had applied when it wrote.
+  uint64 base_seq = 5;
+  // One clock stamp for every op in the set.
+  fixed64 hlc = 6;
+  // The writer's schema version.
+  uint32 schema = 7;
+  // The named intent, if any.
+  MutationCallMsg mutation = 8;
+  // The effects, in order.
+  repeated OpMsg ops = 9;
+}
+
+// The signature and encryption suite of a sealed change.
+enum Suite {
+  SUITE_UNSPECIFIED = 0;
+  // XChaCha20-Poly1305 encryption, Ed25519 signature (private spaces).
+  SUITE_XCHACHA20POLY1305_ED25519 = 1;
+  // No encryption, Ed25519 signature (readable spaces use the same envelope).
+  SUITE_PLAIN_ED25519 = 2;
+}
+
+// The cleartext, authenticated header of a sealed change (design §7.2) [frozen].
+message SealedHeader {
+  // Envelope version (1).
+  uint32 v = 1;
+  // Encryption and signature suite.
+  Suite suite = 2;
+  // The space (16 bytes).
+  bytes space_id = 3;
+  // The space key epoch that encrypted it.
+  uint64 epoch = 4;
+  // The change id (16 bytes).
+  bytes change_id = 5;
+  // The writing device (16 bytes).
+  bytes device_id = 6;
+  // The device's count of change sets in this space.
+  uint64 device_seq = 7;
+  // The blinded collection: the first 16 bytes of HMAC(space key, name).
+  bytes collection = 8;
+  // The previous change's hash in this device's chain (32 bytes; empty for the first).
+  bytes prev_hash = 9;
+  // Opt-in exposed metadata, by field tag.
+  map<uint32, ValueMsg> exposed = 10;
+  // The padded size class of the ciphertext.
+  uint32 size_class = 11;
+  // Extension slot (design §14.1 G13), authenticated with the header. First use: message franking.
+  map<uint32, bytes> ext = 12;
+}
+
+// A change sealed for a private space: header, nonce, ciphertext of the padded, compressed change set, signature.
+message SealedChange {
+  // The cleartext header (also the AEAD associated data).
+  SealedHeader header = 1;
+  // 24-byte nonce.
+  bytes nonce = 2;
+  // The encrypted change set body.
+  bytes ciphertext = 3;
+  // Ed25519 signature over header, nonce and ciphertext.
+  bytes sig = 4;
+}
+
+// A change set as it travels: plain (readable and server spaces) or sealed (private spaces).
+message ChangeEnvelope {
+  oneof body {
+    // A plain change set.
+    ChangeSetMsg plain = 1;
+    // A sealed change.
+    SealedChange sealed = 2;
+  }
+}
+
+// A field's merged state (the merge crate's FieldState).
+message FieldStateMsg {
+  // lww, max, min, order, ref, immutable: one value and the stamp that set it.
+  message Register {
+    ValueMsg value = 1;
+    StampMsg stamp = 2;
+  }
+  // A concurrent value a person hasn't resolved yet.
+  message Conflict {
+    StampMsg stamp = 1;
+    ValueMsg value = 2;
+  }
+  // review: the winning value plus unresolved concurrent values.
+  message Review {
+    ValueMsg value = 1;
+    StampMsg stamp = 2;
+    repeated Conflict conflicts = 3;
+  }
+  // One change's delta to a counter.
+  message Delta {
+    bytes change_id = 1;
+    sint64 delta = 2;
+  }
+  // counter: each change's delta.
+  message Counter {
+    repeated Delta deltas = 1;
+  }
+  // One element of a set, with the changes that added it.
+  message Element {
+    ValueMsg value = 1;
+    repeated bytes adds = 2;
+  }
+  // set: the live elements.
+  message Set {
+    repeated Element elements = 1;
+  }
+  // One key of a map field: its stamp and value (absent once deleted).
+  message Entry {
+    StampMsg stamp = 1;
+    ValueMsg value = 2;
+  }
+  // map: each key's state.
+  message Map {
+    map<string, Entry> entries = 1;
+  }
+
+  oneof state {
+    Register register = 1;
+    Review review = 2;
+    Counter counter = 3;
+    Set set = 4;
+    Map map = 5;
+  }
+}
+
+// A record's merged state (the merge crate's Record), as snapshot pages and windows carry it.
+message RecordMsg {
+  // Its collection.
+  uint32 coll = 1;
+  // Its id (16 bytes).
+  bytes id = 2;
+  // The stamp of its create, once seen.
+  StampMsg created = 3;
+  // The newest stamp of any write to it.
+  StampMsg updated = 4;
+  // Whether it's deleted.
+  bool deleted = 5;
+  // The stamp that decided deletion.
+  StampMsg deleted_stamp = 6;
+  // Where it moved, if a move deleted it (16 bytes, or empty).
+  bytes moved_to = 7;
+  // Field states by tag, including tags this schema doesn't know.
+  map<uint32, FieldStateMsg> fields = 8;
+}
