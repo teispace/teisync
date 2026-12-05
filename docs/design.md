@@ -225,6 +225,11 @@ by_bike = ["bike", "started"]
 [collections.prefs]
 id = 13
 kind = "kv"
+
+[channels.location]         # ephemeral: never stored (§6.6)
+max_bytes = 256             # payload limit before sealing; default 1024, at most 3072
+per_second = 2              # per connection; a burst of twice that; default 5, at most 50
+ttl_ms = 30000              # how long receivers keep a message; default 30000, at most 600000
 ```
 
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
@@ -307,6 +312,27 @@ range, so the server tells a too-old client to update rather than letting it cor
   deletes.
 - **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
   device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
+
+### 6.6 Ephemeral channels: presence, typing, live location
+
+A channel is declared in the schema (§5) with a size limit, a rate and a TTL. Messages on it go to the space's
+connected members and are never stored, logged or replayed: a device that is offline misses them, by design.
+
+- **Send:** `Client::send(space, channel, value, ttl_ms)`. Dropped while not live, since it would arrive stale. In a
+  private space the engine seals it with the `ephemeral` subkey of the current epoch: `epoch (4, BE) ‖ nonce (24) ‖
+  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`. The server routes
+  ciphertext it can't read; a removed member can't open the next epoch's messages.
+- **Server:** the sender must be an active member and the channel declared; the payload must fit (sealed size in
+  private spaces). The server stamps the sending device and account, so neither can be forged, and caps the TTL at
+  the channel's. A token bucket per connection, space and channel enforces the rate; messages over it are dropped
+  silently, as a radio drops a packet. A refusal comes back as an `Error` tagged with the message's space and fails
+  that message only. Fan-out rides the space's bus topic, so it works across nodes.
+- **Leave:** when a connection closes, the server sends an empty message with TTL 0 on every channel it spoke on,
+  so presence disappears at once rather than at the TTL.
+- **Receive:** `Client::ephemeral()` streams other devices' messages (a device never hears itself);
+  `Client::presence(space, channel)` gives each device's latest unexpired message. Presence clears when the
+  connection drops, since it can no longer be kept current.
+- **Limits:** a sealed, framed message stays under the bus's 4 KiB inline limit, hence the 3 KiB cap.
 
 ---
 

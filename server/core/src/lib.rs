@@ -253,8 +253,52 @@ impl<S: SyncStore> Server<S> {
             // Windows aren't live yet, so there is nothing to stop.
             Outgoing::Unsubscribe { .. } => Ok((vec![], None)),
             Outgoing::Hello { .. } => Err(CoreError::Protocol("hello was already sent")),
+            Outgoing::Ephemeral { .. } => Err(CoreError::Protocol("ephemeral messages go through Server::ephemeral")),
             _ => Err(CoreError::Protocol("unknown message")),
         }
+    }
+
+    /// Checks an ephemeral message (design §6.6) and stamps who sent it: the channel must be declared, the sender an
+    /// active member, the payload within the channel's size (sealed in private spaces). Returns the message to fan
+    /// out to the space and the channel, whose rate the transport enforces. Nothing is stored.
+    pub async fn ephemeral(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        channel: &str,
+        payload: Vec<u8>,
+        ttl_ms: u32,
+    ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
+        let declared = self
+            .schema
+            .as_ref()
+            .and_then(|s| s.channels.get(channel))
+            .cloned()
+            .ok_or_else(|| CoreError::Refused(ErrorKind::NotFound, format!("no channel {channel}")))?;
+        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        if !member.is_some_and(|m| m.state == MemberState::Active) {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        let room = declared.max_bytes as usize
+            + if info.mode == SpaceMode::Private { teisync_crypto::ephemeral::OVERHEAD } else { 0 };
+        if payload.len() > room {
+            return Err(CoreError::Refused(ErrorKind::TooLarge, format!("over {} bytes", declared.max_bytes)));
+        }
+        if info.mode == SpaceMode::Private && !payload.is_empty() && payload.len() < teisync_crypto::ephemeral::OVERHEAD
+        {
+            return Err(CoreError::Refused(ErrorKind::Invalid, "private spaces take sealed messages only".into()));
+        }
+        let ttl_ms = if ttl_ms == 0 { declared.ttl_ms } else { ttl_ms.min(declared.ttl_ms) };
+        let msg = Incoming::Ephemeral {
+            space,
+            channel: channel.to_owned(),
+            device: session.device,
+            account: session.account,
+            payload,
+            ttl_ms,
+        };
+        Ok((msg, declared))
     }
 
     /// Publishes a window (design §6.4): the ordered records stream `stream` shows under `key` (`""` for

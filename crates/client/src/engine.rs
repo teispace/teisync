@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_store::{Quarantined, Store, StoreError};
 
@@ -40,6 +40,17 @@ pub enum Event {
     Subscribed(u64),
     /// A subscription was removed from the store.
     Unsubscribed(u64),
+    /// Send an ephemeral message (presence, typing, live location). Dropped when not live: it would be stale.
+    Ephemeral {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// The payload, plain; the engine seals it in private spaces.
+        payload: Vec<u8>,
+        /// How long receivers keep it; 0 for the channel's own.
+        ttl_ms: u32,
+    },
 }
 
 /// Something the host must do.
@@ -56,6 +67,21 @@ pub enum Action {
     Send(Outgoing),
     /// The status shown to the user changed.
     Status(SyncStatus),
+    /// Another device's ephemeral message, opened. An empty payload with `expires_at_ms` now means it left.
+    Ephemeral {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// The sending device.
+        device: DeviceId,
+        /// The sending account.
+        account: AccountId,
+        /// The payload, plain.
+        payload: Vec<u8>,
+        /// When to forget it (device clock, Unix milliseconds).
+        expires_at_ms: u64,
+    },
 }
 
 /// The status shown to the user.
@@ -191,6 +217,21 @@ impl SyncEngine {
                 }
             }
             Event::KeysChanged => self.keys_changed(store, &mut out)?,
+            Event::Ephemeral { space, channel, payload, ttl_ms } => {
+                if self.conn == Conn::Live {
+                    let payload = if self.keyring.is_private(space) {
+                        // No key yet: nothing to say to members we can't reach.
+                        let Some(key) = self.keyring.current(space) else { return Ok(out) };
+                        match teisync_crypto::ephemeral::seal_ephemeral(&key, &channel, store.device_id(), &payload) {
+                            Ok(p) => p,
+                            Err(_) => return Ok(out),
+                        }
+                    } else {
+                        payload
+                    };
+                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms }));
+                }
+            }
         }
         self.update_status(&mut out);
         Ok(out)
@@ -285,6 +326,8 @@ impl SyncEngine {
             About::PullKeys(space) => {
                 self.key_pulls.remove(&space);
             }
+            // An undeclared channel, a payload too large, or not a member: the app's bug to see, nothing to undo.
+            About::Ephemeral(_) => {}
         }
         Ok(())
     }
@@ -329,6 +372,32 @@ impl SyncEngine {
         }
     }
 
+    /// Another device's ephemeral message: opened (in a private space) and handed to the host. One we can't open
+    /// (no key yet, or forged) is dropped; it's short-lived anyway.
+    #[allow(clippy::too_many_arguments)]
+    fn heard(
+        &self,
+        space: SpaceId,
+        channel: String,
+        device: DeviceId,
+        account: AccountId,
+        payload: Vec<u8>,
+        ttl_ms: u32,
+        out: &mut Vec<Action>,
+    ) {
+        let opened = if payload.is_empty() || !self.keyring.is_private(space) {
+            Some(payload)
+        } else {
+            teisync_crypto::ephemeral::ephemeral_epoch(&payload)
+                .and_then(|e| self.keyring.epoch(space, e))
+                .and_then(|k| teisync_crypto::ephemeral::open_ephemeral(&k, &channel, device, &payload).ok())
+        };
+        if let Some(payload) = opened {
+            let expires_at_ms = self.now_ms.saturating_add(u64::from(ttl_ms));
+            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms });
+        }
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, spaces } => {
@@ -345,6 +414,11 @@ impl SyncEngine {
                 }
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
+                if device != store.device_id() {
+                    self.heard(space, channel, device, account, payload, ttl_ms, out);
+                }
+            }
             Incoming::Window { id, space, list_version, ids, records } => {
                 store.apply_window(id, space, list_version, &ids, &records)?;
             }

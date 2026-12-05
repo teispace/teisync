@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{ChangeId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
+use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
 use teisync_merge::{Op, Record};
 
 use crate::seal::Envelope;
@@ -36,6 +36,8 @@ pub enum About {
     Pull(SpaceId),
     /// A pull of the space's key events.
     PullKeys(SpaceId),
+    /// An ephemeral message into the space.
+    Ephemeral(SpaceId),
 }
 
 impl Outgoing {
@@ -45,6 +47,7 @@ impl Outgoing {
             Self::Push { space, .. } => Some(About::Push(*space)),
             Self::Pull { space, .. } => Some(About::Pull(*space)),
             Self::PullKeys { space, .. } => Some(About::PullKeys(*space)),
+            Self::Ephemeral { space, .. } => Some(About::Ephemeral(*space)),
             _ => None,
         }
     }
@@ -86,6 +89,18 @@ pub enum Outgoing {
     },
     /// Keepalive.
     Ping,
+    /// An ephemeral message (design §6.6): presence, typing, live location. Fans out to the space's connected
+    /// members and is never stored. Sealed in private spaces.
+    Ephemeral {
+        /// The space.
+        space: SpaceId,
+        /// The channel, as declared in the schema.
+        channel: String,
+        /// The payload (sealed in private spaces); empty with `ttl_ms` 0 says "gone".
+        payload: Vec<u8>,
+        /// How long receivers keep it; 0 asks for the channel's own.
+        ttl_ms: u32,
+    },
     /// Subscribes to a named stream (design §6.3), such as a ranked feed.
     Subscribe {
         /// Chosen by the client; names the subscription in later messages.
@@ -161,6 +176,21 @@ pub enum Incoming {
     Pong {
         /// The server's time.
         server_ms: u64,
+    },
+    /// Another device's ephemeral message; the server stamped who sent it.
+    Ephemeral {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// The sending device.
+        device: DeviceId,
+        /// The sending account.
+        account: AccountId,
+        /// The payload (sealed in private spaces); empty with `ttl_ms` 0 when the device left.
+        payload: Vec<u8>,
+        /// How long to keep it.
+        ttl_ms: u32,
     },
     /// A subscription failed (a stream that doesn't exist, or no access).
     StreamError {
