@@ -45,6 +45,13 @@ private val schema = """
     [collections.points]
     id = 4
     kind = "append"
+    [collections.ride]
+    id = 5
+    fields = { name = { tag = 1, type = "text" } }
+    [collections.track]
+    id = 6
+    kind = "append"
+    parent = "ride"
 """.trimIndent()
 
 private fun newSpace(): ByteString {
@@ -86,6 +93,39 @@ class TeisyncClientTest {
             client.start()
             client.setToken("token")
             client.stop()
+        }
+    }
+
+    @Test
+    fun seriesAppendReadAndDelete() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val ride = client.write(space, listOf(Ops.create("ride", mapOf("name" to Values.text("Hills"))))).getCreated(0)
+            // A 1 Hz track: time (ms), latitude and longitude (degrees × 10⁷), 300 points a chunk.
+            fun track(t0: Long) = LongArray(900) { i ->
+                val t = t0 + i / 3
+                when (i % 3) {
+                    0 -> t * 1000
+                    1 -> 277_000_000 + t * 95
+                    else -> 853_000_000 - t * 61
+                }
+            }
+            assertEquals(1L, client.appendSeries(space, "track", ride, 3, track(0)))
+            assertEquals(2L, client.appendSeries(space, "track", ride, 3, track(300)))
+
+            val range = client.readSeries(space, "track", ride, from = 290_000, to = 310_000)
+            assertEquals(2, range.partsCount)
+            assertFalse(range.more)
+            val keys = range.partsList.flatMap { p -> p.points.valuesList.filterIndexed { i, _ -> i % 3 == 0 } }
+            assertEquals((290L until 310L).map { it * 1000 }, keys)
+            val page = client.readSeries(space, "track", ride, limit = 400)
+            assertEquals(400 * 3, page.partsList.sumOf { it.points.valuesCount })
+            assertTrue(page.more)
+
+            assertInvalid { client.appendSeries(space, "track", ride, 2, longArrayOf(1, 2, 3)) }
+            client.deleteSeries(space, "track", ride)
+            assertEquals(0, client.readSeries(space, "track", ride).partsCount)
+            assertInvalid { client.appendSeries(space, "track", ride, 3, track(600)) }
         }
     }
 

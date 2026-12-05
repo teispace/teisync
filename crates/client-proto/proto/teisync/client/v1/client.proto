@@ -135,6 +135,13 @@ enum Method {
   METHOD_SET_TRANSFER_CONDITIONS = 59;
   // SetTransferPolicyRequest -> SetTransferPolicyReply. When background uploads may run.
   METHOD_SET_TRANSFER_POLICY = 60;
+  // AppendSeriesRequest -> AppendSeriesReply. Writes one chunk of a parent's series (design §9b) in its own
+  // transaction; it syncs in the background.
+  METHOD_APPEND_SERIES = 61;
+  // ReadSeriesRequest -> ReadSeriesReply. A parent's series points in a key range, from the local database.
+  METHOD_READ_SERIES = 62;
+  // DeleteSeriesRequest -> DeleteSeriesReply. Deletes a parent's series for good.
+  METHOD_DELETE_SERIES = 63;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1383,3 +1390,86 @@ message SetTransferPolicyRequest {
 
 // Noted.
 message SetTransferPolicyReply {}
+
+// Points of a series (design §9b): `columns` integers per point, row after row. Scale real numbers to integers
+// first: degrees × 10⁷ for latitude and longitude, centimetres for altitude, milliseconds for time. Column 0 is the
+// series key (time, distance): it must not go down within a chunk.
+message SeriesPoints {
+  // Integers per point, 1 to 64.
+  uint32 columns = 1;
+  // The points, row-major: `columns` values per point; at most 65,536 values per chunk.
+  repeated sint64 values = 2;
+}
+
+// Writes one chunk of `parent`'s series in an append collection with a parent (a ride's track points, say),
+// numbered one past the series' last chunk on this device. Batch points into chunks of a few hundred (a minute or
+// five of a 1 Hz track), one call each. A deleted series takes no more chunks.
+message AppendSeriesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The append collection.
+  string collection = 2;
+  // The parent record (16 bytes).
+  bytes parent = 3;
+  // The chunk's points.
+  SeriesPoints points = 4;
+}
+
+// The chunk is written.
+message AppendSeriesReply {
+  // The chunk's number in its series (1, 2, 3…).
+  uint64 seq = 1;
+  // The local change that carries it (16 bytes).
+  bytes change_id = 2;
+}
+
+// Reads `parent`'s series: the points whose key (column 0) is in [from, to), in series order, at most `limit`.
+// Only the chunks that overlap the range are unpacked. Page on with `from` = the last key read + 1 while `more`.
+message ReadSeriesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The append collection.
+  string collection = 2;
+  // The parent record (16 bytes).
+  bytes parent = 3;
+  // The lowest key wanted; absent: from the start.
+  optional sint64 from = 4;
+  // The first key not wanted; absent: to the end.
+  optional sint64 to = 5;
+  // The most points to return; 0: all.
+  uint32 limit = 6;
+}
+
+// One chunk's points in the range.
+message SeriesPart {
+  // The chunk's number in its series.
+  uint64 seq = 1;
+  // Its points in the range, in order.
+  SeriesPoints points = 2;
+}
+
+// The points found, chunk by chunk.
+message ReadSeriesReply {
+  // In series order.
+  repeated SeriesPart parts = 1;
+  // The limit cut the read short.
+  bool more = 2;
+}
+
+// Deletes every chunk of `parent`'s series, for good, here and on the server (which stops counting them for
+// quotas and refuses later chunks). Deleting the parent record does this already when the collection says
+// `on_delete = "cascade"`.
+message DeleteSeriesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The append collection.
+  string collection = 2;
+  // The parent record (16 bytes).
+  bytes parent = 3;
+}
+
+// The series is deleted.
+message DeleteSeriesReply {
+  // The local change that carries the delete (16 bytes).
+  bytes change_id = 1;
+}

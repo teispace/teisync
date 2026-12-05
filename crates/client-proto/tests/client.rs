@@ -64,6 +64,13 @@ fn method_ids_are_frozen() {
         (Method::Pending, 44),
         (Method::AttachPath, 45),
         (Method::FetchToPath, 46),
+        (Method::ReleaseFile, 57),
+        (Method::FileUsage, 58),
+        (Method::SetTransferConditions, 59),
+        (Method::SetTransferPolicy, 60),
+        (Method::AppendSeries, 61),
+        (Method::ReadSeries, 62),
+        (Method::DeleteSeries, 63),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

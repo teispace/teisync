@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SpaceId, Store, TenantId,
-    TransferConditions, TransferPolicy, keys,
+    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SeriesRange, SpaceId, Store,
+    TenantId, TransferConditions, TransferPolicy, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
@@ -410,6 +410,25 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.set_transfer_policy(TransferPolicy { on_metered: r.on_metered, on_low_power: r.on_low_power });
             pb::SetTransferPolicyReply {}.encode_to_vec()
         }
+        Ok(Method::AppendSeries) => {
+            let r: pb::AppendSeriesRequest = decode(req)?;
+            let (space, parent) = (convert::space(&r.space)?, convert::record(&r.parent)?);
+            let points = convert::points(r.points)?;
+            let (seq, change) = client.append_series(space, &r.collection, parent, &points).map_err(sdk)?;
+            pb::AppendSeriesReply { seq, change_id: convert::change_id(change) }.encode_to_vec()
+        }
+        Ok(Method::ReadSeries) => {
+            let r: pb::ReadSeriesRequest = decode(req)?;
+            let (space, parent) = (convert::space(&r.space)?, convert::record(&r.parent)?);
+            let range = SeriesRange { from: r.from, to: r.to, limit: r.limit as usize };
+            convert::series(client.read_series(space, &r.collection, parent, range).map_err(sdk)?).encode_to_vec()
+        }
+        Ok(Method::DeleteSeries) => {
+            let r: pb::DeleteSeriesRequest = decode(req)?;
+            let (space, parent) = (convert::space(&r.space)?, convert::record(&r.parent)?);
+            let change = client.delete_series(space, &r.collection, parent).map_err(sdk)?;
+            pb::DeleteSeriesReply { change_id: convert::change_id(change) }.encode_to_vec()
+        }
         Ok(Method::UploadState) => {
             let value = convert::value(decode::<pb::UploadStateRequest>(req)?.value)?;
             let state = client.upload_state(&value).map_err(sdk)?;
@@ -576,7 +595,7 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
         .map_err(sdk)?;
     Ok(pb::WriteReply {
         created: created.iter().map(|id| id.as_bytes().to_vec()).collect(),
-        change_id: change.map(|c| c.as_bytes().to_vec()).unwrap_or_default(),
+        change_id: convert::change_id(change),
     })
 }
 

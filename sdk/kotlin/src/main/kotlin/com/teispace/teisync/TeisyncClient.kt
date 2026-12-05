@@ -8,6 +8,7 @@ import com.google.protobuf.InvalidProtocolBufferException
 import com.google.protobuf.MessageLite
 import com.teispace.teisync.proto.client.v1.AccountCardReply
 import com.teispace.teisync.proto.client.v1.AccountReply
+import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
@@ -35,6 +36,7 @@ import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
+import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
@@ -46,12 +48,14 @@ import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
 import com.teispace.teisync.proto.client.v1.accountRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
+import com.teispace.teisync.proto.client.v1.appendSeriesRequest
 import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
+import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
@@ -81,6 +85,7 @@ import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
 import com.teispace.teisync.proto.client.v1.quarantinedRequest
+import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
 import com.teispace.teisync.proto.client.v1.recoverRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
@@ -89,6 +94,7 @@ import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
+import com.teispace.teisync.proto.client.v1.seriesPoints
 import com.teispace.teisync.proto.client.v1.setTokenRequest
 import com.teispace.teisync.proto.client.v1.setTransferConditionsRequest
 import com.teispace.teisync.proto.client.v1.setTransferPolicyRequest
@@ -720,6 +726,71 @@ public class TeisyncClient(
         call(Method.METHOD_SET_TRANSFER_POLICY, setTransferPolicyRequest {
             this.onMetered = onMetered
             this.onLowPower = onLowPower
+        })
+    }
+
+    // Series (ride tracks, sensor logs; design §9b)
+
+    /**
+     * Writes one chunk of [parent]'s series in append collection [collection] (a ride's track points, say), in its
+     * own transaction, numbered one past the series' last chunk on this device; it syncs in the background.
+     * [values] holds [columns] integers per point, row after row; scale real numbers first (degrees × 10⁷ for
+     * latitude and longitude, centimetres, milliseconds). Column 0 is the key (time, distance) and must not go down
+     * within a chunk. Batch points into chunks of a few hundred (a minute or five of a 1 Hz track). Returns the
+     * chunk's number.
+     */
+    public suspend fun appendSeries(
+        space: ByteString,
+        collection: String,
+        parent: ByteString,
+        columns: Int,
+        values: LongArray,
+    ): Long {
+        val request = appendSeriesRequest {
+            this.space = space
+            this.collection = collection
+            this.parent = parent
+            this.points = seriesPoints {
+                this.columns = columns
+                this.values.addAll(values.asList())
+            }
+        }
+        return AppendSeriesReply.parseFrom(call(Method.METHOD_APPEND_SERIES, request)).seq
+    }
+
+    /**
+     * [parent]'s series points whose key is in [[from], [to]) (null: open), in series order, at most [limit] (0:
+     * all), chunk by chunk. When `more` is set, read on from the last key plus one. From the local database, offline
+     * too; only the chunks that overlap the range are unpacked.
+     */
+    public suspend fun readSeries(
+        space: ByteString,
+        collection: String,
+        parent: ByteString,
+        from: Long? = null,
+        to: Long? = null,
+        limit: Int = 0,
+    ): ReadSeriesReply {
+        val request = readSeriesRequest {
+            this.space = space
+            this.collection = collection
+            this.parent = parent
+            if (from != null) this.from = from
+            if (to != null) this.to = to
+            this.limit = limit
+        }
+        return ReadSeriesReply.parseFrom(call(Method.METHOD_READ_SERIES, request))
+    }
+
+    /**
+     * Deletes [parent]'s series in [collection] for good, here and on the server (which stops counting it and refuses
+     * later chunks). Deleting the parent record does this already when the collection says `on_delete = "cascade"`.
+     */
+    public suspend fun deleteSeries(space: ByteString, collection: String, parent: ByteString) {
+        call(Method.METHOD_DELETE_SERIES, deleteSeriesRequest {
+            this.space = space
+            this.collection = collection
+            this.parent = parent
         })
     }
 

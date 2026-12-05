@@ -31,6 +31,13 @@ fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", m
 [collections.prefs]
 id = 2
 kind = "kv"
+[collections.ride]
+id = 3
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 4
+kind = "append"
+parent = "ride"
 "#;
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -706,6 +713,90 @@ fn attach_from_and_fetch_to_a_path() {
     assert_eq!(e.call::<pb::ReleaseFileReply>(Method::ReleaseFile, &bad).unwrap_err().code(), ErrorCode::Invalid);
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn series_append_read_by_range_and_delete() {
+    let eng = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let sb = space.as_bytes().to_vec();
+    let ride = pb::WriteRequest {
+        space: sb.clone(),
+        ops: vec![pb::WriteOp {
+            op: Some(write_op::Op::Create(write_op::Create {
+                collection: "ride".into(),
+                id: vec![],
+                fields: [("name".to_owned(), Value::from("Hills").into())].into(),
+            })),
+        }],
+        mutation: None,
+    };
+    let parent = eng.call::<pb::WriteReply>(Method::Write, &ride).unwrap().created.remove(0);
+    // Two chunks of a 1 Hz track: time (ms), latitude and longitude (degrees × 10⁷).
+    let points = |t0: i64, n: i64| pb::SeriesPoints {
+        columns: 3,
+        values: (t0..t0 + n).flat_map(|t| [t * 1000, 277_000_000 + t * 95, 853_000_000 - t * 61]).collect(),
+    };
+    let append = |p: pb::SeriesPoints| pb::AppendSeriesRequest {
+        space: sb.clone(),
+        collection: "track".into(),
+        parent: parent.clone(),
+        points: Some(p),
+    };
+    for (i, t0) in [0, 300].into_iter().enumerate() {
+        let r: pb::AppendSeriesReply = eng.call(Method::AppendSeries, &append(points(t0, 300))).unwrap();
+        assert_eq!((r.seq, r.change_id.len()), (i as u64 + 1, 16));
+    }
+    // The outbox shows the ride as touched in the track collection.
+    let pending = eng.call::<pb::PendingReply>(Method::Pending, &pb::PendingRequest { space: sb.clone(), limit: 0 });
+    let last = pending.unwrap().changes.pop().unwrap();
+    assert_eq!((last.records[0].collection.as_str(), &last.records[0].ids), ("track", &vec![parent.clone()]));
+
+    let read = |from, to, limit| {
+        let req = pb::ReadSeriesRequest {
+            space: sb.clone(),
+            collection: "track".into(),
+            parent: parent.clone(),
+            from,
+            to,
+            limit,
+        };
+        eng.call::<pb::ReadSeriesReply>(Method::ReadSeries, &req).unwrap()
+    };
+    let r = read(Some(290_000), Some(310_000), 0);
+    assert_eq!((r.parts.len(), r.more), (2, false));
+    let keys: Vec<i64> =
+        r.parts.iter().flat_map(|p| p.points.as_ref().unwrap().values.iter().step_by(3).copied()).collect();
+    assert_eq!(keys, (290..310).map(|t| t * 1000).collect::<Vec<_>>());
+    assert_eq!(r.parts[1].points.as_ref().unwrap().values[..3], [300_000, 277_028_500, 852_981_700]);
+    let r = read(None, None, 400);
+    assert_eq!((r.parts.iter().map(|p| p.points.as_ref().unwrap().values.len()).sum::<usize>(), r.more), (1200, true));
+
+    // Points that aren't whole rows, or whose key goes down, are refused.
+    let bad = pb::SeriesPoints { columns: 2, values: vec![1, 2, 3] };
+    assert_eq!(
+        eng.call::<pb::AppendSeriesReply>(Method::AppendSeries, &append(bad)).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let back = pb::SeriesPoints { columns: 1, values: vec![5, 4] };
+    assert_eq!(
+        eng.call::<pb::AppendSeriesReply>(Method::AppendSeries, &append(back)).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let none = pb::AppendSeriesRequest { points: None, ..append(points(0, 1)) };
+    assert_eq!(eng.call::<pb::AppendSeriesReply>(Method::AppendSeries, &none).unwrap_err().code(), ErrorCode::Invalid);
+    let table = pb::AppendSeriesRequest { collection: "note".into(), ..append(points(0, 1)) };
+    assert_eq!(eng.call::<pb::AppendSeriesReply>(Method::AppendSeries, &table).unwrap_err().code(), ErrorCode::Invalid);
+
+    let del = pb::DeleteSeriesRequest { space: sb.clone(), collection: "track".into(), parent: parent.clone() };
+    assert_eq!(eng.call::<pb::DeleteSeriesReply>(Method::DeleteSeries, &del).unwrap().change_id.len(), 16);
+    let r = read(None, None, 0);
+    assert_eq!((r.parts.len(), r.more), (0, false));
+    // A deleted series takes no more chunks.
+    assert_eq!(
+        eng.call::<pb::AppendSeriesReply>(Method::AppendSeries, &append(points(900, 1))).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
 }
 
 /// Attaches the file at `file` to `space` again and returns its value.

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use teisync::{
-    AccountId, ChangeTags, RecordId, Row, Schema, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SyncStatus, UploadState,
-    Value, Window, keys,
+    AccountId, ChangeId, ChangeTags, Points, RecordId, Row, Schema, SeriesRead, SpaceGrant, SpaceId, SpaceMode,
+    SpaceStatus, SyncStatus, UploadState, Value, Window, keys,
 };
 use teisync_client_proto::ValueMsg;
 use teisync_client_proto::pb::{self, write_op};
@@ -27,6 +27,30 @@ pub(crate) fn space(bytes: &[u8]) -> Result<SpaceId, Fail> {
 /// A 16-byte record id.
 pub(crate) fn record(bytes: &[u8]) -> Result<RecordId, Fail> {
     RecordId::from_slice(bytes).ok_or_else(|| invalid(format!("record id has {} bytes, expected 16", bytes.len())))
+}
+
+/// A change id as bytes; empty when there was no change.
+pub(crate) fn change_id(change: Option<ChangeId>) -> Vec<u8> {
+    change.map(|c| c.as_bytes().to_vec()).unwrap_or_default()
+}
+
+/// Series points from the host (design §9b).
+pub(crate) fn points(msg: Option<pb::SeriesPoints>) -> Result<Points, Fail> {
+    let msg = msg.ok_or_else(|| invalid("no points"))?;
+    Points::new(msg.columns as usize, msg.values).map_err(|e| invalid(e.to_string()))
+}
+
+/// A series read for the host.
+pub(crate) fn series(read: SeriesRead) -> pb::ReadSeriesReply {
+    let parts = read
+        .parts
+        .into_iter()
+        .map(|p| pb::SeriesPart {
+            seq: p.seq,
+            points: Some(pb::SeriesPoints { columns: p.points.columns() as u32, values: p.points.into_values() }),
+        })
+        .collect();
+    pb::ReadSeriesReply { parts, more: read.more }
 }
 
 /// A 16-byte account id.
@@ -246,7 +270,12 @@ pub(crate) fn local_change(schema: &Schema, c: &ChangeSet) -> pb::LocalChange {
     let mut kv: Vec<pb::Touched> = Vec::new();
     for op in &c.ops {
         let collection = name(op.collection());
-        match op.record() {
+        // Series ops touch their parent's series, not a record of their own.
+        let touched = match op {
+            teisync_merge::Op::DeleteSeries { parent, .. } => Some(*parent),
+            op => op.series_chunk().map(|(k, _)| k.parent).or_else(|| op.record()),
+        };
+        match touched {
             Some(rec) => {
                 let rec = rec.as_bytes().to_vec();
                 match records.iter_mut().find(|t| t.collection == collection) {

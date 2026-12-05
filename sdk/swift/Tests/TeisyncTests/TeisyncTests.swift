@@ -11,6 +11,13 @@ fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", m
 [collections.prefs]
 id = 2
 kind = "kv"
+[collections.ride]
+id = 3
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 4
+kind = "append"
+parent = "ride"
 """
 
 private func newSpace() -> Data {
@@ -36,6 +43,39 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(q.count, 1)
         XCTAssertEqual(q.first?.first?.textValue, "hi from Swift")
         XCTAssertEqual(q.first?.last?.i64Value, 7)
+        client.close()
+    }
+
+    func testSeriesAppendReadAndDelete() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let ride = try await client.write(space: space, [.create("ride", ["name": .text("Hills")])]).created[0]
+        // A 1 Hz track: time (ms), latitude and longitude (degrees × 10⁷), 300 points a chunk.
+        func track(_ t0: Int64) -> [Int64] {
+            (t0..<t0 + 300).flatMap { t in [t * 1000, 277_000_000 + t * 95, 853_000_000 - t * 61] }
+        }
+        let first = try await client.appendSeries(space: space, collection: "track", parent: ride, columns: 3, values: track(0))
+        let second = try await client.appendSeries(space: space, collection: "track", parent: ride, columns: 3, values: track(300))
+        XCTAssertEqual([first, second], [1, 2])
+
+        let range = try await client.readSeries(space: space, collection: "track", parent: ride, from: 290_000, to: 310_000)
+        XCTAssertEqual(range.parts.count, 2)
+        XCTAssertFalse(range.more)
+        let keys = range.parts.flatMap { p in stride(from: 0, to: p.points.values.count, by: 3).map { p.points.values[$0] } }
+        XCTAssertEqual(keys, (290..<310).map { Int64($0) * 1000 })
+        let page = try await client.readSeries(space: space, collection: "track", parent: ride, limit: 400)
+        XCTAssertEqual(page.parts.reduce(0) { $0 + $1.points.values.count }, 1200)
+        XCTAssertTrue(page.more)
+
+        do {
+            try await client.appendSeries(space: space, collection: "track", parent: ride, columns: 2, values: [1, 2, 3])
+            XCTFail("expected invalid")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        try await client.deleteSeries(space: space, collection: "track", parent: ride)
+        let gone = try await client.readSeries(space: space, collection: "track", parent: ride)
+        XCTAssertTrue(gone.parts.isEmpty)
         client.close()
     }
 
