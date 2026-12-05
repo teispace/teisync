@@ -35,6 +35,8 @@ struct Device {
 struct Server {
     logs: BTreeMap<SpaceId, Vec<(Seq, Envelope)>>,
     refuse_body: Option<String>,
+    /// Pushes before this time are refused for now (`clock_ahead`).
+    later_until: u64,
 }
 
 impl Server {
@@ -56,6 +58,15 @@ impl Server {
                 let mut results = Vec::new();
                 for env in changes {
                     let Envelope::Plain(cs) = env else { panic!("this server takes plain changes") };
+                    if now < self.later_until {
+                        let later = PushOutcome::Rejected {
+                            kind: ErrorKind::ClockAhead,
+                            message: "the device clock is ahead".into(),
+                            retryable: true,
+                        };
+                        results.push((cs.change_id, later));
+                        break;
+                    }
                     let refused = self
                         .refuse_body
                         .as_ref()
@@ -215,4 +226,36 @@ fn refused_changes_and_dead_connections() {
     let acts = d.engine.handle(&mut d.store, 76_002, Event::Tick).unwrap();
     assert_eq!(acts[0], Action::Close);
     assert!(matches!(acts[1], Action::ConnectAfter(_)));
+}
+
+/// Regression: a change the server refused for now (`clock_ahead`) waited until something else happened (a local
+/// write, a reconnect). With none, it never went up. Now ticks push it again after a growing pause.
+#[test]
+fn a_change_refused_for_now_goes_up_again_on_its_own() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { later_until: 20_000, ..Server::default() };
+    let mut devs = vec![device(&clock, 3)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    devs[0].store.write(space, |w| w.create("note", [("body", "early".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_000);
+    assert_eq!(devs[0].store.pending(space, 10).unwrap().len(), 1);
+
+    // Not before the pause: 2 s, then 4 s, 8 s… while the server still refuses.
+    let pushes = |acts: &[Action]| acts.iter().filter(|a| matches!(a, Action::Send(Outgoing::Push { .. }))).count();
+    let d = &mut devs[0];
+    assert_eq!(pushes(&d.engine.handle(&mut d.store, 2_000, Event::Tick).unwrap()), 0);
+    let mut sent = 0;
+    for now in (3_000..=40_000).step_by(1_000) {
+        let d = &mut devs[0];
+        let acts = d.engine.handle(&mut d.store, now, Event::Tick).unwrap();
+        sent += pushes(&acts);
+        run(&mut devs, &mut server, 0, acts, now);
+        settle(&mut devs, &mut server, now);
+        if devs[0].store.pending(space, 10).unwrap().is_empty() {
+            break;
+        }
+    }
+    assert!(devs[0].store.pending(space, 10).unwrap().is_empty(), "the change went up once the server took it");
+    assert!((2..=5).contains(&sent), "backed off: {sent} pushes");
 }
