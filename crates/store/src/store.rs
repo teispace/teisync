@@ -271,9 +271,25 @@ impl Store {
 
     /// Up to `limit` pending change sets of `space`, oldest first (upload is FIFO per space).
     pub fn pending(&self, space: SpaceId, limit: usize) -> Result<Vec<ChangeSet>, StoreError> {
+        self.pending_within(space, limit, usize::MAX)
+    }
+
+    /// The oldest pending change sets of `space`: at most `limit` of them, and no more than `max_bytes` of stored
+    /// bodies in all, except that the first always comes (so one large change still goes, alone). Rows past the
+    /// budget are never read.
+    pub fn pending_within(&self, space: SpaceId, limit: usize, max_bytes: usize) -> Result<Vec<ChangeSet>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n LIMIT ?2")?;
-        let rows = st.query_map(params![space.as_bytes(), limit as i64], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|b| dec(&b?)).collect()
+        let mut rows = st.query(params![space.as_bytes(), limit as i64])?;
+        let (mut out, mut bytes) = (Vec::new(), 0usize);
+        while let Some(row) = rows.next()? {
+            let body: Vec<u8> = row.get(0)?;
+            bytes = bytes.saturating_add(body.len());
+            if !out.is_empty() && bytes > max_bytes {
+                break;
+            }
+            out.push(dec(&body)?);
+        }
+        Ok(out)
     }
 
     /// Spaces with pending changes.

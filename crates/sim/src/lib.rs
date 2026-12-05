@@ -96,6 +96,8 @@ pub struct Config {
     pub pull_rows: u32,
     /// Chance that new changes go out as a poke (the device pulls) instead of inline.
     pub poke: f64,
+    /// Changes the server takes per push (small: devices' batches are cut and the rest come again later).
+    pub max_push_changes: usize,
 }
 
 impl Config {
@@ -117,6 +119,7 @@ impl Config {
             clock_ahead_ms: if r.chance(0.2) { r.below(9 * 60_000) } else { 0 },
             pull_rows: [3, 10, 500][r.below(3) as usize],
             poke: r.unit() * 0.5,
+            max_push_changes: [2, 7, 1000][r.below(3) as usize],
         }
     }
 }
@@ -436,7 +439,11 @@ impl Sim {
         let store = self.rt.block_on(SqliteStore::open(&self.db)).map_err(err("open server db"))?;
         self.rt.block_on(store.migrate()).map_err(err("migrate"))?;
         let clock = VClock { now: self.clock.clone(), skew_ms: 0 };
-        let config = teisync_server_core::Config { pull_rows: self.cfg.pull_rows, ..Default::default() };
+        let config = teisync_server_core::Config {
+            pull_rows: self.cfg.pull_rows,
+            max_push_changes: self.cfg.max_push_changes,
+            ..Default::default()
+        };
         self.server =
             Some(Server::new(Arc::new(store), Some(self.schema.clone()), Arc::new(clock)).with_config(config));
         Ok(())

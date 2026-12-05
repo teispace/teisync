@@ -501,11 +501,9 @@ async fn a_push_past_the_limit_takes_what_fits_and_the_rest_comes_again() {
         "{results:?}"
     );
 
-    // The device's own engine gets the same answer and sends the rest after its pause.
+    // The device's own engine gets the same answer: the server took part of the batch, so the rest goes up again
+    // at once, without a pause.
     w.act(0, Event::LocalWrite(space)).await;
-    assert_eq!(w.devs[0].store.pending(space, 10).unwrap().len(), 2);
-    w.clock.fetch_add(5_000, Ordering::Relaxed);
-    w.act(0, Event::Tick).await;
     assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
     assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(5));
 }

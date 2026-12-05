@@ -332,3 +332,41 @@ fn a_window_checksum_mismatch_asks_again_exactly_once() {
     let acts = d.engine.handle(&mut d.store, 1_003, Event::Received(window(0))).unwrap();
     assert_eq!(resubscribes(&acts), 0);
 }
+
+#[test]
+fn a_push_stops_at_its_byte_budget() {
+    use teisync_client::{PUSH_BATCH, PUSH_BATCH_BYTES};
+    let clock = Arc::new(AtomicU64::new(1000));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let space = SpaceId::new_v7(1);
+    // Two of these fit in one push; three don't.
+    let body = "x".repeat(PUSH_BATCH_BYTES / 3 + 1);
+    for _ in 0..5 {
+        store.write(space, |w| w.create("note", [("body", body.as_str().into())])).unwrap();
+    }
+    assert_eq!(store.pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES).unwrap().len(), 2);
+    assert_eq!(store.pending_within(space, PUSH_BATCH, 1).unwrap().len(), 1, "one change always goes");
+    assert_eq!(store.pending_within(space, 1, usize::MAX).unwrap().len(), 1);
+    assert_eq!(store.pending(space, PUSH_BATCH).unwrap().len(), 5);
+
+    let pushes = |acts: &[Action]| -> Vec<usize> {
+        acts.iter()
+            .filter_map(|a| match a {
+                Action::Send(Outgoing::Push { changes, .. }) => Some(changes.len()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut engine = SyncEngine::new(1);
+    let now = 1000;
+    engine.handle(&mut store, now, Event::Start).unwrap();
+    engine.handle(&mut store, now, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome {
+        server_ms: now,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+    };
+    let acts = engine.handle(&mut store, now, Event::Received(welcome)).unwrap();
+    assert_eq!(pushes(&acts), vec![2], "the first push carries what fits in its byte budget");
+}
