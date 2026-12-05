@@ -18,9 +18,9 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore,
-    outbox_error, plan_commit,
+    RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0012_events.sql"),
     include_str!("0013_device_links.sql"),
     include_str!("0014_file_lifecycle.sql"),
+    include_str!("0015_series.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -327,8 +328,10 @@ fn space_info(
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 11] = [
+const SPACE_TABLES: [&str; 13] = [
     "changes",
+    "series",
+    "series_deleted",
     "dedupe",
     "device_seqs",
     "members",
@@ -2113,6 +2116,40 @@ impl SyncStore for SqliteStore {
         Ok(teisync_storage::feed_stats(rows.into_iter().map(|(f, st, n, oldest)| (f, st, n as u64, oldest))))
     }
 
+    async fn series_chunks(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        series: SeriesKey,
+        after: Option<(u64, Seq)>,
+        limit: u32,
+    ) -> Result<Vec<SeriesChunkRow>, StoreError> {
+        call(&self.reader, move |conn| {
+            let (seq, change) = after.map_or((-1, 0), |(n, c)| (sql_u64(n), c.0 as i64));
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT seq, change_seq, bytes FROM series
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4 AND (seq, change_seq) > (?5, ?6)
+                     ORDER BY seq, change_seq LIMIT ?7",
+                )
+                .db()?;
+            let rows = stmt
+                .query_map(
+                    params![t.as_bytes(), s.as_bytes(), series.coll.0, series.parent.as_bytes(), seq, change, limit],
+                    |r| {
+                        Ok(SeriesChunkRow {
+                            seq: r.get::<_, i64>(0)? as u64,
+                            change: Seq(r.get::<_, i64>(1)? as u64),
+                            bytes: r.get::<_, i64>(2)? as u64,
+                        })
+                    },
+                )
+                .db()?;
+            rows.collect::<rusqlite::Result<_>>().db()
+        })
+        .await
+    }
+
     async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
         call(&self.reader, move |conn| {
             let tx = conn.transaction().db()?;
@@ -2149,6 +2186,7 @@ impl SyncStore for SqliteStore {
                 .db()?;
             let n = tx.execute("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
+            tx.execute("DELETE FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
             tx.execute(
                 "DELETE FROM bucket_rows WHERE tenant_id = ?1 AND space_id = ?2 AND present = 0 AND seq < ?3",
                 key,
@@ -2327,6 +2365,9 @@ fn commit_batch(
                     c.body
                 ])
                 .db()?;
+                if let Some((key, first)) = c.series {
+                    index_series(&tx, t, s, key, first, *seq, c.body.len())?;
+                }
                 None
             }
             (BatchEntry::Reject(r), _) => Some(r.code.as_str()),
@@ -2374,13 +2415,83 @@ fn commit_batch(
         upsert_member(&tx, t, s, m)?;
     }
     insert_events(&tx, t, s, &batch.outbox, |ev| plan.event_seq(ev))?;
+    let mut freed = 0i64;
+    for key in &batch.series_deleted {
+        freed += delete_series(&tx, t, s, *key, plan.head)?;
+    }
     tx.execute(
-        "UPDATE spaces SET seq = ?3, bytes = bytes + ?4 WHERE tenant_id = ?1 AND space_id = ?2",
-        params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64],
+        "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0) WHERE tenant_id = ?1 AND space_id = ?2",
+        params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64, freed],
     )
     .db()?;
     tx.commit().db()?;
     Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
+}
+
+/// A chunk number as SQLite stores it (numbers past `i64::MAX` are clamped; devices count from 1).
+fn sql_u64(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Indexes a change that holds only chunks of series `key`, from chunk number `first`.
+fn index_series(
+    tx: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    key: SeriesKey,
+    first: u64,
+    change: Seq,
+    bytes: usize,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT INTO series (tenant_id, space_id, coll, parent, seq, change_seq, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .db()?
+    .execute(params![
+        t.as_bytes(),
+        s.as_bytes(),
+        key.coll.0,
+        key.parent.as_bytes(),
+        sql_u64(first),
+        change.0 as i64,
+        bytes as i64
+    ])
+    .db()?;
+    Ok(())
+}
+
+/// Drops a series' indexed changes from the log and remembers the series as deleted (at `head`). Returns the
+/// bytes freed.
+fn delete_series(tx: &Connection, t: TenantId, s: SpaceId, key: SeriesKey, head: Seq) -> Result<i64, StoreError> {
+    let k = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.parent.as_bytes()];
+    let freed: i64 = tx
+        .prepare_cached(
+            "SELECT COALESCE(SUM(bytes), 0) FROM series
+             WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4",
+        )
+        .db()?
+        .query_row(k, |r| r.get(0))
+        .db()?;
+    tx.prepare_cached(
+        "DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq IN
+           (SELECT change_seq FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4)",
+    )
+    .db()?
+    .execute(k)
+    .db()?;
+    tx.prepare_cached("DELETE FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4")
+        .db()?
+        .execute(k)
+        .db()?;
+    tx.prepare_cached(
+        "INSERT INTO series_deleted (tenant_id, space_id, coll, parent, seq) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (tenant_id, space_id, coll, parent) DO NOTHING",
+    )
+    .db()?
+    .execute(params![t.as_bytes(), s.as_bytes(), key.coll.0, key.parent.as_bytes(), head.0 as i64])
+    .db()?;
+    Ok(freed)
 }
 
 impl SpaceWrite for SqliteWrite {
@@ -2410,6 +2521,26 @@ impl SpaceWrite for SqliteWrite {
             let mut out = Vec::new();
             for d in devices {
                 out.extend(last_device_seq(conn, t, s, d)?.map(|n| (d, n)));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
+        let (t, s, series) = (self.tenant, self.info.id, series.to_vec());
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT 1 FROM series_deleted WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4",
+                )
+                .db()?;
+            let mut out = Vec::new();
+            for key in series {
+                let k = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.parent.as_bytes()];
+                if stmt.query_row(k, |_| Ok(())).optional().db()?.is_some() {
+                    out.push(key);
+                }
             }
             Ok(out)
         })

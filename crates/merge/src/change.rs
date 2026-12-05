@@ -1,7 +1,9 @@
 //! Change sets and ops (design §4.3). One local transaction makes one change set: the unit of acceptance,
 //! encryption and signature. The ops are the truth for merging; the optional named mutation carries the intent.
 
-use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SpaceId, Value};
+use teisync_foundation::{
+    ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SeriesKey, SpaceId, Value,
+};
 
 /// A named, versioned intent (`task.finish@2`) that a server re-runs in readable and server spaces.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -41,8 +43,9 @@ pub enum Op {
     Put { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String, value: Value },
     /// Deletes a key from a `map` field.
     Del { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String },
-    /// Writes one immutable chunk of an `append` collection.
-    Append { coll: CollectionId, rec: RecordId, items: Vec<Value> },
+    /// Writes one immutable chunk of an `append` collection: `items`, or, in a collection with a parent, a
+    /// series chunk (`series`, with no items).
+    Append { coll: CollectionId, rec: RecordId, items: Vec<Value>, series: Option<SeriesChunk> },
     /// A collaborative text update (feature `text`).
     Text { coll: CollectionId, rec: RecordId, tag: FieldTag, update: Vec<u8> },
     /// Moves a record to Trash (or deletes it; see the collection's delete policy).
@@ -55,6 +58,38 @@ pub enum Op {
     KvPut { coll: CollectionId, key: Vec<u8>, value: Value, expires_at: Option<u64> },
     /// Deletes an entry from a `kv` collection.
     KvDel { coll: CollectionId, key: Vec<u8> },
+    /// Deletes every chunk of a series (the parent's points in append collection `coll`), for good.
+    DeleteSeries { coll: CollectionId, parent: RecordId },
+}
+
+/// A series chunk (design §4.3): points of one parent record, numbered per parent.
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SeriesChunk {
+    /// The parent record (of the collection the schema declares as the append collection's parent).
+    pub parent: RecordId,
+    /// The chunk's number in its series: 1, 2, 3… as the writing device saw it (two devices writing one series
+    /// offline may repeat a number; readers order by `(seq, rec)`).
+    pub seq: u64,
+    /// The points, packed ([`teisync_foundation::Points::encode`]).
+    pub points: Vec<u8>,
+}
+
+/// What a change set says about series, in the clear (design §7.2): the server keeps an index of chunks by
+/// series, and deletes a series' chunks from its log when a change deletes the series.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct SeriesIndex {
+    /// The series and first chunk number, when the change set holds only chunks of that one series (the
+    /// server may then drop the whole change once the series is deleted).
+    pub chunk: Option<(SeriesKey, u64)>,
+    /// The series the change set deletes, in order, without repeats.
+    pub deleted: Vec<SeriesKey>,
+}
+
+impl SeriesIndex {
+    /// Whether it says nothing.
+    pub fn is_empty(&self) -> bool {
+        self.chunk.is_none() && self.deleted.is_empty()
+    }
 }
 
 impl Op {
@@ -75,11 +110,20 @@ impl Op {
             | Self::Restore { coll, .. }
             | Self::Move { coll, .. }
             | Self::KvPut { coll, .. }
-            | Self::KvDel { coll, .. } => *coll,
+            | Self::KvDel { coll, .. }
+            | Self::DeleteSeries { coll, .. } => *coll,
         }
     }
 
-    /// The record the op writes to; `None` for kv ops.
+    /// The series chunk's key, when the op writes one.
+    pub fn series_chunk(&self) -> Option<(SeriesKey, &SeriesChunk)> {
+        match self {
+            Self::Append { coll, series: Some(s), .. } => Some((SeriesKey { coll: *coll, parent: s.parent }, s)),
+            _ => None,
+        }
+    }
+
+    /// The record the op writes to; `None` for kv ops and series deletes.
     pub fn record(&self) -> Option<RecordId> {
         match self {
             Self::Create { rec, .. }
@@ -95,7 +139,7 @@ impl Op {
             | Self::Delete { rec, .. }
             | Self::Restore { rec, .. }
             | Self::Move { rec, .. } => Some(*rec),
-            Self::KvPut { .. } | Self::KvDel { .. } => None,
+            Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } => None,
         }
     }
 }
@@ -124,6 +168,11 @@ pub struct ChangeSet {
 }
 
 impl ChangeSet {
+    /// What the change set says about series (see [`SeriesIndex`]).
+    pub fn series_index(&self) -> SeriesIndex {
+        series_index(&self.ops)
+    }
+
     /// Sums `Add` ops to the same field, keeping the first one's position, so a change holds one `Add` per field.
     pub fn squash_adds(&mut self) {
         let mut out: Vec<Op> = Vec::with_capacity(self.ops.len());
@@ -142,4 +191,29 @@ impl ChangeSet {
         }
         self.ops = out;
     }
+}
+
+/// What `ops` say about series (see [`SeriesIndex`]).
+pub fn series_index(ops: &[Op]) -> SeriesIndex {
+    let mut chunk: Option<(SeriesKey, u64)> = None;
+    let mut only_chunks = !ops.is_empty();
+    let mut deleted: Vec<SeriesKey> = Vec::new();
+    for op in ops {
+        match (op, op.series_chunk()) {
+            (_, Some((key, c))) => match &mut chunk {
+                Some((k, first)) if *k == key => *first = (*first).min(c.seq),
+                Some(_) => only_chunks = false,
+                None => chunk = Some((key, c.seq)),
+            },
+            (Op::DeleteSeries { coll, parent }, None) => {
+                only_chunks = false;
+                let key = SeriesKey { coll: *coll, parent: *parent };
+                if !deleted.contains(&key) {
+                    deleted.push(key);
+                }
+            }
+            _ => only_chunks = false,
+        }
+    }
+    SeriesIndex { chunk: chunk.filter(|_| only_chunks), deleted }
 }

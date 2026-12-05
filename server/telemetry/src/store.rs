@@ -10,9 +10,9 @@ use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow,
-    SyncStore,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -61,6 +61,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
         timed("device_seqs", self.0.device_seqs(devices)).await
+    }
+
+    async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
+        timed("series_deleted", self.0.series_deleted(series)).await
     }
 
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
@@ -561,6 +565,17 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         timed("outbox_stats", self.0.outbox_stats()).await
+    }
+
+    async fn series_chunks(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        series: SeriesKey,
+        after: Option<(u64, Seq)>,
+        limit: u32,
+    ) -> Result<Vec<SeriesChunkRow>, StoreError> {
+        timed("series_chunks", self.0.series_chunks(t, s, series, after, limit)).await
     }
 
     async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {

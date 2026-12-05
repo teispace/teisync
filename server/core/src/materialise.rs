@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{ErrorKind, FieldTag, Stamp};
+use teisync_foundation::{ErrorKind, FieldTag, Points, Stamp};
 use teisync_merge::{ChangeSet, Counted, Op, Record};
 use teisync_schema::{CollectionKind, Schema, Stream};
 use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
@@ -24,29 +24,56 @@ fn tag(op: &Op) -> Option<FieldTag> {
     }
 }
 
-/// Every op names a collection the schema has, of the right kind, and fields it declares.
+/// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
+/// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
+/// series and nothing more, and their points must read back.
 pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind, String)> {
+    let invalid = |why: String| Err((ErrorKind::Invalid, why));
+    let mut chunks = false;
     for op in &cs.ops {
         let coll = schema
             .by_id(op.collection())
             .ok_or_else(|| (ErrorKind::Invalid, format!("unknown collection {}", op.collection().0)))?;
+        let series = coll.kind == CollectionKind::Append && coll.parent.is_some();
         let fits = match op {
             Op::KvPut { .. } | Op::KvDel { .. } => coll.kind == CollectionKind::Kv,
-            Op::Append { .. } => coll.kind == CollectionKind::Append,
+            Op::Append { series: Some(_), .. } | Op::DeleteSeries { .. } => series,
+            Op::Append { series: None, .. } => coll.kind == CollectionKind::Append && !series,
             _ => coll.kind != CollectionKind::Kv,
         };
         if !fits {
-            return Err((ErrorKind::Invalid, format!("this op doesn't fit collection {}", coll.name)));
+            return invalid(format!("this op doesn't fit collection {}", coll.name));
+        }
+        if let Some((_, chunk)) = op.series_chunk() {
+            chunks = true;
+            if chunk.seq == 0 {
+                return invalid(format!("a chunk of {} is numbered 0 (series count from 1)", coll.name));
+            }
+            if let Err(e) = Points::decode(&chunk.points) {
+                return invalid(format!("a chunk of {}: {e}", coll.name));
+            }
         }
         let mut tags: Vec<FieldTag> = tag(op).into_iter().collect();
         if let Op::Create { fields, .. } = op {
             tags.extend(fields.iter().map(|(t, _)| *t));
         }
         if let Some(t) = tags.into_iter().find(|t| coll.field_by_tag(*t).is_none()) {
-            return Err((ErrorKind::Invalid, format!("unknown field {} in {}", t.0, coll.name)));
+            return invalid(format!("unknown field {} in {}", t.0, coll.name));
         }
     }
+    if chunks && cs.series_index().chunk.is_none() {
+        return invalid("series chunks are written alone: one series per change, no other ops".into());
+    }
     Ok(())
+}
+
+/// The ops that change materialised records: series ops (chunks and series deletes) don't, since the server keeps
+/// series as changes only (design §8b).
+fn record_op(op: &Op) -> Option<RecordKey> {
+    if op.series_chunk().is_some() {
+        return None;
+    }
+    op.record().map(|rec| RecordKey { coll: op.collection(), rec })
 }
 
 /// Folds the accepted changes' record ops into the stored records, in log order, and works out how each touched
@@ -58,11 +85,7 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
     accepted: &[&ChangeSet],
     streams: &[&Stream],
 ) -> Result<(Vec<RecordUpsert>, Vec<BucketUpsert>), CoreError> {
-    let mut keys: Vec<RecordKey> = accepted
-        .iter()
-        .flat_map(|c| &c.ops)
-        .filter_map(|op| op.record().map(|rec| RecordKey { coll: op.collection(), rec }))
-        .collect();
+    let mut keys: Vec<RecordKey> = accepted.iter().flat_map(|c| &c.ops).filter_map(record_op).collect();
     keys.sort_unstable();
     keys.dedup();
     if keys.is_empty() {
@@ -89,8 +112,7 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
         // A change counts once per counter field of a record, as the sum of its contributions.
         let mut counted: BTreeMap<RecordKey, Counted> = BTreeMap::new();
         for op in &cs.ops {
-            let Some(rec) = op.record() else { continue };
-            let key = RecordKey { coll: op.collection(), rec };
+            let Some(key) = record_op(op) else { continue };
             let coll = schema.by_id(op.collection());
             let kind_of = |t: FieldTag| coll.and_then(|c| c.merge_kind(t));
             let policy = coll.map(|c| c.delete).unwrap_or_default();

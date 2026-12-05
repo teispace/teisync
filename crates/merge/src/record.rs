@@ -225,7 +225,7 @@ impl Record {
             Op::Delete { .. } => self.set_deleted(true, stamp, None),
             Op::Restore { .. } => self.set_deleted(false, stamp, None),
             Op::Move { to_space, .. } => self.set_deleted(true, stamp, Some(*to_space)),
-            Op::KvPut { .. } | Op::KvDel { .. } => return Err(ApplyError::WrongRecord),
+            Op::KvPut { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } => return Err(ApplyError::WrongRecord),
         }
         Ok(())
     }

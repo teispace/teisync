@@ -121,6 +121,7 @@ mod tests {
             device_seq: DeviceSeq(n),
             hlc: Hlc::new(1, 0),
             body: vec![1, 2, 3],
+            series: None,
         })
     }
 

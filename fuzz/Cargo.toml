@@ -86,3 +86,10 @@ path = "fuzz_targets/key_payload.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "series"
+path = "fuzz_targets/series.rs"
+test = false
+doc = false
+bench = false

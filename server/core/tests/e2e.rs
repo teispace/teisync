@@ -25,6 +25,18 @@ id = 1
 fields = { body = { tag = 1, type = "text" }, stars = { tag = 2, type = "i64", merge = "counter" } }
 "#;
 
+/// [`SCHEMA`] plus rides that own a track (design §9b). Series live only in the log, so this schema turns
+/// retention off.
+const SERIES: &str = r#"
+[collections.ride]
+id = 2
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 3
+kind = "append"
+parent = "ride"
+"#;
+
 #[derive(Clone)]
 struct Wall(Arc<AtomicU64>);
 impl Clock for Wall {
@@ -66,11 +78,15 @@ struct World {
 
 impl World {
     async fn new(accounts: &[AccountId]) -> Self {
+        Self::with_schema(accounts, SCHEMA).await
+    }
+
+    async fn with_schema(accounts: &[AccountId], schema: &str) -> Self {
         let clock = Arc::new(AtomicU64::new(10_000));
         let db = TempDb(std::env::temp_dir().join(format!("teisync-core-{}.db", uuid::Uuid::new_v4())));
         let store = SqliteStore::open(&db.0).await.unwrap();
         store.migrate().await.unwrap();
-        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        let schema = Arc::new(Schema::from_toml(schema).unwrap());
         let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(Wall(clock.clone())));
         let devs = accounts
             .iter()
@@ -506,6 +522,200 @@ async fn a_push_past_the_limit_takes_what_fits_and_the_rest_comes_again() {
     w.act(0, Event::LocalWrite(space)).await;
     assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
     assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(5));
+}
+
+/// A 1 Hz GPS track from second `t0`: time (ms), latitude and longitude (degrees × 10⁷), altitude (cm) and speed
+/// (cm/s), with a little noise, as a phone records a ride.
+fn track(t0: i64, n: i64) -> teisync_foundation::Points {
+    let mut noise = 0x9e37_79b9_u32.wrapping_mul(t0 as u32 + 1);
+    let mut next = move |span: i64| {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        i64::from(noise % (2 * span as u32 + 1)) - span
+    };
+    let values = (t0..t0 + n)
+        .flat_map(|t| {
+            [
+                t * 1000,
+                277_000_000 + t * 95 + next(3),
+                853_000_000 - t * 61 + next(3),
+                140_000 + next(40),
+                1_400 + next(80),
+            ]
+        })
+        .collect();
+    teisync_foundation::Points::new(5, values).unwrap()
+}
+
+const TRACK: teisync_foundation::CollectionId = teisync_foundation::CollectionId(3);
+
+/// Records a two-hour ride at 1 Hz on device 0 in five-minute chunks, then syncs it.
+async fn record_ride(w: &mut World, space: SpaceId) -> teisync_foundation::RecordId {
+    let (ride, _) = w.devs[0].store.write(space, |x| x.create("ride", [("name", "Hills".into())])).unwrap();
+    for chunk in 0..24 {
+        w.devs[0].store.write(space, |x| x.append_series("track", ride, &track(chunk * 300, 300))).unwrap();
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[0].store.pending(space, 100).unwrap(), vec![]);
+    ride
+}
+
+fn series_keys(
+    s: &Store,
+    space: SpaceId,
+    ride: teisync_foundation::RecordId,
+    range: teisync_store::SeriesRange,
+) -> Vec<i64> {
+    let r = s.read_series(space, "track", ride, range).unwrap();
+    r.parts.iter().flat_map(|p| p.points.keys().collect::<Vec<_>>()).collect()
+}
+
+/// Two hours of track points sync to a second device, read back by range, and leave everywhere with their ride: the
+/// server drops their changes from its log, frees their bytes and refuses a chunk written offline afterwards.
+async fn a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(mode: SpaceMode) {
+    use teisync_store::SeriesRange;
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account], &format!("{SCHEMA}{SERIES}")).await;
+    let space = w.space(mode, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    if mode == SpaceMode::Private {
+        w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
+    }
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let ride = record_ride(&mut w, space).await;
+    let (tenant, store) = (w.tenant, w.server.store().clone());
+    let series = teisync_storage::SeriesKey { coll: TRACK, parent: ride };
+    assert_eq!(store.series_chunks(tenant, space, series, None, 100).await.unwrap().len(), 24);
+    let full = store.space(tenant, space).await.unwrap().unwrap().bytes;
+    // Chunks live only in the log, so the server can't answer for this space from records (no retention).
+    assert!(!w.server.keeps_records(&store.space(tenant, space).await.unwrap().unwrap()));
+
+    // The second device reads minute 30 to 35, and pages through the whole track 1000 points at a time.
+    let r = SeriesRange { from: Some(1_800_000), to: Some(2_100_000), limit: 0 };
+    assert_eq!(series_keys(&w.devs[1].store, space, ride, r), (1800..2100).map(|t| t * 1000).collect::<Vec<_>>());
+    let (mut from, mut pages, mut total) = (None, 0, 0);
+    loop {
+        let page =
+            w.devs[1].store.read_series(space, "track", ride, SeriesRange { from, to: None, limit: 1000 }).unwrap();
+        pages += 1;
+        total += page.len();
+        let last = page.parts.last().unwrap().points.keys().last().unwrap();
+        if !page.more {
+            break;
+        }
+        from = Some(last + 1);
+    }
+    assert_eq!((pages, total), (8, 7200));
+    let first = w.devs[1].store.read_series(space, "track", ride, SeriesRange { limit: 1, ..SeriesRange::default() });
+    assert_eq!(first.unwrap().parts[0].points.rows().next().unwrap(), track(0, 1).values());
+
+    // Device 1 goes offline and writes one more chunk; device 0 deletes the ride meanwhile.
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, 10_000, Event::Disconnected).unwrap();
+    d.session = None;
+    d.store.write(space, |x| x.append_series("track", ride, &track(7200, 60))).unwrap();
+    w.devs[0].store.write(space, |x| x.delete("ride", ride)).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(store.series_chunks(tenant, space, series, None, 100).await.unwrap(), []);
+    let left = store.space(tenant, space).await.unwrap().unwrap().bytes;
+    assert!(left * 10 < full, "the track's bytes left the count: {left} of {full}");
+    // Only the ride's create and delete are left in the log.
+    assert_eq!(w.stored_bodies(space).await.len(), 2);
+
+    // Back online, device 1's chunk is refused (its series is gone) and leaves the device too.
+    w.clock.store(40_000, Ordering::Relaxed);
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    for d in &w.devs {
+        assert_eq!(series_keys(&d.store, space, ride, SeriesRange::default()), Vec::<i64>::new());
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![]);
+    }
+    assert_eq!(store.series_chunks(tenant, space, series, None, 100).await.unwrap(), []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ride_track_in_a_readable_space() {
+    a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(SpaceMode::Readable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ride_track_in_a_private_space() {
+    a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(SpaceMode::Private).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_checks_series_ops() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{SERIES}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let session = w.devs[0].session.clone().unwrap();
+    let (ride, _) = w.devs[0].store.write(space, |x| x.create("ride", [("name", "a".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(space, |x| x.append_series("track", ride, &track(0, 10))).unwrap();
+    let good = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let push = |cs: teisync_merge::ChangeSet| w.server.push(&session, space, vec![Envelope::Plain(cs)]);
+    let outcome = |p: teisync_server_core::Pushed| {
+        let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+        results.into_iter().next().unwrap().1
+    };
+    let invalid =
+        |o: PushOutcome| matches!(o, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, .. });
+    let mut n = 1;
+    let mut variant = |f: &dyn Fn(&mut teisync_merge::ChangeSet)| {
+        n += 1;
+        let mut cs = good.clone();
+        cs.change_id = teisync_foundation::ChangeId::new_random();
+        cs.device_seq = teisync_foundation::DeviceSeq(n);
+        f(&mut cs);
+        cs
+    };
+    let damaged = variant(&|cs| {
+        if let teisync_merge::Op::Append { series: Some(c), .. } = &mut cs.ops[0] {
+            c.points.truncate(4);
+        }
+    });
+    assert!(invalid(outcome(push(damaged).await.unwrap())));
+    let mixed =
+        variant(&|cs| cs.ops.push(teisync_merge::Op::Delete { coll: teisync_foundation::CollectionId(2), rec: ride }));
+    assert!(invalid(outcome(push(mixed).await.unwrap())));
+    let zero = variant(&|cs| {
+        if let teisync_merge::Op::Append { series: Some(c), .. } = &mut cs.ops[0] {
+            c.seq = 0;
+        }
+    });
+    assert!(invalid(outcome(push(zero).await.unwrap())));
+    let wrong = variant(&|cs| {
+        cs.ops = vec![teisync_merge::Op::DeleteSeries { coll: teisync_foundation::CollectionId(1), parent: ride }];
+    });
+    assert!(invalid(outcome(push(wrong).await.unwrap())));
+    let items = variant(&|cs| {
+        if let teisync_merge::Op::Append { series, items, .. } = &mut cs.ops[0] {
+            *series = None;
+            items.push(Value::I64(1));
+        }
+    });
+    assert!(invalid(outcome(push(items).await.unwrap())));
+    // A delete and a late chunk of the same series in one push: the chunk is refused as not found.
+    let delete = variant(&|cs| cs.ops = vec![teisync_merge::Op::DeleteSeries { coll: TRACK, parent: ride }]);
+    let late = variant(&|_| {});
+    let p = w.server.push(&session, space, vec![Envelope::Plain(delete), Envelope::Plain(late)]).await.unwrap();
+    let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+    assert!(matches!(results[0].1, PushOutcome::Accepted(_)), "{results:?}");
+    assert!(matches!(results[1].1, PushOutcome::Rejected { kind: ErrorKind::NotFound, .. }), "{results:?}");
+    // The server's own writes are held to the same rule.
+    let ops = good.ops.clone();
+    assert!(matches!(
+        w.server.write_as_server(w.tenant, space, ops).await,
+        Err(teisync_server_core::CoreError::Refused(ErrorKind::NotFound, _))
+    ));
+    // The server materialised the ride and nothing of its track.
+    let page = w.server.store().snapshot_page(w.tenant, space, TRACK, None, 10).await.unwrap();
+    assert_eq!(page.records.len(), 0);
 }
 
 /// Past the history window the server drops the log (§6.5): a device that was offline below the new floor, and a

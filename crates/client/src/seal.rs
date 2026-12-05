@@ -13,7 +13,7 @@ use teisync_crypto::CryptoError;
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
 use teisync_crypto::sealed::{SealInput, SealedChange};
 use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, Seq, SpaceId};
-use teisync_merge::ChangeSet;
+use teisync_merge::{ChangeSet, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
 use teisync_schema::Schema;
@@ -66,6 +66,15 @@ impl Envelope {
         match self {
             Self::Plain(c) => c.hlc,
             Self::Sealed(s) => s.header.hlc,
+        }
+    }
+
+    /// What the change says about series: from the ops when plain, from the header's ext slot when sealed (all a
+    /// server can see; members check it against the body when they open the change).
+    pub fn series_index(&self) -> Result<SeriesIndex, ProtoError> {
+        match self {
+            Self::Plain(c) => Ok(c.series_index()),
+            Self::Sealed(s) => teisync_proto::series_from_ext(&s.header.ext),
         }
     }
 
@@ -243,7 +252,7 @@ impl Keyring for MemoryKeyring {
 
 /// The envelope a change set travels in: sealed with the space's current epoch key when the space is private.
 ///
-/// The header's blinded collection is the first op's. The per-device hash chain (`prev_hash`) is not linked yet:
+/// The header's blinded collection is the first op's; its ext slot carries the change's series index. The per-device hash chain (`prev_hash`) is not linked yet:
 /// a retry re-seals with a fresh nonce, so the chain needs the sealed form kept in the outbox first.
 pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelope, SealError> {
     if !keys.is_private(cs.space_id) {
@@ -260,6 +269,10 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
         collection,
         prev_hash: [0; 32],
         exposed: BTreeMap::new(),
+        // The server indexes series chunks and deletes them by the series index alone (design §7.2).
+        ext: teisync_proto::series_ext(&cs.series_index())
+            .map(|b| BTreeMap::from([(teisync_proto::EXT_SERIES, b)]))
+            .unwrap_or_default(),
         body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
     };
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
@@ -290,6 +303,10 @@ pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring) -> Result<Change
         != (h.change_id, h.space, h.device, h.device_seq, h.hlc)
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its header"));
+    }
+    // The server acts on the series index in the clear: it must say what the body does.
+    if teisync_proto::series_from_ext(&h.ext)? != cs.series_index() {
+        return Err(SealError::Mismatch("the sealed body disagrees with its series index"));
     }
     Ok(cs)
 }

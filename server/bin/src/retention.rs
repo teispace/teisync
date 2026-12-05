@@ -65,8 +65,8 @@ pub(crate) fn start<S: SyncStore>(
         info!("retention off: without a schema the server keeps no records to bootstrap devices from");
         return;
     };
-    if schema.collections.values().any(|c| c.kind == teisync_schema::CollectionKind::Kv) {
-        warn!("retention off: key-value collections live only in the log");
+    if schema.collections.values().any(teisync_schema::Collection::log_only) {
+        warn!("retention off: key-value and series collections live only in the log");
         return;
     }
     let config = config.clone();

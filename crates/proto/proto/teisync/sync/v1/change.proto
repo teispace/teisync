@@ -94,11 +94,16 @@ message OpMsg {
     uint32 tag = 3;
     string key = 4;
   }
-  // Writes one immutable chunk of an append collection.
+  // Writes one immutable chunk of an append collection: items, or a series chunk in a collection with a parent.
   message Append {
     uint32 coll = 1;
     bytes rec = 2;
     repeated ValueMsg items = 3;
+    // Series chunks only: the parent record (16 bytes), the chunk's number in its series (1, 2, 3…) and the
+    // packed points (design §4.3).
+    bytes parent = 4;
+    uint64 seq = 5;
+    bytes points = 6;
   }
   // A collaborative text update.
   message Text {
@@ -135,6 +140,11 @@ message OpMsg {
     uint32 coll = 1;
     bytes key = 2;
   }
+  // Deletes every chunk of a series for good: the parent's (16 bytes) points in append collection coll.
+  message DeleteSeries {
+    uint32 coll = 1;
+    bytes parent = 2;
+  }
 
   oneof op {
     Create create = 1;
@@ -152,6 +162,7 @@ message OpMsg {
     Move move = 13;
     KvPut kv_put = 14;
     KvDel kv_del = 15;
+    DeleteSeries delete_series = 16;
   }
 }
 
@@ -214,6 +225,24 @@ message SealedHeader {
   map<uint32, bytes> ext = 12;
   // The change's clock stamp (the u64 HLC), so the server checks drift without the body.
   fixed64 hlc = 13;
+}
+
+// One series: an append collection and a parent record (16 bytes).
+message SeriesRef {
+  uint32 coll = 1;
+  bytes parent = 2;
+}
+
+// What a change says about series, in the clear (design §7.2): a sealed change carries it in its header's ext
+// slot (key 2) so the server can index chunks and delete a series without reading the body. Members check it
+// against the body when they open the change.
+message SeriesIndexMsg {
+  // Set when the change holds only chunks of this one series.
+  SeriesRef chunk = 1;
+  // The first chunk number among them.
+  uint64 chunk_seq = 2;
+  // The series the change deletes.
+  repeated SeriesRef deleted = 3;
 }
 
 // A change sealed for a private space: header, nonce, ciphertext of the padded, compressed change set, signature.

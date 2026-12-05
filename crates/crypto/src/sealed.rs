@@ -93,6 +93,9 @@ pub struct SealInput<'a> {
     pub prev_hash: [u8; 32],
     /// Exposed metadata, by field tag.
     pub exposed: BTreeMap<u32, Vec<u8>>,
+    /// The header's extension slot (authenticated, in the clear): what the server must see without the body,
+    /// such as the change's series index.
+    pub ext: BTreeMap<u32, Vec<u8>>,
     /// The encoded (and compressed) change set body.
     pub body: &'a [u8],
 }
@@ -152,7 +155,7 @@ impl SealedChange {
             prev_hash: input.prev_hash,
             exposed: input.exposed.clone(),
             size_class,
-            ext: BTreeMap::new(),
+            ext: input.ext.clone(),
         };
         let hb = header.bytes()?;
         let nonce = random::<24>()?;
@@ -199,6 +202,7 @@ mod tests {
             collection: "note",
             prev_hash: [0; 32],
             exposed: BTreeMap::new(),
+            ext: BTreeMap::new(),
             body,
         }
     }

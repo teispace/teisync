@@ -185,6 +185,28 @@ pub struct Collection {
     pub fields: BTreeMap<String, Field>,
     /// Indexes by name: field names in order.
     pub indexes: BTreeMap<String, Vec<String>>,
+    /// Append collections only: the table collection whose records own this collection's series (a ride owns
+    /// its track). Such a collection holds series chunks, never plain items.
+    pub parent: Option<SeriesParent>,
+}
+
+/// The owner of an append collection's series.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SeriesParent {
+    /// The parent collection (a table).
+    pub collection: String,
+    /// What deleting a parent record does to its series.
+    pub on_delete: OnDelete,
+}
+
+/// What deleting a parent record does to its series.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum OnDelete {
+    /// The delete also deletes the series, for good, in the same change (the default).
+    #[default]
+    Cascade,
+    /// The series stays; the app deletes it itself.
+    Keep,
 }
 
 impl Collection {
@@ -196,6 +218,19 @@ impl Collection {
     /// The merge kind of a tag; `None` for tags this schema doesn't know.
     pub fn merge_kind(&self, tag: FieldTag) -> Option<MergeKind> {
         self.field_by_tag(tag).map(|f| f.merge)
+    }
+
+    /// Whether the collection's data lives only in the change log: key-value entries and series chunks, which a
+    /// server doesn't fold into records (so it can't bootstrap a device from records without them).
+    pub fn log_only(&self) -> bool {
+        self.kind == CollectionKind::Kv || (self.kind == CollectionKind::Append && self.parent.is_some())
+    }
+
+    /// The append collections whose series belong to records of this collection and go when one is deleted.
+    pub fn cascades<'a>(&'a self, schema: &'a Schema) -> impl Iterator<Item = &'a Collection> + 'a {
+        schema.collections.values().filter(move |c| {
+            c.parent.as_ref().is_some_and(|p| p.collection == self.name && p.on_delete == OnDelete::Cascade)
+        })
     }
 
     /// Live (not retired) fields in tag order.

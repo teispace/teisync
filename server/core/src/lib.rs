@@ -50,10 +50,10 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, BucketId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceGrant, SpaceId, TenantId,
-    Value, within_drift,
+    AccountId, BucketId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey, SpaceGrant, SpaceId,
+    TenantId, Value, within_drift,
 };
-use teisync_merge::{ChangeSet, Op};
+use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_schema::Schema;
 use teisync_storage::{
     BatchEntry, CommitBatch, KnownOutcome, Limit, Member, MemberState, NewChange, NewSpace, RecordKey, Rejection,
@@ -564,7 +564,9 @@ impl<S: SyncStore> Server<S> {
             })
             .collect();
 
-        let mut batch = self.batch(&info, &changes, &mut verdicts)?;
+        let series = series_indexes(&changes, &mut verdicts);
+        let deleted = deleted_series(&mut w, &series, &verdicts).await?;
+        let mut batch = self.batch(&info, &changes, &series, deleted, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
@@ -661,7 +663,13 @@ impl<S: SyncStore> Server<S> {
             mutation: None,
             ops,
         };
-        let mut batch = CommitBatch::default();
+        let index = cs.series_index();
+        if let Some((key, _)) = index.chunk
+            && !w.series_deleted(&[key]).await?.is_empty()
+        {
+            return Err(CoreError::Refused(ErrorKind::NotFound, SERIES_DELETED.into()));
+        }
+        let mut batch = CommitBatch { series_deleted: index.deleted, ..CommitBatch::default() };
         if let Some(schema) = &self.schema {
             materialise::validate(schema, &cs).map_err(|(k, why)| CoreError::Refused(k, why))?;
             let streams = self.streams_for(&info);
@@ -675,6 +683,7 @@ impl<S: SyncStore> Server<S> {
             device_seq: next,
             hlc: e.hlc(),
             body: encode_body(&e)?,
+            series: index.chunk,
         }));
         batch.outbox = self.events.changes(
             self.schema.as_deref(),
@@ -796,12 +805,16 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
-    /// becomes a refusal (`too_large`). In a private space with a size quota, the first change that doesn't fit and
-    /// everything after it wait (`quota`, retried): nothing is lost, and the device's order holds.
+    /// becomes a refusal (`too_large`), and so does a chunk of a series in `deleted` or deleted by an earlier
+    /// change of the batch (`not_found`, design §9b). In a private space with a size quota, the first change that
+    /// doesn't fit and everything after it wait (`quota`, retried): nothing is lost, and the device's order holds. A
+    /// change that deletes series always fits, since it frees space.
     fn batch(
         &self,
         info: &SpaceInfo,
         changes: &[Envelope],
+        series: &[SeriesIndex],
+        mut deleted: HashSet<SeriesKey>,
         verdicts: &mut [Verdict],
     ) -> Result<CommitBatch, CoreError> {
         let mut batch = CommitBatch::default();
@@ -810,12 +823,18 @@ impl<S: SyncStore> Server<S> {
         let room = self.config.limits.max_private_space_bytes.filter(|_| info.mode == SpaceMode::Private);
         let mut used = info.bytes;
         let mut full: Option<String> = None;
-        for (e, v) in changes.iter().zip(verdicts.iter_mut()) {
+        for ((e, v), index) in changes.iter().zip(verdicts.iter_mut()).zip(series) {
             if let Some(why) = &full {
                 if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
                 }
                 continue;
+            }
+            if matches!(v, Verdict::Accept(_))
+                && let Some((key, _)) = index.chunk
+                && deleted.contains(&key)
+            {
+                *v = Verdict::Refuse(ErrorKind::NotFound, SERIES_DELETED.into());
             }
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
@@ -825,6 +844,7 @@ impl<S: SyncStore> Server<S> {
                     let why = format!("a {}-byte change; the limit is {max} (put large values in files)", body.len());
                     *v = Verdict::Refuse(ErrorKind::TooLarge, why);
                 } else if let Some(room) = room
+                    && index.deleted.is_empty()
                     && used.saturating_add(size) > room
                 {
                     let why = format!("the space is full: it stores {used} of {room} bytes");
@@ -839,7 +859,13 @@ impl<S: SyncStore> Server<S> {
                         device_seq: e.device_seq(),
                         hlc: e.hlc(),
                         body,
+                        series: index.chunk,
                     }));
+                    for key in &index.deleted {
+                        if deleted.insert(*key) {
+                            batch.series_deleted.push(*key);
+                        }
+                    }
                     continue;
                 }
             }
@@ -924,6 +950,46 @@ impl<S: SyncStore> Server<S> {
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
         }
     }
+}
+
+/// Why a chunk of a deleted series is refused.
+const SERIES_DELETED: &str = "the series was deleted";
+
+/// What each change says about series (design §7.2): from the ops of a plain change, from the authenticated
+/// header of a sealed one. A sealed change whose index doesn't read is refused.
+fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesIndex> {
+    changes
+        .iter()
+        .zip(verdicts.iter_mut())
+        .map(|(e, v)| {
+            e.series_index().unwrap_or_else(|_| {
+                if matches!(v, Verdict::Accept(_)) {
+                    *v = Verdict::Refuse(ErrorKind::Invalid, "the change's series index doesn't read".into());
+                }
+                SeriesIndex::default()
+            })
+        })
+        .collect()
+}
+
+/// The series that accepted changes add chunks to and that the space has already deleted.
+async fn deleted_series<W: SpaceWrite + Send>(
+    w: &mut W,
+    series: &[SeriesIndex],
+    verdicts: &[Verdict],
+) -> Result<HashSet<SeriesKey>, CoreError> {
+    let mut keys: Vec<SeriesKey> = series
+        .iter()
+        .zip(verdicts)
+        .filter(|(_, v)| matches!(v, Verdict::Accept(_)))
+        .filter_map(|(i, _)| i.chunk.map(|(k, _)| k))
+        .collect();
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(w.series_deleted(&keys).await?.into_iter().collect())
 }
 
 /// The most records a window holds.

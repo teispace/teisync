@@ -13,6 +13,8 @@ mod parse;
 pub mod rules;
 pub mod sqlite;
 
-pub use model::{Channel, Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
+pub use model::{
+    Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
+};
 pub use parse::SchemaError;
 pub use rules::{BucketId, RuleId, SpaceKind, Stream, SyncMode, Who};

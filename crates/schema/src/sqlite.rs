@@ -3,8 +3,9 @@
 //! Each `table` collection becomes a real SQLite table `c_<name>`: an `id` key, the header columns, `_meta` (the full merge
 //! state, including fields from newer schemas), and one typed column per live field so apps
 //! can index and query them. Lists, sets, maps and `any` are stored as JSON text so SQLite's JSON functions work
-//! on them. `append` collections become `c_<name>` with one row per chunk. `kv` collections share the store's
-//! `_ts_kv` table and need no DDL here.
+//! on them. `append` collections become `c_<name>` with one row per chunk, except those with a parent: their series
+//! chunks live in the store's `_ts_series` table. `kv` collections share the store's `_ts_kv` table. Neither needs
+//! DDL here.
 //!
 //! Names come from the validated schema (lower_snake_case), so they are safe to put in SQL.
 
@@ -40,6 +41,7 @@ pub fn collection_ddl(c: &Collection) -> Vec<String> {
     let key = "PRIMARY KEY (_space, id)";
     match c.kind {
         CollectionKind::Kv => Vec::new(),
+        CollectionKind::Append if c.parent.is_some() => Vec::new(),
         CollectionKind::Append => vec![
             format!("CREATE TABLE IF NOT EXISTS {t} ({header}, items BLOB NOT NULL, {key}) WITHOUT ROWID"),
             format!("CREATE INDEX IF NOT EXISTS {t}__time ON {t}(_space, _created_hlc)"),

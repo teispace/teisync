@@ -7,22 +7,22 @@
 //! nothing it wrote offline is lost, and the tombstones in the snapshot keep deleted records deleted.
 //!
 //! Not compacted: private spaces (the server can't read their records; a member-built sealed snapshot comes later)
-//! and servers whose schema has key-value collections (their entries live only in the log), or no schema at all.
+//! and servers whose schema has key-value or series collections (their entries and chunks live only in the log), or
+//! no schema at all.
 
 use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, Seq, SpaceId, TenantId};
 use teisync_merge::Record;
-use teisync_schema::CollectionKind;
 use teisync_storage::{SpaceInfo, SpaceMode, SyncStore};
 
 use crate::{CoreError, Server, Session};
 
 impl<S: SyncStore> Server<S> {
     /// Whether the server can answer for `space` from its records: a readable or server space, under a schema
-    /// with no key-value collections.
+    /// with no key-value or series collections.
     pub fn keeps_records(&self, space: &SpaceInfo) -> bool {
         space.mode != SpaceMode::Private
-            && self.schema.as_ref().is_some_and(|s| s.collections.values().all(|c| c.kind != CollectionKind::Kv))
+            && self.schema.as_ref().is_some_and(|s| s.collections.values().all(|c| !c.log_only()))
     }
 
     /// Drops the changes of `space` stamped before `before_ms`, at most `max_changes` past its floor, when the

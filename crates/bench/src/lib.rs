@@ -22,6 +22,13 @@ stars = { tag = 3, type = "i64", merge = "counter" }
 tags  = { tag = 4, type = "set<text>" }
 meta  = { tag = 5, type = "map<i64>" }
 odo   = { tag = 6, type = "f64", merge = "max" }
+[collections.ride]
+id = 2
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 3
+kind = "append"
+parent = "ride"
 "#;
 
 /// The parsed [`SCHEMA`].
@@ -62,6 +69,36 @@ pub fn prose(len: usize, salt: u64) -> String {
         s.push(' ');
     }
     s
+}
+
+/// A ride track as a phone records it, one point a second from second `t0`: time (ms), latitude and longitude
+/// (degrees × 10⁷), altitude (cm) and speed (cm/s), with GPS-like noise. Five columns, `n` points.
+///
+/// # Panics
+///
+/// Never: the shape is fixed and time only goes up.
+#[must_use]
+pub fn track(t0: i64, n: i64) -> teisync_foundation::Points {
+    let mut x = (t0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut noise = move |span: i64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % (2 * span as u64 + 1)) as i64 - span
+    };
+    let values = (t0..t0 + n)
+        .flat_map(|t| {
+            [
+                t * 1000,
+                277_000_000 + t * 95 + noise(3),
+                853_000_000 - t * 61 + noise(3),
+                140_000 + noise(40),
+                1_400 + noise(80),
+            ]
+        })
+        .collect();
+    #[allow(clippy::expect_used)]
+    teisync_foundation::Points::new(5, values).expect("a track is well formed")
 }
 
 /// Change sets from one device: change `i` creates note `i` with every field set.

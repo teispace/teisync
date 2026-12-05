@@ -21,9 +21,9 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore,
-    feed_stats, outbox_error, plan_commit,
+    RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0012_events.sql"),
     include_str!("migrations/0013_device_links.sql"),
     include_str!("migrations/0014_file_lifecycle.sql"),
+    include_str!("migrations/0015_series.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -257,8 +258,10 @@ fn link_from(r: &Row) -> Result<DeviceLink, StoreError> {
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 11] = [
+const SPACE_TABLES: [&str; 13] = [
     "changes",
+    "series",
+    "series_deleted",
     "dedupe",
     "device_seqs",
     "members",
@@ -2044,6 +2047,40 @@ impl SyncStore for PgStore {
         Ok(n)
     }
 
+    async fn series_chunks(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        series: SeriesKey,
+        after: Option<(u64, Seq)>,
+        limit: u32,
+    ) -> Result<Vec<SeriesChunkRow>, StoreError> {
+        let client = self.client().await?;
+        let (seq, change) = after.map_or((-1, 0), |(n, c)| (sql_u64(n), c.0 as i64));
+        let stmt = client
+            .prepare_cached(
+                "SELECT seq, change_seq, bytes FROM series
+                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND parent = $4 AND (seq, change_seq) > ($5, $6)
+                 ORDER BY seq, change_seq LIMIT $7",
+            )
+            .await
+            .pg()?;
+        let (tb, sb, pb) = (&t.as_bytes()[..], &s.as_bytes()[..], &series.parent.as_bytes()[..]);
+        let rows = client
+            .query(&stmt, &[&tb, &sb, &i64::from(series.coll.0), &pb, &seq, &change, &i64::from(limit)])
+            .await
+            .pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok(SeriesChunkRow {
+                    seq: get::<i64>(r, 0)? as u64,
+                    change: get_seq(r, 1)?,
+                    bytes: get::<i64>(r, 2)? as u64,
+                })
+            })
+            .collect()
+    }
+
     async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
         let mut client = self.client().await?;
         let tx = client.build_transaction().read_only(true).start().await.pg()?;
@@ -2087,6 +2124,7 @@ impl SyncStore for PgStore {
         tx.execute("DELETE FROM bucket_rows WHERE tenant_id = $1 AND space_id = $2 AND NOT present AND seq < $3", &key)
             .await
             .pg()?;
+        tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key).await.pg()?;
         tx.execute(
             "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
             &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
@@ -2209,6 +2247,7 @@ impl PgWrite {
         let mut rejected: Vec<Option<&str>> = Vec::with_capacity(batch.entries.len());
         let (mut col_seq, mut col_device, mut col_device_seq, mut col_hlc, mut col_body, mut col_change) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut indexed = Vec::new();
         for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
             match (e, seq) {
                 (BatchEntry::Accept(ch), Some(seq)) => {
@@ -2220,6 +2259,9 @@ impl PgWrite {
                     col_hlc.push(ch.hlc.as_u64() as i64);
                     col_body.push(ch.body.as_slice());
                     rejected.push(None);
+                    if let Some((key, first)) = ch.series {
+                        indexed.push((key, first, *seq, ch.body.len()));
+                    }
                 }
                 (BatchEntry::Reject(r), _) => rejected.push(Some(r.code.as_str())),
                 (BatchEntry::Accept(_), None) => {
@@ -2288,9 +2330,75 @@ impl PgWrite {
         upsert_bucket_rows(c, t, s, &buckets, false).await?;
         upsert_members(c, t, s, &batch.members).await?;
         insert_events(c, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
+        index_series(c, t, s, &indexed).await?;
+        delete_series(c, t, s, &batch.series_deleted, plan.head).await?;
         c.batch_execute("COMMIT").await.pg()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
+}
+
+/// A chunk number as Postgres stores it (numbers past `i64::MAX` are clamped; devices count from 1).
+fn sql_u64(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Indexes the changes that hold only chunks of one series: `(series, first chunk number, change seq, bytes)`.
+async fn index_series(
+    c: &Object,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(SeriesKey, u64, Seq, usize)],
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let colls: Vec<i64> = rows.iter().map(|r| i64::from(r.0.coll.0)).collect();
+    let parents: Vec<&[u8]> = rows.iter().map(|r| &r.0.parent.as_bytes()[..]).collect();
+    let seqs: Vec<i64> = rows.iter().map(|r| sql_u64(r.1)).collect();
+    let changes: Vec<i64> = rows.iter().map(|r| r.2.0 as i64).collect();
+    let bytes: Vec<i64> = rows.iter().map(|r| r.3 as i64).collect();
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO series (tenant_id, space_id, coll, parent, seq, change_seq, bytes)
+             SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bytea[], $5::bigint[], $6::bigint[], $7::bigint[])",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &parents, &seqs, &changes, &bytes])
+        .await
+        .pg()?;
+    Ok(())
+}
+
+/// Drops the indexed changes of `series` from the log and the space's byte count, and remembers the series as
+/// deleted (at `head`).
+async fn delete_series(c: &Object, t: TenantId, s: SpaceId, series: &[SeriesKey], head: Seq) -> Result<(), StoreError> {
+    if series.is_empty() {
+        return Ok(());
+    }
+    let colls: Vec<i64> = series.iter().map(|k| i64::from(k.coll.0)).collect();
+    let parents: Vec<&[u8]> = series.iter().map(|k| &k.parent.as_bytes()[..]).collect();
+    let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+    let stmt = c
+        .prepare_cached(
+            "WITH gone AS (
+                DELETE FROM series WHERE tenant_id = $1 AND space_id = $2
+                  AND (coll, parent) IN (SELECT * FROM UNNEST($3::bigint[], $4::bytea[]))
+                RETURNING change_seq, bytes
+             ), dropped AS (
+                DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq IN (SELECT change_seq FROM gone)
+             ), remembered AS (
+                INSERT INTO series_deleted (tenant_id, space_id, coll, parent, seq)
+                SELECT $1, $2, u.*, $5 FROM UNNEST($3::bigint[], $4::bytea[]) AS u
+                ON CONFLICT (tenant_id, space_id, coll, parent) DO NOTHING
+             )
+             UPDATE spaces SET bytes = GREATEST(bytes - (SELECT COALESCE(SUM(bytes), 0) FROM gone), 0)
+             WHERE tenant_id = $1 AND space_id = $2",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&tb, &sb, &colls, &parents, &(head.0 as i64)]).await.pg()?;
+    Ok(())
 }
 
 impl SpaceWrite for PgWrite {
@@ -2343,6 +2451,28 @@ impl SpaceWrite for PgWrite {
         let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
         rows.iter()
             .map(|r| Ok((get_id(r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
+            .collect()
+    }
+
+    async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let colls: Vec<i64> = series.iter().map(|k| i64::from(k.coll.0)).collect();
+        let parents: Vec<&[u8]> = series.iter().map(|k| &k.parent.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT d.coll, d.parent FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, parent)
+                 JOIN series_deleted d ON d.tenant_id = $1 AND d.space_id = $2 AND d.coll = k.coll
+                   AND d.parent = k.parent",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &parents]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
+                Ok(SeriesKey { coll: CollectionId(coll), parent: get_id(r, 1, RecordId::from_slice, "parent id")? })
+            })
             .collect()
     }
 

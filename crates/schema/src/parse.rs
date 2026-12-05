@@ -8,7 +8,9 @@ use teisync_merge::{DeletePolicy, MergeKind};
 
 use teisync_foundation::Value;
 
-use crate::model::{Channel, Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
+use crate::model::{
+    Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
+};
 use crate::rules::{Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
 
 /// Why a schema was refused. Every message names the collection and field.
@@ -93,6 +95,10 @@ struct RawCollection {
     fields: BTreeMap<String, RawField>,
     #[serde(default)]
     indexes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    on_delete: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +137,36 @@ fn is_ident(s: &str) -> bool {
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && s.len() <= 48
+}
+
+/// An append collection's parent (`parent`, `on_delete`): a table collection of the same schema.
+fn series_parent(
+    raw: &RawSchema,
+    name: &str,
+    rc: &RawCollection,
+    kind: CollectionKind,
+) -> Result<Option<SeriesParent>, SchemaError> {
+    Ok(match (&rc.parent, rc.on_delete.as_deref()) {
+        (None, None) => None,
+        (None, Some(_)) => return Err(bad(format!("collection `{name}`: on_delete needs a parent"))),
+        (Some(_), _) if kind != CollectionKind::Append => {
+            return Err(bad(format!("collection `{name}`: only append collections have a parent")));
+        }
+        (Some(p), on_delete) => {
+            match raw.collections.get(p) {
+                Some(pc) if pc.kind == "table" => {}
+                _ => return Err(bad(format!("collection `{name}`: parent `{p}` is not a table collection"))),
+            }
+            let on_delete = match on_delete {
+                None | Some("cascade") => OnDelete::Cascade,
+                Some("keep") => OnDelete::Keep,
+                Some(o) => {
+                    return Err(bad(format!("collection `{name}`: unknown on_delete `{o}` (cascade, keep)")));
+                }
+            };
+            Some(SeriesParent { collection: p.clone(), on_delete })
+        }
+    })
 }
 
 impl Schema {
@@ -179,6 +215,7 @@ impl Schema {
                 Some("private") => Privacy::Private,
                 Some(p) => return Err(bad(format!("collection `{name}`: unknown privacy `{p}`"))),
             };
+            let parent = series_parent(raw, name, rc, kind)?;
             let mut tags = BTreeSet::new();
             let mut fields = BTreeMap::new();
             for (fname, rf) in &rc.fields {
@@ -211,6 +248,7 @@ impl Schema {
                     delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
                     fields,
                     indexes: rc.indexes.clone(),
+                    parent,
                 },
             );
         }
@@ -576,6 +614,46 @@ by_notebook = ["notebook", "created"]
 id = 13
 kind = "kv"
 "#;
+
+    #[test]
+    fn append_collections_name_a_parent() {
+        let rides = r#"
+version = 1
+[collections.ride]
+id = 1
+[collections.ride.fields]
+name = { tag = 1, type = "text" }
+[collections.track]
+id = 2
+kind = "append"
+parent = "ride"
+[collections.obd_log]
+id = 3
+kind = "append"
+parent = "ride"
+on_delete = "keep"
+[collections.samples]
+id = 4
+kind = "append"
+"#;
+        let s = Schema::from_toml(rides).unwrap();
+        let p = |n: &str| s.collection(n).unwrap().parent.clone();
+        assert_eq!(p("track"), Some(SeriesParent { collection: "ride".into(), on_delete: OnDelete::Cascade }));
+        assert_eq!(p("obd_log").unwrap().on_delete, OnDelete::Keep);
+        assert_eq!(p("samples"), None);
+        let ride = s.collection("ride").unwrap();
+        assert_eq!(ride.cascades(&s).map(|c| c.name.as_str()).collect::<Vec<_>>(), ["track"]);
+
+        let refused = |extra: &str| Schema::from_toml(&format!("{rides}{extra}")).unwrap_err().to_string();
+        assert!(refused("[collections.x]\nid = 9\nkind = \"append\"\nparent = \"nope\"\n").contains("not a table"));
+        assert!(refused("[collections.x]\nid = 9\nkind = \"append\"\nparent = \"track\"\n").contains("not a table"));
+        assert!(refused("[collections.x]\nid = 9\nparent = \"ride\"\n").contains("only append"));
+        assert!(
+            refused("[collections.x]\nid = 9\nkind = \"append\"\non_delete = \"keep\"\n").contains("needs a parent")
+        );
+        let odd = "[collections.x]\nid = 9\nkind = \"append\"\nparent = \"ride\"\non_delete = \"drop\"\n";
+        assert!(refused(odd).contains("unknown on_delete"));
+    }
 
     #[test]
     fn loads_and_defaults() {
