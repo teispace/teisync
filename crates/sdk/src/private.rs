@@ -168,7 +168,7 @@ impl Keys {
             } else {
                 // Another event came first: these arrive through the sync connection. Until they're applied a
                 // rotation isn't known here, so nothing in the space is sealed with the epoch it replaces.
-                self.ring.hold(space, Seq(last));
+                self.ring.hold(&mut store, space, Seq(last))?;
                 false
             }
         };

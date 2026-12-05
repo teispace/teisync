@@ -124,6 +124,9 @@ impl StoreKeyring {
         for (space, device, key) in rows.devices {
             st.devices.insert((space, device), SignPublic(key));
         }
+        for (space, upto) in store.key_holds()? {
+            st.holds.insert(space, upto);
+        }
         Ok(Self { account, device: Arc::new(device), device_id, state: RwLock::new(st) })
     }
 
@@ -253,11 +256,15 @@ impl StoreKeyring {
     /// Seals nothing in `space` until this device has applied its key events up to `upto`. A device that posts a
     /// removal and can't apply it at once (another event came first) would otherwise seal its next writes with
     /// the old epoch, which the removed member can still open.
-    pub fn hold(&self, space: SpaceId, upto: Seq) {
+    /// The hold is stored, so a restart before the events arrive keeps it.
+    pub fn hold(&self, store: &mut Store, space: SpaceId, upto: Seq) -> Result<(), StoreError> {
+        let mut held = upto;
         self.write(|s| {
             let h = s.holds.entry(space).or_insert(upto);
             *h = (*h).max(upto);
+            held = *h;
         });
+        store.set_key_hold(space, held)
     }
 
     /// The members of a space, by identity.
@@ -371,13 +378,14 @@ impl Keyring for StoreKeyring {
         }
         store.keyring_update(space, &u)?;
         let mut changed = applied.is_some();
+        let mut lifted = false;
         self.write(|s| {
             let c = s.cursors.entry(space).or_default();
             *c = (*c).max(seq);
             // A hold lifted: writes waiting on it can be sealed now, even if this event wasn't for this device.
             if s.holds.get(&space).is_some_and(|&upto| *c >= upto) {
                 s.holds.remove(&space);
-                changed = true;
+                lifted = true;
             }
             match applied {
                 Some(Applied::Member(_, _, log)) => {
@@ -394,6 +402,10 @@ impl Keyring for StoreKeyring {
                 None => {}
             }
         });
+        if lifted {
+            store.clear_key_hold(space)?;
+            changed = true;
+        }
         Ok(changed)
     }
 }
@@ -452,11 +464,15 @@ mod tests {
         let remove = alice.remove_events(space, bob_keys.identity_public()).unwrap();
         let before = seq;
         // Posted but not applied yet (another event came first): nothing is sealed with the old epoch meanwhile.
-        alice.hold(space, Seq(seq + remove.len() as u64));
+        alice.hold(&mut sa, space, Seq(seq + remove.len() as u64)).unwrap();
         assert!(alice.current(space).is_none(), "held until the removal is applied");
+        let reopened =
+            StoreKeyring::open(&mut sa, Arc::new(AccountKeys::from_root(alice.account().root().clone()))).unwrap();
+        assert!(reopened.current(space).is_none(), "the hold survives a restart");
         seq = feed(&alice, &mut sa, space, &remove, seq);
         feed(&bob, &mut sb, space, &remove, before);
         assert_eq!(alice.current(space).unwrap().epoch, 1);
+        assert!(sa.key_holds().unwrap().is_empty(), "the hold is lifted and forgotten");
         assert_eq!(bob.current(space).unwrap().epoch, 0, "bob never gets the new key");
         assert_eq!(alice.members(space).len(), 1);
 
