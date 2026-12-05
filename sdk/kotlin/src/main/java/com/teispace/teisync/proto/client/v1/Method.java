@@ -380,6 +380,14 @@ public enum Method
    * <code>METHOD_ATTACH_PATH = 45;</code>
    */
   METHOD_ATTACH_PATH(45),
+  /**
+   * <pre>
+   * FetchToPathRequest -&gt; FetchToPathReply. May download.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_TO_PATH = 46;</code>
+   */
+  METHOD_FETCH_TO_PATH(46),
   UNRECOGNIZED(-1),
   ;
 
@@ -747,6 +755,14 @@ public enum Method
    * <code>METHOD_ATTACH_PATH = 45;</code>
    */
   public static final int METHOD_ATTACH_PATH_VALUE = 45;
+  /**
+   * <pre>
+   * FetchToPathRequest -&gt; FetchToPathReply. May download.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_TO_PATH = 46;</code>
+   */
+  public static final int METHOD_FETCH_TO_PATH_VALUE = 46;
 
 
   @java.lang.Override
@@ -815,6 +831,7 @@ public enum Method
       case 43: return METHOD_QUARANTINED;
       case 44: return METHOD_PENDING;
       case 45: return METHOD_ATTACH_PATH;
+      case 46: return METHOD_FETCH_TO_PATH;
       default: return null;
     }
   }

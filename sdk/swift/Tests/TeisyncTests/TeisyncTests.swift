@@ -315,6 +315,9 @@ final class TeisyncTests: XCTestCase {
         let value = try await client.attach(space: space, path: file.path, mediaType: "video/mp4", name: "clip.bin")
         let back = try await client.fetch(value)
         XCTAssertEqual(back, clip)
+        let copy = dir.appendingPathComponent("copy.bin")
+        try await client.fetch(value, to: copy.path)
+        XCTAssertEqual(try Data(contentsOf: copy), clip)
         do {
             _ = try await client.attach(space: space, path: dir.appendingPathComponent("nope").path, mediaType: "x/y")
             XCTFail("no such file")

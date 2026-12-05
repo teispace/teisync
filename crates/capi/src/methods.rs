@@ -25,6 +25,7 @@ fn sdk(e: teisync::Error) -> Fail {
 macro_rules! remote_methods {
     () => {
         Method::Fetch
+            | Method::FetchToPath
             | Method::AccountCard
             | Method::CreatePrivateSpace
             | Method::StartPrivateSpace
@@ -53,6 +54,15 @@ pub(crate) async fn call_remote(client: &Client, api_url: &str, method: Method, 
         Method::Fetch => {
             let value = convert::value(decode::<pb::FetchRequest>(req)?.value)?;
             pb::FetchReply { data: client.fetch(&value).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::FetchToPath => {
+            let r: pb::FetchToPathRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("fetch_to_path needs a path"));
+            }
+            let value = convert::value(r.value)?;
+            client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
+            pb::FetchToPathReply {}.encode_to_vec()
         }
         Method::AccountCard => {
             let r: pb::AccountCardRequest = decode(req)?;

@@ -414,6 +414,9 @@ class TeisyncClientTest {
                 val file = File(dir, "clip.bin").apply { writeBytes(clip) }
                 val value = client.attachPath(space, file.path, "video/mp4", name = "clip.bin")
                 assertTrue(client.fetch(value).toByteArray().contentEquals(clip))
+                val copy = File(dir, "copy.bin")
+                client.fetchToPath(value, copy.path)
+                assertTrue(copy.readBytes().contentEquals(clip))
                 assertInvalid { client.attachPath(space, File(dir, "nope").path, "x/y") }
             }
         } finally {

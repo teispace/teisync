@@ -48,6 +48,7 @@ import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
+import com.teispace.teisync.proto.client.v1.fetchToPathRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
@@ -561,6 +562,19 @@ public class TeisyncClient(
     /** A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked. */
     public suspend fun fetch(value: Value): ByteString =
         FetchReply.parseFrom(call(Method.METHOD_FETCH, fetchRequest { this.value = value })).data
+
+    /**
+     * Writes a file's bytes (a `blob` field's value) to [path] without holding the file in memory: downloaded chunk
+     * by chunk, each checked. [path] appears only once it is complete; a failed download leaves nothing behind. For
+     * large files; [fetch] for small ones.
+     */
+    public suspend fun fetchToPath(value: Value, path: String) {
+        val request = fetchToPathRequest {
+            this.value = value
+            this.path = path
+        }
+        call(Method.METHOD_FETCH_TO_PATH, request)
+    }
 
     /** Where this device's upload of a file stands, or null when it wasn't uploaded from here. */
     public suspend fun uploadState(value: Value): UploadState? {

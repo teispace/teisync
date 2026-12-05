@@ -222,6 +222,10 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let fetched =
         bob.ok::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value: row.fields.get("photo").cloned() });
     assert_eq!(fetched.data, photo, "bob downloaded and opened the sealed photo");
+    let dest = server.dir.join("bob-photo.jpg");
+    let to_path = pb::FetchToPathRequest { value: row.fields.get("photo").cloned(), path: dest.display().to_string() };
+    let _: pb::FetchToPathReply = bob.ok(Method::FetchToPath, &to_path);
+    assert_eq!(std::fs::read(&dest).unwrap(), photo, "and wrote it to disk");
 
     // Private spaces: Alice creates one, adds Bob by his derived account id, then removes him by identity.
     let account_of = |subject: &str| {

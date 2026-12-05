@@ -63,6 +63,7 @@ fn method_ids_are_frozen() {
         (Method::Quarantined, 43),
         (Method::Pending, 44),
         (Method::AttachPath, 45),
+        (Method::FetchToPath, 46),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

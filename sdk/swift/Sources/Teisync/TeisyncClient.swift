@@ -595,6 +595,16 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.data
     }
 
+    /// Writes a file's bytes (a `blob` field's value) to `path` without holding the file in memory: downloaded
+    /// chunk by chunk, each checked. `path` appears only once it is complete; a failed download leaves nothing
+    /// behind. For large files; `fetch(_:)` for small ones.
+    public func fetch(_ value: Value, to path: String) async throws {
+        var req = Teisync_Client_V1_FetchToPathRequest()
+        req.value = value
+        req.path = path
+        let _: Teisync_Client_V1_FetchToPathReply = try await call(.fetchToPath, req)
+    }
+
     /// Where this device's upload of a file stands, or nil when it wasn't uploaded from here.
     public func uploadState(_ value: Value) async throws -> UploadState? {
         var req = Teisync_Client_V1_UploadStateRequest()

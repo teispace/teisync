@@ -652,7 +652,7 @@ fn the_outbox_and_what_didnt_sync() {
 }
 
 #[test]
-fn attach_a_file_from_a_path() {
+fn attach_from_and_fetch_to_a_path() {
     let dir = std::env::temp_dir().join(format!("teisync-capi-files-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("clip.bin");
@@ -676,8 +676,17 @@ fn attach_a_file_from_a_path() {
         Some(pb::FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files").display().to_string() });
     let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), files, ..Default::default() }).unwrap().0;
     let value = e.call::<pb::AttachReply>(Method::AttachPath, &req).unwrap().value;
-    let back = e.call::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value }).unwrap();
+    let back = e.call::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value: value.clone() }).unwrap();
     assert_eq!(back.data, clip);
+    let copy = dir.join("copy.bin");
+    let to_path = pb::FetchToPathRequest { value: value.clone(), path: copy.display().to_string() };
+    let _: pb::FetchToPathReply = e.call(Method::FetchToPath, &to_path).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), clip);
+    let nowhere = pb::FetchToPathRequest { value, path: String::new() };
+    assert_eq!(e.call::<pb::FetchToPathReply>(Method::FetchToPath, &nowhere).unwrap_err().code(), ErrorCode::Invalid);
+    let not_a_file = pb::FetchToPathRequest { value: Some(Value::from("text").into()), path: to_path.path };
+    let err = e.call::<pb::FetchToPathReply>(Method::FetchToPath, &not_a_file).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
     let missing = pb::AttachPathRequest { path: dir.join("nope").display().to_string(), ..req.clone() };
     assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &missing).unwrap_err().code(), ErrorCode::Invalid);
     let empty = pb::AttachPathRequest { path: String::new(), ..req };

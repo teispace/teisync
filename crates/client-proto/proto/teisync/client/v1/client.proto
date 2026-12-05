@@ -105,6 +105,8 @@ enum Method {
   METHOD_PENDING = 44;
   // AttachPathRequest -> AttachReply. Needs OpenRequest.files.
   METHOD_ATTACH_PATH = 45;
+  // FetchToPathRequest -> FetchToPathReply. May download.
+  METHOD_FETCH_TO_PATH = 46;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1145,3 +1147,16 @@ message AttachPathRequest {
   // Its name, if it has one.
   optional string name = 5;
 }
+
+// Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
+// the whole checked against the file's hash. The path appears only once it is complete; a failed download leaves
+// nothing behind. For large files; FETCH for small ones.
+message FetchToPathRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+  // Where to write it on this device.
+  string path = 2;
+}
+
+// The file is at the path.
+message FetchToPathReply {}
