@@ -5,16 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jsonwebtoken::{EncodingKey, Header, encode};
-use teisync::{Client, Config, Schema, SpaceId, SyncStatus, Value, WsTransport};
+use teisync::{Client, Config, FileMode, FilesConfig, Schema, SpaceId, SyncStatus, UploadState, Value, WsTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" } }
+fields = { body = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" }, clip = { tag = 3, type = "blob" } }
 "#;
 const SECRET: &str = "a dev-only secret of at least thirty-two bytes";
+const FILES_SECRET: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const ADMIN: &str = "an-admin-token-that-is-long-enough-1234";
 const TENANT: &str = "0193a1b2-0000-7000-8000-000000000001";
 
@@ -40,6 +41,7 @@ async fn http(addr: &str, method: &str, path: &str, auth: &str, body: &str) -> (
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: admin, sync, backend writes, files
 async fn the_binary_serves_sync_and_admin() {
     let dir = std::env::temp_dir().join(format!("teisync-smoke-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -61,7 +63,13 @@ id = "{TENANT}"
 issuer = "https://auth.test"
 audiences = ["teisync"]
 hs256_dev_secret = "{SECRET}"
+[files]
+store = "fs"
+dir = "{files}"
+public_url = "http://{addr}"
+secret = "{FILES_SECRET}"
 "#,
+            files = dir.join("objects").display(),
             schema = dir.join("schema.toml").display(),
             db = dir.join("data.db").display()
         ),
@@ -93,8 +101,14 @@ hs256_dev_secret = "{SECRET}"
 
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let url = format!("ws://{addr}/v1/sync");
-    let a = Client::open(Config::new(schema.clone()).token(token("rider-1")), WsTransport::new(&url)).unwrap();
-    let b = Client::open(Config::new(schema).token(token("rider-1")), WsTransport::new(&url)).unwrap();
+    let files = |name: &str| FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
+    let a = Client::open(
+        Config::new(schema.clone()).token(token("rider-1")).files(files("a-files")),
+        WsTransport::new(&url),
+    )
+    .unwrap();
+    let b = Client::open(Config::new(schema).token(token("rider-1")).files(files("b-files")), WsTransport::new(&url))
+        .unwrap();
     a.start();
     b.start();
     for c in [&a, &b] {
@@ -137,6 +151,38 @@ hs256_dev_secret = "{SECRET}"
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(ok, "a got the backend's note");
+
+    // Files: a sealed photo (two chunks) and a direct clip; the record syncs at once, the bytes follow.
+    let photo: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    let clip = b"not really a video".to_vec();
+    let p = a.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("ride.jpg".into())).unwrap();
+    let c = a.attach(space, &clip, FileMode::Direct, "video/mp4", None).unwrap();
+    let (rec, _) = a
+        .write(space, |w| w.create("note", [("body", "with files".into()), ("photo", p.clone()), ("clip", c.clone())]))
+        .unwrap();
+    let mut done = false;
+    for _ in 0..500 {
+        if a.upload_state(&p).unwrap() == Some(UploadState::Done)
+            && a.upload_state(&c).unwrap() == Some(UploadState::Done)
+        {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(done, "uploaded: {:?} {:?}", a.upload_state(&p), a.upload_state(&c));
+    let mut row = None;
+    for _ in 0..250 {
+        row = b.read(|s| s.get(space, "note", rec)).unwrap();
+        if row.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let row = row.expect("b got the note with files");
+    assert_eq!(b.fetch(&row.get("photo")).await.unwrap(), photo, "b downloaded and opened the sealed photo");
+    assert_eq!(b.fetch(&row.get("clip")).await.unwrap(), clip, "b downloaded the direct clip");
+    assert_eq!(b.fetch(&row.get("clip")).await.unwrap(), clip, "and again from its cache");
 
     drop((a, b));
     child.kill().await.unwrap();

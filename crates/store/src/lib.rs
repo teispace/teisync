@@ -13,12 +13,14 @@
 mod codec;
 mod engine;
 mod error;
+mod files;
 mod read;
 mod store;
 mod tags;
 mod write;
 
 pub use error::StoreError;
+pub use files::{FileObject, NewUpload, Upload, UploadState, staged_name};
 pub use read::Row;
 pub use store::{Quarantined, Store};
 pub use tags::ChangeTags;

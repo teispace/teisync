@@ -18,17 +18,21 @@
 //! keeps one connection to the server, pushes the outbox, pulls other devices' changes and reconnects with backoff.
 
 mod driver;
+#[cfg(feature = "files")]
+mod files;
 mod transport;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(feature = "files")]
+pub use files::{FileMode, FilesConfig};
 pub use teisync_client::SyncStatus;
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, Value,
 };
 pub use teisync_schema::Schema;
-pub use teisync_store::{ChangeTags, Row, Store, StoreError, Writer};
+pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Writer};
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
 pub use transport::WsTransport;
@@ -64,6 +68,8 @@ pub struct Config {
     token: String,
     build: String,
     clock: Arc<dyn Clock>,
+    #[cfg(feature = "files")]
+    files: Option<FilesConfig>,
 }
 
 impl std::fmt::Debug for Config {
@@ -81,6 +87,8 @@ impl Config {
             token: String::new(),
             build: concat!("teisync-rust/", env!("CARGO_PKG_VERSION")).into(),
             clock: Arc::new(SystemClock),
+            #[cfg(feature = "files")]
+            files: None,
         }
     }
 
@@ -102,6 +110,14 @@ impl Config {
     #[must_use]
     pub fn build(mut self, build: impl Into<String>) -> Self {
         self.build = build.into();
+        self
+    }
+
+    /// Turns on files: the server's base URL and a local directory for staged uploads and the cache.
+    #[must_use]
+    #[cfg(feature = "files")]
+    pub fn files(mut self, files: FilesConfig) -> Self {
+        self.files = Some(files);
         self
     }
 
@@ -129,6 +145,8 @@ pub struct Client {
     cmds: mpsc::UnboundedSender<Cmd>,
     status: watch::Receiver<SyncStatus>,
     changes: broadcast::Sender<ChangeTags>,
+    #[cfg(feature = "files")]
+    files: Option<Arc<files::Files>>,
 }
 
 impl Client {
@@ -151,29 +169,58 @@ impl Client {
         let d = driver::Driver::new(
             store.clone(),
             Arc::new(transport),
-            config.clock,
+            config.clock.clone(),
             &config.token,
             &config.build,
             seed,
             status_tx,
         );
+        #[cfg(feature = "files")]
+        let files = match config.files {
+            Some(fc) => {
+                let f = Arc::new(files::Files::new(fc, &config.token, store.clone(), config.clock.clone())?);
+                rt.spawn(f.clone().run());
+                Some(f)
+            }
+            None => None,
+        };
         rt.spawn(d.run(rx));
-        Ok(Self { store, cmds, status, changes })
+        Ok(Self {
+            store,
+            cmds,
+            status,
+            changes,
+            #[cfg(feature = "files")]
+            files,
+        })
     }
 
     /// Starts syncing.
     pub fn start(&self) {
+        #[cfg(feature = "files")]
+        if let Some(f) = &self.files {
+            f.set_on(true);
+        }
         let _ = self.cmds.send(Cmd::Start);
     }
 
     /// Stops syncing and closes the connection; local reads and writes keep working.
     pub fn stop(&self) {
+        #[cfg(feature = "files")]
+        if let Some(f) = &self.files {
+            f.set_on(false);
+        }
         let _ = self.cmds.send(Cmd::Stop);
     }
 
     /// Replaces the sign-in token (used from the next handshake).
     pub fn set_token(&self, token: impl Into<String>) {
-        let _ = self.cmds.send(Cmd::Token(token.into()));
+        let token = token.into();
+        #[cfg(feature = "files")]
+        if let Some(f) = &self.files {
+            f.set_token(&token);
+        }
+        let _ = self.cmds.send(Cmd::Token(token));
     }
 
     /// Writes in one local transaction; the change syncs in the background.
@@ -203,5 +250,40 @@ impl Client {
     /// these collections).
     pub fn changes(&self) -> broadcast::Receiver<ChangeTags> {
         self.changes.subscribe()
+    }
+
+    /// Attaches a file: returns the value for a `blob` field and uploads the bytes in the background (they are
+    /// staged on this device until then). Write the value in the same space.
+    #[cfg(feature = "files")]
+    pub fn attach(
+        &self,
+        space: SpaceId,
+        bytes: &[u8],
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach(space, bytes, mode, media_type, name)
+    }
+
+    /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
+    #[cfg(feature = "files")]
+    pub async fn fetch(&self, value: &Value) -> Result<Vec<u8>, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch(b).await
+    }
+
+    /// Where this device's upload of a file stands (`None`: not uploaded from here).
+    #[cfg(feature = "files")]
+    pub fn upload_state(&self, value: &Value) -> Result<Option<UploadState>, Error> {
+        let Value::Blob(b) = value else { return Ok(None) };
+        let blob =
+            teisync_blobs::BlobRef::from_bytes(b).map_err(|e| Error::Store(StoreError::Invalid(e.to_string())))?;
+        self.read(|s| s.upload_state(*blob.blob_id.as_bytes()))
+    }
+
+    #[cfg(feature = "files")]
+    fn files(&self) -> Result<&files::Files, Error> {
+        self.files.as_deref().ok_or_else(|| Error::Store(StoreError::Invalid("files aren't configured".into())))
     }
 }

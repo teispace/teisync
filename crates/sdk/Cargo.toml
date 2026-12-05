@@ -10,13 +10,20 @@ keywords = ["sync", "local-first", "offline", "sqlite", "crdt"]
 categories = ["database", "asynchronous"]
 
 [features]
-default = ["ws"]
+default = ["ws", "files"]
 ## A built-in WebSocket transport (rustls, webpki roots).
 ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
+## Files: attach, upload in the background, fetch (reqwest, rustls with ring).
+files = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:teisync-blobs", "dep:serde", "dep:serde_json", "tokio/fs"]
 
 [dependencies]
 futures-util = { workspace = true, optional = true, features = ["sink"] }
 rustls = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["rustls-no-provider", "json"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+teisync-blobs = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 teisync-client.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
