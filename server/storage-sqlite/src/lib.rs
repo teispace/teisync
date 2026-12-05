@@ -14,11 +14,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
+    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
+    ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
+    StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -34,7 +35,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0008_sessions.sql"),
     include_str!("0009_sessions_device.sql"),
     include_str!("0010_space_bytes.sql"),
-    include_str!("0011_events.sql"),
+    include_str!("0011_buckets.sql"),
+    include_str!("0012_events.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -292,8 +294,19 @@ fn space_info(
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 10] =
-    ["changes", "dedupe", "device_seqs", "members", "records", "key_events", "windows", "outbox", "blobs", "spaces"];
+const SPACE_TABLES: [&str; 11] = [
+    "changes",
+    "dedupe",
+    "device_seqs",
+    "members",
+    "records",
+    "bucket_rows",
+    "key_events",
+    "windows",
+    "outbox",
+    "blobs",
+    "spaces",
+];
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
     conn.prepare_cached(
@@ -1383,6 +1396,165 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn bucket_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        b: BucketId,
+        read: BucketRead,
+    ) -> Result<BucketPage, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            // Without a record, nothing more of the position's commit: a collection past every real one.
+            let (coll, rec) = read
+                .after
+                .key
+                .map_or((i64::from(u32::MAX) + 1, Vec::new()), |(c, r)| (i64::from(c.0), r.as_bytes().to_vec()));
+            let rows_max = read.limit.rows.max(1);
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT b.coll, b.rec, b.seq, b.present, b.sort, r.body FROM bucket_rows b
+                     LEFT JOIN records r ON r.tenant_id = b.tenant_id AND r.space_id = b.space_id
+                       AND r.coll = b.coll AND r.rec = b.rec
+                     WHERE b.tenant_id = ?1 AND b.space_id = ?2 AND b.bucket = ?3
+                       AND (b.seq > ?4 OR (b.seq = ?4 AND (b.coll > ?5 OR (b.coll = ?5 AND b.rec > ?6))))
+                       AND (?7 = 0 OR (b.present = 1 AND (?8 IS NULL OR b.sort >= ?8)))
+                     ORDER BY b.seq, b.coll, b.rec LIMIT ?9",
+                )
+                .db()?;
+            let mut q = stmt
+                .query(params![
+                    t.as_bytes(),
+                    s.as_bytes(),
+                    b.0,
+                    read.after.seq.0 as i64,
+                    coll,
+                    rec,
+                    read.present_only,
+                    read.min_sort,
+                    i64::from(rows_max) + 1
+                ])
+                .db()?;
+            let mut rows = Vec::new();
+            let (mut bytes, mut more) = (0usize, false);
+            while let Some(r) = q.next().db()? {
+                if rows.len() == rows_max as usize {
+                    more = true;
+                    break;
+                }
+                let present: bool = r.get(3).db()?;
+                let body: Option<Vec<u8>> = if present { r.get(5).db()? } else { None };
+                bytes += body.as_ref().map_or(0, Vec::len);
+                if !rows.is_empty() && bytes > read.limit.bytes as usize {
+                    more = true;
+                    break;
+                }
+                let rec: Vec<u8> = r.get(1).db()?;
+                rows.push(BucketRow {
+                    key: RecordKey {
+                        coll: CollectionId(r.get::<_, i64>(0).db()? as u32),
+                        rec: id(&rec, RecordId::from_slice, "record id")?,
+                    },
+                    seq: Seq(r.get::<_, i64>(2).db()? as u64),
+                    present: present && body.is_some(),
+                    sort: r.get(4).db()?,
+                    body,
+                });
+            }
+            Ok(BucketPage { rows, head: info.seq, floor: info.floor, more })
+        })
+        .await
+    }
+
+    async fn bucket_index(&self, t: TenantId, s: SpaceId, rows: &[(BucketUpsert, Seq)]) -> Result<(), StoreError> {
+        let rows = rows.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            for (b, seq) in &rows {
+                upsert_bucket_row(&tx, t, s, b, *seq, true)?;
+            }
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn records_scan(
+        &self,
+        coll: CollectionId,
+        after: Option<(TenantId, SpaceId, RecordId)>,
+        limit: u32,
+    ) -> Result<Vec<ScannedRecord>, StoreError> {
+        call(&self.reader, move |conn| {
+            let (at, asp, ar) = after.map_or((Vec::new(), Vec::new(), Vec::new()), |(t, s, r)| {
+                (t.as_bytes().to_vec(), s.as_bytes().to_vec(), r.as_bytes().to_vec())
+            });
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT tenant_id, space_id, rec, seq, deleted, body FROM records
+                     WHERE coll = ?1 AND (tenant_id, space_id, rec) > (?2, ?3, ?4)
+                     ORDER BY tenant_id, space_id, rec LIMIT ?5",
+                )
+                .db()?;
+            let mut q = stmt.query(params![coll.0, at, asp, ar, limit.max(1)]).db()?;
+            let mut out = Vec::new();
+            while let Some(r) = q.next().db()? {
+                let (tb, sb, rb): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0).db()?, r.get(1).db()?, r.get(2).db()?);
+                let key = RecordKey { coll, rec: id(&rb, RecordId::from_slice, "record id")? };
+                out.push(ScannedRecord {
+                    tenant: id(&tb, TenantId::from_slice, "tenant id")?,
+                    space: id(&sb, SpaceId::from_slice, "space id")?,
+                    row: record_row(key, r.get(3).db()?, r.get(4).db()?, r.get(5).db()?),
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
+        call(&self.reader, move |conn| {
+            let raw: Vec<Vec<u8>> = conn
+                .prepare_cached("SELECT rule FROM rules_built")
+                .db()?
+                .query_map([], |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.iter().map(|b| <[u8; 16]>::try_from(b.as_slice()).map_err(|_| corrupt("rule id"))).collect()
+        })
+        .await
+    }
+
+    async fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute("INSERT OR REPLACE INTO rules_built (rule, built_ms) VALUES (?1, ?2)", params![rule, now_ms])
+                .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn rules_retire(&self, keep: &[[u8; 16]]) -> Result<u64, StoreError> {
+        let keep = keep.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let marks = (1..=keep.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+            let args = rusqlite::params_from_iter(keep.iter());
+            let n = if keep.is_empty() {
+                tx.execute("DELETE FROM rules_built", []).db()?;
+                tx.execute("DELETE FROM bucket_rows", []).db()?
+            } else {
+                tx.execute(&format!("DELETE FROM rules_built WHERE rule NOT IN ({marks})"), args).db()?;
+                let args = rusqlite::params_from_iter(keep.iter());
+                tx.execute(&format!("DELETE FROM bucket_rows WHERE rule NOT IN ({marks})"), args).db()?
+            };
+            tx.commit().db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
     async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
         call(&self.reader, |conn| {
             conn.prepare_cached("SELECT feed, spec, updated_ms FROM event_feeds ORDER BY feed")
@@ -1549,6 +1721,11 @@ impl SyncStore for SqliteStore {
             let n = tx.execute("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute(
+                "DELETE FROM bucket_rows WHERE tenant_id = ?1 AND space_id = ?2 AND present = 0 AND seq < ?3",
+                key,
+            )
+            .db()?;
+            tx.execute(
                 "UPDATE spaces SET floor = ?3, bytes = MAX(bytes - ?4, 0) WHERE tenant_id = ?1 AND space_id = ?2",
                 params![t.as_bytes(), s.as_bytes(), before.0 as i64, freed],
             )
@@ -1639,6 +1816,44 @@ fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> R
     Ok(v.map(|v| DeviceSeq(v as u64)))
 }
 
+/// Writes one bucket row at `seq`; with `if_newer`, only over a row from an earlier commit.
+fn upsert_bucket_row(
+    conn: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    b: &BucketUpsert,
+    seq: Seq,
+    if_newer: bool,
+) -> Result<(), StoreError> {
+    let sql = if if_newer {
+        "INSERT INTO bucket_rows (tenant_id, space_id, bucket, coll, rec, seq, present, sort, rule)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (tenant_id, space_id, bucket, coll, rec) DO UPDATE SET seq = excluded.seq,
+           present = excluded.present, sort = excluded.sort, rule = excluded.rule
+         WHERE excluded.seq > bucket_rows.seq"
+    } else {
+        "INSERT INTO bucket_rows (tenant_id, space_id, bucket, coll, rec, seq, present, sort, rule)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (tenant_id, space_id, bucket, coll, rec) DO UPDATE SET seq = excluded.seq,
+           present = excluded.present, sort = excluded.sort, rule = excluded.rule"
+    };
+    conn.prepare_cached(sql)
+        .db()?
+        .execute(params![
+            t.as_bytes(),
+            s.as_bytes(),
+            b.bucket.0,
+            b.key.coll.0,
+            b.key.rec.as_bytes(),
+            seq.0 as i64,
+            b.present,
+            b.sort,
+            b.rule
+        ])
+        .db()?;
+    Ok(())
+}
+
 fn commit_batch(
     conn: &mut Connection,
     t: TenantId,
@@ -1722,6 +1937,9 @@ fn commit_batch(
         .db()?
         .execute(params![tb, sb, r.key.coll.0, r.key.rec.as_bytes(), plan.head.0 as i64, r.deleted, r.body])
         .db()?;
+    }
+    for b in &batch.buckets {
+        upsert_bucket_row(&tx, t, s, b, plan.head, false)?;
     }
     for m in &batch.members {
         upsert_member(&tx, t, s, m)?;

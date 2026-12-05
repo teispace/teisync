@@ -189,6 +189,9 @@ message Subscribe {
   // The same as a Bloom filter (teisync_foundation::Bloom bytes) for long lists; a false positive is caught by
   // Window.checksum.
   bytes have_filter = 7;
+  // For a sync-rule stream: the device's position in each bucket it holds (scope.bucket is the bucket id in hex,
+  // cursor a teisync_foundation::BucketPos).
+  repeated Position positions = 8;
 }
 
 // C to S: ends a subscription.
@@ -205,6 +208,9 @@ message StreamStatus {
   repeated Scope scopes = 2;
   // Set when the subscription failed.
   Error error = 3;
+  // A sync-rule stream's time window: the field (Unix milliseconds; 0 = none) and how far back it reaches.
+  uint32 since_field = 4;
+  uint64 since_window_ms = 5;
 }
 
 // C to S: change sets to accept, ordered per space.
@@ -305,6 +311,13 @@ message SnapshotPage {
   bytes next_page_token = 6;
   // The priority band this page belongs to.
   uint32 priority = 7;
+  // For a sync-rule bucket (scope.bucket is its id in hex; page_token and next_page_token are the positions before
+  // and after the page, as teisync_foundation::BucketPos): the subscription.
+  uint64 subscription_id = 8;
+  // Records that left the bucket.
+  repeated RecordKey removed = 9;
+  // The device's position was too old: drop what it holds of the bucket and read it again from this page.
+  bool reset = 10;
 }
 
 // S to C: a scope is consistent up to seq.

@@ -45,8 +45,12 @@ mod ws {
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
     use super::{BoxFuture, Link, Transport};
+
+    /// Frames waiting in each direction between the socket and the engine.
+    const LINK_FRAMES: usize = 64;
 
     /// A WebSocket to `wss://…/sync` (rustls with the web PKI roots). The token travels in `Hello`, never the URL.
     #[derive(Clone, Debug)]
@@ -73,27 +77,42 @@ mod ws {
                 let ua = concat!("teisync/", env!("CARGO_PKG_VERSION"));
                 req.headers_mut().insert("user-agent", HeaderValue::from_static(ua));
                 req.headers_mut().insert("sec-websocket-protocol", HeaderValue::from_static("teisync.v1"));
-                let (socket, _) = tokio_tungstenite::connect_async(req).await.map_err(std::io::Error::other)?;
+                // Frames past the protocol's limit are refused while they arrive, never buffered whole.
+                let limit = teisync_proto::MAX_FRAME_BYTES;
+                let config = WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
+                let (socket, _) = tokio_tungstenite::connect_async_with_config(req, Some(config), false)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 let (mut sink, mut stream) = socket.split();
-                let (link, mut far) = Link::pair(64);
+                let (link, mut far) = Link::pair(LINK_FRAMES);
+                // Reading and writing run side by side: a server slow to read never stops this device from reading
+                // it, and a busy engine never stops it from writing. Either side ending ends both.
                 tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            out = far.rx.recv() => {
-                                let Some(bytes) = out else {
-                                    let _ = sink.close().await;
-                                    break;
-                                };
-                                if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                                    break;
+                    let read = async {
+                        while let Some(Ok(msg)) = stream.next().await {
+                            match msg {
+                                // Waits while the engine is busy: the server then waits on TCP.
+                                Message::Binary(b) => {
+                                    if far.tx.send(b.to_vec()).await.is_err() {
+                                        break;
+                                    }
                                 }
+                                Message::Close(_) => break,
+                                Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
                             }
-                            msg = stream.next() => match msg {
-                                Some(Ok(Message::Binary(b))) => if far.tx.send(b.to_vec()).await.is_err() { break },
-                                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_))) => {}
-                                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                            },
                         }
+                    };
+                    let write = async {
+                        while let Some(bytes) = far.rx.recv().await {
+                            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = sink.close().await;
+                    };
+                    tokio::select! {
+                        () = read => {}
+                        () = write => {}
                     }
                 });
                 Ok(link)

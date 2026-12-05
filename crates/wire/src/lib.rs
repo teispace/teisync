@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
-    SpaceStatus, Value,
+    AccountId, BucketId, BucketPos, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, FieldTag, RecordId, Seq,
+    SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Value,
 };
 use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
@@ -91,6 +91,45 @@ fn space_of(scope: Option<&pb::Scope>) -> Result<SpaceId, ProtoError> {
 
 fn scope(space: SpaceId) -> pb::Scope {
     pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }
+}
+
+/// A sync-rule bucket's scope: the space, and the bucket id in hex.
+fn bucket_scope(space: SpaceId, bucket: BucketId) -> pb::Scope {
+    pb::Scope { space_id: space.as_bytes().to_vec(), bucket: bucket.hex() }
+}
+
+fn bucket_of(scope: Option<&pb::Scope>) -> Result<(SpaceId, BucketId), ProtoError> {
+    let space = space_of(scope)?;
+    let bucket = scope.and_then(|s| BucketId::from_hex(&s.bucket)).ok_or(ProtoError::Missing("scope.bucket"))?;
+    Ok((space, bucket))
+}
+
+fn bucket_pos(bytes: &[u8], what: &'static str) -> Result<BucketPos, ProtoError> {
+    if bytes.is_empty() {
+        return Ok(BucketPos::START);
+    }
+    BucketPos::decode(bytes).ok_or(ProtoError::Missing(what))
+}
+
+fn record_keys_to_pb(keys: Vec<(CollectionId, RecordId)>) -> Vec<pb::RecordKey> {
+    keys.into_iter().map(|(c, r)| pb::RecordKey { coll: c.0, id: r.as_bytes().to_vec() }).collect()
+}
+
+fn record_keys_from_pb(
+    keys: &[pb::RecordKey],
+    what: &'static str,
+) -> Result<Vec<(CollectionId, RecordId)>, ProtoError> {
+    keys.iter().map(|k| Ok((CollectionId(k.coll), RecordId::from_bytes(id16(&k.id, what)?)))).collect()
+}
+
+fn plain_records(records: Vec<pb::SnapshotRecord>) -> Result<Vec<Record>, ProtoError> {
+    records
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Some(pb::snapshot_record::Body::Plain(m)) => Some(Record::try_from(m)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The bucket name of a space's key log scope.
@@ -308,15 +347,24 @@ impl ClientCodec {
                 ttl_ms,
                 account_id: Vec::new(),
             }),
-            Outgoing::Subscribe { id, stream, params, have, have_filter } => Body::Subscribe(pb::Subscribe {
-                subscription_id: id,
-                stream,
-                params: params_to_pb(params),
-                priority: 0,
-                ttl_secs: 0,
-                have,
-                have_filter,
-            }),
+            Outgoing::Subscribe { id, stream, params, have, have_filter, positions } => {
+                Body::Subscribe(pb::Subscribe {
+                    subscription_id: id,
+                    stream,
+                    params: params_to_pb(params),
+                    priority: 0,
+                    ttl_secs: 0,
+                    have,
+                    have_filter,
+                    positions: positions
+                        .into_iter()
+                        .map(|(space, bucket, pos)| pb::Position {
+                            scope: Some(bucket_scope(space, bucket)),
+                            cursor: pos.encode(),
+                        })
+                        .collect(),
+                })
+            }
             Outgoing::Unsubscribe { id } => Body::Unsubscribe(pb::Unsubscribe { subscription_id: id }),
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
         }))
@@ -385,8 +433,26 @@ impl ClientCodec {
                 Some(e) => {
                     Incoming::StreamError { id: st.subscription_id, kind: error_kind(e.code), message: e.message }
                 }
-                None => return Ok(None),
+                None => Incoming::StreamStatus {
+                    id: st.subscription_id,
+                    buckets: st.scopes.iter().map(|s| bucket_of(Some(s))).collect::<Result<_, _>>()?,
+                    since: (st.since_field != 0).then_some((FieldTag(st.since_field), st.since_window_ms)),
+                },
             },
+            Body::SnapshotPage(p) if p.subscription_id != 0 => {
+                let (space, bucket) = bucket_of(p.scope.as_ref())?;
+                Incoming::Rows {
+                    id: p.subscription_id,
+                    space,
+                    bucket,
+                    after: bucket_pos(&p.page_token, "snapshot_page.page_token")?,
+                    upto: bucket_pos(&p.next_page_token, "snapshot_page.next_page_token")?,
+                    removed: record_keys_from_pb(&p.removed, "snapshot_page.removed")?,
+                    records: plain_records(p.records)?,
+                    reset: p.reset,
+                    more: p.has_more,
+                }
+            }
             Body::Window(w) => window_from_pb(w)?,
             _ => return Ok(None),
         }))
@@ -480,6 +546,14 @@ impl ServerCodec {
                 params: params_from_pb(sub.params)?,
                 have: sub.have,
                 have_filter: sub.have_filter,
+                positions: sub
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        let (space, bucket) = bucket_of(p.scope.as_ref())?;
+                        Ok((space, bucket, bucket_pos(&p.cursor, "position.cursor")?))
+                    })
+                    .collect::<Result<_, ProtoError>>()?,
             }),
             Body::Unsubscribe(u) => ClientFrame::Msg(Outgoing::Unsubscribe { id: u.subscription_id }),
             _ => return Ok(None),
@@ -556,10 +630,36 @@ impl ServerCodec {
                     request_id: id,
                     retry_after_ms: 0,
                 }),
+                since_field: 0,
+                since_window_ms: 0,
             }),
             Incoming::Window { id, space, list_version, ids, records, checksum } => {
                 Body::Window(window_to_pb(id, space, list_version, ids, records, checksum))
             }
+            Incoming::Rows { id, space, bucket, after, upto, records, removed, reset, more } => {
+                Body::SnapshotPage(pb::SnapshotPage {
+                    scope: Some(bucket_scope(space, bucket)),
+                    snapshot_seq: upto.seq.0,
+                    page_token: after.encode(),
+                    records: records
+                        .into_iter()
+                        .map(|r| pb::SnapshotRecord { body: Some(pb::snapshot_record::Body::Plain(r.into())) })
+                        .collect(),
+                    has_more: more,
+                    next_page_token: upto.encode(),
+                    priority: 0,
+                    subscription_id: id,
+                    removed: record_keys_to_pb(removed),
+                    reset,
+                })
+            }
+            Incoming::StreamStatus { id, buckets, since } => Body::StreamStatus(pb::StreamStatus {
+                subscription_id: id,
+                scopes: buckets.into_iter().map(|(s, b)| bucket_scope(s, b)).collect(),
+                error: None,
+                since_field: since.map_or(0, |(f, _)| f.0),
+                since_window_ms: since.map_or(0, |(_, w)| w),
+            }),
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
         }))
     }

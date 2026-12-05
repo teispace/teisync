@@ -225,6 +225,14 @@ by_notebook = ["notebook", "created"]
 id = 13
 kind = "kv"
 
+[spaces.team]               # a space kind; sync = "rules": devices hold only what their streams select (§6.3.1)
+sync = "rules"
+
+[streams.my_open_notes]     # a sync rule: compiled into shared buckets on the server
+collection = "note"
+where = { rating = { ge = 3.0 } }
+by = { notebook = "param:notebook" }
+
 [channels.location]         # ephemeral: never stored (§6.6)
 max_bytes = 256             # payload limit before sealing; default 1024, at most 3072
 per_second = 2              # per connection; a burst of twice that; default 5, at most 50
@@ -255,12 +263,12 @@ range, so the server tells a too-old client to update rather than letting it cor
 |---|---|---|
 | C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors |
 | S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles |
-| C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL |
-| S→C | `StreamStatus` | resolved spaces and buckets per stream, or an error |
+| C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
+| S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
 | C→S | `Push` | change sets, ordered per space |
 | S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
 | S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
-| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, `has_more` |
+| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
 | S→C | `Checkpoint` | seq and checksum per space or bucket; `complete` or `partial{priority}` |
 | S→C | `Window` | feed: `list_version`, ordered ids, existence filter |
 | C→S | `Fetch` | on-demand records, older pages |
@@ -279,10 +287,78 @@ range, so the server tells a too-old client to update rather than letting it cor
 - **Auto-subscribed:** the `instant` and `pinned` collections of the account's spaces. **Explicit:** `lazy` and
   `on_demand` collections, feeds, one post's comments.
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
-- Streams in readable and server spaces resolve to **shared buckets**, so many subscribers read one log. There is a
-  cursor per bucket, so overlapping streams never download twice.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
   leaves.
+
+#### 6.3.1 Sync rules (partial replication)
+
+A space kind declared `sync = "rules"` is never sent to devices whole. Each device holds only the records its
+subscribed streams select for its account. Streams are declared with the schema (§5), so the rules live on the
+server next to the data they filter:
+
+```toml
+[spaces.team]
+sync = "rules"                     # full (default) | rules
+
+[streams.my_open_tasks]
+collection = "task"
+kinds = ["team"]                   # space kinds it reads; empty: every readable or server space of the account
+where = { status = "open" }        # static filters, ANDed: a value, a list (any of), or { ne | lt | le | gt | ge = v }
+by = { owner = "account" }         # bucket keys: "account" (the subscriber) or "param:<name>" (from the device)
+since = { field = "due", days = 90 } # optional: only records whose i64 ms field is within the last N days
+who = "members"                    # members (default) | anyone (server spaces only)
+```
+
+- **Buckets.** A rule compiles into shared buckets. When a commit is accepted, the server checks each record the
+  commit touched against the static filters, and its `by` fields' values name the buckets it is in: one per value,
+  one per element of a set field. A subscriber's own key (its account and the parameters it passes) names exactly
+  one bucket per space, so overlapping subscribers read one bucket and many devices share the work. The server keeps
+  a row per (bucket, record): the sequence number of the commit that last put the record in or took it out, whether
+  it is in, and the `since` field's value. Rows are written in the same transaction as the commit, so a bucket never
+  disagrees with the log. Ids are derived **[frozen]**: `RuleId = SHA-256("teisync/v1/rule" ‖ the canonical
+  definition)[..16]` over what decides membership, and `BucketId = SHA-256("teisync/v1/bucket" ‖ rule id ‖ the key
+  values)[..16]`. A changed rule has new ids; its buckets are built from the materialised records at start-up
+  (`build_rules`) and devices read them from the start. An operator retires an old rule's rows with `retire_rules`.
+- **Moving in and out.** A record that stops matching (its status changes, its owner changes, it is deleted, it is
+  moved to another space) gets a row saying "out" at that sequence number. A device reading the bucket is told to
+  drop it, unless something else keeps it (below). A record that starts matching is sent whole.
+- **Subscribing.** `Subscribe` carries the stream name, parameters and the positions the device holds per (space,
+  bucket). The answer is `SnapshotPage` frames with the subscription id (rows: records in, `removed` ids, `reset`,
+  `after`/`upto` positions in the page tokens), then a `StreamStatus` listing the buckets the subscription resolved
+  to and the stream's `since` window. A device never names a bucket: the server derives it from the authenticated
+  account and the parameters.
+- **Positions and resume.** A position is `(seq, last key, base)` **[frozen: encoding, 8–36 bytes]**. A bucket is
+  read in keyset order (sequence number, collection, record id), a page within the pull limits, through the index
+  `(tenant, space, bucket, seq, coll, rec)`, so a read costs one range scan whatever the space's size. A device takes
+  a page only if it starts at or before the position it holds (an overlapping page again is harmless), and never
+  one that would skip ahead, so a lost or reordered frame cannot leave a hole. Reconnecting, the device sends its
+  positions and gets only what changed after them. A subscription reads at most 4 pages per bucket per answer, then
+  the device asks again from where it is.
+- **Pruning and reset.** "Out" rows below the space's compaction floor are deleted. A device whose position is below
+  the floor is sent a `reset`: the bucket's present records from the start, and it drops every record that
+  subscription held there that the reset doesn't resend. A read that starts fresh pins its `base` (the head when it
+  began), so later pages of the same read are never reset again while the floor moves; this avoids a reset loop on
+  a busy space.
+- **Live.** After each commit the gateway pokes each bucket the commit changed (`bucket topic`), never the space, and
+  never sends a sync-rule space's change log: catch-up pulls and `Changes` are refused or skipped for it. A
+  connection subscribed to a poked bucket reads it again from where that connection last left it. A membership
+  change re-resolves every sync-rule subscription of the connection, so a removed member's device drops what it held.
+- **What keeps a record on the device.** A record stays while any subscription holds it, a window lists it, a local
+  change to it is pending, or its space syncs in full. A device's own write in a sync-rule space is kept until the
+  next `StreamStatus` (the server answers a subscription again once the space's outbox has drained), because the
+  answer then holds it if a stream selects it; otherwise it goes. Unsubscribing keeps what only that subscription
+  held for the TTL. Records that age out of a `since` window are evicted on the device by the same field.
+- **Security.** A rule must never send a record the account can't read. The server checks, per subscribe and again
+  on every re-read: the account is an active member of the space (or the stream says `who = "anyone"` and the space
+  is a server space, where the stream is the grant); a `space` parameter naming a space the account can't read is
+  answered `not found`, as if it didn't exist. Parameters select a bucket; they never grant access: `by = { owner =
+  "param:owner" }` lets any member read any owner's bucket in spaces they belong to, and is meant for that. To
+  restrict by person, key on `account`. Private spaces never sync by rules: the server can't read their fields.
+- **Limits.** Filters are static tests on one field and key equality; anything that can't be an index lookup (a
+  comparison between two fields, a join) is not expressible, by design. A subscription reads at most 64 spaces.
+  `since` is evaluated on the device as time passes, and on the server at each read (rows older than the horizon
+  are sent as "out"); a record whose field is in the future stays until it ages out. Changing a rule rebuilds its
+  buckets at start-up from the materialised records, which costs a scan of that collection.
 
 ### 6.4 Server-owned data, for offline social features
 
@@ -531,16 +607,10 @@ Change capture from an app's existing database (Postgres logical replication, My
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
   token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
-  held per node; the largest frame and change; the spaces an account may create; the private spaces an account
-  administers (`max_private_spaces_per_account`) and the bytes of changes each private space stores
-  (`max_private_space_bytes`); the file bytes a tenant stores.
+  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant stores.
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
-  device's other changes go on. A push past a private space's size waits (`quota`, retryable): the first change
-  that doesn't fit and everything after it stay on the device, in order, and go up when there is room (the limit
-  is raised, or the log is pruned). The server counts sealed bytes only, which it stores anyway; the count and size
-  reveal nothing new. The space count is checked before the create, so creates racing on several nodes can pass it
-  by a few. Cluster-wide limits (a Valkey script) are later.
+  device's other changes go on. Cluster-wide limits (a Valkey script) are later.
 
 ### 8.4 Bounds and back-pressure
 
@@ -567,7 +637,20 @@ buffers.
 | Objects per file request | 1000 | `400` | fixed |
 | Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
 
-### 8.4 Events for the app's backend
+On the device (the engine and the Rust SDK; the bindings sit on top of them):
+
+| Where | Default | At the bound |
+|---|---|---|
+| One push from the outbox | 100 changes and 1 MiB of stored bodies | The rest wait for the next push; a single larger change goes alone. The batch stays well under the server's frame limit |
+| Writes waiting for the background task | one flag per space | Coalesced: "this space has something to push" |
+| Ephemeral messages waiting for the background task | the newest per space and channel, 64 channels | A newer message replaces the waiting one; past 64 channels a message is dropped (it would arrive stale anyway) |
+| A frame waiting for the connection | 30 s | The connection counts as gone; the engine reconnects with backoff |
+| An inbound frame (`WsTransport`) | 16 MiB (the protocol's limit) | Refused as it arrives; the connection drops |
+| `Client::changes()` and `Client::ephemeral()` | 256 events per receiver | A receiver further behind gets `Lagged` and goes on from the oldest kept; with no receivers nothing is kept |
+| Presence | the latest unexpired message per device, space and channel | Expired messages are dropped as new ones arrive |
+| A file chunk or manifest being downloaded | 8 MiB | Refused (no stored object is larger); direct files stream to disk and stop past their size |
+
+### 8.5 Events for the app's backend
 
 Apps run teisync beside their own backend (accounts, business logic). The backend learns what happened in teisync
 from **events**, so it can notify, index, moderate, count and audit.
@@ -948,11 +1031,11 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: admin API lists, exports and deletes spaces, empties Trash, keeps an audit log | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: timeouts and graceful shutdown | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
-| 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed | Bound memory everywhere (#45, T1) |
+| 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed; device outbox batches bounded in bytes, app messages coalesced, stalled sends dropped | Bound memory everywhere (#45, T1) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
-| 2026-12-05 | §8.4: events for the app's backend: a durable outbox per feed, written with each write | The backend must learn reliably what happened (#45, T4) |
+| 2026-12-05 | §8.5: events for the app's backend: a durable outbox per feed, written with each write | The backend must learn reliably what happened (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
-| 2026-12-05 | §8.3: quotas on private spaces: how many an account administers and the change bytes each stores (`spaces.bytes`, kept by commit and prune); a push past the size waits | Spaces devices create can't grow without bound (#45) |
+| 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

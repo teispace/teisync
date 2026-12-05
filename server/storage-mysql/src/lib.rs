@@ -21,12 +21,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error,
-    plan_commit,
+    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
+    ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
+    StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -37,12 +37,24 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0004_sessions.sql"),
     include_str!("migrations/0005_sessions_device.sql"),
     include_str!("migrations/0006_space_bytes.sql"),
-    include_str!("migrations/0007_events.sql"),
+    include_str!("migrations/0007_buckets.sql"),
+    include_str!("migrations/0008_events.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
-const SPACE_TABLES: [&str; 10] =
-    ["changes", "dedupe", "device_seqs", "members", "records", "key_events", "windows", "outbox", "blobs", "spaces"];
+const SPACE_TABLES: [&str; 11] = [
+    "changes",
+    "dedupe",
+    "device_seqs",
+    "members",
+    "records",
+    "bucket_rows",
+    "key_events",
+    "windows",
+    "outbox",
+    "blobs",
+    "spaces",
+];
 
 /// The named lock that serialises `migrate` across nodes.
 const MIGRATE_LOCK: &str = "teisync_migrate";
@@ -1508,6 +1520,142 @@ impl SyncStore for MyStore {
         Ok(feed_stats(rows))
     }
 
+    async fn bucket_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        bk: BucketId,
+        read: BucketRead,
+    ) -> Result<BucketPage, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        // Without a record, nothing more of the position's commit: a collection past every real one.
+        let (coll, rec): (i64, &[u8]) = read
+            .after
+            .key
+            .as_ref()
+            .map_or((i64::from(u32::MAX) + 1, &[]), |(c, r)| (i64::from(c.0), &r.as_bytes()[..]));
+        let rows_max = read.limit.rows.max(1);
+        let seq = u(read.after.seq.0);
+        let found: Vec<Row> = tx
+            .exec(
+                "SELECT b.coll, b.rec, b.seq, b.present, b.sort, r.body FROM bucket_rows b
+                 LEFT JOIN records r ON r.tenant_id = b.tenant_id AND r.space_id = b.space_id
+                   AND r.coll = b.coll AND r.rec = b.rec
+                 WHERE b.tenant_id = ? AND b.space_id = ? AND b.bucket = ?
+                   AND (b.seq > ? OR (b.seq = ? AND (b.coll > ? OR (b.coll = ? AND b.rec > ?))))
+                   AND (? = 0 OR (b.present AND (? IS NULL OR b.sort >= ?)))
+                 ORDER BY b.seq, b.coll, b.rec LIMIT ?",
+                vec![
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    b(&bk.0),
+                    seq.clone(),
+                    seq,
+                    int(coll),
+                    int(coll),
+                    b(rec),
+                    Value::from(read.present_only),
+                    read.min_sort.map_or(Value::NULL, Value::from),
+                    read.min_sort.map_or(Value::NULL, Value::from),
+                    int(i64::from(rows_max) + 1),
+                ],
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        let mut rows = Vec::new();
+        let (mut bytes, mut more) = (0usize, false);
+        for r in &found {
+            if rows.len() == rows_max as usize {
+                more = true;
+                break;
+            }
+            let present: bool = get(r, 3)?;
+            let body: Option<Vec<u8>> = if present { get(r, 5)? } else { None };
+            bytes += body.as_ref().map_or(0, Vec::len);
+            if !rows.is_empty() && bytes > read.limit.bytes as usize {
+                more = true;
+                break;
+            }
+            let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
+            rows.push(BucketRow {
+                key: RecordKey { coll: CollectionId(coll), rec: get_id(r, 1, RecordId::from_slice, "record id")? },
+                seq: get_seq(r, 2)?,
+                present: present && body.is_some(),
+                sort: get(r, 4)?,
+                body,
+            });
+        }
+        Ok(BucketPage { rows, head: info.seq, floor: info.floor, more })
+    }
+
+    async fn bucket_index(&self, t: TenantId, s: SpaceId, rows: &[(BucketUpsert, Seq)]) -> Result<(), StoreError> {
+        let mut tx = self.write_tx().await?;
+        upsert_bucket_rows(&mut tx, t, s, rows, true).await?;
+        tx.commit().await.my()
+    }
+
+    async fn records_scan(
+        &self,
+        coll: CollectionId,
+        after: Option<(TenantId, SpaceId, RecordId)>,
+        limit: u32,
+    ) -> Result<Vec<ScannedRecord>, StoreError> {
+        let mut conn = self.conn().await?;
+        let (at, asp, ar): (&[u8], &[u8], &[u8]) = after
+            .as_ref()
+            .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
+        let rows: Vec<Row> = conn
+            .exec(
+                "SELECT coll, rec, seq, deleted, body, tenant_id, space_id FROM records
+                 WHERE coll = ? AND (tenant_id, space_id, rec) > (?, ?, ?)
+                 ORDER BY tenant_id, space_id, rec LIMIT ?",
+                (int(coll.0), b(at), b(asp), b(ar), int(limit.max(1))),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| {
+                Ok(ScannedRecord {
+                    tenant: get_id(r, 5, TenantId::from_slice, "tenant id")?,
+                    space: get_id(r, 6, SpaceId::from_slice, "space id")?,
+                    row: record_from(r)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
+        let mut conn = self.conn().await?;
+        let rows: Vec<Vec<u8>> = conn.query("SELECT rule FROM rules_built").await.my()?;
+        rows.iter().map(|r| <[u8; 16]>::try_from(r.as_slice()).map_err(|_| corrupt("rule id"))).collect()
+    }
+
+    async fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        let mut conn = self.conn().await?;
+        conn.exec_drop(
+            "INSERT INTO rules_built (rule, built_ms) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE built_ms = new.built_ms",
+            (b(&rule), int(now_ms)),
+        )
+        .await
+        .my()
+    }
+
+    async fn rules_retire(&self, keep: &[[u8; 16]]) -> Result<u64, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (cond, args): (String, Vec<Value>) = if keep.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            (format!(" WHERE rule NOT IN ({})", vec!["?"; keep.len()].join(",")), keep.iter().map(|k| b(k)).collect())
+        };
+        tx.exec_drop(format!("DELETE FROM rules_built{cond}"), args.clone()).await.my()?;
+        tx.exec_drop(format!("DELETE FROM bucket_rows{cond}"), args).await.my()?;
+        let n = tx.affected_rows();
+        tx.commit().await.my()?;
+        Ok(n)
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         let mut tx = self.write_tx().await?;
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
@@ -1528,6 +1676,12 @@ impl SyncStore for MyStore {
         tx.exec_drop("DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
         let n = tx.affected_rows();
         tx.exec_drop("DELETE FROM dedupe WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
+        tx.exec_drop(
+            "DELETE FROM bucket_rows WHERE tenant_id = ? AND space_id = ? AND NOT present AND seq < ?",
+            key.clone(),
+        )
+        .await
+        .my()?;
         tx.exec_drop(
             "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
             (key.2, int(freed), key.0, key.1),
@@ -1681,12 +1835,63 @@ impl MyWrite {
             record_rows,
         )
         .await?;
+        let buckets: Vec<(BucketUpsert, Seq)> = batch.buckets.iter().map(|bu| (*bu, plan.head)).collect();
+        upsert_bucket_rows(tx, t, s, &buckets, false).await?;
         upsert_members(tx, t, s, &batch.members).await?;
         insert_events(tx, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         let tx = self.tx.take().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "no transaction"))?;
         tx.commit().await.my()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
+}
+
+/// Upserts bucket rows; with `if_newer`, a row only replaces one from an earlier commit (the assignments run left to
+/// right, so `seq` goes last).
+async fn upsert_bucket_rows(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(BucketUpsert, Seq)],
+    if_newer: bool,
+) -> Result<(), StoreError> {
+    let mut last: BTreeMap<(BucketId, RecordKey), (&BucketUpsert, Seq)> = BTreeMap::new();
+    for (bu, seq) in rows {
+        let e = last.entry((bu.bucket, bu.key)).or_insert((bu, *seq));
+        if *seq >= e.1 {
+            *e = (bu, *seq);
+        }
+    }
+    let values: Vec<[Value; 9]> = last
+        .iter()
+        .map(|((bucket, k), (bu, seq))| {
+            [
+                b(t.as_bytes()),
+                b(s.as_bytes()),
+                b(&bucket.0),
+                int(k.coll.0),
+                b(k.rec.as_bytes()),
+                u(seq.0),
+                Value::from(bu.present),
+                bu.sort.map_or(Value::NULL, Value::from),
+                b(&bu.rule),
+            ]
+        })
+        .collect();
+    let tail = if if_newer {
+        "AS new ON DUPLICATE KEY UPDATE present = IF(new.seq > bucket_rows.seq, new.present, bucket_rows.present),
+           sort = IF(new.seq > bucket_rows.seq, new.sort, bucket_rows.sort),
+           rule = IF(new.seq > bucket_rows.seq, new.rule, bucket_rows.rule),
+           seq = IF(new.seq > bucket_rows.seq, new.seq, bucket_rows.seq)"
+    } else {
+        "AS new ON DUPLICATE KEY UPDATE present = new.present, sort = new.sort, rule = new.rule, seq = new.seq"
+    };
+    insert_rows(
+        tx,
+        "INSERT INTO bucket_rows (tenant_id, space_id, bucket, coll, rec, seq, present, sort, rule) VALUES",
+        tail,
+        values,
+    )
+    .await
 }
 
 /// Inserts `rows` with `head VALUES (…),(…) tail`, in chunks, in order.

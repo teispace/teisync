@@ -17,12 +17,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error,
-    plan_commit,
+    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
+    ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
+    StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -40,7 +40,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0008_sessions.sql"),
     include_str!("migrations/0009_sessions_device.sql"),
     include_str!("migrations/0010_space_bytes.sql"),
-    include_str!("migrations/0011_events.sql"),
+    include_str!("migrations/0011_buckets.sql"),
+    include_str!("migrations/0012_events.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -224,8 +225,19 @@ fn space_from_at(r: &Row, s: SpaceId, at: usize) -> Result<SpaceInfo, StoreError
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 10] =
-    ["changes", "dedupe", "device_seqs", "members", "records", "key_events", "windows", "outbox", "blobs", "spaces"];
+const SPACE_TABLES: [&str; 11] = [
+    "changes",
+    "dedupe",
+    "device_seqs",
+    "members",
+    "records",
+    "bucket_rows",
+    "key_events",
+    "windows",
+    "outbox",
+    "blobs",
+    "spaces",
+];
 
 fn member_from(row: &Row) -> Result<Member, StoreError> {
     member_from_at(row, 0)
@@ -263,6 +275,56 @@ async fn upsert_members<C: GenericClient>(
         .await
         .pg()?;
     c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &accounts, &roles, &states]).await.pg()?;
+    Ok(())
+}
+
+/// Upserts bucket rows; with `if_newer`, a row only replaces one from an earlier commit. The newest entry per
+/// (bucket, record) wins (one statement can't touch a row twice).
+async fn upsert_bucket_rows<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(BucketUpsert, Seq)],
+    if_newer: bool,
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut last: BTreeMap<(BucketId, RecordKey), (&BucketUpsert, Seq)> = BTreeMap::new();
+    for (b, seq) in rows {
+        let e = last.entry((b.bucket, b.key)).or_insert((b, *seq));
+        if *seq >= e.1 {
+            *e = (b, *seq);
+        }
+    }
+    let buckets: Vec<&[u8]> = last.keys().map(|(b, _)| &b.0[..]).collect();
+    let colls: Vec<i64> = last.keys().map(|(_, k)| i64::from(k.coll.0)).collect();
+    let recs: Vec<&[u8]> = last.keys().map(|(_, k)| &k.rec.as_bytes()[..]).collect();
+    let seqs: Vec<i64> = last.values().map(|(_, q)| q.0 as i64).collect();
+    let present: Vec<bool> = last.values().map(|(b, _)| b.present).collect();
+    let sorts: Vec<Option<i64>> = last.values().map(|(b, _)| b.sort).collect();
+    let rules: Vec<&[u8]> = last.values().map(|(b, _)| &b.rule[..]).collect();
+    let sql = if if_newer {
+        "INSERT INTO bucket_rows (tenant_id, space_id, bucket, coll, rec, seq, present, sort, rule)
+         SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[], $5::bytea[], $6::bigint[], $7::boolean[],
+           $8::bigint[], $9::bytea[])
+         ON CONFLICT (tenant_id, space_id, bucket, coll, rec) DO UPDATE SET seq = excluded.seq,
+           present = excluded.present, sort = excluded.sort, rule = excluded.rule
+         WHERE excluded.seq > bucket_rows.seq"
+    } else {
+        "INSERT INTO bucket_rows (tenant_id, space_id, bucket, coll, rec, seq, present, sort, rule)
+         SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[], $5::bytea[], $6::bigint[], $7::boolean[],
+           $8::bigint[], $9::bytea[])
+         ON CONFLICT (tenant_id, space_id, bucket, coll, rec) DO UPDATE SET seq = excluded.seq,
+           present = excluded.present, sort = excluded.sort, rule = excluded.rule"
+    };
+    let stmt = c.prepare_cached(sql).await.pg()?;
+    c.execute(
+        &stmt,
+        &[&&t.as_bytes()[..], &&s.as_bytes()[..], &buckets, &colls, &recs, &seqs, &present, &sorts, &rules],
+    )
+    .await
+    .pg()?;
     Ok(())
 }
 
@@ -1462,6 +1524,152 @@ impl SyncStore for PgStore {
         Ok(feed_stats(rows))
     }
 
+    async fn bucket_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        b: BucketId,
+        read: BucketRead,
+    ) -> Result<BucketPage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .pg()?;
+        let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        // Without a record, nothing more of the position's commit: a collection past every real one.
+        let (coll, rec): (i64, &[u8]) = read
+            .after
+            .key
+            .as_ref()
+            .map_or((i64::from(u32::MAX) + 1, &[]), |(c, r)| (i64::from(c.0), &r.as_bytes()[..]));
+        let rows_max = read.limit.rows.max(1);
+        let stmt = tx
+            .prepare_cached(
+                "SELECT b.coll, b.rec, b.seq, b.present, b.sort, r.body FROM bucket_rows b
+                 LEFT JOIN records r ON r.tenant_id = b.tenant_id AND r.space_id = b.space_id
+                   AND r.coll = b.coll AND r.rec = b.rec
+                 WHERE b.tenant_id = $1 AND b.space_id = $2 AND b.bucket = $3 AND (b.seq, b.coll, b.rec) > ($4, $5, $6)
+                   AND (NOT $7 OR (b.present AND ($8::bigint IS NULL OR b.sort >= $8)))
+                 ORDER BY b.seq, b.coll, b.rec LIMIT $9",
+            )
+            .await
+            .pg()?;
+        let found = tx
+            .query(
+                &stmt,
+                &[
+                    &&t.as_bytes()[..],
+                    &&s.as_bytes()[..],
+                    &&b.0[..],
+                    &(read.after.seq.0 as i64),
+                    &coll,
+                    &rec,
+                    &read.present_only,
+                    &read.min_sort,
+                    &(i64::from(rows_max) + 1),
+                ],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        let mut rows = Vec::new();
+        let (mut bytes, mut more) = (0usize, false);
+        for r in &found {
+            if rows.len() == rows_max as usize {
+                more = true;
+                break;
+            }
+            let present: bool = get(r, 3)?;
+            let body: Option<Vec<u8>> = if present { get(r, 5)? } else { None };
+            bytes += body.as_ref().map_or(0, Vec::len);
+            if !rows.is_empty() && bytes > read.limit.bytes as usize {
+                more = true;
+                break;
+            }
+            let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
+            rows.push(BucketRow {
+                key: RecordKey { coll: CollectionId(coll), rec: get_id(r, 1, RecordId::from_slice, "record id")? },
+                seq: get_seq(r, 2)?,
+                present: present && body.is_some(),
+                sort: get(r, 4)?,
+                body,
+            });
+        }
+        Ok(BucketPage { rows, head: info.seq, floor: info.floor, more })
+    }
+
+    async fn bucket_index(&self, t: TenantId, s: SpaceId, rows: &[(BucketUpsert, Seq)]) -> Result<(), StoreError> {
+        upsert_bucket_rows(&self.client().await?, t, s, rows, true).await
+    }
+
+    async fn records_scan(
+        &self,
+        coll: CollectionId,
+        after: Option<(TenantId, SpaceId, RecordId)>,
+        limit: u32,
+    ) -> Result<Vec<ScannedRecord>, StoreError> {
+        let client = self.client().await?;
+        let (at, asp, ar): (&[u8], &[u8], &[u8]) = after
+            .as_ref()
+            .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
+        let stmt = client
+            .prepare_cached(
+                "SELECT coll, rec, seq, deleted, body, tenant_id, space_id FROM records
+                 WHERE coll = $1 AND (tenant_id, space_id, rec) > ($2, $3, $4)
+                 ORDER BY tenant_id, space_id, rec LIMIT $5",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&i64::from(coll.0), &at, &asp, &ar, &i64::from(limit.max(1))]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok(ScannedRecord {
+                    tenant: get_id(r, 5, TenantId::from_slice, "tenant id")?,
+                    space: get_id(r, 6, SpaceId::from_slice, "space id")?,
+                    row: record_from(r)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query("SELECT rule FROM rules_built", &[])
+            .await
+            .pg()?
+            .iter()
+            .map(|r| <[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("rule id")))
+            .collect()
+    }
+
+    async fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO rules_built (rule, built_ms) VALUES ($1, $2)
+                 ON CONFLICT (rule) DO UPDATE SET built_ms = excluded.built_ms",
+                &[&&rule[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        Ok(())
+    }
+
+    async fn rules_retire(&self, keep: &[[u8; 16]]) -> Result<u64, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let keep: Vec<&[u8]> = keep.iter().map(|k| &k[..]).collect();
+        tx.execute("DELETE FROM rules_built WHERE NOT (rule = ANY($1))", &[&keep]).await.pg()?;
+        let n = tx.execute("DELETE FROM bucket_rows WHERE NOT (rule = ANY($1))", &[&keep]).await.pg()?;
+        tx.commit().await.pg()?;
+        Ok(n)
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
@@ -1483,6 +1691,9 @@ impl SyncStore for PgStore {
         let n =
             tx.execute("DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
         tx.execute("DELETE FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
+        tx.execute("DELETE FROM bucket_rows WHERE tenant_id = $1 AND space_id = $2 AND NOT present AND seq < $3", &key)
+            .await
+            .pg()?;
         tx.execute(
             "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
             &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
@@ -1680,6 +1891,8 @@ impl PgWrite {
                 .pg()?;
             c.execute(&stmt, &[&tb, &sb, &colls, &ids, &deleted, &bodies, &(plan.head.0 as i64)]).await.pg()?;
         }
+        let buckets: Vec<(BucketUpsert, Seq)> = batch.buckets.iter().map(|b| (*b, plan.head)).collect();
+        upsert_bucket_rows(c, t, s, &buckets, false).await?;
         upsert_members(c, t, s, &batch.members).await?;
         insert_events(c, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         c.batch_execute("COMMIT").await.pg()?;
