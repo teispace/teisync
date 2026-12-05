@@ -12,8 +12,8 @@ use teisync_foundation::{
 use crate::error::StoreError;
 use crate::types::{
     AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey,
+    RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -103,6 +103,16 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         tenant: TenantId,
         account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
+        self.account_spaces_in(tenant, account, MemberState::Active)
+    }
+
+    /// The spaces where an account's membership is in `state` (for example its open invitations).
+    fn account_spaces_in(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        state: MemberState,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send;
 
     /// Records that `space` holds the file `blob` of `size` bytes. Idempotent; a file may be in several spaces.
@@ -204,6 +214,26 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         tenant: TenantId,
         account: AccountId,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// Stores an account's recovery envelope for `method` (design §7.4: the root key sealed under a recovery code,
+    /// a passkey or another secret the server never sees). Returns `false` when the account has no pinned identity
+    /// or another one.
+    fn recovery_set(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An account's recovery envelope for `method`, as it was stored.
+    fn recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
 
     /// The account whose pinned identity key is `identity`.

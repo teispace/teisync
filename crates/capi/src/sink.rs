@@ -1,6 +1,8 @@
 //! Host callbacks. A [`Completer`] fires exactly once; a [`StreamSink`] fires for each item and then exactly once
 //! with `END`, `ERROR` or `CANCELLED`. Dropping either without finishing (a cancelled task, a runtime shutting
-//! down) fires `CANCELLED`, so the host never waits forever.
+//! down) fires `CANCELLED`, so the host never waits forever. [`Callback::disarm`] is the one way to let go of a
+//! callback without firing it: for a call or stream that never started, whose callback the host was promised
+//! never fires.
 
 use std::ffi::c_void;
 
@@ -29,6 +31,12 @@ impl Target {
     }
 }
 
+/// A host callback that fires its last status at most once.
+pub(crate) trait Callback {
+    /// Lets the callback go unfired. Only for a call or stream that never started (its function returns 0).
+    fn disarm(self);
+}
+
 /// Fires a unary call's callback exactly once.
 #[derive(Debug)]
 pub(crate) struct Completer(Option<Target>);
@@ -39,6 +47,15 @@ impl Completer {
         cb.map(|cb| Self(Some(Target { cb, ctx })))
     }
 
+    /// Delivers how the call ended: the reply (`OK`), the error (`ERROR`), or `None` for `CANCELLED`.
+    pub(crate) fn settle(self, outcome: Option<Result<Vec<u8>, pb::Error>>) {
+        match outcome {
+            Some(reply) => self.finish(reply),
+            // Dropping fires CANCELLED.
+            None => drop(self),
+        }
+    }
+
     /// Delivers the reply (`OK`) or the error (`ERROR`).
     pub(crate) fn finish(mut self, reply: Result<Vec<u8>, pb::Error>) {
         if let Some(t) = self.0.take() {
@@ -47,6 +64,12 @@ impl Completer {
                 Err(e) => t.fire(TsyncStatus::Error, &e.encode_to_vec()),
             }
         }
+    }
+}
+
+impl Callback for Completer {
+    fn disarm(mut self) {
+        self.0 = None;
     }
 }
 
@@ -83,6 +106,12 @@ impl StreamSink {
                 Err(e) => t.fire(TsyncStatus::Error, &e.encode_to_vec()),
             }
         }
+    }
+}
+
+impl Callback for StreamSink {
+    fn disarm(mut self) {
+        self.0 = None;
     }
 }
 

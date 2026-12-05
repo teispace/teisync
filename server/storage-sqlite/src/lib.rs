@@ -29,7 +29,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0003_devices.sql"),
     include_str!("0004_windows.sql"),
     include_str!("0005_keys.sql"),
-    include_str!("0006_audit.sql"),
+    include_str!("0006_recovery.sql"),
+    include_str!("0007_audit.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -46,13 +47,17 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it.
+    /// Opens (or creates) the database at `path`. Call [`SyncStore::migrate`] before using it. Every commit is
+    /// durable before it returns (WAL, `synchronous = FULL`).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let p = path.clone();
         let (writer, reader) = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
             let writer = connect(&p)?;
             writer.pragma_update(None, "journal_mode", "WAL").db()?;
+            // A server acknowledges a push only once it is durable: with WAL, NORMAL can lose the last commits on
+            // power loss or an OS crash (never corrupt). FULL syncs the log at each commit.
+            writer.pragma_update(None, "synchronous", "FULL").db()?;
             Ok((writer, connect(&p)?))
         })
         .await
@@ -395,7 +400,12 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -404,9 +414,7 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             let raw: Vec<(Vec<u8>, i64, i16)> = stmt
-                .query_map(params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_map(params![t.as_bytes(), a.as_bytes(), state.code()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
@@ -595,6 +603,54 @@ impl SyncStore for SqliteStore {
                 })
             })
             .transpose()
+        })
+        .await
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let method = method.to_owned();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let pinned: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+                params![t.as_bytes(), a.as_bytes(), method, envelope],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let method = method.to_owned();
+        call(&self.reader, move |conn| {
+            conn.query_row(
+                "SELECT envelope FROM account_recovery WHERE tenant_id = ?1 AND account_id = ?2 AND method = ?3",
+                params![t.as_bytes(), a.as_bytes(), method],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()
         })
         .await
     }

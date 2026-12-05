@@ -32,6 +32,17 @@ private val schema = """
     [collections.prefs]
     id = 2
     kind = "kv"
+    [collections.card]
+    id = 3
+    [collections.card.fields]
+    title = { tag = 1, type = "text", merge = "review" }
+    likes = { tag = 2, type = "i64", merge = "counter" }
+    tags = { tag = 3, type = "set<text>" }
+    meta = { tag = 4, type = "map<text>" }
+    photo = { tag = 5, type = "blob" }
+    [collections.points]
+    id = 4
+    kind = "append"
 """.trimIndent()
 
 private fun newSpace(): ByteString {
@@ -210,6 +221,118 @@ class TeisyncClientTest {
             client.close()
             val outcomes = calls.map { it.await() }.toSet()
             assertTrue(outcomes.toString(), outcomes.all { it in setOf("ok", "ERROR_CODE_INVALID", "cancelled") })
+        }
+    }
+
+    @Test
+    fun everyWriteOpAndAnIntent() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val id = client.write(space, listOf(Ops.create("card", mapOf("title" to Values.text("draft"))))).getCreated(0)
+            val reply = client.write(
+                space,
+                listOf(
+                    Ops.resolve("card", id, "title", Values.text("final")),
+                    Ops.add("card", id, "likes", 3),
+                    Ops.setAdd("card", id, "tags", Values.text("ride")),
+                    Ops.setAdd("card", id, "tags", Values.text("gone")),
+                    Ops.setRemove("card", id, "tags", Values.text("gone")),
+                    Ops.put("card", id, "meta", "mood", Values.text("sunny")),
+                    Ops.put("card", id, "meta", "drop", Values.text("x")),
+                    Ops.kvPut("prefs", ByteString.copyFromUtf8("z"), Values.text("last")),
+                    Ops.kvPut("prefs", ByteString.copyFromUtf8("a"), Values.text("first"), expiresAtMs = Long.MAX_VALUE / 2),
+                    Ops.append("points", listOf(Values.list(listOf(Values.double(27.7), Values.double(85.3))))),
+                ),
+                mutation("card.publish", 2, Values.map(mapOf("at" to Values.int(1)))),
+            )
+            assertEquals(16, reply.changeId.size())
+            assertEquals(1, reply.createdCount) // the append chunk
+            client.write(space, listOf(Ops.del("card", id, "meta", "drop")))
+            val row = client.get(space, "card", id)!!.fieldsMap
+            assertEquals(3L, row["likes"]?.i64Value)
+            assertEquals(listOf("ride"), row["tags"]?.listValue?.itemsList?.map { it.textValue })
+            assertEquals(setOf("mood"), row["meta"]?.mapValue?.entriesMap?.keys)
+            assertEquals(
+                listOf("a", "z"),
+                client.kvEntries(space, "prefs").map { it.key.toStringUtf8() },
+            )
+
+            client.write(space, listOf(Ops.delete("card", id), Ops.kvDel("prefs", ByteString.copyFromUtf8("z"))))
+            assertTrue(client.get(space, "card", id)!!.deleted)
+            client.write(space, listOf(Ops.restore("card", id)))
+            assertFalse(client.get(space, "card", id)!!.deleted)
+            assertEquals(1, client.kvEntries(space, "prefs").size)
+        }
+    }
+
+    @Test
+    fun windowsAreKeptOnTheDevice() = test {
+        TeisyncClient(schema).use { client ->
+            val params = mapOf("ride" to Values.text("r1"))
+            val id = client.subscribe("comments", params)
+            assertEquals(id, client.subscribe("comments", params))
+            val window = client.window(id)!!
+            assertEquals("comments", window.stream)
+            assertEquals(0L, window.listVersion)
+            client.refresh(id)
+            client.unsubscribe(id)
+            assertNull(client.window(id))
+        }
+    }
+
+    @Test
+    fun filesStageAndReadBackOffline() = test {
+        val dir = kotlin.io.path.createTempDirectory("teisync-files").toFile()
+        try {
+            // Never started, so nothing uploads: the files stay staged and read back from this device.
+            TeisyncClient(schema, files = FilesConfig(dir.path, url = "http://127.0.0.1:9")).use { client ->
+                val space = newSpace()
+                val inline = client.attach(space, ByteString.copyFromUtf8("tiny"), "text/plain", FileMode.FILE_MODE_INLINE)
+                assertEquals("tiny", client.fetch(inline).toStringUtf8())
+                val photo = ByteString.copyFrom(ByteArray(50_000) { (it % 251).toByte() })
+                val value = client.attach(space, photo, "image/jpeg", name = "ride.jpg")
+                client.write(space, listOf(Ops.create("card", mapOf("photo" to value))))
+                assertEquals(UploadPhase.UPLOAD_PHASE_QUEUED, client.uploadState(value)?.phase)
+                assertEquals(photo, client.fetch(value))
+                assertNull(client.uploadState(Values.text("not a file")))
+            }
+            TeisyncClient(schema).use { client ->
+                try {
+                    client.attach(newSpace(), ByteString.copyFromUtf8("x"), "text/plain")
+                    fail("files are off")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun accountsAndDerivedIds() = test {
+        TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
+            val card = client.accountCard()
+            assertEquals(32, card.identity.size())
+            assertFalse(card.card.isEmpty)
+            val space = newSpace()
+            assertFalse(client.hasKey(space))
+            assertTrue(client.members(space).isEmpty())
+            try {
+                client.addMember(space, Role.ROLE_WRITER, card = card.card)
+                fail("private spaces need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+
+            val tenant = newSpace()
+            val account = client.accountId(tenant, "https://auth.test", "rider-1")
+            assertEquals(16, account.size())
+            assertEquals(account, client.accountId(tenant, "https://auth.test", "rider-1"))
+            val personal = client.personalSpace(tenant, account)
+            assertEquals(16, personal.size())
+            assertFalse(personal == account)
+            assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
         }
     }
 }

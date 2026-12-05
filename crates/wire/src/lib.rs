@@ -299,12 +299,13 @@ impl ClientCodec {
                 ttl_ms,
                 account_id: Vec::new(),
             }),
-            Outgoing::Subscribe { id, stream, params } => Body::Subscribe(pb::Subscribe {
+            Outgoing::Subscribe { id, stream, params, have } => Body::Subscribe(pb::Subscribe {
                 subscription_id: id,
                 stream,
                 params: params_to_pb(params),
                 priority: 0,
                 ttl_secs: 0,
+                have,
             }),
             Outgoing::Unsubscribe { id } => Body::Unsubscribe(pb::Unsubscribe { subscription_id: id }),
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
@@ -467,6 +468,7 @@ impl ServerCodec {
                 id: sub.subscription_id,
                 stream: sub.stream,
                 params: params_from_pb(sub.params)?,
+                have: sub.have,
             }),
             Body::Unsubscribe(u) => ClientFrame::Msg(Outgoing::Unsubscribe { id: u.subscription_id }),
             _ => return Ok(None),

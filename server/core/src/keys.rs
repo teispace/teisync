@@ -19,7 +19,9 @@ use std::collections::HashMap;
 
 use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountCard, KeyPayload};
+use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
+use teisync_crypto::recovery::Envelope;
 use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_storage::{
     KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, SpaceMode, StoreError, SyncStore,
@@ -47,6 +49,17 @@ pub struct KeyPosted {
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
     CoreError::Refused(kind, why.into())
+}
+
+/// The largest recovery envelope a server keeps (a code envelope is about 170 bytes).
+pub const MAX_ENVELOPE_BYTES: usize = 1024;
+
+/// A recovery method's name: 1 to 32 of `a-z`, `0-9` and `-` (`code`, `passkey`, …).
+fn check_method(method: &str) -> Result<(), CoreError> {
+    let ok = !method.is_empty()
+        && method.len() <= 32
+        && method.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok { Ok(()) } else { Err(invalid("a recovery method is 1 to 32 of a-z, 0-9 and -")) }
 }
 
 fn invalid(why: impl Into<String>) -> CoreError {
@@ -78,6 +91,39 @@ impl<S: SyncStore> Server<S> {
         } else {
             Err(refused(ErrorKind::Forbidden, "register a device first: the card must match the account's identity"))
         }
+    }
+
+    /// Stores `account`'s recovery envelope for `method` (postcard bytes of a signed `Envelope`, design §7.4). The
+    /// envelope must be signed by the account's pinned identity; the server can't open it.
+    pub async fn set_recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
+        envelope: &[u8],
+    ) -> Result<(), CoreError> {
+        check_method(method)?;
+        if envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "a recovery envelope is at most 1 KiB"));
+        }
+        let env =
+            Envelope::from_bytes(envelope).map_err(|_| invalid("recovery envelope: the signature doesn't verify"))?;
+        if self.store.recovery_set(tenant, account, env.account().0, method, envelope.to_vec()).await? {
+            Ok(())
+        } else {
+            Err(refused(ErrorKind::Forbidden, "the envelope must be signed by the account's identity"))
+        }
+    }
+
+    /// `account`'s recovery envelope for `method`, if it stored one.
+    pub async fn recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        check_method(method)?;
+        Ok(self.store.recovery(tenant, account, method).await?)
     }
 
     /// An account's card, if it published one.
@@ -162,7 +208,10 @@ impl<S: SyncStore> Server<S> {
             return Err(invalid("key events belong to private spaces"));
         }
         let me = self.store.membership(tenant, space, account).await?;
-        if !me.is_some_and(|m| m.state == MemberState::Active) {
+        // An invited account posts only its answer (and, accepting, its device certificate); the log checks the
+        // answer is its own.
+        let invited = me.is_some_and(|m| m.state == MemberState::Invited);
+        if !(invited || me.is_some_and(|m| m.state == MemberState::Active)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
         let card = self.store.account_card(tenant, account).await?.ok_or_else(|| {
@@ -197,6 +246,12 @@ impl<S: SyncStore> Server<S> {
                 payload,
                 created_ms: now,
             };
+            if invited
+                && !matches!(&p, KeyPayload::Device(_))
+                && !matches!(&p, KeyPayload::Member(e) if matches!(e.action(), Action::Accept | Action::Decline))
+            {
+                return Err(refused(ErrorKind::Forbidden, "an invited account only accepts or declines"));
+            }
             match p {
                 KeyPayload::Member(e) => {
                     if e.author() != identity {
@@ -215,18 +270,23 @@ impl<S: SyncStore> Server<S> {
                     log.apply(e.clone()).map_err(|e| invalid(format!("membership entry: {e}")))?;
                     ev.member_index = Some(e.index());
                     ev.epoch = log.epoch();
+                    let author = e.author();
+                    let offered = |who: &SignPublic| before.member(who).or_else(|| before.invitation(who));
                     let mirror = match e.action() {
                         Action::Add { account: who, role, .. } | Action::SetRole { account: who, role } => {
                             Some((who.0, *role, MemberState::Active))
                         }
+                        Action::Invite { account: who, role, .. } => Some((who.0, *role, MemberState::Invited)),
+                        Action::Accept => Some((author.0, offered(&author).map_or(0, |m| m.role), MemberState::Active)),
+                        Action::Decline => Some((author.0, offered(&author).map_or(0, |m| m.role), MemberState::Left)),
                         Action::Remove { account: who } => {
-                            Some((who.0, before.member(who).map_or(0, |m| m.role), MemberState::Removed))
+                            Some((who.0, offered(who).map_or(0, |m| m.role), MemberState::Removed))
                         }
                         _ => None,
                     };
                     if let Some((who, role, state)) = mirror {
                         let a = self.account_of(tenant, &mut accounts, who).await?;
-                        if state == MemberState::Removed {
+                        if matches!(state, MemberState::Removed | MemberState::Left) {
                             removed.push(a);
                         }
                         batch.members.retain(|m| m.account != a);
@@ -245,7 +305,8 @@ impl<S: SyncStore> Server<S> {
                     if w.author() != identity {
                         return Err(refused(ErrorKind::Forbidden, "a key wrapped by another account"));
                     }
-                    if w.space() != space || w.epoch() > log.epoch() || log.member(&w.to()).is_none() {
+                    let recipient = log.member(&w.to()).or_else(|| log.invitation(&w.to()));
+                    if w.space() != space || w.epoch() > log.epoch() || recipient.is_none() {
                         return Err(invalid("a wrapped key for another space, a future epoch or a non-member"));
                     }
                     ev.kind = KeyEventKind::Epoch;
@@ -271,7 +332,7 @@ impl<S: SyncStore> Server<S> {
             .members(tenant, space)
             .await?
             .into_iter()
-            .filter(|m| m.state == MemberState::Active)
+            .filter(|m| matches!(m.state, MemberState::Active | MemberState::Invited))
             .map(|m| m.account)
             .collect();
         notify.extend(removed);
@@ -299,7 +360,8 @@ impl<S: SyncStore> Server<S> {
     /// when more remain.
     pub async fn pull_keys(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
         let member = self.store.membership(session.tenant, space, session.account).await?;
-        if !member.is_some_and(|m| m.state == MemberState::Active) {
+        // Invited accounts read the key log too: it holds their invitation and the keys wrapped to them.
+        if !member.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
         let page =
@@ -315,7 +377,9 @@ impl<S: SyncStore> Server<S> {
     /// A `KeyPoke` for each of the account's spaces that has key events (after a connection lost some).
     pub async fn key_pokes(&self, tenant: TenantId, account: AccountId) -> Result<Vec<Incoming>, CoreError> {
         let mut out = Vec::new();
-        for (space, _) in self.store.account_spaces(tenant, account).await? {
+        let mut spaces = self.store.account_spaces(tenant, account).await?;
+        spaces.extend(self.store.account_spaces_in(tenant, account, MemberState::Invited).await?);
+        for (space, _) in spaces {
             let seq = self.store.key_head(tenant, space).await?;
             if seq > Seq::ZERO {
                 out.push(Incoming::KeyPoke { space, seq });

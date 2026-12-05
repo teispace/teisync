@@ -96,6 +96,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     devices_register_and_revoke(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
+    recovery_envelopes(&*store).await;
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
@@ -451,6 +452,22 @@ pub async fn windows_publish_and_read<S: SyncStore>(store: &S) {
         got.iter().map(|r| r.as_ref().map(|r| r.body.clone())).collect::<Vec<_>>(),
         vec![None, Some(vec![7]), None]
     );
+}
+
+/// Recovery envelopes need the account's pinned identity, are kept per method, and replace older ones.
+pub async fn recovery_envelopes<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let id = [5u8; 32];
+    assert!(!store.recovery_set(t, a, id, "code", vec![1]).await.unwrap(), "no pinned identity yet");
+    store.device_register(t, a, id, DeviceId::new_random(), [6; 32], vec![1], NOW_MS).await.unwrap();
+    assert!(!store.recovery_set(t, a, [9; 32], "code", vec![1]).await.unwrap(), "another identity");
+    assert!(store.recovery_set(t, a, id, "code", vec![1]).await.unwrap());
+    assert!(store.recovery_set(t, a, id, "code", vec![2]).await.unwrap(), "replaced");
+    assert!(store.recovery_set(t, a, id, "passkey", vec![3]).await.unwrap());
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), Some(vec![2]));
+    assert_eq!(store.recovery(t, a, "passkey").await.unwrap(), Some(vec![3]));
+    assert_eq!(store.recovery(t, a, "other").await.unwrap(), None);
+    assert_eq!(store.recovery(TenantId::new_random(), a, "code").await.unwrap(), None, "per tenant");
 }
 
 /// Account cards sit next to the pinned identity and find their account by identity.

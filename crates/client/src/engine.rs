@@ -208,7 +208,12 @@ impl SyncEngine {
                 if self.conn == Conn::Live
                     && let Some(sub) = store.subscriptions()?.into_iter().find(|s| s.id == id)
                 {
-                    out.push(Action::Send(Outgoing::Subscribe { id, stream: sub.stream, params: sub.params }));
+                    out.push(Action::Send(Outgoing::Subscribe {
+                        id,
+                        stream: sub.stream,
+                        params: sub.params,
+                        have: sub.have,
+                    }));
                 }
             }
             Event::Unsubscribed(id) => {
@@ -416,7 +421,12 @@ impl SyncEngine {
                     self.push_next(store, s, out)?;
                 }
                 for sub in store.subscriptions()? {
-                    out.push(Action::Send(Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params }));
+                    out.push(Action::Send(Outgoing::Subscribe {
+                        id: sub.id,
+                        stream: sub.stream,
+                        params: sub.params,
+                        have: sub.have,
+                    }));
                 }
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),

@@ -167,13 +167,17 @@ listen = "{metrics}"
         cmd.stderr(std::process::Stdio::piped());
     }
     let child = cmd.spawn().unwrap();
-    for _ in 0..100 {
+    // Up to 30 s: a cold start under a full parallel `cargo test` can take well over the usual few hundred ms.
+    let mut up = false;
+    for _ in 0..600 {
         if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            up = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    for _ in 0..100 {
+    assert!(up, "teisync-server didn't listen on {addr} within 30 s");
+    for _ in 0..600 {
         if tokio::net::TcpStream::connect(&metrics).await.is_ok() {
             break;
         }

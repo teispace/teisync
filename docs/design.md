@@ -113,15 +113,15 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen) |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
 | `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
-| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove |
+| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
-| `immutable` | `init(v)` | Set once at create; later sets refused |
+| `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
-| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one |
+| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
@@ -379,6 +379,12 @@ signed.
   Old data is not re-encrypted.
 - A backward key chain gives new members history, if the space's policy allows.
 - A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- **Invitations** need an answer. An admin signs `Invite` (account, box key, role) and wraps keys to the invitee
+  at once, so no admin has to be online later. The invitee signs `Accept` or `Decline`; an admin can take an
+  invitation back with `Remove`. The server mirrors it as an invited membership: the invitee pulls the key log,
+  and gets no data and can't write until it accepts. With history the invitee gets every epoch key; without, the
+  invitation starts a new epoch, and the invitee gets only that key. A rotation also wraps the new key to open
+  invitees.
 - **Delivery (phase 1).** Each private space has a **key log** with its own seq, separate from changes. Its events
   are `KeyPayload`s, each signed by an account identity: a membership entry (public: the server replays it and
   mirrors it into the space's members, so it enforces the log without writing it), a member device's certificate,
@@ -405,6 +411,10 @@ Every method is an envelope around the ARK, signed by the AIK. Apps choose which
 - trusted contacts (optional Shamir sharing);
 - escrow (optional plug-in);
 - emergency access after a waiting period the owner can veto.
+
+The server keeps one envelope per account and method (`PUT`/`GET /v1/recovery/{method}`, bearer token). It checks
+that the account's pinned identity signed the envelope, and can't open it. The SDK ships the recovery code:
+`Client::save_recovery(&code)` on a signed-in device and `teisync::recover(url, token, &code)` on a new one.
 
 ### 7.5 At rest and in transit
 
@@ -845,6 +855,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 |---|---|---|
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
+| 2026-12-05 | §4.2: `immutable` keeps the earliest stamp; `max`/`min` use a total order; sets remember removed adds; review picks settle by stamp | Property tests found orders that didn't converge (#11) |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
 | 2026-12-05 | §8.1: admin API lists, exports and deletes spaces, empties Trash, keeps an audit log | Run the server in production (#45, T4) |

@@ -128,4 +128,56 @@ public interface OpenRequestOrBuilder extends
    */
   com.google.protobuf.ByteString
       getServerUrlBytes();
+
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   * @return The apiUrl.
+   */
+  java.lang.String getApiUrl();
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   * @return The bytes for apiUrl.
+   */
+  com.google.protobuf.ByteString
+      getApiUrlBytes();
+
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   * @return Whether the files field is set.
+   */
+  boolean hasFiles();
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   * @return The files.
+   */
+  com.teispace.teisync.proto.client.v1.FilesConfig getFiles();
+
+  /**
+   * <pre>
+   * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+   * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+   * </pre>
+   *
+   * <code>bytes account_root = 9;</code>
+   * @return The accountRoot.
+   */
+  com.google.protobuf.ByteString getAccountRoot();
 }

@@ -111,6 +111,8 @@ pub enum Outgoing {
         stream: String,
         /// Its parameters.
         params: BTreeMap<String, Value>,
+        /// Fingerprints of the records the device already holds; the server leaves those out.
+        have: Vec<u64>,
     },
     /// Ends a subscription.
     Unsubscribe {

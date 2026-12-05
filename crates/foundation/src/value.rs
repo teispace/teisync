@@ -34,18 +34,17 @@ pub enum Value {
 }
 
 impl Value {
-    /// Orders two values for the `max` and `min` merge kinds: numbers numerically (integers and floats together),
-    /// text and bytes lexicographically, booleans false < true, ids by bytes. `None` when they can't be compared,
-    /// in which case the merge keeps the current value.
+    /// Orders two values for the `max` and `min` merge kinds: numbers numerically and exactly (integers and floats
+    /// together, so `2^53 + 1 > 2^53 as f64`; `-0.0 == 0.0`; NaN above every number), text and bytes
+    /// lexicographically, booleans false < true, ids by bytes. `None` when they can't be compared (different
+    /// kinds, nulls, lists, maps, files): the merge then orders them by kind (see `teisync-merge`).
     pub fn cmp_for_merge(&self, other: &Self) -> Option<Ordering> {
         use Value as V;
         Some(match (self, other) {
             (V::I64(a), V::I64(b)) => a.cmp(b),
-            (V::F64(a), V::F64(b)) => a.total_cmp(b),
-            #[allow(clippy::cast_precision_loss)]
-            (V::I64(a), V::F64(b)) => (*a as f64).total_cmp(b),
-            #[allow(clippy::cast_precision_loss)]
-            (V::F64(a), V::I64(b)) => a.total_cmp(&(*b as f64)),
+            (V::F64(a), V::F64(b)) => cmp_f64(*a, *b),
+            (V::I64(a), V::F64(b)) => cmp_i64_f64(*a, *b),
+            (V::F64(a), V::I64(b)) => cmp_i64_f64(*b, *a).reverse(),
             (V::Text(a), V::Text(b)) => a.cmp(b),
             (V::Bytes(a), V::Bytes(b)) => a.cmp(b),
             (V::Bool(a), V::Bool(b)) => a.cmp(b),
@@ -131,6 +130,35 @@ impl Value {
     }
 }
 
+/// Floats by value: `-0.0 == 0.0`, and every NaN equal to each other and above every number. A total order.
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+    }
+}
+
+/// An integer against a float, exactly (no rounding of the integer to a float).
+fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
+    // 2^63 as a float: the first float above every i64.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if b.is_nan() || b >= LIMIT {
+        return Ordering::Less;
+    }
+    if b < -LIMIT {
+        return Ordering::Greater;
+    }
+    let whole = b.trunc();
+    // In range, so the cast is exact.
+    #[allow(clippy::cast_possible_truncation)]
+    match a.cmp(&(whole as i64)) {
+        Ordering::Equal => cmp_f64(whole, b),
+        o => o,
+    }
+}
+
 impl From<bool> for Value {
     fn from(v: bool) -> Self {
         Self::Bool(v)
@@ -172,6 +200,14 @@ mod tests {
         assert_eq!(Value::from("b").cmp_for_merge(&Value::from("a")), Some(Ordering::Greater));
         assert_eq!(Value::Null.cmp_for_merge(&Value::I64(1)), None);
         assert!(Value::default().is_null());
+        // Exact across integers and floats: 2^53 + 1 is above the float 2^53, which equals the integer 2^53.
+        let big = 9_007_199_254_740_992i64;
+        assert_eq!(Value::I64(big + 1).cmp_for_merge(&Value::F64(big as f64)), Some(Ordering::Greater));
+        assert_eq!(Value::I64(big).cmp_for_merge(&Value::F64(big as f64)), Some(Ordering::Equal));
+        assert_eq!(Value::I64(i64::MAX).cmp_for_merge(&Value::F64(9.3e18)), Some(Ordering::Less));
+        assert_eq!(Value::F64(-0.0).cmp_for_merge(&Value::I64(0)), Some(Ordering::Equal));
+        assert_eq!(Value::I64(-2).cmp_for_merge(&Value::F64(-1.5)), Some(Ordering::Less));
+        assert_eq!(Value::F64(f64::NAN).cmp_for_merge(&Value::F64(f64::INFINITY)), Some(Ordering::Greater));
         assert_eq!(Value::F64(-0.0).canonical(), Value::F64(0.0).canonical());
         assert_ne!(Value::from("a").canonical(), Value::Bytes(b"a".to_vec()).canonical());
     }

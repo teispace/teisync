@@ -35,12 +35,12 @@ pub use http::router;
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value, fingerprint};
 use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, Server, Session};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -101,12 +101,13 @@ fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
 #[derive(Default)]
 struct LiveWindows(HashMap<u64, LiveWindow>);
 
-/// A subscription's stream, its parameters, and the task forwarding its announcements.
-type LiveWindow = (String, BTreeMap<String, Value>, JoinHandle<()>);
+/// A subscription's stream, its parameters, the task forwarding its announcements, and the fingerprints of the
+/// records the device holds for it (so a new list sends only what changed).
+type LiveWindow = (String, BTreeMap<String, Value>, JoinHandle<()>, HashSet<u64>);
 
 impl Drop for LiveWindows {
     fn drop(&mut self) {
-        for (_, _, h) in self.0.values() {
+        for (_, _, h, _) in self.0.values() {
             h.abort();
         }
     }
@@ -360,8 +361,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
                 Some(id) = win_rx.recv() => {
                     // The window was published again: send the new list.
-                    let Some((stream, params, _)) = windows.0.get(&id) else { continue };
-                    let Ok(reply) = self.server.subscribe(&session, id, stream, params).await else { continue };
+                    let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
+                    let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, have).await else {
+                        continue;
+                    };
+                    *have = listed.into_iter().collect();
                     if !conn.send(vec![reply]).await {
                         return;
                     }
@@ -536,9 +540,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             };
         }
         let wanted = match &msg {
-            Outgoing::Subscribe { id, stream, params } => Some((*id, stream.clone(), params.clone())),
+            Outgoing::Subscribe { id, stream, params, have } => {
+                Some((*id, stream.clone(), params.clone(), have.iter().copied().collect::<HashSet<u64>>()))
+            }
             Outgoing::Unsubscribe { id } => {
-                if let Some((_, _, h)) = windows.0.remove(id) {
+                if let Some((_, _, h, _)) = windows.0.remove(id) {
                     h.abort();
                 }
                 None
@@ -553,8 +559,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 if let Some(p) = &pushed {
                     count_push(&p.reply);
                 }
-                if let Some((id, stream, params)) = wanted
-                    && let Some(Incoming::Window { space, .. }) = replies.first()
+                if let Some((id, stream, params, mut have)) = wanted
+                    && let Some(Incoming::Window { space, records, .. }) = replies.first()
                     && !windows.0.contains_key(&id)
                     && let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, *space, &stream)).await
                 {
@@ -569,7 +575,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                             }
                         }
                     });
-                    windows.0.insert(id, (stream, params, h));
+                    // What it held plus what it just got: a superset of the list, replaced by the exact set later.
+                    have.extend(records.iter().filter_map(|r| postcard::to_allocvec(r).ok()).map(|b| fingerprint(&b)));
+                    windows.0.insert(id, (stream, params, h, have));
                 }
                 let ok = conn.send(replies).await;
                 if let Some(p) = pushed {

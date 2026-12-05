@@ -8,6 +8,10 @@
 //!   another admin changed the membership first: pull the space's keys and build the change again).
 //! - `GET /v1/accounts/{account}/card`: an account's card, `{"card": "<hex>"}` (404 when it has none). Members
 //!   use it to add the account to a space.
+//! - `PUT /v1/recovery/{method}` `{"envelope": "<hex>"}`: stores the caller's recovery envelope for a method
+//!   (design §7.4): the account root key sealed under a secret the server never sees, signed by the account.
+//! - `GET /v1/recovery/{method}`: the caller's envelope, `{"envelope": "<hex>"}` (404 when it has none). A new
+//!   device signs in, fetches it and opens it with the secret.
 
 use std::sync::Arc;
 
@@ -15,7 +19,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
@@ -36,6 +40,12 @@ struct SpaceIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct EnvelopeIn {
+    envelope: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeysIn {
     events: Vec<String>,
 }
@@ -46,6 +56,7 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/spaces", post(create::<S, A, B>))
         .route("/v1/spaces/{space}/keys", post(post_keys::<S, A, B>))
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
+        .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
         .with_state(gw)
 }
 
@@ -121,6 +132,41 @@ async fn card<S: SyncStore, A: Authenticator, B: Bus>(
     match gw.server.account_card(p.tenant, account).await {
         Ok(Some(card)) => Json(serde_json::json!({ "card": hex(&card) })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "no card for this account"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn put_recovery<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<EnvelopeIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(envelope) = unhex_vec(&body.envelope) else {
+        return fail(StatusCode::BAD_REQUEST, "envelope must be hex");
+    };
+    match gw.server.set_recovery(p.tenant, p.account, &method, &envelope).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn get_recovery<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match gw.server.recovery(p.tenant, p.account, &method).await {
+        Ok(Some(env)) => Json(serde_json::json!({ "envelope": hex(&env) })).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "no recovery envelope for this method"),
         Err(e) => keys_refusal(&e),
     }
 }

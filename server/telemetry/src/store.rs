@@ -8,9 +8,9 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredWindow,
-    SyncStore,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey,
+    RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice,
+    StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -131,6 +131,30 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+        timed("account_spaces_in", self.0.account_spaces_in(t, a, state)).await
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        timed("recovery_set", self.0.recovery_set(t, a, identity, method, envelope)).await
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        timed("recovery", self.0.recovery(t, a, method)).await
     }
 
     async fn blob_attach(
