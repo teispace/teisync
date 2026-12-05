@@ -27,6 +27,20 @@ can be end-to-end encrypted. One core runs on iOS, Android, macOS, Windows, Linu
 | Native mobile core | Rust, UniFFI (Swift, Kotlin) | SDKs per platform | JavaScript | Rust or JS |
 | Server | Rust, self-hosted | Hosted or self-hosted | Hosted or self-hosted | Any relay |
 
+## Performance
+
+Measured on an Apple M2 Pro; details, more numbers and how to reproduce them are in
+[docs/benchmarks.md](docs/benchmarks.md).
+
+| What | Time |
+|---|---|
+| A local write (one transaction, on disk) | 107 µs |
+| Applying a remote change on a device | 54 µs |
+| Reading a record by id | 2.3 µs |
+| Server: accepting a change, 100 per push (SQLite) | 89 µs |
+| Server: a 500-change page from the log (SQLite) | 402 µs |
+| One write reaching all 32 devices of a space through the server | 2.9 ms (p50) |
+
 ## Licence
 
 Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are accepted
