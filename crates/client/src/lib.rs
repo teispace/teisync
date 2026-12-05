@@ -4,7 +4,8 @@
 //! [`Action`]s (send a message, reconnect after a delay, close, status changed). It does no I/O itself, so every
 //! platform's transport, the tests and the deterministic simulator drive the same code.
 //!
-//! - **Push:** FIFO per space, one batch in flight per space, spaces independent of each other.
+//! - **Push:** FIFO per space, one batch in flight per space, spaces independent of each other. A change the
+//!   server refuses for now (`clock_ahead`, a busy server) goes up again after a pause that grows from 2 s to 60 s.
 //! - **Pull:** the server streams changes after the cursors sent in `Hello`. A gap or a `Poke` ahead of what we
 //!   have asks for the missing range.
 //! - **Liveness:** a ping every 30 s; no message for 75 s closes the connection.
