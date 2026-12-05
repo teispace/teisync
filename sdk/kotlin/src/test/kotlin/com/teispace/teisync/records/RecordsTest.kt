@@ -71,7 +71,7 @@ class RecordsTest {
                             Todo.addVotes(id, 3),
                             Todo.addTags(id, "dusk"),
                             Todo.putNotes(id, "wind", "calm"),
-                            Todo.setDistanceKm(id, 9.0), // max: a smaller value doesn't win
+                            Todo.setEstimateHours(id, 9.0), // max: a smaller value doesn't win
                             Todo.resolveTitle(id, "The plan"),
                             Todo.setDone(id, null),
                         ),

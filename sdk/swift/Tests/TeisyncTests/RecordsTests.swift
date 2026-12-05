@@ -49,7 +49,7 @@ final class RecordsTests: XCTestCase {
             Todo.addVotes(id, 3),
             Todo.addTags(id, "dusk"),
             Todo.putNotes(id, key: "wind", "calm"),
-            Todo.setDistanceKm(id, 9),  // max: a smaller value doesn't win
+            Todo.setEstimateHours(id, 9),  // max: a smaller value doesn't win
             Todo.resolveTitle(id, "The plan"),
             Todo.setDone(id, nil),
         ])
