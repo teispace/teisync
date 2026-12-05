@@ -3269,6 +3269,7 @@ name = "teisync-bench"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "teisync-blobs",
  "teisync-client",
  "teisync-foundation",
  "teisync-merge",

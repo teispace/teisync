@@ -21,12 +21,13 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member, MemberState, NewOutboxEvent,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
+    BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats,
+    outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -40,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_buckets.sql"),
     include_str!("migrations/0008_events.sql"),
     include_str!("migrations/0009_device_links.sql"),
+    include_str!("migrations/0010_file_lifecycle.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
@@ -146,6 +148,9 @@ impl<T> My<T> for Result<T, mysql_async::Error> {
 }
 
 /// A stored refresh token: family, account, device, expiry, used.
+/// A `blobs` row: space, size, account, released.
+type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
+
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
 /// The account and device of a stored session.
@@ -296,6 +301,17 @@ async fn update_pending(
         n += c.affected_rows();
     }
     Ok(n)
+}
+
+/// Schedules a garbage-collection look at `blob` at `due_ms`; a later time already set wins.
+async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+    q.exec_drop(
+        "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?, ?, ?) AS new
+         ON DUPLICATE KEY UPDATE due_ms = GREATEST(blob_gc.due_ms, new.due_ms)",
+        (b(t.as_bytes()), b(&blob), int(due_ms)),
+    )
+    .await
+    .my()
 }
 
 async fn read_space<Q: Queryable>(
@@ -707,15 +723,217 @@ impl SyncStore for MyStore {
         s: SpaceId,
         blob: [u8; 16],
         size: u64,
+        a: AccountId,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms) VALUES (?, ?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE size = blobs.size",
-            (b(t.as_bytes()), b(&blob), b(s.as_bytes()), u(size), int(now_ms)),
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+        let prior: Option<Option<i64>> = tx
+            .exec_first(
+                "SELECT released_ms FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
+                (tb.clone(), b(&blob), sb.clone()),
+            )
+            .await
+            .my()?;
+        let added = match prior {
+            Some(None) => false,
+            Some(Some(_)) => {
+                tx.exec_drop(
+                    "UPDATE blobs SET released_ms = NULL, account_id = ?
+                     WHERE tenant_id = ? AND blob_id = ? AND space_id = ?",
+                    (b(a.as_bytes()), tb, b(&blob), sb),
+                )
+                .await
+                .my()?;
+                true
+            }
+            None => {
+                // A racing attach inserts the same row; then this one adds nothing.
+                tx.exec_drop(
+                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
+                     VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
+                    (tb, b(&blob), sb, u(size), int(now_ms), b(a.as_bytes())),
+                )
+                .await
+                .my()?;
+                tx.affected_rows() == 1
+            }
+        };
+        if added {
+            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&mut tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(added)
+    }
+
+    async fn blob_release(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        gc_due_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        tx.exec_drop(
+            "UPDATE blobs SET released_ms = ?
+             WHERE tenant_id = ? AND blob_id = ? AND space_id = ? AND released_ms IS NULL",
+            (int(now_ms), b(t.as_bytes()), b(&blob), b(s.as_bytes())),
         )
         .await
+        .my()?;
+        let released = tx.affected_rows() > 0;
+        if released {
+            gc_schedule(&mut tx, t, blob, gc_due_ms).await?;
+            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&mut tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(released)
+    }
+
+    async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<HolderRow> = c
+            .exec(
+                "SELECT space_id, size, account_id, released_ms FROM blobs
+                 WHERE tenant_id = ? AND blob_id = ? ORDER BY space_id",
+                (b(t.as_bytes()), b(&blob)),
+            )
+            .await
+            .my()?;
+        rows.into_iter()
+            .map(|(s, size, a, released_ms)| {
+                Ok(BlobHolder {
+                    space: SpaceId::from_slice(&s).ok_or_else(|| corrupt("space id"))?,
+                    #[allow(clippy::cast_sign_loss)]
+                    size: size as u64,
+                    account: a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()?,
+                    released_ms,
+                })
+            })
+            .collect()
+    }
+
+    async fn blob_purge(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        tx.exec_drop(
+            "DELETE FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ?
+             AND released_ms IS NOT NULL AND released_ms <= ?",
+            (b(t.as_bytes()), b(&blob), b(s.as_bytes()), int(released_before)),
+        )
+        .await
+        .my()?;
+        let purged = tx.affected_rows() > 0;
+        if purged {
+            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&mut tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(purged)
+    }
+
+    async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+        gc_schedule(&mut self.conn().await?, t, blob, due_ms).await
+    }
+
+    async fn blob_gc_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<BlobGcDue>, StoreError> {
+        let until = now_ms.saturating_add(lease_ms);
+        let mut tx = self.write_tx().await?;
+        // SKIP LOCKED: nodes sweeping at once take different files.
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = tx
+            .exec(
+                "SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= ? ORDER BY due_ms LIMIT ?
+                 FOR UPDATE SKIP LOCKED",
+                (int(now_ms), int(limit)),
+            )
+            .await
+            .my()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (tenant, blob) in rows {
+            tx.exec_drop(
+                "UPDATE blob_gc SET due_ms = ? WHERE tenant_id = ? AND blob_id = ?",
+                (int(until), b(&tenant), b(&blob)),
+            )
+            .await
+            .my()?;
+            out.push(BlobGcDue {
+                tenant: TenantId::from_slice(&tenant).ok_or_else(|| corrupt("tenant id"))?,
+                blob: blob.as_slice().try_into().map_err(|_| corrupt("blob id"))?,
+                leased_until_ms: until,
+            });
+        }
+        tx.commit().await.my()?;
+        Ok(out)
+    }
+
+    async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
+        self.conn()
+            .await?
+            .exec_drop(
+                "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
+                (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
+            )
+            .await
+            .my()
+    }
+
+    async fn account_blob_bytes(&self, t: TenantId, a: AccountId) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT CAST(coalesce(sum(size), 0) AS SIGNED) FROM (SELECT max(size) AS size FROM blobs
+                   WHERE tenant_id = ? AND account_id = ? AND released_ms IS NULL GROUP BY blob_id) f",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(n.unwrap_or(0) as u64)
+    }
+
+    async fn account_file_quota(&self, t: TenantId, a: AccountId) -> Result<Option<u64>, StoreError> {
+        let mut c = self.conn().await?;
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT file_bytes FROM account_quotas WHERE tenant_id = ? AND account_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(n.map(|n| n as u64))
+    }
+
+    async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        match bytes {
+            Some(n) => {
+                c.exec_drop(
+                    "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES (?, ?, ?) AS new
+                     ON DUPLICATE KEY UPDATE file_bytes = new.file_bytes",
+                    (b(t.as_bytes()), b(a.as_bytes()), int(i64::try_from(n).unwrap_or(i64::MAX))),
+                )
+                .await
+            }
+            None => {
+                c.exec_drop(
+                    "DELETE FROM account_quotas WHERE tenant_id = ? AND account_id = ?",
+                    (b(t.as_bytes()), b(a.as_bytes())),
+                )
+                .await
+            }
+        }
         .my()
     }
 
@@ -1364,7 +1582,8 @@ impl SyncStore for MyStore {
         let mut c = self.conn().await?;
         let n: Option<i64> = c
             .exec_first(
-                "SELECT CAST(coalesce(sum(size), 0) AS SIGNED) FROM blobs WHERE tenant_id = ? AND space_id = ?",
+                "SELECT CAST(coalesce(sum(size), 0) AS SIGNED) FROM blobs
+                 WHERE tenant_id = ? AND space_id = ? AND released_ms IS NULL",
                 (b(t.as_bytes()), b(s.as_bytes())),
             )
             .await
@@ -1379,7 +1598,7 @@ impl SyncStore for MyStore {
         let n: Option<i64> = c
             .exec_first(
                 "SELECT CAST(coalesce(sum(size), 0) AS SIGNED) FROM
-                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = ? GROUP BY blob_id) f",
+                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = ? AND released_ms IS NULL GROUP BY blob_id) f",
                 (b(t.as_bytes()),),
             )
             .await

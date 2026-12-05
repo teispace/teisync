@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub use ephemeral::Ephemeral;
 #[cfg(feature = "files")]
-pub use files::{FileMode, FilesConfig};
+pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
@@ -400,7 +400,7 @@ impl Client {
         let files = match config.files {
             Some(fc) => {
                 let f = Arc::new(files::Files::new(fc, &config.token, store.clone(), config.clock.clone())?);
-                rt.spawn(f.clone().run());
+                files::Files::spawn_worker(&f, &rt);
                 Some(f)
             }
             None => None,
@@ -791,6 +791,39 @@ impl Client {
     pub async fn fetch_to_path(&self, value: &Value, dest: &std::path::Path) -> Result<(), Error> {
         let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
         self.files()?.fetch_to_path(b, dest).await
+    }
+
+    /// Says that `space` no longer needs a file (a `blob` field's value): call it when a record holding the file is
+    /// deleted, or the field gets another file, and no other record of the space refers to it. The server stops
+    /// counting the file for quotas at once and deletes it after its grace period (30 days by default) unless the
+    /// space commits it again. Queued and sent in the background; this device's copies go now.
+    #[cfg(feature = "files")]
+    pub fn release_file(&self, space: SpaceId, value: &Value) -> Result<(), Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.release(space, b)
+    }
+
+    /// The file bytes the signed-in account holds on the server and its quota, and those of `space` when given.
+    #[cfg(feature = "files")]
+    pub async fn file_usage(&self, space: Option<SpaceId>) -> Result<FileUsage, Error> {
+        self.files()?.usage(space).await
+    }
+
+    /// The host's network and power state; call it whenever its monitors report a change. Background uploads
+    /// follow it and the [`TransferPolicy`].
+    #[cfg(feature = "files")]
+    pub fn set_transfer_conditions(&self, conditions: TransferConditions) {
+        if let Some(f) = &self.files {
+            f.set_conditions(conditions);
+        }
+    }
+
+    /// When background uploads may run (an app's data-saver setting, say).
+    #[cfg(feature = "files")]
+    pub fn set_transfer_policy(&self, policy: TransferPolicy) {
+        if let Some(f) = &self.files {
+            f.set_policy(policy);
+        }
     }
 
     /// Where this device's upload of a file stands (`None`: not uploaded from here).

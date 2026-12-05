@@ -241,3 +241,23 @@ fn unchunk(head: &str, body: &str) -> String {
     }
     out
 }
+
+/// The app's backend sets an account's own file quota from its plan, reads it with the bytes used, and clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_file_quota() {
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let account = uuid::Uuid::new_v4();
+    let path = format!("/v1/admin/accounts/{account}/quota");
+    let get = format!("{path}?tenant={TENANT}");
+    let set = |n: &str| format!(r#"{{"tenant":"{TENANT}","file_bytes":{n}}}"#);
+    assert_eq!(http(&addr, "PUT", &path, "nope", &set("1")).await.0, 401);
+    assert_eq!(http(&addr, "PUT", "/v1/admin/accounts/nope/quota", ADMIN, &set("1")).await.0, 400);
+    assert_eq!(http(&addr, "PUT", &path, ADMIN, &set("5368709120")).await.0, 204);
+    let (status, body) = http(&addr, "GET", &get, ADMIN, "").await;
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!((v["own_quota"].as_u64(), v["file_bytes"].as_u64()), (Some(5_368_709_120), Some(0)));
+    assert_eq!(http(&addr, "PUT", &path, ADMIN, &set("null")).await.0, 204);
+    assert_eq!(json(&http(&addr, "GET", &get, ADMIN, "").await.1)["own_quota"], serde_json::Value::Null);
+}

@@ -127,6 +127,14 @@ enum Method {
   METHOD_DEVICES = 55;
   // RevokeDeviceRequest -> RevokeDeviceReply. Revokes a device and moves the account's keys on. Needs the network.
   METHOD_REVOKE_DEVICE = 56;
+  // ReleaseFileRequest -> ReleaseFileReply. A space no longer needs a file (design §9); sent in the background.
+  METHOD_RELEASE_FILE = 57;
+  // FileUsageRequest -> FileUsageReply. File bytes and quotas of the account and a space. Needs the network.
+  METHOD_FILE_USAGE = 58;
+  // SetTransferConditionsRequest -> SetTransferConditionsReply. The host's network and power state.
+  METHOD_SET_TRANSFER_CONDITIONS = 59;
+  // SetTransferPolicyRequest -> SetTransferPolicyReply. When background uploads may run.
+  METHOD_SET_TRANSFER_POLICY = 60;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1304,8 +1312,9 @@ message AttachPathRequest {
 }
 
 // Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
-// the whole checked against the file's hash. The path appears only once it is complete; a failed download leaves
-// nothing behind. For large files; FETCH for small ones.
+// the whole checked against the file's hash. The path appears only once it is complete. A download that stops on
+// the network keeps its partial file beside the path, and the next FETCH_TO_PATH of the same file to the same path
+// resumes from it; bad bytes are never kept. For large files; FETCH for small ones.
 message FetchToPathRequest {
   // A `blob` field's value.
   teisync.sync.v1.ValueMsg value = 1;
@@ -1315,3 +1324,62 @@ message FetchToPathRequest {
 
 // The file is at the path.
 message FetchToPathReply {}
+
+// Says that a space no longer needs a file: when the record holding it is deleted, or the field gets another file,
+// and no other record of the space refers to it. The server stops counting it for quotas at once and deletes it
+// after its grace period unless the space commits it again. This device's copies go now; the request is queued
+// and sent in the background.
+message ReleaseFileRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 2;
+}
+
+// The release is queued.
+message ReleaseFileReply {}
+
+// Asks the server how many file bytes the signed-in account holds, and a space when given.
+message FileUsageRequest {
+  // The space (16 bytes); empty for the account only.
+  bytes space = 1;
+}
+
+// File bytes and quotas; a quota is absent when there is no limit.
+message FileUsageReply {
+  // Bytes of files the account committed that a space still holds.
+  uint64 account_bytes = 1;
+  // The account's quota.
+  optional uint64 account_quota = 2;
+  // Bytes of files the space holds, when a space was asked about.
+  optional uint64 space_bytes = 3;
+  // The space's quota.
+  optional uint64 space_quota = 4;
+}
+
+// The host's network and power state, from its own monitors (NWPathMonitor and Low Power Mode on Apple platforms,
+// ConnectivityManager and PowerManager on Android). Send it whenever it changes; until then the engine assumes
+// online, unmetered, normal power. Background uploads follow it and the transfer policy; nothing polls.
+message SetTransferConditionsRequest {
+  // Any network at all.
+  bool online = 1;
+  // The network costs the user per byte (cellular, a hotspot, Data Saver).
+  bool metered = 2;
+  // The device asks apps to save power.
+  bool low_power = 3;
+}
+
+// Noted.
+message SetTransferConditionsReply {}
+
+// When background uploads may run (the app's data-saver setting, say). Until set: on metered networks yes, in
+// low-power mode no. Downloads the app asks for always run.
+message SetTransferPolicyRequest {
+  // Upload on a metered network.
+  bool on_metered = 1;
+  // Upload in low-power mode.
+  bool on_low_power = 2;
+}
+
+// Noted.
+message SetTransferPolicyReply {}

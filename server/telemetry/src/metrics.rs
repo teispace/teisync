@@ -52,6 +52,7 @@ pub struct Metrics {
     files: Family<L2, Counter>,
     file_objects: Family<L1, Counter>,
     file_bytes: Counter,
+    file_gc: Family<L1, Counter>,
     events_pending: Family<FeedL, Gauge>,
     events_dead: Family<FeedL, Gauge>,
     events_oldest: Family<FeedL, Gauge>,
@@ -105,6 +106,7 @@ impl Metrics {
             files: Family::default(),
             file_objects: Family::default(),
             file_bytes: Counter::default(),
+            file_gc: Family::default(),
             events_pending: Family::default(),
             events_dead: Family::default(),
             events_oldest: Family::default(),
@@ -134,6 +136,11 @@ impl Metrics {
         r.register("file_requests", "File API requests, by operation and outcome", m.files.clone());
         r.register("file_objects", "File objects presigned or checked, by operation", m.file_objects.clone());
         r.register_with_unit("file_committed", "File bytes committed to spaces", Unit::Bytes, m.file_bytes.clone());
+        r.register(
+            "file_gc",
+            "Garbage collection of files, by result (purged holds, deleted files, failures)",
+            m.file_gc.clone(),
+        );
         r.register("events_pending", "Undelivered events, by feed", m.events_pending.clone());
         r.register("events_dead", "Events given up on (dead letters), by feed", m.events_dead.clone());
         r.register_with_unit(
@@ -242,6 +249,14 @@ impl Metrics {
     /// A file of `bytes` was committed to a space.
     pub fn file_committed(&self, bytes: u64) {
         self.file_bytes.inc_by(bytes);
+    }
+
+    /// Garbage collection did `n` of `what`: `purged` (released holds forgotten), `deleted` (files whose objects
+    /// went) or `failed` (a file left for the next round).
+    pub fn file_gc(&self, what: &'static str, n: u64) {
+        if n > 0 {
+            self.file_gc.get_or_create(&[("result", what)]).inc_by(n);
+        }
     }
 }
 
