@@ -24,7 +24,8 @@ async fn get(addr: &str, path: &str) -> (u16, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)] // one story: probes, a sync, metrics, logs
 async fn probes_metrics_request_ids_and_json_logs() {
-    let opts = Options { extra: "[log]\nformat = \"json\"\n", rust_log: "warn,teisync_gateway=debug", logs: true };
+    let opts =
+        Options { extra: "[log]\nformat = \"json\"\n", rust_log: "warn,teisync_gateway=debug", logs: true, env: &[] };
     let server = common::start_with(SCHEMA, &opts).await;
     let (addr, metrics) = (server.addr.clone(), server.metrics.clone());
 

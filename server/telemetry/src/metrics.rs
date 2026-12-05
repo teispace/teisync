@@ -1,7 +1,7 @@
 //! The server's Prometheus metrics: one process-wide set, encoded in the OpenMetrics text format.
 //!
-//! Labels are small fixed sets (operations, outcomes, error kinds, route templates), never ids or values
-//! (design §8.1), so a series count never grows with users or data.
+//! Labels are small fixed sets (operations, outcomes, error kinds, route templates, the operator's event feed
+//! names), never ids or values (design §8.1), so a series count never grows with users or data.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -20,6 +20,8 @@ type L1 = [(&'static str, &'static str); 1];
 type L2 = [(&'static str, &'static str); 2];
 type Http = [(&'static str, Cow<'static, str>); 3];
 type Route = [(&'static str, Cow<'static, str>); 1];
+/// An event feed's name: the operator names feeds, a handful per deployment.
+type FeedL = [(&'static str, Cow<'static, str>); 1];
 type Timings<L> = Family<L, Histogram, fn() -> Histogram>;
 
 /// Latency buckets: 0.5 ms to about 16 s.
@@ -50,6 +52,14 @@ pub struct Metrics {
     files: Family<L2, Counter>,
     file_objects: Family<L1, Counter>,
     file_bytes: Counter,
+    events_pending: Family<FeedL, Gauge>,
+    events_dead: Family<FeedL, Gauge>,
+    events_oldest: Family<FeedL, Gauge>,
+    events_delivered: Family<FeedL, Counter>,
+    events_failed: Family<FeedL, Counter>,
+    events_dead_lettered: Family<FeedL, Counter>,
+    events_dropped: Family<FeedL, Counter>,
+    event_delivery_seconds: Timings<FeedL>,
 }
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
@@ -95,6 +105,14 @@ impl Metrics {
             files: Family::default(),
             file_objects: Family::default(),
             file_bytes: Counter::default(),
+            events_pending: Family::default(),
+            events_dead: Family::default(),
+            events_oldest: Family::default(),
+            events_delivered: Family::default(),
+            events_failed: Family::default(),
+            events_dead_lettered: Family::default(),
+            events_dropped: Family::default(),
+            event_delivery_seconds: Family::new_with_constructor(latency),
         };
         let r = &mut registry;
         r.register("connections_open", "Open sync connections", m.connections_open.clone());
@@ -116,6 +134,24 @@ impl Metrics {
         r.register("file_requests", "File API requests, by operation and outcome", m.files.clone());
         r.register("file_objects", "File objects presigned or checked, by operation", m.file_objects.clone());
         r.register_with_unit("file_committed", "File bytes committed to spaces", Unit::Bytes, m.file_bytes.clone());
+        r.register("events_pending", "Undelivered events, by feed", m.events_pending.clone());
+        r.register("events_dead", "Events given up on (dead letters), by feed", m.events_dead.clone());
+        r.register_with_unit(
+            "events_oldest_pending",
+            "Age of the oldest undelivered event, by feed",
+            Unit::Seconds,
+            m.events_oldest.clone(),
+        );
+        r.register("events_delivered", "Events delivered, by feed", m.events_delivered.clone());
+        r.register("events_delivery_failures", "Events whose delivery failed, by feed", m.events_failed.clone());
+        r.register("events_dead_lettered", "Events that ran out of attempts, by feed", m.events_dead_lettered.clone());
+        r.register("events_dropped", "Events a full feed missed, by feed", m.events_dropped.clone());
+        r.register_with_unit(
+            "event_delivery",
+            "Webhook delivery latency, by feed",
+            Unit::Seconds,
+            m.event_delivery_seconds.clone(),
+        );
         Self { registry, ..m }
     }
 
@@ -209,6 +245,67 @@ impl Metrics {
     }
 }
 
+/// An event feed's backlog, as last counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FeedBacklog {
+    /// Undelivered events.
+    pub pending: u64,
+    /// Dead letters.
+    pub dead: u64,
+    /// How old the oldest undelivered event is, in seconds.
+    pub oldest_secs: u64,
+}
+
+impl Metrics {
+    fn feed(feed: &str) -> FeedL {
+        [("feed", Cow::Owned(feed.to_owned()))]
+    }
+
+    /// The feed's backlog, as counted now.
+    pub fn event_backlog(&self, feed: &str, b: FeedBacklog) {
+        let l = Self::feed(feed);
+        self.events_pending.get_or_create(&l).set(b.pending as i64);
+        self.events_dead.get_or_create(&l).set(b.dead as i64);
+        self.events_oldest.get_or_create(&l).set(b.oldest_secs as i64);
+    }
+
+    /// A webhook post of `n` events to the feed finished in `took`; `ok` when the receiver took them.
+    pub fn event_delivery(&self, feed: &str, n: usize, ok: bool, took: Duration) {
+        let l = Self::feed(feed);
+        self.event_delivery_seconds.get_or_create(&l).observe(took.as_secs_f64());
+        let c = if ok { &self.events_delivered } else { &self.events_failed };
+        c.get_or_create(&l).inc_by(n as u64);
+    }
+
+    /// `n` events were acknowledged through the pull API.
+    pub fn events_acked(&self, feed: &str, n: usize) {
+        self.events_delivered.get_or_create(&Self::feed(feed)).inc_by(n as u64);
+    }
+
+    /// `n` events of the feed ran out of attempts.
+    pub fn events_dead_lettered(&self, feed: &str, n: usize) {
+        self.events_dead_lettered.get_or_create(&Self::feed(feed)).inc_by(n as u64);
+    }
+
+    /// The feed missed `n` more events because it was full.
+    pub fn events_dropped(&self, feed: &str, n: u64) {
+        self.events_dropped.get_or_create(&Self::feed(feed)).inc_by(n);
+    }
+
+    /// The feed is gone: its series go too.
+    pub fn forget_feed(&self, feed: &str) {
+        let l = Self::feed(feed);
+        self.events_pending.remove(&l);
+        self.events_dead.remove(&l);
+        self.events_oldest.remove(&l);
+        self.events_delivered.remove(&l);
+        self.events_failed.remove(&l);
+        self.events_dead_lettered.remove(&l);
+        self.events_dropped.remove(&l);
+        self.event_delivery_seconds.remove(&l);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,7 +319,15 @@ mod tests {
         m.storage("begin_write", Duration::from_millis(1), Some(ErrorKind::Retry));
         m.error(ErrorKind::Quota);
         m.http(Cow::Borrowed("/v1/devices/{device}"), "DELETE", 204, Duration::from_millis(2));
+        m.event_backlog("hooks", FeedBacklog { pending: 3, dead: 1, oldest_secs: 9 });
+        m.event_delivery("hooks", 2, true, Duration::from_millis(4));
+        m.event_delivery("hooks", 1, false, Duration::from_millis(4));
+        m.events_dead_lettered("hooks", 1);
+        m.events_dropped("hooks", 5);
+        m.event_backlog("gone", FeedBacklog::default());
+        m.forget_feed("gone");
         let text = m.encode();
+        assert!(!text.contains("feed=\"gone\""), "{text}");
         for line in [
             "teisync_connections_open ",
             "teisync_frames_total{direction=\"in\"}",
@@ -232,6 +337,14 @@ mod tests {
             "teisync_storage_errors_total{op=\"begin_write\",kind=\"retry\"}",
             "teisync_errors_total{kind=\"quota\"}",
             "teisync_http_requests_total{route=\"/v1/devices/{device}\",method=\"DELETE\",status=\"204\"}",
+            "teisync_events_pending{feed=\"hooks\"} 3",
+            "teisync_events_dead{feed=\"hooks\"} 1",
+            "teisync_events_oldest_pending_seconds{feed=\"hooks\"} 9",
+            "teisync_events_delivered_total{feed=\"hooks\"} 2",
+            "teisync_events_delivery_failures_total{feed=\"hooks\"} 1",
+            "teisync_events_dead_lettered_total{feed=\"hooks\"} 1",
+            "teisync_events_dropped_total{feed=\"hooks\"} 5",
+            "teisync_event_delivery_seconds_count{feed=\"hooks\"} 2",
         ] {
             assert!(text.contains(line), "{line} missing from:\n{text}");
         }
