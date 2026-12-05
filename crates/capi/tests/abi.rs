@@ -371,6 +371,132 @@ fn calls_queued_at_close_end_cancelled_not_internal() {
 }
 
 #[test]
+fn windows_kv_entries_and_intents_locally() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+
+    // A subscription is kept on the device before any server answers; the same stream and params give the same id.
+    let params: std::collections::BTreeMap<_, _> = [("ride".to_owned(), Value::from("r1").into())].into();
+    let sub = pb::SubscribeRequest { stream: "comments".into(), params: params.clone() };
+    let id = e.call::<pb::SubscribeReply>(Method::Subscribe, &sub).unwrap().id;
+    assert_eq!(e.call::<pb::SubscribeReply>(Method::Subscribe, &sub).unwrap().id, id);
+    let w = e.call::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).unwrap().window.unwrap();
+    assert_eq!((w.id, w.stream.as_str(), w.params, w.list_version), (id, "comments", params, 0));
+    assert!(w.space.is_empty() && w.rows.is_empty() && w.error.is_none());
+    let _: pb::RefreshReply = e.call(Method::Refresh, &pb::RefreshRequest { id }).unwrap();
+    let _: pb::UnsubscribeReply = e.call(Method::Unsubscribe, &pb::UnsubscribeRequest { id }).unwrap();
+    assert_eq!(e.call::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).unwrap().window, None);
+
+    // Every kv entry, in key order, and a write that names its intent.
+    let put = |key: &[u8], v: &str| pb::WriteOp {
+        op: Some(write_op::Op::KvPut(write_op::KvPut {
+            collection: "prefs".into(),
+            key: key.to_vec(),
+            value: Some(Value::from(v).into()),
+            expires_at_ms: None,
+        })),
+    };
+    let req = pb::WriteRequest {
+        space: space.as_bytes().to_vec(),
+        ops: vec![put(b"z", "last"), put(b"a", "first")],
+        mutation: Some(pb::MutationCall {
+            name: "prefs.reset".into(),
+            version: 2,
+            args: Some(Value::from("all").into()),
+        }),
+    };
+    assert_eq!(e.call::<pb::WriteReply>(Method::Write, &req).unwrap().change_id.len(), 16);
+    let entries: pb::KvEntriesReply = e
+        .call(Method::KvEntries, &pb::KvEntriesRequest { space: space.as_bytes().to_vec(), collection: "prefs".into() })
+        .unwrap();
+    let keys: Vec<_> = entries.entries.iter().map(|k| k.key.as_slice()).collect();
+    assert_eq!(keys, [b"a".as_slice(), b"z"]);
+    assert_eq!(Value::try_from(entries.entries[0].value.clone().unwrap()).unwrap(), Value::from("first"));
+}
+
+#[test]
+fn derived_ids_match_the_engines() {
+    use teisync_client_proto::pb::derive_id_request::{AccountOf, Kind, PersonalSpaceOf, RecordOf};
+    use teisync_foundation::{AccountId, CollectionId, RecordId};
+    let e = Engine::local();
+    let derive = |kind| e.call::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) });
+    let tenant = TenantId::new_random();
+    let account = AccountId::derived(tenant, "https://auth.test", "rider-1");
+    let got = derive(Kind::Account(AccountOf {
+        tenant: tenant.as_bytes().to_vec(),
+        issuer: "https://auth.test".into(),
+        subject: "rider-1".into(),
+    }));
+    assert_eq!(got.unwrap().id, account.as_bytes());
+    let got = derive(Kind::PersonalSpace(PersonalSpaceOf {
+        tenant: tenant.as_bytes().to_vec(),
+        account: account.as_bytes().to_vec(),
+    }));
+    assert_eq!(got.unwrap().id, SpaceId::personal(tenant, account).as_bytes());
+    let space = SpaceId::new_v7(1);
+    let got = derive(Kind::Record(RecordOf {
+        space: space.as_bytes().to_vec(),
+        collection: "note".into(),
+        key: b"settings".to_vec(),
+    }));
+    assert_eq!(got.unwrap().id, RecordId::derived(space, CollectionId(1), b"settings").as_bytes());
+
+    let missing =
+        derive(Kind::Record(RecordOf { space: space.as_bytes().to_vec(), collection: "nope".into(), key: vec![] }));
+    assert_eq!(missing.unwrap_err().code(), ErrorCode::NotFound);
+    let short = derive(Kind::PersonalSpace(PersonalSpaceOf { tenant: vec![1; 3], account: vec![0; 16] }));
+    assert_eq!(short.unwrap_err().code(), ErrorCode::Invalid);
+    let none = e.call::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: None });
+    assert_eq!(none.unwrap_err().code(), ErrorCode::Invalid);
+}
+
+#[test]
+fn files_and_private_spaces_say_when_they_are_not_configured() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1).as_bytes().to_vec();
+    let attach = pb::AttachRequest { space: space.clone(), data: b"hi".to_vec(), ..Default::default() };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &attach).unwrap_err().code(), ErrorCode::Invalid);
+    // Not a file: nothing uploaded from here.
+    let state = pb::UploadStateRequest { value: Some(Value::from("text").into()) };
+    assert_eq!(e.call::<pb::UploadStateReply>(Method::UploadState, &state).unwrap().state, None);
+    let card = e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
+    assert_eq!(card.unwrap_err().code(), ErrorCode::Invalid);
+    let create = e.call::<pb::CreatePrivateSpaceReply>(
+        Method::CreatePrivateSpace,
+        &pb::CreatePrivateSpaceRequest { kind: "notes".into() },
+    );
+    assert_eq!(create.unwrap_err().code(), ErrorCode::Invalid);
+
+    // With an account but no server: the card and the keyring work, the network methods say what is missing.
+    let req = pb::OpenRequest { schema: SCHEMA.into(), account_root: vec![9; 32], ..Default::default() };
+    let e = Engine::open(&req).unwrap().0;
+    let card = e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default()).unwrap();
+    assert_eq!(card.identity.len(), 32);
+    assert_ne!(card.card, Vec::<u8>::new());
+    let has = e.call::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: space.clone() }).unwrap();
+    assert!(!has.has_key);
+    let members = e.call::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).unwrap();
+    assert_eq!(members.members, Vec::new());
+    let add = pb::AddMemberRequest {
+        space: space.clone(),
+        who: Some(pb::add_member_request::Who::Card(card.card)),
+        role: pb::Role::Writer.into(),
+    };
+    assert_eq!(e.call::<pb::AddMemberReply>(Method::AddMember, &add).unwrap_err().code(), ErrorCode::Invalid);
+    let no_role = pb::AddMemberRequest { role: 0, ..add };
+    assert_eq!(e.call::<pb::AddMemberReply>(Method::AddMember, &no_role).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Bad open options are refused at open.
+    let bad = |req: pb::OpenRequest| Engine::open(&req).err().unwrap().code();
+    assert_eq!(
+        bad(pb::OpenRequest { schema: SCHEMA.into(), account_root: vec![1; 31], ..Default::default() }),
+        ErrorCode::Invalid
+    );
+    let files = Some(pb::FilesConfig { url: String::new(), dir: "/tmp/x".into() });
+    assert_eq!(bad(pb::OpenRequest { schema: SCHEMA.into(), files, ..Default::default() }), ErrorCode::Invalid);
+}
+
+#[test]
 fn streams_open_at_close_always_end_cancelled() {
     // Closing drops the stream's source too; the stream must still end CANCELLED, never END.
     for _ in 0..50 {

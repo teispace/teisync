@@ -12,6 +12,16 @@ public typealias WriteOp = Teisync_Client_V1_WriteOp
 public typealias WriteReply = Teisync_Client_V1_WriteReply
 public typealias ChangesItem = Teisync_Client_V1_ChangesItem
 public typealias Value = Teisync_Sync_V1_ValueMsg
+public typealias MutationCall = Teisync_Client_V1_MutationCall
+public typealias Window = Teisync_Client_V1_Window
+public typealias KvEntry = Teisync_Client_V1_KvEntry
+public typealias FileMode = Teisync_Client_V1_FileMode
+public typealias UploadState = Teisync_Client_V1_UploadState
+public typealias UploadPhase = Teisync_Client_V1_UploadPhase
+public typealias Role = Teisync_Client_V1_Role
+public typealias Member = Teisync_Client_V1_Member
+/// An account's card (`card`, to add it to a space) and its identity key (`identity`, to remove it).
+public typealias AccountCard = Teisync_Client_V1_AccountCardReply
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -36,6 +46,19 @@ public struct TeisyncError: Error, Sendable, CustomStringConvertible {
 /// How the schema text is written.
 public enum SchemaFormat: Sendable {
     case toml, json
+}
+
+/// Turns on files: where the files API is and a local directory for staged uploads and the download cache.
+public struct FilesConfig: Sendable {
+    /// The server's base URL (`https://sync.example.com`); nil for the client's `apiURL`.
+    public var url: String?
+    /// A directory for staged uploads and the download cache.
+    public var directory: String
+
+    public init(url: String? = nil, directory: String) {
+        self.url = url
+        self.directory = directory
+    }
 }
 
 // MARK: - Callback plumbing
@@ -263,14 +286,20 @@ public final class TeisyncClient: @unchecked Sendable {
     /// The engine library's version.
     public static var version: String { String(cString: tsync_v1_version()) }
 
-    /// Opens a database. `path` nil keeps it in memory; `serverURL` nil stays local.
+    /// Opens a database. `path` nil keeps it in memory; `serverURL` (the sync endpoint, `wss://…/v1/sync`) nil stays
+    /// local. `apiURL` is the server's base URL for its HTTP API (`https://sync.example.com`), needed by private
+    /// spaces and, unless `files.url` is set, files. `files` turns files on. `accountRoot` (32 bytes) turns private
+    /// spaces on: keep it in the Keychain and pass it at every open; the engine keeps it in memory only.
     public init(
         schema: String,
         format: SchemaFormat = .toml,
         path: String? = nil,
         token: String = "",
         build: String = "",
-        serverURL: String? = nil
+        serverURL: String? = nil,
+        apiURL: String? = nil,
+        files: FilesConfig? = nil,
+        accountRoot: Data? = nil
     ) throws {
         guard tsync_v1_abi_version() == UInt32(TSYNC_ABI_VERSION) else {
             throw TeisyncError(.unsupported, "engine ABI \(tsync_v1_abi_version()), expected \(TSYNC_ABI_VERSION)")
@@ -282,6 +311,14 @@ public final class TeisyncClient: @unchecked Sendable {
         req.token = token
         req.build = build
         req.serverURL = serverURL ?? ""
+        req.apiURL = apiURL ?? ""
+        if let files {
+            var f = Teisync_Client_V1_FilesConfig()
+            f.url = files.url ?? ""
+            f.dir = files.directory
+            req.files = f
+        }
+        req.accountRoot = accountRoot ?? Data()
         let body: Data = try req.serializedBytes()
         var out: OpaquePointer?
         var reply = TsyncBytes(data: nil, len: 0, cap: 0)
@@ -419,12 +456,14 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_SetTokenReply = try await call(.setToken, req)
     }
 
-    /// Writes `ops` in one local transaction; the change syncs in the background.
+    /// Writes `ops` in one local transaction, with an optional `mutation` intent (for servers that re-run it); the
+    /// change syncs in the background.
     @discardableResult
-    public func write(space: Data, _ ops: [WriteOp]) async throws -> WriteReply {
+    public func write(space: Data, _ ops: [WriteOp], mutation: MutationCall? = nil) async throws -> WriteReply {
         var req = Teisync_Client_V1_WriteRequest()
         req.space = space
         req.ops = ops
+        if let mutation { req.mutation = mutation }
         return try await call(.write, req)
     }
 
@@ -467,6 +506,200 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.rows.map(\.values)
     }
 
+    /// Every live entry of a kv collection in a space, in key order.
+    public func kvEntries(space: Data, collection: String) async throws -> [KvEntry] {
+        var req = Teisync_Client_V1_KvEntriesRequest()
+        req.space = space
+        req.collection = collection
+        let reply: Teisync_Client_V1_KvEntriesReply = try await call(.kvEntries, req)
+        return reply.entries
+    }
+
+    // MARK: Windows
+
+    /// Subscribes to a server stream, such as a ranked feed or a post's comments. The window is kept on this device
+    /// and read with `window(_:)`, offline too; `changes()` tells when it changes. The same stream and params give
+    /// the same id.
+    public func subscribe(stream: String, params: [String: Value] = [:]) async throws -> UInt64 {
+        var req = Teisync_Client_V1_SubscribeRequest()
+        req.stream = stream
+        req.params = params
+        let reply: Teisync_Client_V1_SubscribeReply = try await call(.subscribe, req)
+        return reply.id
+    }
+
+    /// Asks the server for a subscription's window again (pull to refresh).
+    public func refresh(_ subscription: UInt64) async throws {
+        var req = Teisync_Client_V1_RefreshRequest()
+        req.id = subscription
+        let _: Teisync_Client_V1_RefreshReply = try await call(.refresh, req)
+    }
+
+    /// Ends a subscription.
+    public func unsubscribe(_ subscription: UInt64) async throws {
+        var req = Teisync_Client_V1_UnsubscribeRequest()
+        req.id = subscription
+        let _: Teisync_Client_V1_UnsubscribeReply = try await call(.unsubscribe, req)
+    }
+
+    /// A subscription's window as this device has it (its records in order, when it was loaded, any error), or
+    /// nil when there is no such subscription.
+    public func window(_ subscription: UInt64) async throws -> Window? {
+        var req = Teisync_Client_V1_WindowRequest()
+        req.id = subscription
+        let reply: Teisync_Client_V1_WindowReply = try await call(.window, req)
+        return reply.hasWindow ? reply.window : nil
+    }
+
+    // MARK: Files
+
+    /// Attaches a file: returns the value for a `blob` field and uploads the bytes in the background (they are
+    /// staged on this device until then). Write the value in the same space. Needs `files` at open.
+    public func attach(
+        space: Data, _ data: Data, mode: FileMode = .sealed, mediaType: String, name: String? = nil
+    ) async throws -> Value {
+        var req = Teisync_Client_V1_AttachRequest()
+        req.space = space
+        req.data = data
+        req.mode = mode
+        req.mediaType = mediaType
+        if let name { req.name = name }
+        let reply: Teisync_Client_V1_AttachReply = try await call(.attach, req)
+        return reply.value
+    }
+
+    /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
+    public func fetch(_ value: Value) async throws -> Data {
+        var req = Teisync_Client_V1_FetchRequest()
+        req.value = value
+        let reply: Teisync_Client_V1_FetchReply = try await call(.fetch, req)
+        return reply.data
+    }
+
+    /// Where this device's upload of a file stands, or nil when it wasn't uploaded from here.
+    public func uploadState(_ value: Value) async throws -> UploadState? {
+        var req = Teisync_Client_V1_UploadStateRequest()
+        req.value = value
+        let reply: Teisync_Client_V1_UploadStateReply = try await call(.uploadState, req)
+        return reply.hasState ? reply.state : nil
+    }
+
+    // MARK: Private spaces
+
+    /// An account's card: this account's own when `account` is nil, else the one the server holds for `account`
+    /// (checked). Share your own (a link, a QR code) so others can add you with `addMember(space:card:role:)`.
+    public func accountCard(of account: Data? = nil) async throws -> AccountCard {
+        var req = Teisync_Client_V1_AccountCardRequest()
+        req.account = account ?? Data()
+        return try await call(.accountCard, req)
+    }
+
+    /// The members of a private space and their roles, from its membership log on this device.
+    public func members(space: Data) async throws -> [Member] {
+        var req = Teisync_Client_V1_MembersRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_MembersReply = try await call(.members, req)
+        return reply.members
+    }
+
+    /// Whether this device holds a key for `space` (it can read and write it).
+    public func hasKey(space: Data) async throws -> Bool {
+        var req = Teisync_Client_V1_HasKeyRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_HasKeyReply = try await call(.hasKey, req)
+        return reply.hasKey_p
+    }
+
+    /// Creates an end-to-end encrypted space of the app-defined `kind`, with this account as its only member and
+    /// admin, and returns its id. Needs the network.
+    public func createPrivateSpace(kind: String) async throws -> Data {
+        var req = Teisync_Client_V1_CreatePrivateSpaceRequest()
+        req.kind = kind
+        let reply: Teisync_Client_V1_CreatePrivateSpaceReply = try await call(.createPrivateSpace, req)
+        return reply.space
+    }
+
+    /// Starts the key log of a private space the app's backend created with this account as an admin member.
+    public func startPrivateSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_StartPrivateSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_StartPrivateSpaceReply = try await call(.startPrivateSpace, req)
+    }
+
+    /// Adds the account of `card` to `space` with `role` and gives it every key this device holds for the space.
+    /// Only an admin can. Fails with `.conflict` when another admin changed the members first.
+    public func addMember(space: Data, card: Data, role: Role) async throws {
+        try await addMember(space, .card(card), role)
+    }
+
+    /// Adds an account by its id (its card is looked up on the server).
+    public func addMember(space: Data, account: Data, role: Role) async throws {
+        try await addMember(space, .account(account), role)
+    }
+
+    private func addMember(_ space: Data, _ who: Teisync_Client_V1_AddMemberRequest.OneOf_Who, _ role: Role) async throws {
+        var req = Teisync_Client_V1_AddMemberRequest()
+        req.space = space
+        req.who = who
+        req.role = role
+        let _: Teisync_Client_V1_AddMemberReply = try await call(.addMember, req)
+    }
+
+    /// Removes a member (by identity key) and moves the space to a new key epoch only the remaining members get.
+    public func removeMember(space: Data, identity: Data) async throws {
+        try await removeMember(space, .identity(identity))
+    }
+
+    /// Removes an account by its id (its card names its identity).
+    public func removeMember(space: Data, account: Data) async throws {
+        try await removeMember(space, .account(account))
+    }
+
+    private func removeMember(_ space: Data, _ who: Teisync_Client_V1_RemoveMemberRequest.OneOf_Who) async throws {
+        var req = Teisync_Client_V1_RemoveMemberRequest()
+        req.space = space
+        req.who = who
+        let _: Teisync_Client_V1_RemoveMemberReply = try await call(.removeMember, req)
+    }
+
+    // MARK: Derived ids
+
+    /// The account id for `subject` at `issuer` in `tenant`, as the server derives it.
+    public func accountID(tenant: Data, issuer: String, subject: String) async throws -> Data {
+        var a = Teisync_Client_V1_DeriveIdRequest.AccountOf()
+        a.tenant = tenant
+        a.issuer = issuer
+        a.subject = subject
+        return try await derive(.account(a))
+    }
+
+    /// An account's personal space: a device can write into it before it ever connects.
+    public func personalSpace(tenant: Data, account: Data) async throws -> Data {
+        var p = Teisync_Client_V1_DeriveIdRequest.PersonalSpaceOf()
+        p.tenant = tenant
+        p.account = account
+        return try await derive(.personalSpace(p))
+    }
+
+    /// The id of the one record for `key` in a collection of a space (settings rows, one-to-one chats): every
+    /// device derives the same id, so concurrent creates merge into one record.
+    public func recordID(space: Data, collection: String, key: Data) async throws -> Data {
+        var r = Teisync_Client_V1_DeriveIdRequest.RecordOf()
+        r.space = space
+        r.collection = collection
+        r.key = key
+        return try await derive(.record(r))
+    }
+
+    private func derive(_ kind: Teisync_Client_V1_DeriveIdRequest.OneOf_Kind) async throws -> Data {
+        var req = Teisync_Client_V1_DeriveIdRequest()
+        req.kind = kind
+        let reply: Teisync_Client_V1_DeriveIdReply = try await call(.deriveID, req)
+        return reply.id
+    }
+
+    // MARK: Streams
+
     /// The sync status: the current one first, then each change (coalesced while the reader is busy).
     public func status() throws -> TeisyncStream<SyncStatus> {
         try stream(.status, Teisync_Client_V1_StatusRequest()) { (item: Teisync_Client_V1_StatusItem) in item.status }
@@ -491,41 +724,163 @@ extension Teisync_Sync_V1_ValueMsg {
     public static func bool(_ b: Bool) -> Self { var v = Self(); v.boolValue = b; return v }
     /// Raw bytes.
     public static func bytes(_ b: Data) -> Self { var v = Self(); v.bytesValue = b; return v }
+    /// A 16-byte id.
+    public static func uuid(_ id: Data) -> Self { var v = Self(); v.uuidValue = id; return v }
+    /// An ordered list.
+    public static func list(_ items: [Self]) -> Self {
+        var l = Teisync_Sync_V1_ValueList()
+        l.items = items
+        var v = Self()
+        v.listValue = l
+        return v
+    }
+    /// A map with text keys.
+    public static func map(_ entries: [String: Self]) -> Self {
+        var m = Teisync_Sync_V1_ValueMap()
+        m.entries = entries
+        var v = Self()
+        v.mapValue = m
+        return v
+    }
     /// No value.
     public static var null: Self { var v = Self(); v.nullValue = true; return v }
 }
 
+extension Teisync_Client_V1_MutationCall {
+    /// The intent of a write (`ride.finish@2`), for servers that re-run it.
+    public init(_ name: String, version: UInt32, args: Value = .null) {
+        self.init()
+        self.name = name
+        self.version = version
+        self.args = args
+    }
+}
+
 extension Teisync_Client_V1_WriteOp {
+    private static func make(_ fill: (inout Self) -> Void) -> Self {
+        var op = Self()
+        fill(&op)
+        return op
+    }
+
     /// Creates a record (a new id unless `id` is given; the id comes back in `WriteReply.created`).
     public static func create(_ collection: String, id: Data = Data(), _ fields: [String: Value]) -> Self {
-        var c = Teisync_Client_V1_WriteOp.Create()
+        var c = Create()
         c.collection = collection
         c.id = id
         c.fields = fields
-        var op = Self()
-        op.create = c
-        return op
+        return make { $0.create = c }
     }
 
     /// Writes a field.
     public static func set(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
-        var s = Teisync_Client_V1_WriteOp.Set()
+        make { $0.set = setMessage(collection, id, field, value) }
+    }
+
+    /// Picks the value of a review field.
+    public static func resolve(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
+        make { $0.resolve = setMessage(collection, id, field, value) }
+    }
+
+    private static func setMessage(_ collection: String, _ id: Data, _ field: String, _ value: Value) -> Set {
+        var s = Set()
         s.collection = collection
         s.id = id
         s.field = field
         s.value = value
-        var op = Self()
-        op.set = s
-        return op
+        return s
+    }
+
+    /// Adds `delta` (may be negative) to a counter field.
+    public static func add(_ collection: String, id: Data, _ field: String, _ delta: Int64) -> Self {
+        var a = Add()
+        a.collection = collection
+        a.id = id
+        a.field = field
+        a.delta = delta
+        return make { $0.add = a }
+    }
+
+    /// Adds an element to a set field.
+    public static func setAdd(_ collection: String, id: Data, _ field: String, _ elem: Value) -> Self {
+        make { $0.setAdd = setElem(collection, id, field, elem) }
+    }
+
+    /// Removes an element from a set field.
+    public static func setRemove(_ collection: String, id: Data, _ field: String, _ elem: Value) -> Self {
+        make { $0.setRemove = setElem(collection, id, field, elem) }
+    }
+
+    private static func setElem(_ collection: String, _ id: Data, _ field: String, _ elem: Value) -> SetElem {
+        var e = SetElem()
+        e.collection = collection
+        e.id = id
+        e.field = field
+        e.elem = elem
+        return e
+    }
+
+    /// Puts `key` in a map field.
+    public static func put(_ collection: String, id: Data, _ field: String, key: String, _ value: Value) -> Self {
+        var p = Put()
+        p.collection = collection
+        p.id = id
+        p.field = field
+        p.key = key
+        p.value = value
+        return make { $0.put = p }
+    }
+
+    /// Deletes `key` from a map field.
+    public static func del(_ collection: String, id: Data, _ field: String, key: String) -> Self {
+        var d = Del()
+        d.collection = collection
+        d.id = id
+        d.field = field
+        d.key = key
+        return make { $0.del = d }
     }
 
     /// Moves a record to Trash.
     public static func delete(_ collection: String, id: Data) -> Self {
-        var r = Teisync_Client_V1_WriteOp.RecordRef()
+        make { $0.delete = recordRef(collection, id) }
+    }
+
+    /// Brings a record back from Trash.
+    public static func restore(_ collection: String, id: Data) -> Self {
+        make { $0.restore = recordRef(collection, id) }
+    }
+
+    private static func recordRef(_ collection: String, _ id: Data) -> RecordRef {
+        var r = RecordRef()
         r.collection = collection
         r.id = id
-        var op = Self()
-        op.delete = r
-        return op
+        return r
+    }
+
+    /// Puts an entry in a kv collection, expiring at `expiresAtMs` (Unix ms) if given.
+    public static func kvPut(_ collection: String, key: Data, _ value: Value, expiresAtMs: UInt64? = nil) -> Self {
+        var k = KvPut()
+        k.collection = collection
+        k.key = key
+        k.value = value
+        if let expiresAtMs { k.expiresAtMs = expiresAtMs }
+        return make { $0.kvPut = k }
+    }
+
+    /// Deletes an entry from a kv collection.
+    public static func kvDel(_ collection: String, key: Data) -> Self {
+        var k = KvDel()
+        k.collection = collection
+        k.key = key
+        return make { $0.kvDel = k }
+    }
+
+    /// Writes one chunk of an append collection (its id comes back in `WriteReply.created`).
+    public static func append(_ collection: String, _ items: [Value]) -> Self {
+        var a = Append()
+        a.collection = collection
+        a.items = items
+        return make { $0.append = a }
     }
 }

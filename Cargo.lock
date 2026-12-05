@@ -3042,6 +3042,7 @@ name = "teisync-capi"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "jsonwebtoken",
  "prost",
  "serde_json",
@@ -3195,12 +3196,15 @@ dependencies = [
  "base64 0.23.1",
  "jsonwebtoken",
  "postcard",
+ "prost",
  "serde",
  "serde_json",
  "teisync",
  "teisync-auth",
  "teisync-blobstore",
  "teisync-bus",
+ "teisync-capi",
+ "teisync-client-proto",
  "teisync-crypto",
  "teisync-foundation",
  "teisync-gateway",

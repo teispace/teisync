@@ -1,10 +1,13 @@
-// Building values and write ops. The generated Kotlin DSL (valueMsg { }, writeOp { }) covers every op; these are
-// the common ones in one line.
+// Building values, write ops and intents. The generated Kotlin DSL (valueMsg { }, writeOp { }) covers every op; these
+// are each op in one line.
 package com.teispace.teisync
 
 import com.google.protobuf.ByteString
 import com.teispace.teisync.proto.client.v1.WriteOpKt
+import com.teispace.teisync.proto.client.v1.mutationCall
 import com.teispace.teisync.proto.client.v1.writeOp
+import com.teispace.teisync.proto.sync.v1.valueList
+import com.teispace.teisync.proto.sync.v1.valueMap
 import com.teispace.teisync.proto.sync.v1.valueMsg
 
 /** Field values. */
@@ -27,9 +30,23 @@ public object Values {
     /** A 16-byte id. */
     public fun uuid(id: ByteString): Value = valueMsg { uuidValue = id }
 
+    /** An ordered list. */
+    public fun list(items: List<Value>): Value = valueMsg { listValue = valueList { this.items += items } }
+
+    /** A map with text keys. */
+    public fun map(entries: Map<String, Value>): Value = valueMsg { mapValue = valueMap { this.entries.putAll(entries) } }
+
     /** No value. */
     public val NULL: Value = valueMsg { nullValue = true }
 }
+
+/** The intent of a write (`ride.finish@2`), for servers that re-run it; pass it to [TeisyncClient.write]. */
+public fun mutation(name: String, version: Int, args: Value = Values.NULL): MutationCall =
+    mutationCall {
+        this.name = name
+        this.version = version
+        this.args = args
+    }
 
 /** Write ops. */
 public object Ops {
@@ -45,21 +62,108 @@ public object Ops {
 
     /** Writes a field. */
     public fun set(collection: String, id: ByteString, field: String, value: Value): WriteOp =
+        writeOp { set = setMessage(collection, id, field, value) }
+
+    /** Picks the value of a review field. */
+    public fun resolve(collection: String, id: ByteString, field: String, value: Value): WriteOp =
+        writeOp { resolve = setMessage(collection, id, field, value) }
+
+    private fun setMessage(collection: String, id: ByteString, field: String, value: Value) =
+        WriteOpKt.set {
+            this.collection = collection
+            this.id = id
+            this.field = field
+            this.value = value
+        }
+
+    /** Adds [delta] (may be negative) to a counter field. */
+    public fun add(collection: String, id: ByteString, field: String, delta: Long): WriteOp =
         writeOp {
-            set = WriteOpKt.set {
+            add = WriteOpKt.add {
                 this.collection = collection
                 this.id = id
                 this.field = field
+                this.delta = delta
+            }
+        }
+
+    /** Adds an element to a set field. */
+    public fun setAdd(collection: String, id: ByteString, field: String, elem: Value): WriteOp =
+        writeOp { setAdd = setElem(collection, id, field, elem) }
+
+    /** Removes an element from a set field. */
+    public fun setRemove(collection: String, id: ByteString, field: String, elem: Value): WriteOp =
+        writeOp { setRemove = setElem(collection, id, field, elem) }
+
+    private fun setElem(collection: String, id: ByteString, field: String, elem: Value) =
+        WriteOpKt.setElem {
+            this.collection = collection
+            this.id = id
+            this.field = field
+            this.elem = elem
+        }
+
+    /** Puts [key] in a map field. */
+    public fun put(collection: String, id: ByteString, field: String, key: String, value: Value): WriteOp =
+        writeOp {
+            put = WriteOpKt.put {
+                this.collection = collection
+                this.id = id
+                this.field = field
+                this.key = key
                 this.value = value
             }
         }
 
-    /** Moves a record to Trash. */
-    public fun delete(collection: String, id: ByteString): WriteOp =
+    /** Deletes [key] from a map field. */
+    public fun del(collection: String, id: ByteString, field: String, key: String): WriteOp =
         writeOp {
-            delete = WriteOpKt.recordRef {
+            del = WriteOpKt.del {
                 this.collection = collection
                 this.id = id
+                this.field = field
+                this.key = key
+            }
+        }
+
+    /** Moves a record to Trash. */
+    public fun delete(collection: String, id: ByteString): WriteOp = writeOp { delete = recordRef(collection, id) }
+
+    /** Brings a record back from Trash. */
+    public fun restore(collection: String, id: ByteString): WriteOp = writeOp { restore = recordRef(collection, id) }
+
+    private fun recordRef(collection: String, id: ByteString) =
+        WriteOpKt.recordRef {
+            this.collection = collection
+            this.id = id
+        }
+
+    /** Puts an entry in a kv collection, expiring at [expiresAtMs] (Unix ms) if given. */
+    public fun kvPut(collection: String, key: ByteString, value: Value, expiresAtMs: Long? = null): WriteOp =
+        writeOp {
+            kvPut = WriteOpKt.kvPut {
+                this.collection = collection
+                this.key = key
+                this.value = value
+                if (expiresAtMs != null) this.expiresAtMs = expiresAtMs
+            }
+        }
+
+    /** Deletes an entry from a kv collection. */
+    public fun kvDel(collection: String, key: ByteString): WriteOp =
+        writeOp {
+            kvDel = WriteOpKt.kvDel {
+                this.collection = collection
+                this.key = key
+            }
+        }
+
+    /** Writes one chunk of an append collection (its id comes back in [WriteReply.getCreatedList]). */
+    public fun append(collection: String, items: List<Value>): WriteOp =
+        writeOp {
+            append = WriteOpKt.append {
+                this.collection = collection
+                this.items += items
             }
         }
 }
