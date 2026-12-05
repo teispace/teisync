@@ -467,7 +467,7 @@ pub trait SpaceWrite {
 | Backend | Head seq | Notes |
 |---|---|---|
 | Postgres (`tokio-postgres` + deadpool) | `UPDATE spaces SET seq = seq + n … RETURNING` (the row lock orders commits) | Monthly range partitions on `changes`; first-class |
-| MySQL (`sqlx`) | `UPDATE … SET seq = LAST_INSERT_ID(seq + n)` under READ COMMITTED | Same tables |
+| MySQL 8.0.19+ (`mysql_async`) | `UPDATE … SET seq = LAST_INSERT_ID(seq + n)` under READ COMMITTED; the OK packet returns it | Same tables; multi-row `VALUES` in chunks instead of arrays; MariaDB unsupported (row-alias upserts) |
 | SQLite (`rusqlite`) | single writer | Small self-hosts, tests, the simulator |
 | **Ordered KV** (`OrderedKv` trait) | `seq` key read and written inside the transaction | One generic adapter maps tables to key ranges (`tenant/space/changes/seq` …). FoundationDB and TiKV for scale; fjall or RocksDB embedded. Needs serialisable transactions and range scans. Redis/Valkey and DynamoDB only with their limits documented |
 

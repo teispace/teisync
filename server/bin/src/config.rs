@@ -48,7 +48,7 @@ fn default_listen() -> SocketAddr {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Storage {
-    /// `postgres://…` or `sqlite:<path>`. `TEISYNC_DATABASE_URL` overrides it.
+    /// `postgres://…`, `mysql://…` (MySQL 8.0.19+) or `sqlite:<path>`. `TEISYNC_DATABASE_URL` overrides it.
     #[serde(default)]
     pub url: String,
     #[serde(default = "default_pool")]

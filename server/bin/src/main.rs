@@ -16,6 +16,7 @@ use teisync_gateway::{Files, Gateway, devices_router, files_router, keys_router}
 use teisync_schema::Schema;
 use teisync_server_core::Server;
 use teisync_storage::SyncStore;
+use teisync_storage_mysql::MyStore;
 use teisync_storage_postgres::PgStore;
 use teisync_storage_sqlite::SqliteStore;
 use tracing::{error, info};
@@ -63,8 +64,11 @@ async fn start(path: &PathBuf) -> Result<(), BoxError> {
     } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let store = PgStore::connect(&url, config.storage.max_connections)?;
         with_bus(config, schema, store).await
+    } else if url.starts_with("mysql://") {
+        let store = MyStore::connect(&url, config.storage.max_connections)?;
+        with_bus(config, schema, store).await
     } else {
-        Err("storage.url must start with postgres:// or sqlite:".into())
+        Err("storage.url must start with postgres://, mysql:// or sqlite:".into())
     }
 }
 

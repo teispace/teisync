@@ -1,6 +1,6 @@
 [package]
 name = "teisync-server"
-description = "The teisync sync server: WebSocket gateway, Postgres or SQLite storage, memory or Valkey bus, JWT auth"
+description = "The teisync sync server: WebSocket gateway, Postgres, MySQL or SQLite storage, memory or Valkey bus, JWT auth"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,7 @@ teisync-gateway.workspace = true
 teisync-schema.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
+teisync-storage-mysql.workspace = true
 teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
 thiserror.workspace = true
