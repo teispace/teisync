@@ -12,8 +12,9 @@ use teisync_foundation::{
 use crate::error::StoreError;
 use crate::types::{
     AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey,
-    RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
+    StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -235,6 +236,32 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         method: &str,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// Stores a new session's refresh token (a sign-in), and drops the tenant's expired ones.
+    fn session_create(
+        &self,
+        tenant: TenantId,
+        session: NewSession,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Rotates the refresh token hashed `old` to `next` (whose family, account and device are taken from `old`'s), in
+    /// one transaction. A token used before ends its family ([`SessionRotation::Reused`]).
+    fn session_rotate(
+        &self,
+        tenant: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<SessionRotation, StoreError>> + Send;
+
+    /// Ends the family of the refresh token hashed `token` (sign-out). Returns whether there was one.
+    fn session_revoke(
+        &self,
+        tenant: TenantId,
+        token: [u8; 32],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// The account whose pinned identity key is `identity`.
     fn account_by_identity(

@@ -86,3 +86,27 @@ jwks_url = "https://auth.example.com/.well-known/jwks.json"
 # rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
 # For local development only (needs TEISYNC_ALLOW_DEV_SECRETS=1):
 # hs256_dev_secret = "at least thirty-two bytes of secret"
+
+# A tenant may trust several issuers: list it once per issuer. The same person at two issuers is two accounts.
+# Sign in with Apple (`aud` is the app's bundle id or Services ID):
+# [[tenants]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# issuer = "https://appleid.apple.com"
+# audiences = ["com.example.app"]
+# jwks_url = "https://appleid.apple.com/auth/keys"
+# Google (`aud` is each OAuth client id that signs riders in):
+# [[tenants]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# issuer = "https://accounts.google.com"
+# audiences = ["1234-ios.apps.googleusercontent.com", "1234-android.apps.googleusercontent.com"]
+# jwks_url = "https://www.googleapis.com/oauth2/v3/certs"
+
+# Sessions the server issues itself, so an app needs no auth backend: a device exchanges an ID token from any
+# issuer above once (POST /v1/auth/exchange) for a short access token and a refresh token that rotates on every use
+# (POST /v1/auth/refresh; POST /v1/auth/logout ends it). Needed when an issuer's ID tokens are short-lived and the
+# device can't renew them (Sign in with Apple's last about ten minutes).
+# [sessions]
+# issuer = "https://sync.example.com"   # must differ from every tenant's issuer
+# key = "base64 of a 32-byte random seed"  # better: TEISYNC_SESSION_KEY; `openssl rand -base64 32`
+# access_ttl_secs = 900
+# refresh_ttl_secs = 5184000

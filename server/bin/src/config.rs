@@ -48,8 +48,59 @@ pub(crate) struct Config {
     pub timeouts: Timeouts,
     #[serde(default)]
     pub shutdown: Shutdown,
+    /// Server-issued sessions (`/v1/auth/*`); absent turns them off.
+    pub sessions: Option<SessionsConfig>,
+    /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
+}
+
+/// Server-issued sessions: devices exchange an ID token from any configured issuer for a short access token and a
+/// rotating refresh token.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionsConfig {
+    /// The `iss` of session tokens, usually this server's public URL. Must differ from every tenant's issuer.
+    pub issuer: String,
+    /// The Ed25519 signing key's 32-byte seed, base64. `TEISYNC_SESSION_KEY` overrides it; keep it out of files in
+    /// production. Changing it ends only the access tokens signed with the old key (they are short); refresh
+    /// tokens keep working.
+    #[serde(default)]
+    pub key: String,
+    /// How long an access token lasts (seconds).
+    #[serde(default = "default_access_ttl")]
+    pub access_ttl_secs: u64,
+    /// How long a refresh token lasts unused (seconds); each refresh starts a new one.
+    #[serde(default = "default_refresh_ttl")]
+    pub refresh_ttl_secs: u64,
+}
+
+fn default_access_ttl() -> u64 {
+    15 * 60
+}
+
+fn default_refresh_ttl() -> u64 {
+    60 * 24 * 60 * 60
+}
+
+impl SessionsConfig {
+    /// The session signer, for `tenants` (the configured tenant ids).
+    pub(crate) fn build(&self, tenants: &[Tenant]) -> Result<teisync_auth::Sessions, ConfigError> {
+        if tenants.iter().any(|t| t.issuer == self.issuer) {
+            return Err(ConfigError::Invalid("sessions.issuer must differ from every tenant's issuer".into()));
+        }
+        let key = std::env::var("TEISYNC_SESSION_KEY").unwrap_or_else(|_| self.key.clone());
+        let seed = base64::engine::general_purpose::STANDARD
+            .decode(key.trim())
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key.trim()))
+            .ok()
+            .and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
+            .ok_or_else(|| {
+                ConfigError::Invalid("sessions.key (or TEISYNC_SESSION_KEY) must be 32 bytes of base64".into())
+            })?;
+        teisync_auth::Sessions::new(&self.issuer, seed, self.access_ttl_secs, self.refresh_ttl_secs)
+            .map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
 }
 
 fn default_listen() -> SocketAddr {

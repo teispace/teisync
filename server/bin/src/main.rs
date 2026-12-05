@@ -15,7 +15,8 @@ use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
-    Files, Gateway, IdleListener, devices_router, files_router, keys_router, observe, ops_router, request_timeout,
+    Files, Gateway, IdleListener, SessionApi, devices_router, files_router, keys_router, observe, ops_router,
+    request_timeout, sessions_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -110,8 +111,16 @@ async fn serve<S: SyncStore, B: Bus>(
     bus: B,
 ) -> Result<(), BoxError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
-    let issuers: HashMap<_, _> = tenants.iter().map(|t| (t.tenant, t.issuer.clone())).collect();
+    let mut tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
+    let mut issuers: HashMap<_, Vec<String>> = HashMap::new();
+    for t in &tenants {
+        issuers.entry(t.tenant).or_default().push(t.issuer.clone());
+    }
+    let sessions = config.sessions.as_ref().map(|s| s.build(&config.tenants)).transpose()?.map(Arc::new);
+    if let Some(s) = &sessions {
+        let ids: Vec<_> = tenants.iter().map(|t| t.tenant).collect();
+        tenants.extend(s.tenant_configs(ids));
+    }
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
     let personal_space = config.personal_space.as_ref().map(config::PersonalSpace::core).transpose()?;
@@ -121,6 +130,16 @@ async fn serve<S: SyncStore, B: Bus>(
     let timeouts = config.timeouts.core();
     let gw = Arc::new(Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts));
     let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone())).merge(keys_router(gw.clone()));
+    if let Some(sessions) = sessions {
+        info!(issuer = sessions.issuer(), "sessions on");
+        app = app.merge(sessions_router(Arc::new(SessionApi {
+            store: store.clone(),
+            auth: auth.clone(),
+            sessions,
+            clock: clock.clone(),
+            limiter: gw.server.limiter().clone(),
+        })));
+    }
     // File bytes go up and down outside the request timeout (a large file takes a while); the idle timeout
     // still applies.
     let mut objects = None;

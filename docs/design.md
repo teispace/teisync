@@ -507,8 +507,14 @@ Change capture from an app's existing database (Postgres logical replication, My
 
 ### 8.3 Auth and tenancy
 
-- **Tokens:** any OIDC or JWT issuer. Keys are fetched from its JWKS and cached. Each tenant configures its issuer,
-  audience and claim mapping (`sub` → account).
+- **Tokens:** any OIDC or JWT issuer. Keys are fetched from its JWKS and cached. Each tenant configures its
+  issuers (one or more, say Apple and Google), audiences and claim mapping (`sub` → account). The same subject at
+  two issuers is two accounts.
+- **Sessions** (optional, `[sessions]`): so an app needs no auth backend, a device exchanges an issuer's ID token
+  once (`POST /v1/auth/exchange`) for a server-signed access token (EdDSA, about 15 minutes, `sub` = the account) and
+  an opaque refresh token (about 60 days). Refreshing (`/v1/auth/refresh`) rotates it; a rotated token used again
+  ends its whole family (theft detection, as in OAuth 2.0 Security BCP §4.14); `/v1/auth/logout` ends it. The server
+  stores only SHA-256 of a refresh token's random part. A session token can't be exchanged for another.
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):

@@ -8,9 +8,9 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey,
-    RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice,
-    StoredWindow, SyncStore,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredDevice, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -151,6 +151,25 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         envelope: Vec<u8>,
     ) -> Result<bool, StoreError> {
         timed("recovery_set", self.0.recovery_set(t, a, identity, method, envelope)).await
+    }
+
+    async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
+        timed("session_create", self.0.session_create(t, s, now_ms)).await
+    }
+
+    async fn session_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRotation, StoreError> {
+        timed("session_rotate", self.0.session_rotate(t, old, next, next_expires_at_ms, now_ms)).await
+    }
+
+    async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
+        timed("session_revoke", self.0.session_revoke(t, token)).await
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {

@@ -21,8 +21,8 @@ use teisync_foundation::{
 
 use crate::{
     AuditEntry, BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit,
-    Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSpace, OutboxPos, RecordKey, RecordUpsert,
-    Rejection, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, RecordKey,
+    RecordUpsert, Rejection, SessionRotation, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -97,6 +97,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
+    sessions_rotate_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
@@ -468,6 +469,47 @@ pub async fn recovery_envelopes<S: SyncStore>(store: &S) {
     assert_eq!(store.recovery(t, a, "passkey").await.unwrap(), Some(vec![3]));
     assert_eq!(store.recovery(t, a, "other").await.unwrap(), None);
     assert_eq!(store.recovery(TenantId::new_random(), a, "code").await.unwrap(), None, "per tenant");
+}
+
+/// Refresh tokens rotate once; a reused one ends its family; sign-out ends it too; expired ones are unknown.
+pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
+    let (t, a, d) = (TenantId::new_random(), AccountId::new_random(), DeviceId::new_random());
+    let now = NOW_MS.unsigned_abs();
+    let later = now + 60_000;
+    let s = |hash: u8, family: u8, device: Option<DeviceId>| NewSession {
+        hash: [hash; 32],
+        family: [family; 16],
+        account: a,
+        device,
+        expires_at_ms: later,
+    };
+    store.session_create(t, s(1, 1, Some(d)), now).await.unwrap();
+    let rotated = SessionRotation::Rotated { account: a, device: Some(d) };
+    assert_eq!(store.session_rotate(t, [1; 32], [2; 32], later, now).await.unwrap(), rotated);
+    assert_eq!(store.session_rotate(t, [2; 32], [3; 32], later, now).await.unwrap(), rotated, "the new one works");
+    assert_eq!(
+        store.session_rotate(TenantId::new_random(), [3; 32], [9; 32], later, now).await.unwrap(),
+        SessionRotation::Unknown,
+        "per tenant"
+    );
+    // [1] was rotated already: someone has a copy, so the family ends, [3] included.
+    assert_eq!(store.session_rotate(t, [1; 32], [4; 32], later, now).await.unwrap(), SessionRotation::Reused);
+    assert_eq!(store.session_rotate(t, [3; 32], [5; 32], later, now).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(store.session_rotate(t, [4; 32], [6; 32], later, now).await.unwrap(), SessionRotation::Unknown);
+
+    // Sign-out ends a family; another family of the same account lives on.
+    store.session_create(t, s(10, 2, None), now).await.unwrap();
+    store.session_create(t, s(20, 3, None), now).await.unwrap();
+    assert!(store.session_revoke(t, [10; 32]).await.unwrap());
+    assert!(!store.session_revoke(t, [10; 32]).await.unwrap());
+    assert_eq!(store.session_rotate(t, [10; 32], [11; 32], later, now).await.unwrap(), SessionRotation::Unknown);
+    let plain = SessionRotation::Rotated { account: a, device: None };
+    assert_eq!(store.session_rotate(t, [20; 32], [21; 32], later, now).await.unwrap(), plain);
+
+    // Expired: unknown, and gone after the next sign-in sweeps them.
+    assert_eq!(store.session_rotate(t, [21; 32], [22; 32], later, later).await.unwrap(), SessionRotation::Unknown);
+    store.session_create(t, s(30, 4, None), later + 1).await.unwrap();
+    assert!(!store.session_revoke(t, [21; 32]).await.unwrap(), "swept");
 }
 
 /// Account cards sit next to the pinned identity and find their account by identity.

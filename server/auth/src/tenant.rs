@@ -30,8 +30,9 @@ struct Tenant {
 
 /// Authenticates tokens for any number of tenants, each with its own issuer, audiences and keys.
 ///
-/// The tenant is picked by the token's `iss`. Several tenants may share an issuer only when each sets
-/// [`TenantConfig::tenant_claim`]; the token's claim then names the tenant.
+/// The tenant is picked by the token's `iss`. A tenant may trust several issuers (one config each, say Apple and
+/// Google sign-in); the same subject at two issuers is two accounts. Several tenants may share an issuer only when
+/// each sets [`TenantConfig::tenant_claim`]; the token's claim then names the tenant.
 pub struct TenantAuthenticator {
     tenants: Vec<Tenant>,
 }
@@ -48,8 +49,8 @@ impl TenantAuthenticator {
         let mut seen = HashSet::new();
         let mut by_issuer: HashMap<&str, Vec<&TenantConfig>> = HashMap::new();
         for c in &configs {
-            if !seen.insert(c.tenant) {
-                return Err(AuthError::Config(format!("tenant {} is configured twice", c.tenant)));
+            if !seen.insert((c.tenant, c.issuer.as_str())) {
+                return Err(AuthError::Config(format!("tenant {} lists issuer {:?} twice", c.tenant, c.issuer)));
             }
             if c.issuer.is_empty() || c.issuer.contains('\0') {
                 return Err(AuthError::Config(format!("tenant {}: the issuer is empty or has a NUL", c.tenant)));
@@ -184,9 +185,14 @@ fn principal(cfg: &TenantConfig, claims: &Claims, now_ms: u64) -> Result<Princip
         Some(Value::String(s)) => Some(s.parse::<DeviceId>().map_err(|_| AuthError::InvalidClaim("device"))?),
         Some(_) => return Err(AuthError::InvalidClaim("device")),
     };
+    let account = if cfg.subject_is_account {
+        subject.parse().map_err(|_| AuthError::InvalidClaim("sub"))?
+    } else {
+        account_id(cfg.tenant, &cfg.issuer, &subject)
+    };
     Ok(Principal {
         tenant: cfg.tenant,
-        account: account_id(cfg.tenant, &cfg.issuer, &subject),
+        account,
         subject,
         device,
         expires_at_ms: exp.saturating_mul(1000),

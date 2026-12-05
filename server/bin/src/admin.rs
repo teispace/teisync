@@ -34,8 +34,8 @@ pub(crate) struct Admin<S, A, B> {
     /// Writes as the server and publishes to connected devices.
     pub gw: Arc<Gateway<S, A, B>>,
     pub token: String,
-    /// Each tenant's issuer, to turn subjects into accounts.
-    pub issuers: HashMap<TenantId, String>,
+    /// Each tenant's issuers, to turn subjects into accounts.
+    pub issuers: HashMap<TenantId, Vec<String>>,
     /// File bytes, deleted with their space (`None`: no files API).
     pub objects: Option<Arc<dyn Objects>>,
 }
@@ -92,6 +92,9 @@ pub(crate) struct PurgeIn {
 pub(crate) struct MemberIn {
     /// The subject (`sub`) the account signs in with.
     subject: String,
+    /// The issuer that subject is from; needed only when the tenant trusts several.
+    #[serde(default)]
+    issuer: Option<String>,
     /// 1 admin, 2 writer, 3 reader.
     role: u16,
     #[serde(default)]
@@ -147,6 +150,9 @@ pub(crate) struct WindowIn {
     /// One account's list, by the subject it signs in with.
     #[serde(default)]
     subject: Option<String>,
+    /// The issuer that subject is from; needed only when the tenant trusts several.
+    #[serde(default)]
+    issuer: Option<String>,
     /// Any other key the app subscribes with (a post id for its comments); neither means everyone.
     #[serde(default)]
     key: Option<String>,
@@ -177,10 +183,7 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
         let space: SpaceId = parse("space", &body.space)?;
         let key = match (&body.subject, &body.key) {
             (Some(_), Some(_)) => return Err(fail(StatusCode::BAD_REQUEST, "give subject or key, not both")),
-            (Some(sub), None) => {
-                let issuer = a.issuers.get(&tenant).ok_or_else(|| fail(StatusCode::NOT_FOUND, "unknown tenant"))?;
-                account_key(account_id(tenant, issuer, sub))
-            }
+            (Some(sub), None) => account_key(account_id(tenant, a.issuer(tenant, body.issuer.as_deref())?, sub)),
             (None, Some(k)) => k.clone(),
             (None, None) => String::new(),
         };
@@ -308,14 +311,27 @@ impl<S, A, B> Admin<S, A, B> {
             && given.bytes().zip(self.token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     }
 
+    /// The issuer a subject is from: the one given (it must be the tenant's), else the tenant's only one.
+    fn issuer(&self, tenant: TenantId, given: Option<&str>) -> Result<&str, Response> {
+        let list = self.issuers.get(&tenant).ok_or_else(|| fail(StatusCode::NOT_FOUND, "unknown tenant"))?;
+        match (given, list.as_slice()) {
+            (Some(g), _) => list
+                .iter()
+                .find(|i| *i == g)
+                .map(String::as_str)
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "the tenant doesn't trust that issuer")),
+            (None, [only]) => Ok(only),
+            (None, _) => Err(fail(StatusCode::BAD_REQUEST, "the tenant trusts several issuers; give issuer")),
+        }
+    }
+
     fn members(&self, tenant: TenantId, list: &[MemberIn]) -> Result<Vec<Member>, Response> {
-        let issuer = self.issuers.get(&tenant).ok_or_else(|| fail(StatusCode::NOT_FOUND, "unknown tenant"))?;
         list.iter()
             .map(|m| {
                 if !(1..=3).contains(&m.role) {
                     return Err(fail(StatusCode::BAD_REQUEST, "role must be 1 (admin), 2 (writer) or 3 (reader)"));
                 }
-                let account: AccountId = account_id(tenant, issuer, &m.subject);
+                let account: AccountId = account_id(tenant, self.issuer(tenant, m.issuer.as_deref())?, &m.subject);
                 let state = if m.removed { MemberState::Removed } else { MemberState::Active };
                 Ok(Member { account, role: m.role, state })
             })

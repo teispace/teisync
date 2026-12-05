@@ -19,9 +19,9 @@ use teisync_foundation::{
 use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
-    NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent, StoredWindow, SyncStore,
-    plan_commit,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
+    StoredWindow, SyncStore, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0005_keys.sql"),
     include_str!("migrations/0006_recovery.sql"),
     include_str!("migrations/0007_audit.sql"),
+    include_str!("migrations/0008_sessions.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -102,6 +103,9 @@ impl<T> Pg<T> for Result<T, tokio_postgres::Error> {
         })
     }
 }
+
+/// A stored refresh token: family, account, device, expiry, used.
+type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
 fn corrupt(what: &str) -> StoreError {
     StoreError::Corrupt(format!("bad {what}"))
@@ -581,6 +585,96 @@ impl SyncStore for PgStore {
         .pg()?;
         tx.commit().await.pg()?;
         Ok(true)
+    }
+
+    async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        let tb = &t.as_bytes()[..];
+        client
+            .execute(
+                "DELETE FROM sessions WHERE tenant_id = $1 AND expires_ms <= $2",
+                &[&tb, &i64::try_from(now_ms).unwrap_or(i64::MAX)],
+            )
+            .await
+            .pg()?;
+        let device = s.device.map(|d| d.as_bytes().to_vec());
+        client
+            .execute(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &tb,
+                    &&s.hash[..],
+                    &&s.family[..],
+                    &&s.account.as_bytes()[..],
+                    &device,
+                    &i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .pg()?;
+        Ok(())
+    }
+
+    async fn session_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRotation, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let tb = &t.as_bytes()[..];
+        let Some(row) = tx
+            .query_opt(
+                "SELECT family, account_id, device_id, expires_ms, used FROM sessions
+                 WHERE tenant_id = $1 AND hash = $2 FOR UPDATE",
+                &[&tb, &&old[..]],
+            )
+            .await
+            .pg()?
+        else {
+            return Ok(SessionRotation::Unknown);
+        };
+        let (family, account, device, expires, used): SessionRow =
+            (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+        if u64::try_from(expires).unwrap_or(0) <= now_ms {
+            return Ok(SessionRotation::Unknown);
+        }
+        if used {
+            tx.execute("DELETE FROM sessions WHERE tenant_id = $1 AND family = $2", &[&tb, &family]).await.pg()?;
+            tx.commit().await.pg()?;
+            return Ok(SessionRotation::Reused);
+        }
+        tx.execute("UPDATE sessions SET used = true WHERE tenant_id = $1 AND hash = $2", &[&tb, &&old[..]])
+            .await
+            .pg()?;
+        tx.execute(
+            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&tb, &&next[..], &family, &account, &device, &i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX)],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        let account = AccountId::from_slice(&account).ok_or_else(|| corrupt("account id"))?;
+        let device = device.map(|d| DeviceId::from_slice(&d).ok_or_else(|| corrupt("device id"))).transpose()?;
+        Ok(SessionRotation::Rotated { account, device })
+    }
+
+    async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM sessions WHERE tenant_id = $1 AND family =
+                   (SELECT family FROM sessions WHERE tenant_id = $1 AND hash = $2)",
+                &[&&t.as_bytes()[..], &&token[..]],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
