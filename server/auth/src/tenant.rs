@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use jsonwebtoken::{Header, Validation};
 use serde_json::{Map, Value};
@@ -20,7 +21,7 @@ type Claims = Map<String, Value>;
 
 enum Keys {
     Static(Vec<VerifyKey>),
-    Jwks(Jwks),
+    Jwks(Arc<Jwks>),
 }
 
 struct Tenant {
@@ -58,6 +59,9 @@ impl TenantAuthenticator {
             if c.audiences.is_empty() || c.audiences.iter().any(String::is_empty) {
                 return Err(AuthError::Config(format!("tenant {}: at least one audience is required", c.tenant)));
             }
+            if c.token_types.iter().chain(&c.required_claims).any(|s| s.trim().is_empty()) {
+                return Err(AuthError::Config(format!("tenant {}: an empty token type or required claim", c.tenant)));
+            }
             by_issuer.entry(c.issuer.as_str()).or_default().push(c);
         }
         for shared in by_issuer.values().filter(|v| v.len() > 1) {
@@ -75,7 +79,9 @@ impl TenantAuthenticator {
                         }
                         Keys::Static(list.iter().map(VerifyKey::from_static).collect::<Result<_, _>>()?)
                     }
-                    KeySource::Jwks { url, refresh_secs } => Keys::Jwks(Jwks::new(url, *refresh_secs)?),
+                    KeySource::Jwks { url, refresh_secs, max_stale_secs } => {
+                        Keys::Jwks(Arc::new(Jwks::new(url, *refresh_secs, *max_stale_secs)?))
+                    }
                 };
                 Ok(Tenant { cfg, keys })
             })
@@ -113,6 +119,7 @@ impl Authenticator for TenantAuthenticator {
         let unverified: Claims =
             jsonwebtoken::dangerous::insecure_decode_claims(token).map_err(|_| AuthError::Malformed)?;
         let tenant = self.pick(&unverified)?;
+        check_header(&header, &tenant.cfg)?;
         let kid = header.kid.as_deref();
         let claims = match &tenant.keys {
             Keys::Static(keys) => verify(token, &header, keys, &tenant.cfg)?,
@@ -123,6 +130,28 @@ impl Authenticator for TenantAuthenticator {
         };
         principal(&tenant.cfg, &claims, now_ms)
     }
+}
+
+/// The tenant's header rules, checked before any key is looked up (so a refused token never triggers a fetch).
+fn check_header(header: &Header, cfg: &TenantConfig) -> Result<(), AuthError> {
+    if !cfg.algorithms.is_empty() && !cfg.algorithms.contains(&header.alg) {
+        return Err(AuthError::DisallowedAlgorithm);
+    }
+    if cfg.require_kid && header.kid.as_deref().is_none_or(str::is_empty) {
+        return Err(AuthError::MissingClaim("kid"));
+    }
+    if !cfg.token_types.is_empty() {
+        let typ = header.typ.as_deref().ok_or(AuthError::MissingClaim("typ"))?;
+        let bare = |t: &str| {
+            let lower = t.trim().to_ascii_lowercase();
+            lower.strip_prefix("application/").map_or_else(|| lower.clone(), str::to_owned)
+        };
+        let typ = bare(typ);
+        if !cfg.token_types.iter().any(|t| bare(t) == typ) {
+            return Err(AuthError::InvalidClaim("typ"));
+        }
+    }
+    Ok(())
 }
 
 /// Verifies the signature with the first matching key and checks `iss` and `aud`.
@@ -174,6 +203,9 @@ fn principal(cfg: &TenantConfig, claims: &Claims, now_ms: u64) -> Result<Princip
         if numeric(claims, name)?.is_some_and(|t| t > now.saturating_add(leeway)) {
             return Err(AuthError::NotYetValid);
         }
+    }
+    if cfg.required_claims.iter().any(|c| claims.get(c).is_none_or(Value::is_null)) {
+        return Err(AuthError::MissingClaim("required"));
     }
     let subject = match claims.get("sub") {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),

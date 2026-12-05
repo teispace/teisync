@@ -10,7 +10,8 @@ use ed25519_dalek::SigningKey;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use teisync_auth::{
-    AuthError, Authenticator, KeySource, StaticKey, TenantAuthenticator, TenantConfig, USER_AGENT, account_id,
+    AuthError, Authenticator, JWKS_DEFAULT_MAX_STALE_SECS, JWKS_MAX_KEYS, KeySource, StaticKey, TenantAuthenticator,
+    TenantConfig, USER_AGENT, account_id,
 };
 use teisync_foundation::{DeviceId, ErrorKind, TenantId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -307,10 +308,24 @@ fn hits(state: &Mutex<Served>) -> usize {
     state.lock().unwrap().hits
 }
 
+fn jwks_cfg(url: &str, max_stale_secs: u64) -> TenantConfig {
+    let keys = KeySource::Jwks { url: url.to_owned(), refresh_secs: 300, max_stale_secs };
+    TenantConfig::new(tenant(1), ISS, vec![AUD.into()], keys)
+}
+
 fn jwks_auth(url: &str) -> TenantAuthenticator {
-    let cfg =
-        TenantConfig::new(tenant(1), ISS, vec![AUD.into()], KeySource::Jwks { url: url.to_owned(), refresh_secs: 300 });
-    TenantAuthenticator::new(vec![cfg]).unwrap()
+    TenantAuthenticator::new(vec![jwks_cfg(url, JWKS_DEFAULT_MAX_STALE_SECS)]).unwrap()
+}
+
+/// Waits (briefly, in real time) for a background refresh to reach the issuer `n` times in all.
+async fn wait_hits(state: &Mutex<Served>, n: usize) {
+    for _ in 0..200 {
+        if hits(state) >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("expected {n} fetches, saw {}", hits(state));
 }
 
 #[tokio::test]
@@ -344,8 +359,9 @@ async fn jwks_keys_are_cached_and_rotated() {
     // No max-age on the last response: refresh_secs (300 s) applies from the fetch at +62 s.
     a.authenticate(&ed_token(&kb, Some("b"), &claims_at(300)), ms(300)).await.unwrap();
     assert_eq!(hits(&state), 3);
+    // Stale: answered from memory at once while one refresh runs in the background.
     a.authenticate(&ed_token(&kb, Some("b"), &claims_at(400)), ms(400)).await.unwrap();
-    assert_eq!(hits(&state), 4);
+    wait_hits(&state, 4).await;
 }
 
 #[tokio::test]
@@ -365,7 +381,7 @@ async fn jwks_max_age_is_clamped_up_to_a_minute() {
     assert_eq!(hits(&state), 1);
     let (t, now) = at(61);
     a.authenticate(&t, now).await.unwrap();
-    assert_eq!(hits(&state), 2);
+    wait_hits(&state, 2).await;
 }
 
 #[tokio::test]
@@ -390,7 +406,7 @@ async fn jwks_failure_keeps_the_last_good_set() {
     let much_later = later + 3_600_000;
     let cl = with(claims(), &json!({ "iat": much_later / 1000, "exp": much_later / 1000 + 600 }));
     auth.authenticate(&ed_token(&key, Some("a"), &cl), much_later).await.unwrap();
-    assert_eq!(hits(&state), before + 1, "a refresh was attempted");
+    wait_hits(&state, before + 1).await;
 
     // A garbage body or a set with no usable key also counts as a failure.
     {
@@ -418,5 +434,83 @@ async fn jwks_never_trusts_symmetric_keys() {
     assert_eq!(refused(&a, &t, NOW_MS).await, AuthError::UnknownKey);
     // HS256 naming the Ed25519 key's kid is refused as algorithm confusion.
     let t = sign(Algorithm::HS256, Some("a"), &hs(HS_SECRET), &claims());
+    assert_eq!(refused(&a, &t, NOW_MS).await, AuthError::DisallowedAlgorithm);
+}
+
+#[tokio::test]
+async fn jwks_fails_closed_past_the_stale_bound() {
+    let (url, state) = jwks_server().await;
+    let key = ed_key(1);
+    serve(&state, 200, &[jwk(&key, "a")], Some("max-age=60"));
+    let auth = TenantAuthenticator::new(vec![jwks_cfg(&url, 600)]).unwrap();
+    let at = |ms: u64| {
+        let c = with(claims(), &json!({ "iat": ms / 1000, "exp": ms / 1000 + 600 }));
+        ed_token(&key, Some("a"), &c)
+    };
+    auth.authenticate(&at(NOW_MS), NOW_MS).await.unwrap();
+    serve(&state, 503, &[], None);
+    // Stale but within 60 s + 600 s: still served.
+    let t = NOW_MS + 300_000;
+    auth.authenticate(&at(t), t).await.unwrap();
+    wait_hits(&state, 2).await;
+    // Past the bound with the issuer still down: refused as temporary.
+    let t = NOW_MS + 700_000;
+    let e = refused(&auth, &at(t), t).await;
+    assert_eq!((e.clone(), e.kind()), (AuthError::KeysUnavailable, ErrorKind::Retry));
+    // Within the refetch limit too.
+    let t = t + 1_000;
+    assert_eq!(refused(&auth, &at(t), t).await, AuthError::KeysUnavailable);
+    // The issuer recovers: served again.
+    serve(&state, 200, &[jwk(&key, "a")], None);
+    let t = t + 31_000;
+    auth.authenticate(&at(t), t).await.unwrap();
+}
+
+#[tokio::test]
+async fn jwks_with_too_many_keys_is_refused() {
+    let (url, state) = jwks_server().await;
+    let key = ed_key(1);
+    let mut keys: Vec<Value> = (0..JWKS_MAX_KEYS).map(|i| jwk(&ed_key(100), &format!("k{i}"))).collect();
+    keys.push(jwk(&key, "a"));
+    serve(&state, 200, &keys, None);
+    let auth = jwks_auth(&url);
+    assert_eq!(refused(&auth, &ed_token(&key, Some("a"), &claims()), NOW_MS).await, AuthError::KeysUnavailable);
+}
+
+#[tokio::test]
+async fn header_rules_pin_algorithm_kid_and_type() {
+    let key = ed_key(1);
+    let mut cfg = TenantConfig::new(tenant(1), ISS, vec![AUD.into()], KeySource::Static(vec![ed_static(&key)]));
+    cfg.algorithms = vec![Algorithm::EdDSA];
+    cfg.require_kid = true;
+    cfg.token_types = vec!["at+jwt".into()];
+    cfg.required_claims = vec!["tid".into()];
+    let a = TenantAuthenticator::new(vec![cfg]).unwrap();
+    let typed = |typ: Option<&str>, kid: Option<&str>, body: &Value| {
+        let mut h = Header::new(Algorithm::EdDSA);
+        h.kid = kid.map(str::to_owned);
+        h.typ = typ.map(str::to_owned);
+        jsonwebtoken::encode(&h, body, &ed_encoding(&key)).unwrap()
+    };
+    let good = with(claims(), &json!({ "tid": tenant(1).to_string() }));
+    a.authenticate(&typed(Some("at+jwt"), Some("ed1"), &good), NOW_MS).await.unwrap();
+    a.authenticate(&typed(Some("application/AT+JWT"), Some("ed1"), &good), NOW_MS).await.unwrap();
+    assert_eq!(refused(&a, &typed(Some("JWT"), Some("ed1"), &good), NOW_MS).await, AuthError::InvalidClaim("typ"));
+    assert_eq!(refused(&a, &typed(None, Some("ed1"), &good), NOW_MS).await, AuthError::MissingClaim("typ"));
+    assert_eq!(refused(&a, &typed(Some("at+jwt"), None, &good), NOW_MS).await, AuthError::MissingClaim("kid"));
+    assert_eq!(
+        refused(&a, &typed(Some("at+jwt"), Some("ed1"), &claims()), NOW_MS).await,
+        AuthError::MissingClaim("required")
+    );
+    let null_tid = with(claims(), &json!({ "tid": Value::Null }));
+    assert_eq!(
+        refused(&a, &typed(Some("at+jwt"), Some("ed1"), &null_tid), NOW_MS).await,
+        AuthError::MissingClaim("required")
+    );
+    // A pinned algorithm list refuses others before any key is tried.
+    let mut h = Header::new(Algorithm::HS256);
+    h.kid = Some("ed1".into());
+    h.typ = Some("at+jwt".into());
+    let t = jsonwebtoken::encode(&h, &good, &hs(HS_SECRET)).unwrap();
     assert_eq!(refused(&a, &t, NOW_MS).await, AuthError::DisallowedAlgorithm);
 }
