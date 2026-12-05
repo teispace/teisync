@@ -14,6 +14,7 @@ use teisync_schema::{CollectionKind, sqlite};
 
 use crate::codec::{dec, enc};
 use crate::read::Row;
+use crate::sql::Cached;
 use crate::store::{pending_of, rebuild_records, save_base};
 use crate::{ChangeTags, Store, StoreError};
 
@@ -60,21 +61,19 @@ impl Store {
     /// Subscribes to `stream` with `params`; the same pair returns the same id.
     pub fn subscribe(&mut self, stream: &str, params: &BTreeMap<String, Value>) -> Result<u64, StoreError> {
         let p = enc(params)?;
-        self.conn.execute(
+        self.conn.exec(
             "INSERT INTO _ts_sub (stream, params) VALUES (?1, ?2) ON CONFLICT (stream, params) DO NOTHING",
             params![stream, p],
         )?;
-        let id: i64 = self.conn.query_row(
-            "SELECT id FROM _ts_sub WHERE stream = ?1 AND params = ?2",
-            params![stream, p],
-            |r| r.get(0),
-        )?;
+        let id: i64 =
+            self.conn
+                .row("SELECT id FROM _ts_sub WHERE stream = ?1 AND params = ?2", params![stream, p], |r| r.get(0))?;
         Ok(u64::try_from(id).unwrap_or_default())
     }
 
     /// Ends a subscription and forgets its list. Its records stay for the window TTL, then go.
     pub fn unsubscribe(&mut self, id: u64) -> Result<(), StoreError> {
-        self.conn.execute("DELETE FROM _ts_sub WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1)])?;
+        self.conn.exec("DELETE FROM _ts_sub WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1)])?;
         Ok(())
     }
 
@@ -133,19 +132,13 @@ impl Store {
                 continue;
             }
             if let Some(c) = self.schema.by_id(CollectionId(coll)).filter(|c| c.kind != CollectionKind::Kv) {
-                tx.execute(
+                tx.exec(
                     &format!("DELETE FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)),
                     params![space_b, id_b],
                 )?;
             }
-            tx.execute(
-                "DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                params![space_b, coll, id_b],
-            )?;
-            tx.execute(
-                "DELETE FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                params![space_b, coll, id_b],
-            )?;
+            tx.exec("DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![space_b, coll, id_b])?;
+            tx.exec("DELETE FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3", params![space_b, coll, id_b])?;
             tags.record(space, CollectionId(coll), id);
         }
         tx.commit()?;
@@ -190,11 +183,9 @@ impl Store {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
         let held: Option<i64> = tx
-            .query_row(
-                "SELECT list_version FROM _ts_sub WHERE id = ?1",
-                params![i64::try_from(id).unwrap_or(-1)],
-                |r| r.get(0),
-            )
+            .row("SELECT list_version FROM _ts_sub WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1)], |r| {
+                r.get(0)
+            })
             .optional()?;
         let Some(held) = held else { return Ok(ChangeTags::default()) };
         if u64::try_from(held).unwrap_or_default() > list_version {
@@ -216,7 +207,7 @@ impl Store {
                 st.execute(params![space.as_bytes(), c, r.as_slice(), i64::try_from(now).unwrap_or(i64::MAX)])?;
             }
         }
-        tx.execute(
+        tx.exec(
             "UPDATE _ts_sub SET space = ?2, list_version = ?3, ids = ?4, updated_ms = ?5, error = NULL WHERE id = ?1",
             params![
                 i64::try_from(id).unwrap_or(-1),
@@ -236,10 +227,8 @@ impl Store {
 
     /// The server refused a subscription.
     pub fn window_error(&mut self, id: u64, message: &str) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE _ts_sub SET error = ?2 WHERE id = ?1",
-            params![i64::try_from(id).unwrap_or(-1), message],
-        )?;
+        self.conn
+            .exec("UPDATE _ts_sub SET error = ?2 WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1), message])?;
         Ok(())
     }
 
@@ -248,7 +237,7 @@ impl Store {
         type Raw = (String, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, i64, Option<String>);
         let raw: Option<Raw> = self
             .conn
-            .query_row(
+            .row(
                 "SELECT stream, params, space, list_version, ids, updated_ms, error FROM _ts_sub WHERE id = ?1",
                 params![i64::try_from(id).unwrap_or(-1)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),

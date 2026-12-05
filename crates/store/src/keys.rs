@@ -7,6 +7,7 @@
 use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 
+use crate::sql::Cached;
 use crate::store::{meta, set_meta};
 use crate::{Store, StoreError};
 
@@ -91,27 +92,27 @@ impl Store {
     pub fn keyring_update(&mut self, space: SpaceId, u: &KeyringUpdate) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let s = space.as_bytes();
-        tx.execute("INSERT INTO _ts_key_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
+        tx.exec("INSERT INTO _ts_key_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
         if u.private {
-            tx.execute("UPDATE _ts_key_space SET private = 1 WHERE space = ?1", [s])?;
+            tx.exec("UPDATE _ts_key_space SET private = 1 WHERE space = ?1", [s])?;
         }
         if let Some(c) = u.cursor {
-            tx.execute("UPDATE _ts_key_space SET cursor = max(cursor, ?2) WHERE space = ?1", params![s, c.0 as i64])?;
+            tx.exec("UPDATE _ts_key_space SET cursor = max(cursor, ?2) WHERE space = ?1", params![s, c.0 as i64])?;
         }
         if let Some((e, k)) = &u.epoch {
-            tx.execute(
+            tx.exec(
                 "INSERT OR REPLACE INTO _ts_key_epoch (space, epoch, sealed) VALUES (?1, ?2, ?3)",
                 params![s, i64::from(*e), k],
             )?;
         }
         if let Some((i, e)) = &u.member {
-            tx.execute(
+            tx.exec(
                 "INSERT OR REPLACE INTO _ts_key_member (space, idx, entry) VALUES (?1, ?2, ?3)",
                 params![s, *i as i64, e],
             )?;
         }
         if let Some((d, k)) = &u.device {
-            tx.execute(
+            tx.exec(
                 "INSERT OR REPLACE INTO _ts_key_device (space, device, sign) VALUES (?1, ?2, ?3)",
                 params![s, d.as_bytes(), &k[..]],
             )?;
@@ -128,7 +129,7 @@ impl Store {
 
     /// Lifts `space`'s hold.
     pub fn clear_key_hold(&mut self, space: SpaceId) -> Result<(), StoreError> {
-        self.conn.execute("DELETE FROM _ts_meta WHERE k = ?1", [format!("{HOLD}{space}")])?;
+        self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [format!("{HOLD}{space}")])?;
         Ok(())
     }
 
@@ -160,7 +161,7 @@ impl Store {
     pub fn key_cursor(&self, space: SpaceId) -> Result<Seq, StoreError> {
         let q: Option<i64> = self
             .conn
-            .query_row("SELECT cursor FROM _ts_key_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .row("SELECT cursor FROM _ts_key_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
             .optional()?;
         Ok(Seq(q.unwrap_or(0) as u64))
     }

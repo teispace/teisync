@@ -8,6 +8,7 @@ use teisync_merge::{KvEntry, Record};
 use teisync_schema::{Collection, CollectionKind, sqlite};
 
 use crate::codec::{dec, from_sql};
+use crate::sql::Cached;
 use crate::{Store, StoreError};
 
 /// A record as an app reads it.
@@ -52,7 +53,7 @@ impl Store {
         let c = self.table(coll)?;
         let meta: Option<Option<Vec<u8>>> = self
             .conn
-            .query_row(
+            .row(
                 &format!("SELECT _meta FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)),
                 params![space.as_bytes(), id.as_bytes()],
                 |r| r.get(0),
@@ -64,7 +65,7 @@ impl Store {
     /// The records of a collection in a space, oldest first; `trash` lists deleted ones instead.
     pub fn list(&self, space: SpaceId, coll: &str, trash: bool) -> Result<Vec<Row>, StoreError> {
         let c = self.table(coll)?;
-        let mut st = self.conn.prepare(&format!(
+        let mut st = self.conn.prepare_cached(&format!(
             "SELECT _meta FROM {} WHERE _space = ?1 AND _deleted = ?2 ORDER BY _created_hlc, id",
             sqlite::table_name(c)
         ))?;
@@ -77,7 +78,7 @@ impl Store {
         let c = self.kv_coll(coll)?;
         let b: Option<Vec<u8>> = self
             .conn
-            .query_row(
+            .row(
                 "SELECT entry FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
                 params![space.as_bytes(), c, key],
                 |r| r.get(0),

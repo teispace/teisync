@@ -3,6 +3,7 @@
 use rusqlite::params;
 use teisync_foundation::{AccountId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 
+use crate::sql::Cached;
 use crate::store::{meta, set_meta};
 use crate::{Store, StoreError};
 
@@ -11,7 +12,7 @@ impl Store {
     pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         set_meta(&tx, "account", account.as_bytes())?;
-        tx.execute("DELETE FROM _ts_grant", [])?;
+        tx.exec("DELETE FROM _ts_grant", [])?;
         {
             let mut st = tx.prepare_cached(
                 "INSERT INTO _ts_grant (space, kind, mode, status, role, parent) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
