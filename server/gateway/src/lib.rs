@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value, fingerprint};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
 use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, Server, Session};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -364,7 +364,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 Some(id) = win_rx.recv() => {
                     // The window was published again: send the new list.
                     let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
-                    let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, have).await else {
+                    let held = teisync_server_core::Have::exact(have.iter().copied());
+                    let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
                         continue;
                     };
                     *have = listed.into_iter().collect();
@@ -556,18 +557,28 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             };
         }
-        let wanted = match &msg {
-            Outgoing::Subscribe { id, stream, params, have } => {
-                Some((*id, stream.clone(), params.clone(), have.iter().copied().collect::<HashSet<u64>>()))
-            }
-            Outgoing::Unsubscribe { id } => {
-                if let Some((_, _, h, _)) = windows.0.remove(id) {
-                    h.abort();
+        if let Outgoing::Subscribe { id, stream, params, have, have_filter } = msg {
+            let have = teisync_server_core::Have::new(have, &have_filter);
+            let result = self.server.subscribe(session, id, &stream, &params, &have).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            return match result {
+                Ok((reply, listed)) => {
+                    if let Incoming::Window { space, .. } = &reply {
+                        self.follow_window(session, id, *space, stream, params, listed, windows, win_tx).await;
+                    }
+                    conn.send(vec![reply]).await
                 }
-                None
-            }
-            _ => None,
-        };
+                Err(e) => {
+                    log_failure(op, &e);
+                    conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await
+                }
+            };
+        }
+        if let Outgoing::Unsubscribe { id } = &msg
+            && let Some((_, _, h, _)) = windows.0.remove(id)
+        {
+            h.abort();
+        }
         let about = msg.about();
         let result = self.server.handle(session, msg).await;
         metrics().request(op, result.is_ok(), start.elapsed());
@@ -575,26 +586,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok((replies, pushed)) => {
                 if let Some(p) = &pushed {
                     count_push(&p.reply);
-                }
-                if let Some((id, stream, params, mut have)) = wanted
-                    && let Some(Incoming::Window { space, records, .. }) = replies.first()
-                    && !windows.0.contains_key(&id)
-                    && let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, *space, &stream)).await
-                {
-                    let tx = win_tx.clone();
-                    let h = tokio::spawn(async move {
-                        while let Some(d) = sub.next().await {
-                            if matches!(d, Delivery::Lagged { .. }) {
-                                metrics().bus_lagged("window");
-                            }
-                            if tx.send(id).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    // What it held plus what it just got: a superset of the list, replaced by the exact set later.
-                    have.extend(records.iter().filter_map(|r| postcard::to_allocvec(r).ok()).map(|b| fingerprint(&b)));
-                    windows.0.insert(id, (stream, params, h, have));
                 }
                 let ok = conn.send(replies).await;
                 if let Some(p) = pushed {
@@ -608,6 +599,41 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 true
             }
         }
+    }
+
+    /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
+    /// the device holds once it takes the window just sent; later lists send only what differs from it.
+    #[allow(clippy::too_many_arguments)]
+    async fn follow_window(
+        &self,
+        session: &Session,
+        id: u64,
+        space: SpaceId,
+        stream: String,
+        params: BTreeMap<String, Value>,
+        listed: Vec<u64>,
+        windows: &mut LiveWindows,
+        win_tx: &mpsc::Sender<u64>,
+    ) {
+        let listed: HashSet<u64> = listed.into_iter().collect();
+        if let Some(w) = windows.0.get_mut(&id) {
+            // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch).
+            w.3 = listed;
+            return;
+        }
+        let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, space, &stream)).await else { return };
+        let tx = win_tx.clone();
+        let h = tokio::spawn(async move {
+            while let Some(d) = sub.next().await {
+                if matches!(d, Delivery::Lagged { .. }) {
+                    metrics().bus_lagged("window");
+                }
+                if tx.send(id).await.is_err() {
+                    break;
+                }
+            }
+        });
+        windows.0.insert(id, (stream, params, h, listed));
     }
 
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.

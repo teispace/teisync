@@ -166,6 +166,7 @@ fn window_to_pb(
     list_version: u64,
     ids: Vec<(CollectionId, RecordId)>,
     records: Vec<Record>,
+    checksum: u64,
 ) -> pb::Window {
     pb::Window {
         subscription_id: id,
@@ -177,6 +178,7 @@ fn window_to_pb(
             .map(|r| pb::SnapshotRecord { body: Some(pb::snapshot_record::Body::Plain(r.into())) })
             .collect(),
         scope: Some(scope(space)),
+        checksum,
     }
 }
 
@@ -195,7 +197,14 @@ fn window_from_pb(w: pb::Window) -> Result<Incoming, ProtoError> {
         })
         .collect::<Result<_, _>>()?;
     let space = space_of(w.scope.as_ref())?;
-    Ok(Incoming::Window { id: w.subscription_id, space, list_version: w.list_version, ids, records })
+    Ok(Incoming::Window {
+        id: w.subscription_id,
+        space,
+        list_version: w.list_version,
+        ids,
+        records,
+        checksum: w.checksum,
+    })
 }
 
 /// The device side.
@@ -203,7 +212,7 @@ fn window_from_pb(w: pb::Window) -> Result<Incoming, ProtoError> {
 pub struct ClientCodec {
     /// The auth token sent in `Hello`.
     pub auth_token: String,
-    /// This client's build, such as `teiride-ios/2.3.1`.
+    /// This client's build, such as `notes-ios/2.3.1`.
     pub client_build: String,
     backend_epoch: [u8; 16],
     next_request: u64,
@@ -299,13 +308,14 @@ impl ClientCodec {
                 ttl_ms,
                 account_id: Vec::new(),
             }),
-            Outgoing::Subscribe { id, stream, params, have } => Body::Subscribe(pb::Subscribe {
+            Outgoing::Subscribe { id, stream, params, have, have_filter } => Body::Subscribe(pb::Subscribe {
                 subscription_id: id,
                 stream,
                 params: params_to_pb(params),
                 priority: 0,
                 ttl_secs: 0,
                 have,
+                have_filter,
             }),
             Outgoing::Unsubscribe { id } => Body::Unsubscribe(pb::Unsubscribe { subscription_id: id }),
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
@@ -469,6 +479,7 @@ impl ServerCodec {
                 stream: sub.stream,
                 params: params_from_pb(sub.params)?,
                 have: sub.have,
+                have_filter: sub.have_filter,
             }),
             Body::Unsubscribe(u) => ClientFrame::Msg(Outgoing::Unsubscribe { id: u.subscription_id }),
             _ => return Ok(None),
@@ -546,8 +557,8 @@ impl ServerCodec {
                     retry_after_ms: 0,
                 }),
             }),
-            Incoming::Window { id, space, list_version, ids, records } => {
-                Body::Window(window_to_pb(id, space, list_version, ids, records))
+            Incoming::Window { id, space, list_version, ids, records, checksum } => {
+                Body::Window(window_to_pb(id, space, list_version, ids, records, checksum))
             }
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
         }))

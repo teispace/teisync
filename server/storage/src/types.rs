@@ -103,7 +103,7 @@ pub struct Member {
 pub struct NewSpace {
     /// Its id (UUIDv7, made on the device).
     pub id: SpaceId,
-    /// The app-defined kind (`family`, `bike`, `chat`…), which picks its roles and rules.
+    /// The app-defined kind (`family`, `team`, `chat`…), which picks its roles and rules.
     pub kind: String,
     /// Its mode; fixed for the life of the space.
     pub mode: SpaceMode,

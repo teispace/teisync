@@ -4,7 +4,7 @@ Status: research input for [design.md](../design.md), 2026-12-05. Crate versions
 crates.io on that date. Each section ends with a decision; §9 lists the decisions that are expensive to change later.
 
 Context this builds on: the design in `design.md` (mutations applied locally, pushed in order, a gap-free sequence per
-space assigned by the server, devices rebase; private spaces store ciphertext only) and Tithipatra's accepted sync
+space assigned by the server, devices rebase; private spaces store ciphertext only) and an earlier in-house sync
 design (space row lock with group commit, `changes` and `mutations` partitioned by month, Valkey for fan-out, axum,
 `tokio-postgres`, prost).
 
@@ -41,7 +41,7 @@ design (space row lock with group commit, `changes` and `mutations` partitioned 
 
 | | App-level log (`changes` table) | Postgres logical replication | MySQL binlog |
 |---|---|---|---|
-| Used by | Replicache/Zero server, Tithipatra design, Firestore internally | [PowerSync](https://docs.powersync.com/architecture/powersync-service), [Electric](https://electric-sql.com/docs/guides/deployment) | Debezium, PowerSync's MySQL source |
+| Used by | Replicache/Zero server, our earlier design, Firestore internally | [PowerSync](https://docs.powersync.com/architecture/powersync-service), [Electric](https://electric-sql.com/docs/guides/deployment) | Debezium, PowerSync's MySQL source |
 | Works for E2EE spaces | Yes (log rows are ciphertext) | No meaning: there are no plaintext rows to decode | Same |
 | Order | Per space, gap-free, chosen by us | Per database, LSN (commit order), gap-tolerant | Per server, binlog position / GTID |
 | Needs superuser-ish setup | No | `wal_level=logical`, a replication slot, `REPLICATION` role; managed providers vary | `binlog_format=ROW`, `binlog_row_image=FULL`, replication grants |
@@ -89,7 +89,7 @@ COMMIT;
 
 The row lock taken by `UPDATE` is held to commit, so the next writer of the same space waits, gets the next numbers,
 and commits later: gap-free and commit-ordered. A rollback undoes the counter too. If the engine needs `n` before it
-knows how many mutations succeed (rejections also take a seq in Tithipatra's design, which keeps `n` known), lock first
+knows how many mutations succeed (rejections also take a seq in the earlier design, which keeps `n` known), lock first
 with `SELECT seq FROM spaces … FOR UPDATE` and write the counter at the end.
 
 Throughput per space is bounded by lock hold time. With group commit (the gateway or API node batches concurrent
@@ -126,7 +126,7 @@ trait uses `Seq(u64)`.
 
 ### 1.3 Partitioning and retention
 
-- **Postgres:** keep Tithipatra's monthly range partitions for `changes` and `mutations` (cheap retention by
+- **Postgres:** keep the earlier design's monthly range partitions for `changes` and `mutations` (cheap retention by
   `DETACH`/`DROP`). Every unique key must include the partition key, so the key is `(tenant_id, space_id, seq,
   bucket)` with `bucket` = month. Reads `WHERE space_id = ? AND seq > ?` probe every live partition's index (one
   B-tree probe each, fine for 3–24 partitions). To prune, keep a tiny `space_buckets(space_id, bucket, first_seq)`
@@ -283,7 +283,7 @@ are bounded.
 
 ### 3.1 HTTP, WebSocket, gRPC, HTTP/3
 
-- **axum 0.8.9 on tokio 1.54.1.** One binary, roles `api`, `gateway`, `worker` (Tithipatra §9.1).
+- **axum 0.8.9 on tokio 1.54.1.** One binary, roles `api`, `gateway`, `worker` (as in the earlier design).
 - **WebSocket:** axum's `ws` (tokio-tungstenite 0.30) first. [fastwebsockets](https://github.com/denoland/fastwebsockets)
   (Deno, Apache-2.0) is faster and passes Autobahn but has no permessage-deflate (we don't want it anyway). Hide the
   socket behind a `FrameSink`/`FrameStream` trait so swapping is one file. **Disable permessage-deflate:** a zlib
@@ -309,7 +309,7 @@ are bounded.
 | [Valkey](https://valkey.io/) sharded pub/sub (`SSUBSCRIBE`, BSD-3) | Clusters; also presence (keys with TTL), rate limits, membership caches | At-most-once; a node that misses messages must re-pull (it does: pokes carry seq) |
 | [NATS](https://nats.io/) core (Apache-2.0) | Huge subject counts with interest-based routing, multi-region superclusters | Another system to run |
 
-**Decision:** `Bus` trait with `memory`, `postgres-notify`, `valkey` (default for clusters, Tithipatra's choice) and
+**Decision:** `Bus` trait with `memory`, `postgres-notify`, `valkey` (default for clusters, the earlier design's choice) and
 `nats`. Prefer Valkey over Redis 8 for self-hosters (Redis is AGPLv3/SSPL/RSAL since 8.0). After commit the API node
 publishes `(tenant, space, seq, inline_payload_if_small)` on channel `ts:{tenant}:{space}`; each gateway subscribes to
 the spaces its sockets hold, reference-counted. Delivery is at-most-once; correctness comes from cursors: a device
@@ -464,7 +464,7 @@ port. Expect SQLite to cost ~1 MB raw, ~400 KB brotli; target the whole module u
 - **Silent pushes** (`content-available: 1`, `apns-priority: 5`, `apns-push-type: background`): throttled by the
   system (a few per hour), not delivered after the user force-quits the app; ~30 s to run
   ([Apple](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app)).
-  Coalesce on the server: at most one per device per 15 minutes (Tithipatra).
+  Coalesce on the server: at most one per device per 15 minutes (as in the earlier design).
 - **Notification Service Extension:** ~24 MB memory limit (not documented by Apple; observed widely) and ~30 s. It
   decrypts a sealed push payload with keys from a shared Keychain access group, and **never opens the main database**.
   Ship a small `teisync-push` crate (crypto + proto decode only, no SQLite, no networking) that the host can build as a

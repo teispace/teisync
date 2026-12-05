@@ -151,7 +151,7 @@ async fn a_personal_space_takes_writes_before_the_first_connection() {
     };
     let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)).with_config(core));
     let tenant = TenantId::new_random();
-    let account = AccountId::derived(tenant, "https://auth.example", "rider-1");
+    let account = AccountId::derived(tenant, "https://auth.example", "user-1");
     let (pokes, _) = broadcast::channel(64);
     let transport = || Loopback { server: server.clone(), tenant, account, pokes: pokes.clone() };
 

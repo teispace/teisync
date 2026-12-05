@@ -236,7 +236,7 @@ class TeisyncClientTest {
                 listOf(
                     Ops.resolve("card", id, "title", Values.text("final")),
                     Ops.add("card", id, "likes", 3),
-                    Ops.setAdd("card", id, "tags", Values.text("ride")),
+                    Ops.setAdd("card", id, "tags", Values.text("work")),
                     Ops.setAdd("card", id, "tags", Values.text("gone")),
                     Ops.setRemove("card", id, "tags", Values.text("gone")),
                     Ops.put("card", id, "meta", "mood", Values.text("sunny")),
@@ -252,7 +252,7 @@ class TeisyncClientTest {
             client.write(space, listOf(Ops.del("card", id, "meta", "drop")))
             val row = client.get(space, "card", id)!!.fieldsMap
             assertEquals(3L, row["likes"]?.i64Value)
-            assertEquals(listOf("ride"), row["tags"]?.listValue?.itemsList?.map { it.textValue })
+            assertEquals(listOf("work"), row["tags"]?.listValue?.itemsList?.map { it.textValue })
             assertEquals(setOf("mood"), row["meta"]?.mapValue?.entriesMap?.keys)
             assertEquals(
                 listOf("a", "z"),
@@ -270,7 +270,7 @@ class TeisyncClientTest {
     @Test
     fun windowsAreKeptOnTheDevice() = test {
         TeisyncClient(schema).use { client ->
-            val params = mapOf("ride" to Values.text("r1"))
+            val params = mapOf("post" to Values.text("p1"))
             val id = client.subscribe("comments", params)
             assertEquals(id, client.subscribe("comments", params))
             val window = client.window(id)!!
@@ -292,7 +292,7 @@ class TeisyncClientTest {
                 val inline = client.attach(space, ByteString.copyFromUtf8("tiny"), "text/plain", FileMode.FILE_MODE_INLINE)
                 assertEquals("tiny", client.fetch(inline).toStringUtf8())
                 val photo = ByteString.copyFrom(ByteArray(50_000) { (it % 251).toByte() })
-                val value = client.attach(space, photo, "image/jpeg", name = "ride.jpg")
+                val value = client.attach(space, photo, "image/jpeg", name = "photo.jpg")
                 client.write(space, listOf(Ops.create("card", mapOf("photo" to value))))
                 assertEquals(UploadPhase.UPLOAD_PHASE_QUEUED, client.uploadState(value)?.phase)
                 assertEquals(photo, client.fetch(value))
@@ -328,9 +328,9 @@ class TeisyncClientTest {
             }
 
             val tenant = newSpace()
-            val account = client.accountId(tenant, "https://auth.test", "rider-1")
+            val account = client.accountId(tenant, "https://auth.test", "user-1")
             assertEquals(16, account.size())
-            assertEquals(account, client.accountId(tenant, "https://auth.test", "rider-1"))
+            assertEquals(account, client.accountId(tenant, "https://auth.test", "user-1"))
             val personal = client.personalSpace(tenant, account)
             assertEquals(16, personal.size())
             assertFalse(personal == account)

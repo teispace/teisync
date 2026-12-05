@@ -40,7 +40,7 @@ public object Values {
     public val NULL: Value = valueMsg { nullValue = true }
 }
 
-/** The intent of a write (`ride.finish@2`), for servers that re-run it; pass it to [TeisyncClient.write]. */
+/** The intent of a write (`task.finish@2`), for servers that re-run it; pass it to [TeisyncClient.write]. */
 public fun mutation(name: String, version: Int, args: Value = Values.NULL): MutationCall =
     mutationCall {
         this.name = name

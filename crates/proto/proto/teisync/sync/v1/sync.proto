@@ -186,6 +186,9 @@ message Subscribe {
   // Fingerprints of the records the device already holds (teisync_foundation::fingerprint of each record's encoded
   // state): the server leaves those out of the window.
   repeated fixed64 have = 6;
+  // The same as a Bloom filter (teisync_foundation::Bloom bytes) for long lists; a false positive is caught by
+  // Window.checksum.
+  bytes have_filter = 7;
 }
 
 // C to S: ends a subscription.
@@ -341,12 +344,15 @@ message Window {
   uint64 list_version = 2;
   // The records, in order.
   repeated RecordKey ids = 3;
-  // Unused: the device sends what it holds in Subscribe.have instead, which saves a round trip.
+  // Unused: the device sends what it holds in Subscribe (have, have_filter) instead, which saves a round trip.
   bytes existence_filter = 4;
   // The records the device doesn't have yet.
   repeated SnapshotRecord records = 5;
   // The scope the records belong to.
   Scope scope = 6;
+  // The wrapping sum of the fingerprints of every listed record's state (0: not given): a device whose own sum
+  // differs asks again with exact fingerprints.
+  fixed64 checksum = 7;
 }
 
 // C to S: asks for records on demand or for older pages.

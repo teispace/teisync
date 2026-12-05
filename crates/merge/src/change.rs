@@ -3,10 +3,10 @@
 
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SpaceId, Value};
 
-/// A named, versioned intent (`ride.finish@2`) that a server re-runs in readable and server spaces.
+/// A named, versioned intent (`task.finish@2`) that a server re-runs in readable and server spaces.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MutationCall {
-    /// The mutation's name, such as `ride.finish`.
+    /// The mutation's name, such as `task.finish`.
     pub name: String,
     /// Its version; the server keeps upcasters for old versions.
     pub version: u32,

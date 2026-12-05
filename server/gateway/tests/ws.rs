@@ -51,7 +51,7 @@ async fn clients_sync_over_websockets() {
     let tenant = TenantId::new_random();
     let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
     let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
-    let account = account_id(tenant, ISS, "rider-1");
+    let account = account_id(tenant, ISS, "user-1");
     let space = SpaceId::new_v7(1);
     let ns = NewSpace {
         id: space,
@@ -69,8 +69,8 @@ async fn clients_sync_over_websockets() {
     let http = tokio::spawn(async move { axum::serve(listener, router(gw)).await });
 
     let exp = clock.now_ms() / 1000 + 3600;
-    let a = Client::open(Config::new(schema.clone()).token(token("rider-1", exp)), WsTransport::new(&url)).unwrap();
-    let b = Client::open(Config::new(schema.clone()).token(token("rider-1", exp)), WsTransport::new(&url)).unwrap();
+    let a = Client::open(Config::new(schema.clone()).token(token("user-1", exp)), WsTransport::new(&url)).unwrap();
+    let b = Client::open(Config::new(schema.clone()).token(token("user-1", exp)), WsTransport::new(&url)).unwrap();
     a.start();
     b.start();
     tokio::time::timeout(Duration::from_secs(5), a.status().wait_for(|s| *s == SyncStatus::Live))
@@ -137,7 +137,7 @@ async fn idle_connections_close_and_shutdown_sends_devices_elsewhere() {
     });
 
     let exp = clock.now_ms() / 1000 + 3600;
-    let a = Client::open(Config::new(schema).token(token("rider-1", exp)), WsTransport::new(&url)).unwrap();
+    let a = Client::open(Config::new(schema).token(token("user-1", exp)), WsTransport::new(&url)).unwrap();
     a.start();
     status_becomes(&a, |s| *s == SyncStatus::Live).await;
     status_becomes(&a, |s| *s != SyncStatus::Live).await;

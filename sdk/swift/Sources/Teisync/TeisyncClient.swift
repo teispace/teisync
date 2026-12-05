@@ -944,7 +944,7 @@ extension Teisync_Sync_V1_ValueMsg {
 }
 
 extension Teisync_Client_V1_MutationCall {
-    /// The intent of a write (`ride.finish@2`), for servers that re-run it.
+    /// The intent of a write (`task.finish@2`), for servers that re-run it.
     public init(_ name: String, version: UInt32, args: Value = .null) {
         self.init()
         self.name = name

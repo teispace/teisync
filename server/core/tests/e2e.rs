@@ -338,7 +338,7 @@ async fn offline_edits(w: &mut World, space: SpaceId, note: teisync_foundation::
         .store
         .write(space, |x| {
             x.add("note", note, "stars", 3)?;
-            x.set("note", note, "body", "MIDNIGHT-PASS-ROUTE")
+            x.set("note", note, "body", "MIDNIGHT-MEETING-PLACE")
         })
         .unwrap();
     w.clock.store(40_000, Ordering::Relaxed);
@@ -360,14 +360,14 @@ async fn private_space_converges_and_the_server_holds_ciphertext_only() {
     w.act(0, Event::Start).await;
     w.act(1, Event::Start).await;
 
-    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "SECRET-RIDE-NOTE".into())])).unwrap();
+    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "SECRET-NOTE-BODY".into())])).unwrap();
     w.act(0, Event::LocalWrite(space)).await;
-    assert_eq!(w.devs[1].store.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("SECRET-RIDE-NOTE"));
+    assert_eq!(w.devs[1].store.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("SECRET-NOTE-BODY"));
 
     offline_edits(&mut w, space, note).await;
     for d in &w.devs {
         let row = d.store.get(space, "note", note).unwrap().unwrap();
-        assert_eq!((row.get("stars"), row.get("body")), (Value::I64(5), Value::from("MIDNIGHT-PASS-ROUTE")));
+        assert_eq!((row.get("stars"), row.get("body")), (Value::I64(5), Value::from("MIDNIGHT-MEETING-PLACE")));
         assert_eq!(d.store.pending(space, 10).unwrap(), vec![]);
         assert_eq!(d.store.quarantined().unwrap(), vec![]);
     }
@@ -376,7 +376,7 @@ async fn private_space_converges_and_the_server_holds_ciphertext_only() {
     let bodies = w.stored_bodies(space).await;
     assert_eq!(bodies.len(), 3);
     for b in &bodies {
-        assert!(!contains(b, "SECRET-RIDE-NOTE") && !contains(b, "MIDNIGHT-PASS-ROUTE"));
+        assert!(!contains(b, "SECRET-NOTE-BODY") && !contains(b, "MIDNIGHT-MEETING-PLACE"));
         assert!(postcard::from_bytes::<teisync_crypto::sealed::SealedChange>(b).is_ok());
     }
     let page =

@@ -4,6 +4,7 @@
 //! logical clock is a `u64` (48-bit milliseconds, 16-bit counter), the space sequence is a gap-free `u64`, and a
 //! cursor is opaque versioned bytes. Changing any of them needs a new format version and a migration.
 
+mod bloom;
 mod cursor;
 mod digest;
 mod error;
@@ -13,8 +14,9 @@ mod seq;
 mod space;
 mod value;
 
+pub use bloom::{BLOOM_MAX_BYTES, Bloom};
 pub use cursor::{Cursor, CursorError};
-pub use digest::fingerprint;
+pub use digest::{fingerprint, fingerprint_sum};
 pub use error::ErrorKind;
 pub use hlc::{Clock, Hlc, HlcClock, HlcError, MAX_DRIFT_MS, Stamp, SystemClock, within_drift};
 pub use ids::{AccountId, ChangeId, CollectionId, DeviceId, FieldTag, IdParseError, RecordId, SpaceId, TenantId};

@@ -3,10 +3,10 @@
 import Foundation
 import Teisync
 
-/// A `ride` record (collection 1).
-public struct Ride: Sendable, Equatable {
+/// A `todo` record (collection 1).
+public struct Todo: Sendable, Equatable {
     /// The collection's name.
-    public static let collection = "ride"
+    public static let collection = "todo"
 
     /// Its space (16 bytes).
     public var space: Foundation.Data
@@ -16,83 +16,83 @@ public struct Ride: Sendable, Equatable {
     public var deleted: Bool
     /// `title`: text, merged review.
     public var title: String?
-    /// `distance_km`: f64, merged max.
-    public var distanceKm: Double?
-    /// `laps`: i64, merged counter.
-    public var laps: Int64?
+    /// `estimate_hours`: f64, merged max.
+    public var estimateHours: Double?
+    /// `votes`: i64, merged counter.
+    public var votes: Int64?
     /// `done`: bool, merged lww.
     public var done: Bool?
     /// `raw`: bytes, merged lww.
     public var raw: Foundation.Data?
-    /// `route_id`: uuid, merged lww.
-    public var routeId: Foundation.Data?
-    /// `rider`: ref<rider_profile>, merged ref.
-    public var rider: Foundation.Data?
+    /// `project_id`: uuid, merged lww.
+    public var projectId: Foundation.Data?
+    /// `owner`: ref<user_profile>, merged ref.
+    public var owner: Foundation.Data?
     /// `photo`: blob, merged lww.
     public var photo: Teisync.Value?
     /// `tags`: set<text>, merged set.
     public var tags: [String]?
-    /// `splits`: list<f64>, merged lww.
-    public var splits: [Double]?
+    /// `durations`: list<f64>, merged lww.
+    public var durations: [Double]?
     /// `notes`: map<text>, merged map.
     public var notes: [String: String]?
     /// `extra`: any, merged lww.
     public var extra: Teisync.Value?
-    /// `legs`: list<list<i64>>, merged lww.
-    public var legs: [[Int64]]?
+    /// `grid`: list<list<i64>>, merged lww.
+    public var grid: [[Int64]]?
 
-    /// A `ride` row as a record; throws `.invalid` when a field doesn't hold its schema type.
+    /// A `todo` row as a record; throws `.invalid` when a field doesn't hold its schema type.
     public init(_ row: Teisync.Row) throws {
         space = row.space
         id = row.id
         deleted = row.deleted
         title = try Teisync.RecordValue.field(row, "title", Teisync.RecordValue.text)
-        distanceKm = try Teisync.RecordValue.field(row, "distance_km", Teisync.RecordValue.double)
-        laps = try Teisync.RecordValue.field(row, "laps", Teisync.RecordValue.int)
+        estimateHours = try Teisync.RecordValue.field(row, "estimate_hours", Teisync.RecordValue.double)
+        votes = try Teisync.RecordValue.field(row, "votes", Teisync.RecordValue.int)
         done = try Teisync.RecordValue.field(row, "done", Teisync.RecordValue.bool)
         raw = try Teisync.RecordValue.field(row, "raw", Teisync.RecordValue.bytes)
-        routeId = try Teisync.RecordValue.field(row, "route_id", Teisync.RecordValue.uuid)
-        rider = try Teisync.RecordValue.field(row, "rider", Teisync.RecordValue.uuid)
+        projectId = try Teisync.RecordValue.field(row, "project_id", Teisync.RecordValue.uuid)
+        owner = try Teisync.RecordValue.field(row, "owner", Teisync.RecordValue.uuid)
         photo = try Teisync.RecordValue.field(row, "photo", Teisync.RecordValue.blob)
         tags = try Teisync.RecordValue.field(row, "tags", { try Teisync.RecordValue.list($0, Teisync.RecordValue.text) })
-        splits = try Teisync.RecordValue.field(row, "splits", { try Teisync.RecordValue.list($0, Teisync.RecordValue.double) })
+        durations = try Teisync.RecordValue.field(row, "durations", { try Teisync.RecordValue.list($0, Teisync.RecordValue.double) })
         notes = try Teisync.RecordValue.field(row, "notes", { try Teisync.RecordValue.map($0, Teisync.RecordValue.text) })
         extra = try Teisync.RecordValue.field(row, "extra", Teisync.RecordValue.any)
-        legs = try Teisync.RecordValue.field(row, "legs", { try Teisync.RecordValue.list($0, { try Teisync.RecordValue.list($0, Teisync.RecordValue.int) }) })
+        grid = try Teisync.RecordValue.field(row, "grid", { try Teisync.RecordValue.list($0, { try Teisync.RecordValue.list($0, Teisync.RecordValue.int) }) })
     }
 
-    /// Creates a `ride` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
+    /// Creates a `todo` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
     /// Fields left nil stay unset.
     public static func create(
         id: Foundation.Data = Foundation.Data(),
         title: String? = nil,
-        distanceKm: Double? = nil,
-        laps: Int64? = nil,
+        estimateHours: Double? = nil,
+        votes: Int64? = nil,
         done: Bool? = nil,
         raw: Foundation.Data? = nil,
-        routeId: Foundation.Data? = nil,
-        rider: Foundation.Data? = nil,
+        projectId: Foundation.Data? = nil,
+        owner: Foundation.Data? = nil,
         photo: Teisync.Value? = nil,
         tags: [String]? = nil,
-        splits: [Double]? = nil,
+        durations: [Double]? = nil,
         notes: [String: String]? = nil,
         extra: Teisync.Value? = nil,
-        legs: [[Int64]]? = nil
+        grid: [[Int64]]? = nil
     ) -> Teisync.WriteOp {
         var _fields: [String: Teisync.Value] = [:]
         if let title { _fields["title"] = Teisync.Value.text(title) }
-        if let distanceKm { _fields["distance_km"] = Teisync.Value.double(distanceKm) }
-        if let laps { _fields["laps"] = Teisync.Value.int(laps) }
+        if let estimateHours { _fields["estimate_hours"] = Teisync.Value.double(estimateHours) }
+        if let votes { _fields["votes"] = Teisync.Value.int(votes) }
         if let done { _fields["done"] = Teisync.Value.bool(done) }
         if let raw { _fields["raw"] = Teisync.Value.bytes(raw) }
-        if let routeId { _fields["route_id"] = Teisync.Value.uuid(routeId) }
-        if let rider { _fields["rider"] = Teisync.Value.uuid(rider) }
+        if let projectId { _fields["project_id"] = Teisync.Value.uuid(projectId) }
+        if let owner { _fields["owner"] = Teisync.Value.uuid(owner) }
         if let photo { _fields["photo"] = photo }
         if let tags { _fields["tags"] = Teisync.Value.list(tags.map { e0 in Teisync.Value.text(e0) }) }
-        if let splits { _fields["splits"] = Teisync.Value.list(splits.map { e0 in Teisync.Value.double(e0) }) }
+        if let durations { _fields["durations"] = Teisync.Value.list(durations.map { e0 in Teisync.Value.double(e0) }) }
         if let notes { _fields["notes"] = Teisync.Value.map(notes.mapValues { e0 in Teisync.Value.text(e0) }) }
         if let extra { _fields["extra"] = extra }
-        if let legs { _fields["legs"] = Teisync.Value.list(legs.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.int(e1) }) }) }
+        if let grid { _fields["grid"] = Teisync.Value.list(grid.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.int(e1) }) }) }
         return Teisync.WriteOp.create(Self.collection, id: id, _fields)
     }
 
@@ -106,14 +106,14 @@ public struct Ride: Sendable, Equatable {
         Teisync.WriteOp.resolve(Self.collection, id: id, "title", value.map { e0 in Teisync.Value.text(e0) } ?? Teisync.Value.null)
     }
 
-    /// Writes `distance_km` (nil clears it).
-    public static func setDistanceKm(_ id: Foundation.Data, _ value: Double?) -> Teisync.WriteOp {
-        Teisync.WriteOp.set(Self.collection, id: id, "distance_km", value.map { e0 in Teisync.Value.double(e0) } ?? Teisync.Value.null)
+    /// Writes `estimate_hours` (nil clears it).
+    public static func setEstimateHours(_ id: Foundation.Data, _ value: Double?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "estimate_hours", value.map { e0 in Teisync.Value.double(e0) } ?? Teisync.Value.null)
     }
 
-    /// Adds `delta` (may be negative) to `laps`.
-    public static func addLaps(_ id: Foundation.Data, _ delta: Int64) -> Teisync.WriteOp {
-        Teisync.WriteOp.add(Self.collection, id: id, "laps", delta)
+    /// Adds `delta` (may be negative) to `votes`.
+    public static func addVotes(_ id: Foundation.Data, _ delta: Int64) -> Teisync.WriteOp {
+        Teisync.WriteOp.add(Self.collection, id: id, "votes", delta)
     }
 
     /// Writes `done` (nil clears it).
@@ -126,14 +126,14 @@ public struct Ride: Sendable, Equatable {
         Teisync.WriteOp.set(Self.collection, id: id, "raw", value.map { e0 in Teisync.Value.bytes(e0) } ?? Teisync.Value.null)
     }
 
-    /// Writes `route_id` (nil clears it).
-    public static func setRouteId(_ id: Foundation.Data, _ value: Foundation.Data?) -> Teisync.WriteOp {
-        Teisync.WriteOp.set(Self.collection, id: id, "route_id", value.map { e0 in Teisync.Value.uuid(e0) } ?? Teisync.Value.null)
+    /// Writes `project_id` (nil clears it).
+    public static func setProjectId(_ id: Foundation.Data, _ value: Foundation.Data?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "project_id", value.map { e0 in Teisync.Value.uuid(e0) } ?? Teisync.Value.null)
     }
 
-    /// Writes `rider` (nil clears it).
-    public static func setRider(_ id: Foundation.Data, _ value: Foundation.Data?) -> Teisync.WriteOp {
-        Teisync.WriteOp.set(Self.collection, id: id, "rider", value.map { e0 in Teisync.Value.uuid(e0) } ?? Teisync.Value.null)
+    /// Writes `owner` (nil clears it).
+    public static func setOwner(_ id: Foundation.Data, _ value: Foundation.Data?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "owner", value.map { e0 in Teisync.Value.uuid(e0) } ?? Teisync.Value.null)
     }
 
     /// Writes `photo` (nil clears it).
@@ -151,9 +151,9 @@ public struct Ride: Sendable, Equatable {
         Teisync.WriteOp.setRemove(Self.collection, id: id, "tags", Teisync.Value.text(element))
     }
 
-    /// Writes `splits` (nil clears it).
-    public static func setSplits(_ id: Foundation.Data, _ value: [Double]?) -> Teisync.WriteOp {
-        Teisync.WriteOp.set(Self.collection, id: id, "splits", value.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.double(e1) }) } ?? Teisync.Value.null)
+    /// Writes `durations` (nil clears it).
+    public static func setDurations(_ id: Foundation.Data, _ value: [Double]?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "durations", value.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.double(e1) }) } ?? Teisync.Value.null)
     }
 
     /// Puts `key` in `notes`.
@@ -171,9 +171,9 @@ public struct Ride: Sendable, Equatable {
         Teisync.WriteOp.set(Self.collection, id: id, "extra", value ?? Teisync.Value.null)
     }
 
-    /// Writes `legs` (nil clears it).
-    public static func setLegs(_ id: Foundation.Data, _ value: [[Int64]]?) -> Teisync.WriteOp {
-        Teisync.WriteOp.set(Self.collection, id: id, "legs", value.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.list(e1.map { e2 in Teisync.Value.int(e2) }) }) } ?? Teisync.Value.null)
+    /// Writes `grid` (nil clears it).
+    public static func setGrid(_ id: Foundation.Data, _ value: [[Int64]]?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "grid", value.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.list(e1.map { e2 in Teisync.Value.int(e2) }) }) } ?? Teisync.Value.null)
     }
 
     /// Moves a record to Trash.
@@ -186,7 +186,7 @@ public struct Ride: Sendable, Equatable {
         Teisync.WriteOp.restore(Self.collection, id: id)
     }
 
-    /// A `ride` record (also when in Trash), or nil.
+    /// A `todo` record (also when in Trash), or nil.
     public static func get(
         _ client: Teisync.TeisyncClient, space: Foundation.Data, id: Foundation.Data
     ) async throws -> Self? {
@@ -194,7 +194,7 @@ public struct Ride: Sendable, Equatable {
         return try Self(row)
     }
 
-    /// The `ride` records in a space, oldest first; `trash` lists deleted ones instead.
+    /// The `todo` records in a space, oldest first; `trash` lists deleted ones instead.
     public static func list(
         _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
     ) async throws -> [Self] {
@@ -202,10 +202,10 @@ public struct Ride: Sendable, Equatable {
     }
 }
 
-/// A `rider_profile` record (collection 2).
-public struct RiderProfile: Sendable, Equatable {
+/// A `user_profile` record (collection 2).
+public struct UserProfile: Sendable, Equatable {
     /// The collection's name.
-    public static let collection = "rider_profile"
+    public static let collection = "user_profile"
 
     /// Its space (16 bytes).
     public var space: Foundation.Data
@@ -218,7 +218,7 @@ public struct RiderProfile: Sendable, Equatable {
     /// `val`: i64, merged lww.
     public var val: Int64?
 
-    /// A `rider_profile` row as a record; throws `.invalid` when a field doesn't hold its schema type.
+    /// A `user_profile` row as a record; throws `.invalid` when a field doesn't hold its schema type.
     public init(_ row: Teisync.Row) throws {
         space = row.space
         id = row.id
@@ -227,7 +227,7 @@ public struct RiderProfile: Sendable, Equatable {
         val = try Teisync.RecordValue.field(row, "val", Teisync.RecordValue.int)
     }
 
-    /// Creates a `rider_profile` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
+    /// Creates a `user_profile` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
     /// Fields left nil stay unset.
     public static func create(
         id: Foundation.Data = Foundation.Data(),
@@ -260,7 +260,7 @@ public struct RiderProfile: Sendable, Equatable {
         Teisync.WriteOp.restore(Self.collection, id: id)
     }
 
-    /// A `rider_profile` record (also when in Trash), or nil.
+    /// A `user_profile` record (also when in Trash), or nil.
     public static func get(
         _ client: Teisync.TeisyncClient, space: Foundation.Data, id: Foundation.Data
     ) async throws -> Self? {
@@ -268,7 +268,7 @@ public struct RiderProfile: Sendable, Equatable {
         return try Self(row)
     }
 
-    /// The `rider_profile` records in a space, oldest first; `trash` lists deleted ones instead.
+    /// The `user_profile` records in a space, oldest first; `trash` lists deleted ones instead.
     public static func list(
         _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
     ) async throws -> [Self] {

@@ -376,7 +376,7 @@ fn windows_kv_entries_and_intents_locally() {
     let space = SpaceId::new_v7(1);
 
     // A subscription is kept on the device before any server answers; the same stream and params give the same id.
-    let params: std::collections::BTreeMap<_, _> = [("ride".to_owned(), Value::from("r1").into())].into();
+    let params: std::collections::BTreeMap<_, _> = [("post".to_owned(), Value::from("p1").into())].into();
     let sub = pb::SubscribeRequest { stream: "comments".into(), params: params.clone() };
     let id = e.call::<pb::SubscribeReply>(Method::Subscribe, &sub).unwrap().id;
     assert_eq!(e.call::<pb::SubscribeReply>(Method::Subscribe, &sub).unwrap().id, id);
@@ -421,11 +421,11 @@ fn derived_ids_match_the_engines() {
     let e = Engine::local();
     let derive = |kind| e.call::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) });
     let tenant = TenantId::new_random();
-    let account = AccountId::derived(tenant, "https://auth.test", "rider-1");
+    let account = AccountId::derived(tenant, "https://auth.test", "user-1");
     let got = derive(Kind::Account(AccountOf {
         tenant: tenant.as_bytes().to_vec(),
         issuer: "https://auth.test".into(),
-        subject: "rider-1".into(),
+        subject: "user-1".into(),
     }));
     assert_eq!(got.unwrap().id, account.as_bytes());
     let got = derive(Kind::PersonalSpace(PersonalSpaceOf {
@@ -720,7 +720,7 @@ fn two_engines_sync_through_the_gateway() {
         let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
         let auth =
             TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
-        let account = account_id(tenant, ISS, "rider-1");
+        let account = account_id(tenant, ISS, "user-1");
         let ns = NewSpace {
             id: space,
             kind: "notes".into(),
@@ -741,7 +741,7 @@ fn two_engines_sync_through_the_gateway() {
     let open = || {
         let req = pb::OpenRequest {
             schema: SCHEMA.into(),
-            token: token("rider-1", exp),
+            token: token("user-1", exp),
             build: "capi-test/1".into(),
             server_url: url.clone(),
             ..Default::default()
@@ -764,7 +764,7 @@ fn two_engines_sync_through_the_gateway() {
     assert_eq!(text(&b.get(space, &id).unwrap(), "body"), Value::from("over the C ABI"));
 
     // And back, with a token refresh and a stop/start on the way.
-    let _: pb::SetTokenReply = b.call(Method::SetToken, &pb::SetTokenRequest { token: token("rider-1", exp) }).unwrap();
+    let _: pb::SetTokenReply = b.call(Method::SetToken, &pb::SetTokenRequest { token: token("user-1", exp) }).unwrap();
     let _: pb::StopReply = b.call(Method::Stop, &pb::StopRequest {}).unwrap();
     let set = write_op::Op::Set(write_op::Set {
         collection: "note".into(),

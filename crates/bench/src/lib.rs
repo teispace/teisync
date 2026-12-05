@@ -49,7 +49,7 @@ impl Clock for Wall {
 #[must_use]
 pub fn prose(len: usize, salt: u64) -> String {
     const WORDS: [&str; 16] = [
-        "ride", "the", "morning", "road", "was", "wet", "and", "cold", "we", "stopped", "for", "tea", "near", "river",
+        "walk", "the", "morning", "road", "was", "wet", "and", "cold", "we", "stopped", "for", "tea", "near", "river",
         "then", "climbed",
     ];
     let mut s = String::with_capacity(len + 8);
@@ -103,13 +103,13 @@ impl Changes {
                 coll,
                 rec,
                 fields: vec![
-                    (tag(1), Value::Text(format!("Ride {i}"))),
+                    (tag(1), Value::Text(format!("Note {i}"))),
                     (tag(2), Value::Text(prose(self.body_len, i))),
                     (tag(6), Value::F64(i as f64)),
                 ],
             },
             Op::Add { coll, rec, tag: tag(3), delta: 1 },
-            Op::SetAdd { coll, rec, tag: tag(4), elem: Value::Text("ride".into()) },
+            Op::SetAdd { coll, rec, tag: tag(4), elem: Value::Text("work".into()) },
             Op::Put { coll, rec, tag: tag(5), key: "km".into(), value: Value::I64(i as i64) },
         ];
         ChangeSet {

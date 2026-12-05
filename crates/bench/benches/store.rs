@@ -26,11 +26,11 @@ fn writes(c: &mut Criterion) {
     let mut s = store_on_disk(&dir, "one.db");
     g.bench_function("create, one per transaction (file)", |b| {
         b.iter(|| {
-            s.write(space, |w| w.create("note", [("title", "Ride".into()), ("body", Value::Text(body.clone()))]))
+            s.write(space, |w| w.create("note", [("title", "Note".into()), ("body", Value::Text(body.clone()))]))
                 .unwrap()
         });
     });
-    let (id, _) = s.write(space, |w| w.create("note", [("title", "Ride".into())])).unwrap();
+    let (id, _) = s.write(space, |w| w.create("note", [("title", "Note".into())])).unwrap();
     g.bench_function("set one field (file)", |b| {
         b.iter(|| s.write(space, |w| w.set("note", id, "title", "Edited")).unwrap());
     });
@@ -60,7 +60,7 @@ fn writes(c: &mut Criterion) {
         b.iter(|| {
             s.write(space, |w| {
                 for _ in 0..100 {
-                    w.create("note", [("title", "Ride".into()), ("body", Value::Text(body.clone()))])?;
+                    w.create("note", [("title", "Note".into()), ("body", Value::Text(body.clone()))])?;
                 }
                 Ok(())
             })
@@ -79,7 +79,7 @@ fn reads(c: &mut Criterion) {
     let (ids, _) = s
         .write(space, |w| {
             (0..1000)
-                .map(|i| w.create("note", [("title", Value::Text(format!("Ride {i}"))), ("body", body.clone().into())]))
+                .map(|i| w.create("note", [("title", Value::Text(format!("Note {i}"))), ("body", body.clone().into())]))
                 .collect::<Result<Vec<_>, _>>()
         })
         .unwrap();

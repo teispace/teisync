@@ -273,7 +273,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
     })
 }
 
-/// Parses `text`, `set<text>`, `ref<bike>`, `list<map<i64>>`…
+/// Parses `text`, `set<text>`, `ref<notebook>`, `list<map<i64>>`…
 fn parse_type(s: &str) -> Option<FieldType> {
     let s = s.trim();
     if let Some((outer, rest)) = s.split_once('<') {
@@ -347,28 +347,28 @@ fn merge_fits(m: MergeKind, ty: &FieldType) -> bool {
 mod tests {
     use super::*;
 
-    const RIDES: &str = r#"
+    const NOTES: &str = r#"
 version = 3
-[collections.bike]
+[collections.notebook]
 id = 1
-[collections.bike.fields]
+[collections.notebook.fields]
 name = { tag = 1, type = "text", max = 80 }
-odometer = { tag = 2, type = "i64", merge = "max" }
+last_opened = { tag = 2, type = "i64", merge = "max" }
 
-[collections.ride]
+[collections.note]
 id = 12
 load = "lazy"
 edit_restores = true
-[collections.ride.fields]
+[collections.note.fields]
 title    = { tag = 1, type = "text", merge = "review" }
 likes    = { tag = 2, type = "i64", merge = "counter" }
 tags     = { tag = 4, type = "set<text>" }
-bike     = { tag = 5, type = "ref<bike>" }
-started  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }
-track    = { tag = 7, type = "blob", upload = "sealed_cdc", variants = ["thumb_256"] }
+notebook = { tag = 5, type = "ref<notebook>" }
+created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }
+file     = { tag = 7, type = "blob", upload = "sealed_cdc", variants = ["thumb_256"] }
 old      = { tag = 3, type = "text", retired = true }
-[collections.ride.indexes]
-by_bike = ["bike", "started"]
+[collections.note.indexes]
+by_notebook = ["notebook", "created"]
 
 [collections.prefs]
 id = 13
@@ -377,15 +377,15 @@ kind = "kv"
 
     #[test]
     fn loads_and_defaults() {
-        let s = Schema::from_toml(RIDES).unwrap();
-        let ride = s.collection("ride").unwrap();
-        assert_eq!(ride.load, Load::Lazy);
-        assert_eq!(ride.delete, DeletePolicy::EditRestores);
-        assert_eq!(ride.fields["tags"].merge, MergeKind::Set);
-        assert_eq!(ride.fields["bike"].ty, FieldType::Ref("bike".into()));
-        assert_eq!(ride.fields["track"].upload, Some(UploadMode::SealedCdc));
-        assert_eq!(ride.merge_kind(FieldTag(2)), Some(MergeKind::Counter));
-        assert_eq!(ride.live_fields().len(), 6);
+        let s = Schema::from_toml(NOTES).unwrap();
+        let note = s.collection("note").unwrap();
+        assert_eq!(note.load, Load::Lazy);
+        assert_eq!(note.delete, DeletePolicy::EditRestores);
+        assert_eq!(note.fields["tags"].merge, MergeKind::Set);
+        assert_eq!(note.fields["notebook"].ty, FieldType::Ref("notebook".into()));
+        assert_eq!(note.fields["file"].upload, Some(UploadMode::SealedCdc));
+        assert_eq!(note.merge_kind(FieldTag(2)), Some(MergeKind::Counter));
+        assert_eq!(note.live_fields().len(), 6);
         assert_eq!(s.by_id(CollectionId(13)).unwrap().kind, CollectionKind::Kv);
     }
 

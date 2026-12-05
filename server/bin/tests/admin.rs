@@ -81,8 +81,8 @@ async fn list_export_purge_delete_and_audit() {
     assert!(common::eventually(|| c.read(|s| s.pending(space, 10)).unwrap().is_empty()).await);
 
     // A file in the space.
-    let rider = format!("Bearer {}", token(&one));
-    let auth = [("Authorization", rider.as_str())];
+    let user = format!("Bearer {}", token(&one));
+    let auth = [("Authorization", user.as_str())];
     let blob = "0123456789abcdef0123456789abcdef";
     let batch =
         format!(r#"{{"operation":"upload","space":"{space}","blob":"{blob}","objects":[{{"kind":"d","size":5}}]}}"#);

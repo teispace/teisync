@@ -31,8 +31,8 @@ async fn a_feed_reads_offline() {
 
     // The backend posts twice and publishes the feed for everyone, newest first.
     let ops = format!(
-        r#"{{"tenant":"{TENANT}","ops":[{{"op":"create","collection":"post","id":"{P1}","fields":{{"body":"first ride"}}}},
-           {{"op":"create","collection":"post","id":"{P2}","fields":{{"body":"second ride"}}}}]}}"#
+        r#"{{"tenant":"{TENANT}","ops":[{{"op":"create","collection":"post","id":"{P1}","fields":{{"body":"first post"}}}},
+           {{"op":"create","collection":"post","id":"{P2}","fields":{{"body":"second post"}}}}]}}"#
     );
     assert_eq!(http(&addr, "POST", &format!("/v1/admin/spaces/{space}/changes"), ADMIN, &ops).await.0, 201);
     let window = |first: &str, second: &str| {
@@ -43,12 +43,12 @@ async fn a_feed_reads_offline() {
     let (status, out) = http(&addr, "PUT", "/v1/admin/windows/feed", ADMIN, &window(P2, P1)).await;
     assert_eq!(status, 200, "{out}");
 
-    // A rider who isn't a member of the space subscribes.
+    // A user who isn't a member of the space subscribes.
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let db = server.dir.join("device.db");
     let url = format!("ws://{addr}/v1/sync");
     let open =
-        || Client::open(Config::new(schema.clone()).path(&db).token(token("rider-9")), WsTransport::new(&url)).unwrap();
+        || Client::open(Config::new(schema.clone()).path(&db).token(token("user-9")), WsTransport::new(&url)).unwrap();
     let c = open();
     c.start();
     let id = c.subscribe("feed", &BTreeMap::new()).unwrap();
@@ -56,16 +56,16 @@ async fn a_feed_reads_offline() {
         c.window(id).unwrap().map(|w| w.rows.iter().map(|r| r.get("body")).collect()).unwrap_or_default()
     };
     assert!(
-        eventually(|| bodies(&c) == vec![Value::from("second ride"), Value::from("first ride")]).await,
+        eventually(|| bodies(&c) == vec![Value::from("second post"), Value::from("first post")]).await,
         "{:?}",
         c.window(id)
     );
 
     let first = c.window(id).unwrap().unwrap().list_version;
 
-    // The backend reorders; the connected rider gets it live, and pull to refresh asks again.
+    // The backend reorders; the connected user gets it live, and pull to refresh asks again.
     assert_eq!(http(&addr, "PUT", "/v1/admin/windows/feed", ADMIN, &window(P1, P2)).await.0, 200);
-    assert!(eventually(|| bodies(&c) == vec![Value::from("first ride"), Value::from("second ride")]).await);
+    assert!(eventually(|| bodies(&c) == vec![Value::from("first post"), Value::from("second post")]).await);
     c.refresh(id);
     let w = c.window(id).unwrap().unwrap();
     assert_eq!(w.list_version, first + 1, "one publish later");
@@ -76,7 +76,7 @@ async fn a_feed_reads_offline() {
     drop(c);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let offline = open();
-    assert_eq!(bodies(&offline), vec![Value::from("first ride"), Value::from("second ride")]);
+    assert_eq!(bodies(&offline), vec![Value::from("first post"), Value::from("second post")]);
 
     // A stream nobody published is an error the app can show.
     offline.start();
