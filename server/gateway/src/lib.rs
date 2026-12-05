@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::{Incoming, Outgoing};
+use teisync_client::{About, Incoming, Outgoing};
 use teisync_foundation::{Clock, ErrorKind, SpaceId, Value};
 use teisync_server_core::{KeyPosted, Pushed, Server, Session};
 use teisync_storage::SyncStore;
@@ -120,7 +120,12 @@ impl Conn {
     }
 
     async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
-        self.send(vec![Incoming::Error { kind, message: message.into() }]).await;
+        self.send(vec![Incoming::Error { kind, message: message.into(), about: None }]).await;
+    }
+
+    /// An error about one request; the connection stays open.
+    async fn error_about(&mut self, kind: ErrorKind, message: impl Into<String>, about: Option<About>) {
+        self.send(vec![Incoming::Error { kind, message: message.into(), about }]).await;
     }
 }
 
@@ -281,6 +286,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
             _ => None,
         };
+        let about = msg.about();
         match self.server.handle(session, msg).await {
             Ok((replies, pushed)) => {
                 if let Some((id, stream, params)) = wanted
@@ -305,7 +311,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 ok
             }
             Err(e) => {
-                conn.error(e.kind(), e.to_string()).await;
+                conn.error_about(e.kind(), e.to_string(), about).await;
                 true
             }
         }
