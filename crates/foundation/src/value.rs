@@ -54,6 +54,77 @@ impl Value {
         })
     }
 
+    /// Appends the canonical encoding: one tag byte, then the payload (big-endian numbers, length-prefixed text,
+    /// bytes, lists and maps, maps in key order). Equal values always encode equally, so it serves as a set or
+    /// map key and as hash input. It is not the wire format (protobuf, in `teisync-proto`).
+    pub fn encode_canonical(&self, out: &mut Vec<u8>) {
+        fn len(out: &mut Vec<u8>, n: usize) {
+            out.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+        match self {
+            Self::Null => out.push(0),
+            Self::Bool(b) => out.extend_from_slice(&[1, u8::from(*b)]),
+            Self::I64(v) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            Self::F64(v) => {
+                out.push(3);
+                // One NaN, and -0.0 == 0.0, so equal numbers share one encoding.
+                let v = if v.is_nan() {
+                    f64::NAN
+                } else if *v == 0.0 {
+                    0.0
+                } else {
+                    *v
+                };
+                out.extend_from_slice(&v.to_bits().to_be_bytes());
+            }
+            Self::Text(t) => {
+                out.push(4);
+                len(out, t.len());
+                out.extend_from_slice(t.as_bytes());
+            }
+            Self::Bytes(b) => {
+                out.push(5);
+                len(out, b.len());
+                out.extend_from_slice(b);
+            }
+            Self::Uuid(u) => {
+                out.push(6);
+                out.extend_from_slice(u);
+            }
+            Self::List(items) => {
+                out.push(7);
+                len(out, items.len());
+                for i in items {
+                    i.encode_canonical(out);
+                }
+            }
+            Self::Map(m) => {
+                out.push(8);
+                len(out, m.len());
+                for (k, v) in m {
+                    len(out, k.len());
+                    out.extend_from_slice(k.as_bytes());
+                    v.encode_canonical(out);
+                }
+            }
+            Self::Blob(b) => {
+                out.push(9);
+                len(out, b.0.len());
+                out.extend_from_slice(&b.0);
+            }
+        }
+    }
+
+    /// The canonical encoding as a new buffer.
+    pub fn canonical(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_canonical(&mut out);
+        out
+    }
+
     /// Whether this is [`Value::Null`].
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -101,5 +172,7 @@ mod tests {
         assert_eq!(Value::from("b").cmp_for_merge(&Value::from("a")), Some(Ordering::Greater));
         assert_eq!(Value::Null.cmp_for_merge(&Value::I64(1)), None);
         assert!(Value::default().is_null());
+        assert_eq!(Value::F64(-0.0).canonical(), Value::F64(0.0).canonical());
+        assert_ne!(Value::from("a").canonical(), Value::Bytes(b"a".to_vec()).canonical());
     }
 }

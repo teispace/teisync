@@ -1,0 +1,15 @@
+//! Merge kinds, ops and change sets (design §4). Pure and free of I/O.
+//!
+//! Every op is deterministic, commutative, associative and idempotent per change, so devices converge whatever
+//! order they apply changes in. That is what lets a server that can't read a private space still order it, and
+//! lets the device store rebase its pending writes over remote changes without running app code.
+
+mod change;
+mod field;
+mod kv;
+mod record;
+
+pub use change::{ChangeSet, MutationCall, Op};
+pub use field::{FieldState, MergeKind};
+pub use kv::KvEntry;
+pub use record::{ApplyError, DeletePolicy, Record};
