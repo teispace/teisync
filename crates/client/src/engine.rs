@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
-use teisync_merge::ChangeSet;
-use teisync_store::{Quarantined, Store, StoreError};
+use teisync_merge::{ChangeSet, Record};
+use teisync_store::{Quarantined, SnapshotTook, Store, StoreError};
 
-use crate::msg::{About, Incoming, Outgoing, PushOutcome};
+use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use crate::seal::{Envelope, Keyring, NoKeys, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
@@ -504,6 +504,36 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Takes a page of a space's bootstrap snapshot: the log below this device's position is gone, so the space's
+    /// records come instead (design §6.5).
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        upto: Seq,
+        after: SnapshotPos,
+        next: SnapshotPos,
+        records: &[Record],
+        more: bool,
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        match store.apply_snapshot(space, upto, after.is_start(), &after.encode(), &next.encode(), records, more)? {
+            SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
+            SnapshotTook::Done => {
+                self.pulling.remove(&space);
+                self.pull(space, upto, out);
+            }
+            SnapshotTook::Stale => {
+                // A page from another run: ask again from what is applied, which starts the snapshot over.
+                self.pulling.remove(&space);
+                let have = store.applied_seq(space)?;
+                self.pull(space, have, out);
+            }
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, account, spaces } => {
@@ -544,6 +574,9 @@ impl SyncEngine {
                 if more || took.is_none() {
                     self.resubscribe.insert(id);
                 }
+            }
+            Incoming::Snapshot { space, upto, after, next, records, more } => {
+                self.snapshot(store, space, upto, after, next, &records, more, out)?;
             }
             Incoming::StreamStatus { id, buckets, since } => {
                 store.set_stream_buckets(id, &buckets, since)?;

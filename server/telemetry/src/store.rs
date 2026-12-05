@@ -498,6 +498,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("outbox_stats", self.0.outbox_stats()).await
     }
 
+    async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
+        timed("first_seq_since", self.0.first_seq_since(t, s, stamp)).await
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         timed("prune", self.0.prune(t, s, before)).await
     }

@@ -393,6 +393,20 @@ who = "members"                    # members (default) | anyone (server spaces o
   deletes.
 - **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
   device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
+- **Today** (`[retention]`): readable and server spaces under a schema without key-value collections. The server's
+  materialised records are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
+  changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
+  floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
+  from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
+  (`pull_rows` records, empty collections skipped, tombstones included), each naming the snapshot's seq and the
+  next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for the next. The device
+  takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
+  that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
+  named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
+  pulls the log after it. A brand-new device bootstraps the same way. Metrics: `teisync_retention_*`,
+  `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
+  member-built sealed snapshot lands; key-value entries are not materialised yet, so their schema turns retention
+  off.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
 
@@ -1194,4 +1208,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
 | 2026-12-05 | §7.4: link from a trusted device: commitment, six-digit code, ARK sealed to the new device and signed by the AIK; `/v1/links`; at most three open, five minutes, audited | Recovery from a trusted device (#45) |
 | 2026-12-05 | §8.3: external access tokens: pinned algorithms, required `kid`, `typ`, required claims, account-as-subject for a sole issuer; JWKS served stale while refreshing in the background, fail closed past a bound, 64 keys at most | Trust an app's own identity service in production (#45) |
+| 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

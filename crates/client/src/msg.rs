@@ -10,6 +10,47 @@ use teisync_merge::{Op, Record};
 
 use crate::seal::Envelope;
 
+/// A place in a space's bootstrap snapshot, which runs collection by collection in id order and by record id
+/// within each: the next record is after `after` in `coll` (`None`: the collection's first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SnapshotPos {
+    /// The collection.
+    pub coll: CollectionId,
+    /// The last record sent in it.
+    pub after: Option<RecordId>,
+}
+
+impl SnapshotPos {
+    /// The snapshot's beginning.
+    pub const START: Self = Self { coll: CollectionId(0), after: None };
+
+    /// Whether this is the beginning.
+    pub const fn is_start(&self) -> bool {
+        self.coll.0 == 0 && self.after.is_none()
+    }
+
+    /// `coll` (4 bytes, big-endian) and, when set, the record id (16 bytes).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20);
+        out.extend_from_slice(&self.coll.0.to_be_bytes());
+        if let Some(r) = self.after {
+            out.extend_from_slice(r.as_bytes());
+        }
+        out
+    }
+
+    /// The position [`SnapshotPos::encode`] wrote; `None` for anything else.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let coll = CollectionId(u32::from_be_bytes(b.get(..4)?.try_into().ok()?));
+        let after = match b.len() {
+            4 => None,
+            20 => Some(RecordId::from_bytes(b[4..].try_into().ok()?)),
+            _ => return None,
+        };
+        Some(Self { coll, after })
+    }
+}
+
 /// What happened to one pushed change.
 #[derive(Clone, PartialEq, Debug)]
 pub enum PushOutcome {
@@ -48,7 +89,7 @@ impl Outgoing {
     pub fn about(&self) -> Option<About> {
         match self {
             Self::Push { space, .. } => Some(About::Push(*space)),
-            Self::Pull { space, .. } => Some(About::Pull(*space)),
+            Self::Pull { space, .. } | Self::PullSnapshot { space, .. } => Some(About::Pull(*space)),
             Self::PullKeys { space, .. } => Some(About::PullKeys(*space)),
             Self::Ephemeral { space, .. } => Some(About::Ephemeral(*space)),
             _ => None,
@@ -82,6 +123,16 @@ pub enum Outgoing {
         space: SpaceId,
         /// The last seq we have.
         after: Seq,
+    },
+    /// Asks for the next pages of a space's bootstrap snapshot (design §6.5), after an [`Incoming::Snapshot`]
+    /// that said more follow.
+    PullSnapshot {
+        /// The space.
+        space: SpaceId,
+        /// The snapshot's seq, from its first page.
+        upto: Seq,
+        /// Where the next page starts (the last page's `next`).
+        after: SnapshotPos,
     },
     /// Asks for a space's key events after `after` (design §7.3).
     PullKeys {
@@ -252,6 +303,24 @@ pub enum Incoming {
         /// reads it again from the start, beginning with this page.
         reset: bool,
         /// More pages follow; the device subscribes again from `upto` after the [`Incoming::StreamStatus`].
+        more: bool,
+    },
+    /// A page of a space's bootstrap snapshot (design §6.5): the answer to a pull from below the space's floor,
+    /// whose changes were dropped past the history window. Records are their merged state (tombstones included)
+    /// at `upto` or later. The device applies them under its outbox (nothing pending is lost), and after the last
+    /// page drops the records it holds that the snapshot didn't name, then pulls the log after `upto`.
+    Snapshot {
+        /// The space.
+        space: SpaceId,
+        /// The seq the snapshot is at (the first page's; every page repeats it).
+        upto: Seq,
+        /// Where this page starts; [`SnapshotPos::START`] begins the snapshot.
+        after: SnapshotPos,
+        /// Where the next page starts.
+        next: SnapshotPos,
+        /// The records.
+        records: Vec<Record>,
+        /// More pages follow: ask with [`Outgoing::PullSnapshot`].
         more: bool,
     },
     /// What a sync-rule subscription resolved to, after its pages: the buckets the device now holds for it (others it

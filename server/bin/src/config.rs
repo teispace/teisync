@@ -57,6 +57,9 @@ pub(crate) struct Config {
     /// Events for the app's backend: webhooks and pull feeds (design §8.5).
     #[serde(default)]
     pub events: EventsConfig,
+    /// How long logs are kept (design §6.5).
+    #[serde(default)]
+    pub retention: crate::retention::Retention,
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
@@ -781,6 +784,7 @@ impl Config {
             return Err(ConfigError::Invalid("bus.capacity: 16 to 1048576".into()));
         }
         c.timeouts.check()?;
+        c.retention.check()?;
         c.events.check()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
@@ -811,6 +815,16 @@ fn check_tenants(tenants: &[Tenant]) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+impl Config {
+    /// The configured tenants, each once.
+    pub(crate) fn tenant_ids(&self) -> Result<Vec<TenantId>, ConfigError> {
+        let mut ids = self.tenants.iter().map(Tenant::tenant_id).collect::<Result<Vec<_>, _>>()?;
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
 }
 
 impl Tenant {
@@ -899,6 +913,17 @@ mod tests {
         assert!(t.require_kid && t.subject_is_account);
         assert_eq!((t.token_types.as_slice(), t.tenant_claim.as_deref()), (&["at+jwt".to_owned()][..], Some("tid")));
         assert!(matches!(t.keys, KeySource::Jwks { refresh_secs: 300, max_stale_secs: 86_400, .. }));
+    }
+
+    #[test]
+    fn retention_is_checked() {
+        let r = |t: &str| toml::from_str::<crate::retention::Retention>(t).unwrap().check();
+        assert!(r("").is_ok());
+        assert!(r("history_days = 0\ninterval_secs = 1").is_ok(), "off: nothing else matters");
+        assert!(r("interval_secs = 10").is_err());
+        assert!(r("max_changes_per_space = 1").is_err());
+        let c: Config = toml::from_str(include_str!("../../../deploy/teisync.example.toml")).unwrap();
+        assert_eq!((c.retention.history_days, c.retention.interval_secs), (90, 3600));
     }
 
     #[test]

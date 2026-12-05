@@ -31,6 +31,7 @@ pub mod limits;
 mod link;
 mod materialise;
 pub mod rules;
+mod snapshot;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -45,7 +46,7 @@ pub use keys::{KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVE
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
-use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
+use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
@@ -327,6 +328,9 @@ impl<S: SyncStore> Server<S> {
                 Ok((vec![pushed.reply.clone()], Some(pushed)))
             }
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
+            Outgoing::PullSnapshot { space, upto, after } => {
+                Ok((self.pull_snapshot(session, space, upto, after).await?, None))
+            }
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
             Outgoing::Subscribe { id, stream, params, have, have_filter, positions } => {
@@ -461,19 +465,15 @@ impl<S: SyncStore> Server<S> {
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
     /// pulls again.
     pub async fn pull(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
-        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
-        let member = self.store.membership(session.tenant, space, session.account).await?;
-        if !self.access.can_read(&info, member.as_ref()) {
-            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
-        }
-        if self.syncs_by_rules(&info) {
-            return Err(CoreError::Refused(
-                ErrorKind::Forbidden,
-                "this space syncs by rules: subscribe to its streams".into(),
-            ));
-        }
+        let info = self.readable_log(session, space).await?;
         let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
-        let page = self.store.changes_after(session.tenant, space, after, limit).await?;
+        let page = match self.store.changes_after(session.tenant, space, after, limit).await {
+            // Behind the floor: the space's records instead, then the log after them (§6.5).
+            Err(StoreError::Pruned { .. }) if self.keeps_records(&info) => {
+                return self.snapshot(session.tenant, &info, None, SnapshotPos::START).await;
+            }
+            r => r?,
+        };
         let changes = page
             .changes
             .iter()
@@ -485,6 +485,22 @@ impl<S: SyncStore> Server<S> {
             out.push(Incoming::Poke { space, seq: page.head });
         }
         Ok(out)
+    }
+
+    /// The space, when the session's account may read its log (a member, and not a space that syncs by rules).
+    async fn readable_log(&self, session: &Session, space: SpaceId) -> Result<SpaceInfo, CoreError> {
+        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        if !self.access.can_read(&info, member.as_ref()) {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        if self.syncs_by_rules(&info) {
+            return Err(CoreError::Refused(
+                ErrorKind::Forbidden,
+                "this space syncs by rules: subscribe to its streams".into(),
+            ));
+        }
+        Ok(info)
     }
 
     /// Accepts what it can of one device's changes to one space (§4.5). Changes past
