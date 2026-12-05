@@ -104,9 +104,9 @@ kind = "kv"
         assert_eq!(ddl.len(), 5);
         assert!(ddl.iter().any(|d| d.contains("c_ride__id ON c_ride(id)")));
         let ride = ddl.iter().find(|d| d.contains("TABLE IF NOT EXISTS c_ride")).unwrap();
-        assert!(ride.contains("title TEXT") && ride.contains("km REAL") && ride.contains("tags TEXT"));
+        assert!(ride.contains("\"title\" TEXT") && ride.contains("\"km\" REAL") && ride.contains("\"tags\" TEXT"));
         assert!(!ride.contains("gone"));
-        assert!(ddl.iter().any(|d| d.contains("c_ride_by_km ON c_ride(_space, km)")));
+        assert!(ddl.iter().any(|d| d.contains("\"c_ride_by_km\" ON c_ride(_space, \"km\")")));
         assert!(ddl.iter().any(|d| d.contains("c_points (") && d.contains("items BLOB")));
     }
 
@@ -119,7 +119,7 @@ kind = "kv"
         .unwrap();
         assert_eq!(
             added_columns(&a.collections["n"], &b.collections["n"]),
-            vec!["ALTER TABLE c_n ADD COLUMN b INTEGER"]
+            vec!["ALTER TABLE c_n ADD COLUMN \"b\" INTEGER"]
         );
     }
 }
