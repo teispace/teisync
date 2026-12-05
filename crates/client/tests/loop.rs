@@ -286,4 +286,15 @@ fn a_server_asking_to_wait_is_obeyed() {
         Incoming::Error { kind: ErrorKind::Quota, message: "slow down".into(), about: None, retry_after_ms: 7_000 };
     let acts = d.engine.handle(&mut d.store, 2_000, Event::Received(slow_down)).unwrap();
     assert_eq!(acts[..2], [Action::Close, Action::ConnectAfter(7_000)], "the wait beats the 1 s backoff");
+    // A host that ticks every second doesn't bring it back early.
+    for now in [3_000, 5_000, 8_000] {
+        let acts = d.engine.handle(&mut d.store, now, Event::Tick).unwrap();
+        assert!(!acts.contains(&Action::Connect), "at {now}: {acts:?}");
+    }
+    let acts = d.engine.handle(&mut d.store, 9_000, Event::Tick).unwrap();
+    assert!(acts.contains(&Action::Connect), "the wait is over");
+    // A link that turns up while it isn't connecting (a stale timer) is closed, not adopted.
+    let mut idle = SyncEngine::new(1);
+    let acts = idle.handle(&mut d.store, 9_000, Event::Connected).unwrap();
+    assert_eq!(acts, [Action::Close]);
 }
