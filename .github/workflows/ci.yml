@@ -92,6 +92,11 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/build-android.sh
           ./gradlew assembleRelease --console=plain
           unzip -l build/outputs/aar/*-release.aar | grep -E "jni/(arm64-v8a|x86_64)/libteisync_jni.so"
+      - name: Maven publication (staged on disk, not uploaded)
+        run: |
+          ./gradlew publishReleasePublicationToStagingRepository --console=plain
+          v="$(../scripts/version.sh)"
+          ls build/staging-repo/com/teispace/teisync/"$v"/teisync-"$v"{.aar,.pom,-sources.jar,-javadoc.jar}
 
   # The storage conformance suite against a real Postgres (the `test` job skips it without TEISYNC_TEST_PG).
   postgres:

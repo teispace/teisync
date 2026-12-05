@@ -141,6 +141,16 @@ async fn the_binary_serves_sync_and_admin() {
     assert_eq!(b.fetch(&row.get("photo")).await.unwrap(), photo, "b downloaded and opened the sealed photo");
     assert_eq!(b.fetch(&row.get("clip")).await.unwrap(), clip, "b downloaded the direct clip");
     assert_eq!(b.fetch(&row.get("clip")).await.unwrap(), clip, "and again from its cache");
+    // Large files go straight to disk, checked chunk by chunk.
+    let out = std::env::temp_dir().join(format!("teisync-smoke-out-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out).unwrap();
+    // From the network, not b's cache.
+    let _ = std::fs::remove_dir_all(dir.join("b-files").join("cache"));
+    b.fetch_to_path(&row.get("photo"), &out.join("photo")).await.unwrap();
+    assert_eq!(std::fs::read(out.join("photo")).unwrap(), photo);
+    b.fetch_to_path(&row.get("clip"), &out.join("clip")).await.unwrap();
+    assert_eq!(std::fs::read(out.join("clip")).unwrap(), clip);
+    let _ = std::fs::remove_dir_all(&out);
 
     drop((a, b));
     drop(server);

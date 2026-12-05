@@ -16,7 +16,7 @@ ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
 ## The server's HTTP API (reqwest, rustls with ring), shared by files and private spaces.
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde_json"]
 ## Files: attach, upload in the background, fetch.
-files = ["http", "dep:teisync-blobs", "tokio/fs", "reqwest/stream", "dep:tokio-util"]
+files = ["http", "dep:teisync-blobs", "tokio/fs", "reqwest/stream", "dep:tokio-util", "dep:sha2"]
 ## Private spaces: register this device, create spaces, add and remove members.
 private = ["http"]
 
@@ -40,6 +40,7 @@ teisync-wire.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-util = { workspace = true, optional = true, features = ["io"] }
+sha2 = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

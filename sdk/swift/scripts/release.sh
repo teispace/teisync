@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Packs a Swift release of Teisync into dist/swift/ without publishing anything:
+#
+#   CTeisync-<version>.xcframework.zip   the engine for iOS (device, simulator) and macOS, release-small profile
+#   CTeisync-<version>.xcframework.zip.sha256   SwiftPM's checksum of the zip
+#   Package.swift                        the manifest for the repository root at the release tag: Teisync's sources
+#                                        from sdk/swift, CTeisync from the GitHub release asset, pinned by checksum
+#
+#   sdk/swift/scripts/release.sh            # version from Cargo.toml
+#   sdk/swift/scripts/release.sh 0.2.0      # an explicit version
+#
+# To publish (by hand, after review): commit dist/swift/Package.swift as /Package.swift on the release commit, tag
+# it v<version>, and attach the zip to the GitHub release of that tag. Apps then add the package by the repository
+# URL. SwiftPM needs the manifest at the repository root, which is why the release manifest lives there rather than
+# in sdk/swift (that one builds the XCFramework locally, for development).
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+version="$("$repo/sdk/scripts/version.sh" "${1:-}")"
+out="$repo/dist/swift"
+zip="CTeisync-$version.xcframework.zip"
+url="https://github.com/teispace/teisync/releases/download/v$version/$zip"
+
+PROFILE="${PROFILE:-release-small}" PLATFORMS="ios ios-sim macos" "$here/scripts/build-xcframework.sh"
+
+rm -rf "$out"
+mkdir -p "$out"
+# ditto keeps the framework's symlinks and permissions; --keepParent puts CTeisync.xcframework at the zip's root,
+# as SwiftPM expects.
+(cd "$here/build" && ditto -c -k --keepParent CTeisync.xcframework "$out/$zip")
+checksum="$(cd "$here" && swift package compute-checksum "$out/$zip")"
+echo "$checksum  $zip" >"$out/$zip.sha256"
+
+# The release manifest. Keep its products, platforms and dependencies in step with sdk/swift/Package.swift.
+deps="$(sed -n '/^    dependencies: \[/,/^    \],/p' "$here/Package.swift")"
+platforms="$(grep -E '^    platforms:' "$here/Package.swift")"
+cat >"$out/Package.swift" <<MANIFEST
+// swift-tools-version:6.0
+// Teisync $version for Swift: an async client over the teisync engine (sdk/swift). The engine is a prebuilt
+// XCFramework attached to the v$version release; SwiftPM checks it against the checksum below.
+import PackageDescription
+
+let package = Package(
+    name: "Teisync",
+$platforms
+    products: [
+        .library(name: "Teisync", targets: ["Teisync"]),
+    ],
+$deps
+    targets: [
+        .binaryTarget(
+            name: "CTeisync",
+            url: "$url",
+            checksum: "$checksum"
+        ),
+        .target(
+            name: "Teisync",
+            dependencies: [
+                "CTeisync",
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+            ],
+            path: "sdk/swift/Sources/Teisync",
+            linkerSettings: [.linkedLibrary("iconv")]
+        ),
+    ]
+)
+MANIFEST
+
+echo "packed Teisync $version for Swift in $out:"
+(cd "$out" && ls -l | sed 1d)
+echo "checksum $checksum"
