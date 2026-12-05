@@ -6,6 +6,9 @@ use teisync_schema::{CollectionKind, Schema, sqlite};
 use crate::StoreError;
 
 const ENGINE_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS _ts_sub (id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, params BLOB NOT NULL, \
+     space BLOB, list_version INTEGER NOT NULL DEFAULT 0, ids BLOB, updated_ms INTEGER NOT NULL DEFAULT 0, error TEXT, \
+     UNIQUE (stream, params))",
     "CREATE TABLE IF NOT EXISTS _ts_blob (blob BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, size INTEGER NOT NULL, \
      objects TEXT NOT NULL, staged TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, \
      next_at_ms INTEGER NOT NULL DEFAULT 0, error TEXT, created_ms INTEGER NOT NULL) WITHOUT ROWID",

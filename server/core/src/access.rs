@@ -25,19 +25,23 @@ pub trait Access: Send + Sync {
         change: &Envelope,
     ) -> Result<(), (ErrorKind, String)>;
 
-    /// Whether a member may call this mutation (it has a handler). Default: any active member.
+    /// Whether an account may call this mutation (it has a handler). Default: in server spaces any signed-in account
+    /// of the tenant (a feed's readers aren't members; the handler decides), elsewhere active members.
     fn can_call(
         &self,
-        _space: &SpaceInfo,
+        space: &SpaceInfo,
         member: Option<&Member>,
         _call: &MutationCall,
     ) -> Result<(), (ErrorKind, String)> {
-        if active(member) { Ok(()) } else { Err((ErrorKind::Forbidden, "not a member of this space".into())) }
+        if space.mode == SpaceMode::Server || active(member) {
+            Ok(())
+        } else {
+            Err((ErrorKind::Forbidden, "not a member of this space".into()))
+        }
     }
 }
 
-/// Whether an active member may call mutations (intents) here. The default lets every active member call, so
-/// readers of a social space can like and comment; the handler decides the rest.
+/// Whether the member is active.
 pub(crate) fn active(member: Option<&Member>) -> bool {
     member.is_some_and(|m| m.state == MemberState::Active)
 }

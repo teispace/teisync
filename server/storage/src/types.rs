@@ -487,3 +487,41 @@ pub enum DeviceRegistration {
     /// The device was removed or locked; it can't come back.
     Revoked,
 }
+
+/// A list of records the app's backend published for a stream (design §6.4): a ranked feed, a post's comments.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredWindow {
+    /// The space the records are in.
+    pub space: SpaceId,
+    /// Raised by every publish.
+    pub version: u64,
+    /// The records, in order.
+    pub ids: Vec<RecordKey>,
+}
+
+/// A window's ids as stored: 20 bytes each (the collection, little-endian, then the record id).
+pub fn window_ids(ids: &[RecordKey]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ids.len() * 20);
+    for k in ids {
+        out.extend_from_slice(&k.coll.0.to_le_bytes());
+        out.extend_from_slice(k.rec.as_bytes());
+    }
+    out
+}
+
+/// The ids [`window_ids`] stored.
+pub fn window_ids_from(b: &[u8]) -> Result<Vec<RecordKey>, crate::StoreError> {
+    let bad = || crate::StoreError::Corrupt("window ids".into());
+    if !b.len().is_multiple_of(20) {
+        return Err(bad());
+    }
+    b.as_chunks::<20>()
+        .0
+        .iter()
+        .map(|c| {
+            let coll = u32::from_le_bytes(c[..4].try_into().map_err(|_| bad())?);
+            let rec = RecordId::from_slice(&c[4..]).ok_or_else(bad)?;
+            Ok(RecordKey { coll: CollectionId(coll), rec })
+        })
+        .collect()
+}

@@ -11,6 +11,7 @@ use crate::error::StoreError;
 use crate::types::{
     BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange, Limit, Member,
     NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
+    StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -146,6 +147,33 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         device: DeviceId,
     ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
+    /// Publishes a window: the list of records stream `stream` shows under `key` (an account, a post, or `""` for
+    /// everyone). Returns its new version.
+    fn window_put(
+        &self,
+        tenant: TenantId,
+        stream: &str,
+        key: &str,
+        space: SpaceId,
+        ids: &[RecordKey],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// A published window.
+    fn window_get(
+        &self,
+        tenant: TenantId,
+        stream: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<StoredWindow>, StoreError>> + Send;
+
+    /// Materialised records, read without the space's write lock (windows, fetches). Missing records are `None`.
+    fn records(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        keys: &[RecordKey],
+    ) -> impl Future<Output = Result<Vec<Option<RecordRow>>, StoreError>> + Send;
 
     /// The bytes of files a space holds (for quotas).
     fn space_blob_bytes(

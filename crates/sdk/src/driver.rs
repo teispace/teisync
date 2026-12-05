@@ -75,6 +75,8 @@ impl Driver {
                     Some(Cmd::Start) => Event::Start,
                     Some(Cmd::Stop) => Event::Stop,
                     Some(Cmd::Wrote(space)) => Event::LocalWrite(space),
+                    Some(Cmd::Subscribed(id)) => Event::Subscribed(id),
+                    Some(Cmd::Unsubscribed(id)) => Event::Unsubscribed(id),
                     Some(Cmd::Token(t)) => { self.codec.auth_token = t; continue }
                 },
                 frame = recv(&mut self.link) => match frame.map(|b| decode_frame(&b).and_then(|f| self.codec.decode(f))) {

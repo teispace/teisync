@@ -99,7 +99,7 @@ impl Store {
         self.clock.set_server_time(server_ms, self.wall.now_ms());
     }
 
-    fn notify(&self, tags: &ChangeTags) {
+    pub(crate) fn notify(&self, tags: &ChangeTags) {
         if !tags.is_empty() {
             for l in &self.listeners {
                 l(tags);
@@ -508,7 +508,7 @@ pub(crate) fn load_base(
     b.map(|b| dec(&b)).transpose()
 }
 
-fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
+pub(crate) fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
     conn.execute(
         "INSERT OR REPLACE INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4)",
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?],
@@ -583,6 +583,36 @@ pub(crate) fn flush_visible(
 }
 
 /// Rebuilds the visible state of every record and kv entry `ops` touch: base plus the remaining pending ops.
+/// The space's outbox, oldest first.
+pub(crate) fn pending_of(conn: &Connection, space: SpaceId) -> Result<Vec<ChangeSet>, StoreError> {
+    let mut st = conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n")?;
+    let rows = st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|b| dec(&b?)).collect()
+}
+
+/// Recomputes the visible state of `recs`: base plus the pending changes.
+pub(crate) fn rebuild_records(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    pending: &[ChangeSet],
+    recs: impl IntoIterator<Item = (CollectionId, RecordId)>,
+) -> Result<ChangeTags, StoreError> {
+    let mut tags = ChangeTags::default();
+    for (coll, id) in recs {
+        let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+        let (kind_of, policy) = kinds(schema, coll);
+        for cs in pending {
+            for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
+                let _ = rec.apply(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, &kind_of, policy);
+            }
+        }
+        flush_visible(conn, schema, space, &rec)?;
+        tags.record(space, coll, id);
+    }
+    Ok(tags)
+}
+
 fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Result<ChangeTags, StoreError> {
     let mut recs: BTreeSet<(CollectionId, RecordId)> = BTreeSet::new();
     let mut keys: BTreeSet<(CollectionId, Vec<u8>)> = BTreeSet::new();
@@ -598,23 +628,8 @@ fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Re
             }
         }
     }
-    let pending: Vec<ChangeSet> = {
-        let mut st = conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n")?;
-        let rows = st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|b| dec(&b?)).collect::<Result<_, _>>()?
-    };
-    let mut tags = ChangeTags::default();
-    for (coll, id) in recs {
-        let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
-        let (kind_of, policy) = kinds(schema, coll);
-        for cs in &pending {
-            for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
-                let _ = rec.apply(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, &kind_of, policy);
-            }
-        }
-        flush_visible(conn, schema, space, &rec)?;
-        tags.record(space, coll, id);
-    }
+    let pending = pending_of(conn, space)?;
+    let mut tags = rebuild_records(conn, schema, space, &pending, recs)?;
     for (coll, key) in keys {
         let base: Option<Option<Vec<u8>>> = conn
             .query_row(

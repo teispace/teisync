@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{ChangeId, Cursor, DeviceId, ErrorKind, Seq, SpaceId};
-use teisync_merge::Op;
+use teisync_foundation::{ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
+use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
 use teisync_proto::{PROTO_VERSION, ProtoError};
 
@@ -78,6 +78,52 @@ fn outcome_from_pb(o: pb::PushOutcome) -> Result<(ChangeId, PushOutcome), ProtoE
 
 fn error_kind(code: i32) -> ErrorKind {
     pb::ErrorCode::try_from(code).ok().and_then(|c| ErrorKind::try_from(c).ok()).unwrap_or(ErrorKind::Internal)
+}
+
+fn params_to_pb(params: BTreeMap<String, Value>) -> BTreeMap<String, pb::ValueMsg> {
+    params.into_iter().map(|(k, v)| (k, v.into())).collect()
+}
+
+fn params_from_pb(params: BTreeMap<String, pb::ValueMsg>) -> Result<BTreeMap<String, Value>, ProtoError> {
+    params.into_iter().map(|(k, v)| Ok((k, Value::try_from(v)?))).collect()
+}
+
+fn window_to_pb(
+    id: u64,
+    space: SpaceId,
+    list_version: u64,
+    ids: Vec<(CollectionId, RecordId)>,
+    records: Vec<Record>,
+) -> pb::Window {
+    pb::Window {
+        subscription_id: id,
+        list_version,
+        ids: ids.into_iter().map(|(c, r)| pb::RecordKey { coll: c.0, id: r.as_bytes().to_vec() }).collect(),
+        existence_filter: Vec::new(),
+        records: records
+            .into_iter()
+            .map(|r| pb::SnapshotRecord { body: Some(pb::snapshot_record::Body::Plain(r.into())) })
+            .collect(),
+        scope: Some(scope(space)),
+    }
+}
+
+fn window_from_pb(w: pb::Window) -> Result<Incoming, ProtoError> {
+    let ids = w
+        .ids
+        .iter()
+        .map(|k| Ok((CollectionId(k.coll), RecordId::from_bytes(id16(&k.id, "window.ids")?))))
+        .collect::<Result<_, ProtoError>>()?;
+    let records = w
+        .records
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Some(pb::snapshot_record::Body::Plain(m)) => Some(Record::try_from(m)),
+            _ => None,
+        })
+        .collect::<Result<_, _>>()?;
+    let space = space_of(w.scope.as_ref())?;
+    Ok(Incoming::Window { id: w.subscription_id, space, list_version: w.list_version, ids, records })
 }
 
 /// The device side.
@@ -148,6 +194,14 @@ impl ClientCodec {
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
+            Outgoing::Subscribe { id, stream, params } => Body::Subscribe(pb::Subscribe {
+                subscription_id: id,
+                stream,
+                params: params_to_pb(params),
+                priority: 0,
+                ttl_secs: 0,
+            }),
+            Outgoing::Unsubscribe { id } => Body::Unsubscribe(pb::Unsubscribe { subscription_id: id }),
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
         }))
     }
@@ -187,6 +241,13 @@ impl ClientCodec {
             Body::Poke(p) => Incoming::Poke { space: space_of(p.scope.as_ref())?, seq: Seq(p.seq) },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
             Body::Error(e) => Incoming::Error { kind: error_kind(e.code), message: e.message },
+            Body::StreamStatus(st) => match st.error {
+                Some(e) => {
+                    Incoming::StreamError { id: st.subscription_id, kind: error_kind(e.code), message: e.message }
+                }
+                None => return Ok(None),
+            },
+            Body::Window(w) => window_from_pb(w)?,
             _ => return Ok(None),
         }))
     }
@@ -255,6 +316,12 @@ impl ServerCodec {
                 after: cursor_seq(&f.page_token),
             }),
             Body::Ping(_) => ClientFrame::Msg(Outgoing::Ping),
+            Body::Subscribe(sub) => ClientFrame::Msg(Outgoing::Subscribe {
+                id: sub.subscription_id,
+                stream: sub.stream,
+                params: params_from_pb(sub.params)?,
+            }),
+            Body::Unsubscribe(u) => ClientFrame::Msg(Outgoing::Unsubscribe { id: u.subscription_id }),
             _ => return Ok(None),
         }))
     }
@@ -303,6 +370,20 @@ impl ServerCodec {
                 request_id: 0,
                 retry_after_ms: 0,
             }),
+            Incoming::StreamError { id, kind, message } => Body::StreamStatus(pb::StreamStatus {
+                subscription_id: id,
+                scopes: Vec::new(),
+                error: Some(pb::Error {
+                    code: pb::ErrorCode::from(kind) as i32,
+                    message,
+                    retryable: kind.is_retryable(),
+                    request_id: id,
+                    retry_after_ms: 0,
+                }),
+            }),
+            Incoming::Window { id, space, list_version, ids, records } => {
+                Body::Window(window_to_pb(id, space, list_version, ids, records))
+            }
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
         }))
     }

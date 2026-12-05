@@ -36,6 +36,10 @@ pub enum Event {
     LocalWrite(SpaceId),
     /// The keyring gained keys: quarantined changes are opened again and waiting private changes are pushed.
     KeysChanged,
+    /// A subscription was added to the store ([`Store::subscribe`]), or should be asked for again (pull to refresh).
+    Subscribed(u64),
+    /// A subscription was removed from the store.
+    Unsubscribed(u64),
 }
 
 /// Something the host must do.
@@ -170,6 +174,18 @@ impl SyncEngine {
                     self.push_next(store, space, &mut out)?;
                 }
             }
+            Event::Subscribed(id) => {
+                if self.conn == Conn::Live
+                    && let Some(sub) = store.subscriptions()?.into_iter().find(|s| s.id == id)
+                {
+                    out.push(Action::Send(Outgoing::Subscribe { id, stream: sub.stream, params: sub.params }));
+                }
+            }
+            Event::Unsubscribed(id) => {
+                if self.conn == Conn::Live {
+                    out.push(Action::Send(Outgoing::Unsubscribe { id }));
+                }
+            }
             Event::KeysChanged => {
                 self.reopen_quarantined(store)?;
                 if self.conn == Conn::Live {
@@ -241,8 +257,15 @@ impl SyncEngine {
                 for s in spaces {
                     self.push_next(store, s, out)?;
                 }
+                for sub in store.subscriptions()? {
+                    out.push(Action::Send(Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params }));
+                }
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
+            Incoming::Window { id, space, list_version, ids, records } => {
+                store.apply_window(id, space, list_version, &ids, &records)?;
+            }
+            Incoming::StreamError { id, message, .. } => store.window_error(id, &message)?,
             Incoming::PushResult { space, results } => {
                 self.in_flight.remove(&space);
                 let mut retry_later = false;
