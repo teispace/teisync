@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use teisync_client_proto::pb::{self, Method};
 use teisync_foundation::ErrorKind;
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, broadcast};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinError};
 
 use crate::convert::{self, Fail, Op, invalid};
 use crate::sink::{Completer, StreamSink};
@@ -33,6 +33,8 @@ struct Task {
 #[derive(Debug, Default)]
 struct Registry {
     tasks: Mutex<HashMap<u64, Task>>,
+    /// Set when the engine starts closing: a stream whose source ends from then on was cut short by the close.
+    closing: AtomicBool,
 }
 
 impl Registry {
@@ -99,54 +101,62 @@ impl Engine {
         Ok((engine, pb::OpenReply { device_id: device_id.as_bytes().to_vec() }))
     }
 
-    fn id(&self) -> u64 {
+    /// A new call or stream id (never 0).
+    pub(crate) fn id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Starts a unary call; `done` fires exactly once, on an engine thread.
-    pub(crate) fn call(&self, method: u32, req: Vec<u8>, done: Completer) -> u64 {
-        let id = self.id();
+    /// Starts unary call `id`. Takes the callback out of `done` only to hand it to the spawned task, the last step
+    /// that can fail; from then on it fires exactly once, on an engine thread.
+    pub(crate) fn call(&self, id: u64, method: u32, req: Vec<u8>, done: &mut Option<Completer>) {
         let registry = self.registry.clone();
         let client = self.client.clone();
         let mut tasks = self.registry.lock();
+        let Some(done) = done.take() else { return };
         let handle = self.rt.spawn(async move {
             let work = tokio::task::spawn_blocking(move || {
                 catch_unwind(AssertUnwindSafe(|| unary(&client, method, &req)))
                     .unwrap_or_else(|_| Err(pb::Error::new(ErrorKind::Internal, "the engine panicked")))
             });
-            let reply = work.await.unwrap_or_else(|e| Err(pb::Error::new(ErrorKind::Internal, e.to_string())));
+            let joined = work.await;
             registry.lock().remove(&id);
-            done.finish(reply);
+            done.settle(outcome(joined));
         });
         tasks.insert(id, Task { abort: handle.abort_handle(), credit: None });
-        id
     }
 
-    /// Opens a stream; items flow as the host grants credit ([`Engine::credit`]).
-    pub(crate) fn stream(&self, method: u32, req: &[u8], sink: StreamSink) -> u64 {
-        let id = self.id();
+    /// Opens stream `id`; items flow as the host grants credit ([`Engine::credit`]). Takes the sink out of `sink`
+    /// as [`Engine::call`] takes its callback.
+    pub(crate) fn stream(&self, id: u64, method: u32, req: &[u8], sink: &mut Option<StreamSink>) {
         let credit = Arc::new(Semaphore::new(0));
         let registry = self.registry.clone();
-        let fail = |sink, e| -> Streaming { Box::pin(std::future::ready((sink, Err(e)))) };
-        let fut: Streaming = match Method::try_from(method as i32) {
-            Ok(Method::Status) => match pb::StatusRequest::decode(req) {
-                Ok(_) => Box::pin(status_stream(self.client.status(), credit.clone(), sink)),
-                Err(e) => fail(sink, invalid(format!("StatusRequest: {e}"))),
-            },
-            Ok(Method::Changes) => match pb::ChangesRequest::decode(req) {
-                Ok(_) => Box::pin(changes_stream(self.client.changes(), self.schema.clone(), credit.clone(), sink)),
-                Err(e) => fail(sink, invalid(format!("ChangesRequest: {e}"))),
-            },
-            _ => fail(sink, pb::Error::new(ErrorKind::Unsupported, format!("method {method} is not a stream"))),
+        let source = match Method::try_from(method as i32) {
+            Ok(Method::Status) => pb::StatusRequest::decode(req)
+                .map(|_| Source::Status(self.client.status()))
+                .map_err(|e| invalid(format!("StatusRequest: {e}"))),
+            Ok(Method::Changes) => pb::ChangesRequest::decode(req)
+                .map(|_| Source::Changes(self.client.changes(), self.schema.clone()))
+                .map_err(|e| invalid(format!("ChangesRequest: {e}"))),
+            _ => Err(pb::Error::new(ErrorKind::Unsupported, format!("method {method} is not a stream"))),
         };
         let mut tasks = self.registry.lock();
+        let Some(sink) = sink.take() else { return };
+        let gate = credit.clone();
         let handle = self.rt.spawn(async move {
-            let (sink, end) = fut.await;
+            let (sink, end) = match source {
+                Ok(Source::Status(rx)) => status_stream(rx, gate, sink).await,
+                Ok(Source::Changes(rx, schema)) => changes_stream(rx, schema, gate, sink).await,
+                Err(e) => (sink, Err(e)),
+            };
             registry.lock().remove(&id);
-            sink.finish(end);
+            if registry.closing.load(Ordering::Acquire) {
+                // Its source ended because the engine is closing (the abort lost the race): CANCELLED, not END.
+                drop(sink);
+            } else {
+                sink.finish(end);
+            }
         });
         tasks.insert(id, Task { abort: handle.abort_handle(), credit: Some(credit) });
-        id
     }
 
     /// Lets a stream deliver `n` more items.
@@ -166,6 +176,7 @@ impl Engine {
     /// Cancels everything in flight and shuts the runtime down. Pending callbacks fire with `CANCELLED`.
     pub(crate) fn close(self) {
         let Self { rt, client, registry, .. } = self;
+        registry.closing.store(true, Ordering::Release);
         for (_, t) in registry.lock().drain() {
             t.abort.abort();
         }
@@ -177,6 +188,22 @@ impl Engine {
         } else {
             rt.shutdown_timeout(CLOSE_WAIT);
         }
+    }
+}
+
+/// What a stream reads from.
+enum Source {
+    Status(tokio::sync::watch::Receiver<teisync::SyncStatus>),
+    Changes(broadcast::Receiver<teisync::ChangeTags>, Arc<Schema>),
+}
+
+/// How a call's blocking work ended: its reply, or `None` when the runtime dropped the work before it ran (the
+/// engine is closing), which the host sees as `CANCELLED` rather than an error.
+fn outcome(joined: Result<Result<Vec<u8>, Fail>, JoinError>) -> Option<Result<Vec<u8>, Fail>> {
+    match joined {
+        Ok(reply) => Some(reply),
+        Err(e) if e.is_cancelled() => None,
+        Err(_) => Some(Err(pb::Error::new(ErrorKind::Internal, "the engine panicked"))),
     }
 }
 
@@ -292,9 +319,6 @@ async fn take(credit: &Semaphore) -> bool {
     }
 }
 
-/// A stream's future: it hands the sink back with how the stream ended.
-type Streaming = BoxFuture<'static, (StreamSink, Result<(), Fail>)>;
-
 /// The latest status, once per credit; changes between credits coalesce.
 async fn status_stream(
     mut rx: tokio::sync::watch::Receiver<teisync::SyncStatus>,
@@ -330,5 +354,26 @@ async fn changes_stream(
             Err(broadcast::error::RecvError::Closed) => return (sink, Ok(())),
         };
         sink.item(&item.encode_to_vec());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_dropped_before_it_ran_is_cancelled_not_internal() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let never = rt.spawn(std::future::pending::<Result<Vec<u8>, Fail>>());
+        never.abort();
+        let joined = rt.block_on(never);
+        assert!(joined.as_ref().is_err_and(JoinError::is_cancelled));
+        assert_eq!(outcome(joined), None);
+
+        let panicked = rt.block_on(rt.spawn(async { std::panic::panic_any::<_>("boom") as Result<Vec<u8>, Fail> }));
+        let Some(Err(e)) = outcome(panicked) else { panic!("a panic is an error") };
+        assert_eq!(e.code(), pb::ErrorCode::Internal);
+        assert_eq!(outcome(Ok(Ok(vec![1]))), Some(Ok(vec![1])));
     }
 }

@@ -219,10 +219,43 @@ public struct TeisyncStream<Element: Sendable>: AsyncSequence, Sendable {
 
 // MARK: - Client
 
+/// A readers-writer lock around the engine handle: native calls share it, and `close()` takes it alone, so the
+/// handle is never freed while a call is using it.
+final class HandleLock: @unchecked Sendable {
+    private let rw: UnsafeMutablePointer<pthread_rwlock_t>
+
+    init() {
+        rw = .allocate(capacity: 1)
+        rw.initialize(to: pthread_rwlock_t())
+        pthread_rwlock_init(rw, nil)
+    }
+
+    deinit {
+        pthread_rwlock_destroy(rw)
+        rw.deinitialize(count: 1)
+        rw.deallocate()
+    }
+
+    /// Runs `body` alongside other readers. Never nest: a waiting writer blocks new readers.
+    func read<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_rdlock(rw)
+        defer { pthread_rwlock_unlock(rw) }
+        return try body()
+    }
+
+    /// Runs `body` alone, once the readers in flight are done.
+    func write<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_wrlock(rw)
+        defer { pthread_rwlock_unlock(rw) }
+        return try body()
+    }
+}
+
 /// A local database that syncs, run by the teisync engine. Calls are `async`; streams are `AsyncSequence`s.
 /// Thread-safe. Close it with `close()` (or let it go: the last reference closes it).
 public final class TeisyncClient: @unchecked Sendable {
-    private let lock = NSLock()
+    /// Readers are native calls on the handle; `close()` writes, so it never frees the handle under them.
+    private let lock = HandleLock()
     private var handle: OpaquePointer?
     /// This device's id (16 bytes).
     public let deviceID: Data
@@ -269,43 +302,61 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// Closes the engine; calls and streams in flight end with `CancellationError`. Idempotent.
     public func close() {
-        lock.lock()
-        let h = handle
-        handle = nil
-        lock.unlock()
+        // Waits for native calls in flight, then hides the handle; the engine closes outside the lock so its last
+        // callbacks never wait on it.
+        let h: OpaquePointer? = lock.write {
+            let h = handle
+            handle = nil
+            return h
+        }
         if let h { tsync_v1_close(h) }
     }
 
-    private func live() throws -> OpaquePointer {
-        lock.lock(); defer { lock.unlock() }
-        guard let handle else { throw TeisyncError(.invalid, "the client is closed") }
-        return handle
+    /// Runs `body` with the live handle, held for the whole native call; throws when the client is closed.
+    private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try lock.read {
+            guard let handle else { throw TeisyncError(.invalid, "the client is closed") }
+            return try body(handle)
+        }
+    }
+
+    /// Runs `body` with the live handle; does nothing when the client is closed.
+    private func ifOpen(_ body: (OpaquePointer) -> Void) {
+        lock.read {
+            if let handle { body(handle) }
+        }
     }
 
     func credit(_ stream: UInt64, _ n: UInt32) {
-        lock.lock(); defer { lock.unlock() }
-        if let handle { tsync_v1_stream_credit(handle, stream, n) }
+        ifOpen { tsync_v1_stream_credit($0, stream, n) }
     }
 
     func cancel(_ id: UInt64) {
-        lock.lock(); defer { lock.unlock() }
-        if let handle { tsync_v1_cancel(handle, id) }
+        ifOpen { tsync_v1_cancel($0, id) }
     }
 
     /// Runs one unary method.
     public func call<Reply: SwiftProtobuf.Message>(
         _ method: Teisync_Client_V1_Method, _ request: some SwiftProtobuf.Message, as _: Reply.Type = Reply.self
     ) async throws -> Reply {
-        let handle = try live()
         let body: Data = try request.serializedBytes()
         let ids = CallId()
         let data = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Data, Error>) in
                 let ctx = Unmanaged.passRetained(CallBox(c)).toOpaque()
-                let id = body.withUnsafeBytes { raw in
-                    tsync_v1_call(
-                        handle, UInt32(method.rawValue), raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
-                        callCallback, ctx)
+                let id: UInt64
+                do {
+                    id = try withHandle { handle in
+                        body.withUnsafeBytes { raw in
+                            tsync_v1_call(
+                                handle, UInt32(method.rawValue), raw.bindMemory(to: UInt8.self).baseAddress,
+                                raw.count, callCallback, ctx)
+                        }
+                    }
+                } catch {
+                    Unmanaged<CallBox>.fromOpaque(ctx).release()
+                    c.resume(throwing: error)
+                    return
                 }
                 if id == 0 {
                     Unmanaged<CallBox>.fromOpaque(ctx).release()
@@ -324,15 +375,22 @@ public final class TeisyncClient: @unchecked Sendable {
         _ method: Teisync_Client_V1_Method, _ request: some SwiftProtobuf.Message,
         _ map: @escaping @Sendable (Item) -> Element
     ) throws -> TeisyncStream<Element> {
-        let handle = try live()
         let body: Data = try request.serializedBytes()
         let state = StreamState<Element> { data in map(try Item(serializedBytes: data)) }
         state.client = self
         let ctx = Unmanaged.passRetained(state as AnyObject).toOpaque()
-        let id = body.withUnsafeBytes { raw in
-            tsync_v1_stream_open(
-                handle, UInt32(method.rawValue), raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
-                streamCallback, ctx)
+        let id: UInt64
+        do {
+            id = try withHandle { handle in
+                body.withUnsafeBytes { raw in
+                    tsync_v1_stream_open(
+                        handle, UInt32(method.rawValue), raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                        streamCallback, ctx)
+                }
+            }
+        } catch {
+            Unmanaged<AnyObject>.fromOpaque(ctx).release()
+            throw error
         }
         guard id != 0 else {
             Unmanaged<AnyObject>.fromOpaque(ctx).release()

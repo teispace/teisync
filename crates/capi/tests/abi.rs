@@ -333,6 +333,57 @@ fn status_stream_reports_stopped_then_offline() {
     assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
 }
 
+#[test]
+fn calls_queued_at_close_end_cancelled_not_internal() {
+    // More slow calls than the engine has blocking threads, so some are still queued when it closes.
+    const CALLS: usize = 24;
+    let e = Engine::local();
+    let slow = pb::QueryRequest {
+        sql: "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000000) SELECT count(*) FROM c"
+            .into(),
+        args: vec![],
+    }
+    .encode_to_vec();
+    let ctx = Ctx::new();
+    for _ in 0..CALLS {
+        let id =
+            unsafe { tsync_v1_call(e.0, Method::Query as u32, slow.as_ptr(), slow.len(), Some(on_event), ctx.raw()) };
+        assert_ne!(id, 0);
+    }
+    drop(e);
+    let mut cancelled = 0;
+    for _ in 0..CALLS {
+        match ctx.next() {
+            (TsyncStatus::Ok, _) => {}
+            (TsyncStatus::Cancelled, bytes) => {
+                assert_eq!(bytes, Vec::<u8>::new());
+                cancelled += 1;
+            }
+            (TsyncStatus::Error, bytes) => {
+                let e = pb::Error::decode(bytes.as_slice()).unwrap();
+                panic!("a call cut short by close must end CANCELLED, not {:?}: {}", e.code(), e.message);
+            }
+            (s, _) => panic!("a call ended with {s:?}"),
+        }
+    }
+    assert!(cancelled > 0, "close cancels the calls still queued");
+    assert!(ctx.rx.recv_timeout(Duration::from_millis(50)).is_err(), "each call completes exactly once");
+}
+
+#[test]
+fn streams_open_at_close_always_end_cancelled() {
+    // Closing drops the stream's source too; the stream must still end CANCELLED, never END.
+    for _ in 0..50 {
+        let e = Engine::local();
+        let ctx = Ctx::new();
+        let s = e.stream(Method::Status, &ctx);
+        e.credit(s, 2);
+        assert_eq!(ctx.next().0, TsyncStatus::Item);
+        drop(e);
+        assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
+    }
+}
+
 // ---- two engines through the real gateway ----
 
 const SECRET: &[u8] = b"a dev-only secret of at least thirty-two bytes";
