@@ -418,6 +418,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-client"
+version = "0.1.0"
+dependencies = [
+ "teisync-foundation",
+ "teisync-merge",
+ "teisync-schema",
+ "teisync-store",
+]
+
+[[package]]
 name = "teisync-foundation"
 version = "0.1.0"
 dependencies = [

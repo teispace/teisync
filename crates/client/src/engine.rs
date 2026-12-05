@@ -1,0 +1,308 @@
+//! The state machine.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use teisync_foundation::{ErrorKind, Seq, SpaceId};
+use teisync_store::{Store, StoreError};
+
+use crate::msg::{Incoming, Outgoing, PushOutcome};
+
+const PING_EVERY_MS: u64 = 30_000;
+const DEAD_AFTER_MS: u64 = 75_000;
+const BACKOFF_MIN_MS: u64 = 1_000;
+const BACKOFF_MAX_MS: u64 = 60_000;
+const PUSH_BATCH: usize = 100;
+
+/// Something that happened.
+#[derive(Clone, PartialEq, Debug)]
+#[non_exhaustive]
+pub enum Event {
+    /// Start syncing (the app is signed in and wants sync).
+    Start,
+    /// Stop syncing and close the connection.
+    Stop,
+    /// The transport connected.
+    Connected,
+    /// The transport closed or failed.
+    Disconnected,
+    /// A server message arrived.
+    Received(Incoming),
+    /// Time passed (the host calls this about once a second while connected, and at timer deadlines).
+    Tick,
+    /// A local write committed in this space.
+    LocalWrite(SpaceId),
+}
+
+/// Something the host must do.
+#[derive(Clone, PartialEq, Debug)]
+#[non_exhaustive]
+pub enum Action {
+    /// Open the transport now.
+    Connect,
+    /// Open the transport after a delay.
+    ConnectAfter(u64),
+    /// Close the transport.
+    Close,
+    /// Send a message.
+    Send(Outgoing),
+    /// The status shown to the user changed.
+    Status(SyncStatus),
+}
+
+/// The status shown to the user.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncStatus {
+    /// Not syncing (signed out or stopped).
+    Stopped,
+    /// Offline or connecting; local writes wait in the outbox.
+    Offline,
+    /// Connected and handshaking.
+    Connecting,
+    /// Live: changes flow both ways.
+    Live,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conn {
+    Stopped,
+    Waiting,
+    Connecting,
+    Handshaking,
+    Live,
+}
+
+/// The client's sync state for one account.
+#[derive(Debug)]
+pub struct SyncEngine {
+    conn: Conn,
+    status: SyncStatus,
+    spaces: BTreeSet<SpaceId>,
+    in_flight: BTreeMap<SpaceId, usize>,
+    pulling: BTreeSet<SpaceId>,
+    failures: u32,
+    jitter_seed: u64,
+    last_heard_ms: u64,
+    last_ping_ms: u64,
+    now_ms: u64,
+}
+
+impl SyncEngine {
+    /// A stopped engine. `jitter_seed` makes reconnect jitter reproducible in tests and the simulator.
+    pub fn new(jitter_seed: u64) -> Self {
+        Self {
+            conn: Conn::Stopped,
+            status: SyncStatus::Stopped,
+            spaces: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
+            pulling: BTreeSet::new(),
+            failures: 0,
+            jitter_seed,
+            last_heard_ms: 0,
+            last_ping_ms: 0,
+            now_ms: 0,
+        }
+    }
+
+    /// The current status.
+    pub fn status(&self) -> SyncStatus {
+        self.status
+    }
+
+    /// Handles one event at `now_ms` and returns what the host must do, in order.
+    pub fn handle(&mut self, store: &mut Store, now_ms: u64, ev: Event) -> Result<Vec<Action>, StoreError> {
+        self.now_ms = now_ms;
+        let mut out = Vec::new();
+        match ev {
+            Event::Start => {
+                if self.conn == Conn::Stopped {
+                    self.conn = Conn::Connecting;
+                    out.push(Action::Connect);
+                }
+            }
+            Event::Stop => {
+                if self.conn != Conn::Stopped {
+                    self.reset_session();
+                    self.conn = Conn::Stopped;
+                    out.push(Action::Close);
+                }
+            }
+            Event::Connected => {
+                if self.conn == Conn::Connecting {
+                    self.conn = Conn::Handshaking;
+                    self.last_heard_ms = now_ms;
+                    self.last_ping_ms = now_ms;
+                    self.spaces.extend(store.pending_spaces()?);
+                    let cursors = self
+                        .spaces
+                        .iter()
+                        .map(|s| Ok((*s, store.applied_seq(*s)?)))
+                        .collect::<Result<_, StoreError>>()?;
+                    out.push(Action::Send(Outgoing::Hello {
+                        device: store.device_id(),
+                        schema: store.schema().version,
+                        cursors,
+                    }));
+                }
+            }
+            Event::Disconnected => self.lost(&mut out),
+            Event::Received(msg) => {
+                self.last_heard_ms = now_ms;
+                self.receive(store, msg, &mut out)?;
+            }
+            Event::Tick => self.tick(&mut out),
+            Event::LocalWrite(space) => {
+                self.spaces.insert(space);
+                if self.conn == Conn::Live {
+                    self.push_next(store, space, &mut out)?;
+                }
+            }
+        }
+        self.update_status(&mut out);
+        Ok(out)
+    }
+
+    fn reset_session(&mut self) {
+        self.in_flight.clear();
+        self.pulling.clear();
+    }
+
+    fn lost(&mut self, out: &mut Vec<Action>) {
+        if matches!(self.conn, Conn::Stopped | Conn::Waiting) {
+            return;
+        }
+        self.reset_session();
+        self.failures = self.failures.saturating_add(1);
+        self.conn = Conn::Waiting;
+        out.push(Action::ConnectAfter(self.backoff_ms()));
+    }
+
+    /// 1 s, 2 s, 4 s … up to 60 s, each with up to 25 % jitter so many devices don't reconnect at once.
+    fn backoff_ms(&mut self) -> u64 {
+        let base = BACKOFF_MIN_MS.saturating_mul(1 << self.failures.saturating_sub(1).min(6)).min(BACKOFF_MAX_MS);
+        // xorshift: reproducible, no dependency.
+        self.jitter_seed ^= self.jitter_seed << 13;
+        self.jitter_seed ^= self.jitter_seed >> 7;
+        self.jitter_seed ^= self.jitter_seed << 17;
+        base + self.jitter_seed % (base / 4 + 1)
+    }
+
+    fn tick(&mut self, out: &mut Vec<Action>) {
+        match self.conn {
+            Conn::Waiting => {
+                // The host fires Tick at the ConnectAfter deadline.
+                self.conn = Conn::Connecting;
+                out.push(Action::Connect);
+            }
+            Conn::Handshaking | Conn::Live => {
+                if self.now_ms.saturating_sub(self.last_heard_ms) >= DEAD_AFTER_MS {
+                    out.push(Action::Close);
+                    self.lost(out);
+                } else if self.now_ms.saturating_sub(self.last_ping_ms) >= PING_EVERY_MS {
+                    self.last_ping_ms = self.now_ms;
+                    out.push(Action::Send(Outgoing::Ping));
+                }
+            }
+            Conn::Stopped | Conn::Connecting => {}
+        }
+    }
+
+    fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        match msg {
+            Incoming::Welcome { server_ms, spaces } => {
+                store.set_server_time(server_ms);
+                self.conn = Conn::Live;
+                self.failures = 0;
+                self.spaces.extend(spaces);
+                let spaces: Vec<_> = self.spaces.iter().copied().collect();
+                for s in spaces {
+                    self.push_next(store, s, out)?;
+                }
+            }
+            Incoming::Pong { server_ms } => store.set_server_time(server_ms),
+            Incoming::PushResult { space, results } => {
+                self.in_flight.remove(&space);
+                let mut retry_later = false;
+                for (change, outcome) in results {
+                    match outcome {
+                        PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
+                        PushOutcome::Rewritten(seq, ops) => {
+                            store.rewritten(change, seq, ops)?;
+                        }
+                        PushOutcome::Rejected { retryable: true, .. } => {
+                            // FIFO: later changes of this space wait behind this one.
+                            retry_later = true;
+                            break;
+                        }
+                        PushOutcome::Rejected { kind, message, retryable: false } => {
+                            store.reject(change, kind.code(), &message)?;
+                        }
+                    }
+                }
+                if !retry_later {
+                    self.push_next(store, space, out)?;
+                }
+            }
+            Incoming::Changes { space, after, changes } => {
+                let have = store.applied_seq(space)?;
+                if after > have {
+                    // A gap: ask for what's missing; this run will come again.
+                    self.pull(space, have, out);
+                } else {
+                    let fresh: Vec<_> = changes.into_iter().filter(|(s, _)| *s > have).collect();
+                    store.apply_remote(space, &fresh)?;
+                    self.pulling.remove(&space);
+                }
+            }
+            Incoming::Poke { space, seq } => {
+                self.spaces.insert(space);
+                let have = store.applied_seq(space)?;
+                if seq > have {
+                    self.pull(space, have, out);
+                }
+            }
+            Incoming::Error { kind, .. } => {
+                if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
+                    // The host must refresh the token or ask for an update; stop until told to start.
+                    self.reset_session();
+                    self.conn = Conn::Stopped;
+                    out.push(Action::Close);
+                } else {
+                    out.push(Action::Close);
+                    self.lost(out);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {
+        if self.pulling.insert(space) {
+            out.push(Action::Send(Outgoing::Pull { space, after }));
+        }
+    }
+
+    fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        if self.conn != Conn::Live || self.in_flight.contains_key(&space) {
+            return Ok(());
+        }
+        let changes = store.pending(space, PUSH_BATCH)?;
+        if !changes.is_empty() {
+            self.in_flight.insert(space, changes.len());
+            out.push(Action::Send(Outgoing::Push { space, changes }));
+        }
+        Ok(())
+    }
+
+    fn update_status(&mut self, out: &mut Vec<Action>) {
+        let s = match self.conn {
+            Conn::Stopped => SyncStatus::Stopped,
+            Conn::Waiting => SyncStatus::Offline,
+            Conn::Connecting | Conn::Handshaking => SyncStatus::Connecting,
+            Conn::Live => SyncStatus::Live,
+        };
+        if s != self.status {
+            self.status = s;
+            out.push(Action::Status(s));
+        }
+    }
+}

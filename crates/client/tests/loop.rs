@@ -1,0 +1,218 @@
+//! Two devices sync through a fake server using the real state machine.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teisync_client::{Action, Event, Incoming, Outgoing, PushOutcome, SyncEngine, SyncStatus};
+use teisync_foundation::{Clock, ErrorKind, Seq, SpaceId, Value};
+use teisync_merge::ChangeSet;
+use teisync_schema::Schema;
+use teisync_store::Store;
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, stars = { tag = 2, type = "i64", merge = "counter" } }
+"#;
+
+struct Wall(Arc<AtomicU64>);
+impl Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+struct Device {
+    store: Store,
+    engine: SyncEngine,
+    online: bool,
+    inbox: Vec<Incoming>,
+}
+
+#[derive(Default)]
+struct Server {
+    logs: BTreeMap<SpaceId, Vec<(Seq, ChangeSet)>>,
+    refuse_body: Option<String>,
+}
+
+impl Server {
+    /// Handles one message from device `i`; returns (to sender, pokes to everyone else).
+    fn handle(&mut self, msg: Outgoing, now: u64) -> (Vec<Incoming>, Vec<Incoming>) {
+        match msg {
+            Outgoing::Hello { cursors, .. } => {
+                let mut out = vec![Incoming::Welcome { server_ms: now, spaces: self.logs.keys().copied().collect() }];
+                for (space, after) in cursors {
+                    out.push(self.changes(space, after));
+                }
+                for space in self.logs.keys() {
+                    out.push(self.changes(*space, Seq(0)));
+                }
+                (out, vec![])
+            }
+            Outgoing::Push { space, changes } => {
+                let log = self.logs.entry(space).or_default();
+                let mut results = Vec::new();
+                for cs in changes {
+                    let refused = self
+                        .refuse_body
+                        .as_ref()
+                        .is_some_and(|b| cs.ops.iter().any(|o| format!("{o:?}").contains(b.as_str())));
+                    if refused {
+                        results.push((
+                            cs.change_id,
+                            PushOutcome::Rejected { kind: ErrorKind::Invalid, message: "no".into(), retryable: false },
+                        ));
+                        continue;
+                    }
+                    if let Some((s, _)) = log.iter().find(|(_, c)| c.change_id == cs.change_id) {
+                        results.push((cs.change_id, PushOutcome::Duplicate(*s)));
+                        continue;
+                    }
+                    let seq = Seq(log.len() as u64 + 1);
+                    log.push((seq, cs.clone()));
+                    results.push((cs.change_id, PushOutcome::Accepted(seq)));
+                }
+                let head = Seq(log.len() as u64);
+                (vec![Incoming::PushResult { space, results }], vec![Incoming::Poke { space, seq: head }])
+            }
+            Outgoing::Pull { space, after } => (vec![self.changes(space, after)], vec![]),
+            Outgoing::Ping => (vec![Incoming::Pong { server_ms: now }], vec![]),
+            _ => (vec![], vec![]),
+        }
+    }
+
+    fn changes(&self, space: SpaceId, after: Seq) -> Incoming {
+        let changes =
+            self.logs.get(&space).map(|l| l.iter().filter(|(s, _)| *s > after).cloned().collect()).unwrap_or_default();
+        Incoming::Changes { space, after, changes }
+    }
+}
+
+fn device(clock: &Arc<AtomicU64>, seed: u64) -> Device {
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    Device {
+        store: Store::open_in_memory(schema, Arc::new(Wall(clock.clone()))).unwrap(),
+        engine: SyncEngine::new(seed),
+        online: true,
+        inbox: vec![],
+    }
+}
+
+/// Runs events until nothing is left to do.
+fn settle(devs: &mut [Device], server: &mut Server, now: u64) {
+    for _ in 0..200 {
+        let mut busy = false;
+        for i in 0..devs.len() {
+            let inbox = std::mem::take(&mut devs[i].inbox);
+            for msg in inbox {
+                busy = true;
+                let d = &mut devs[i];
+                let acts = d.engine.handle(&mut d.store, now, Event::Received(msg)).unwrap();
+                run(devs, server, i, acts, now);
+            }
+        }
+        if !busy {
+            return;
+        }
+    }
+    panic!("did not settle");
+}
+
+fn run(devs: &mut [Device], server: &mut Server, i: usize, acts: Vec<Action>, now: u64) {
+    for a in acts {
+        match a {
+            Action::Connect if devs[i].online => {
+                let d = &mut devs[i];
+                let more = d.engine.handle(&mut d.store, now, Event::Connected).unwrap();
+                run(devs, server, i, more, now);
+            }
+            Action::Send(msg) if devs[i].online => {
+                let (reply, pokes) = server.handle(msg, now);
+                devs[i].inbox.extend(reply);
+                for (j, d) in devs.iter_mut().enumerate() {
+                    if j != i && d.online && d.engine.status() == SyncStatus::Live {
+                        d.inbox.extend(pokes.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn act(devs: &mut [Device], server: &mut Server, i: usize, ev: Event, now: u64) {
+    let d = &mut devs[i];
+    let acts = d.engine.handle(&mut d.store, now, ev).unwrap();
+    run(devs, server, i, acts, now);
+    settle(devs, server, now);
+}
+
+#[test]
+fn offline_writes_on_two_devices_meet() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 10_000);
+    act(&mut devs, &mut server, 1, Event::Start, 10_000);
+    assert_eq!(devs[0].engine.status(), SyncStatus::Live);
+
+    let (note, _) = devs[0].store.write(space, |w| w.create("note", [("body", "hi".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 10_001);
+    assert_eq!(devs[1].store.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("hi"));
+
+    // Both go offline and write.
+    for (i, d) in devs.iter_mut().enumerate() {
+        d.online = false;
+        let acts = d.engine.handle(&mut d.store, 20_000, Event::Disconnected).unwrap();
+        assert!(matches!(acts[0], Action::ConnectAfter(ms) if (1_000..=1_250).contains(&ms)), "device {i}: {acts:?}");
+        assert_eq!(d.engine.status(), SyncStatus::Offline);
+    }
+    clock.store(30_000, Ordering::Relaxed);
+    devs[0].store.write(space, |w| w.add("note", note, "stars", 2)).unwrap();
+    clock.store(31_000, Ordering::Relaxed);
+    devs[1]
+        .store
+        .write(space, |w| {
+            w.add("note", note, "stars", 3)?;
+            w.set("note", note, "body", "hello")
+        })
+        .unwrap();
+
+    // Back online: the backoff timer fires.
+    for i in 0..2 {
+        devs[i].online = true;
+        act(&mut devs, &mut server, i, Event::Tick, 40_000);
+    }
+    for d in &devs {
+        let row = d.store.get(space, "note", note).unwrap().unwrap();
+        assert_eq!((row.get("stars"), row.get("body")), (Value::I64(5), Value::from("hello")));
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![]);
+    }
+}
+
+#[test]
+fn refused_changes_and_dead_connections() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { refuse_body: Some("forbidden".into()), ..Server::default() };
+    let mut devs = vec![device(&clock, 7)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    let (bad, _) = devs[0].store.write(space, |w| w.create("note", [("body", "forbidden".into())])).unwrap();
+    let (good, _) = devs[0].store.write(space, |w| w.create("note", [("body", "fine".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    assert!(devs[0].store.get(space, "note", bad).unwrap().is_none());
+    assert!(devs[0].store.get(space, "note", good).unwrap().is_some());
+    assert_eq!(devs[0].store.couldnt_sync().unwrap().len(), 1);
+
+    // Silence: a ping at 30 s, a close at 75 s.
+    let d = &mut devs[0];
+    let acts = d.engine.handle(&mut d.store, 31_002, Event::Tick).unwrap();
+    assert_eq!(acts, vec![Action::Send(Outgoing::Ping)]);
+    let acts = d.engine.handle(&mut d.store, 76_002, Event::Tick).unwrap();
+    assert_eq!(acts[0], Action::Close);
+    assert!(matches!(acts[1], Action::ConnectAfter(_)));
+}
