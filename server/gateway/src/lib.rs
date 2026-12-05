@@ -11,13 +11,16 @@
 //! 4. forwards bus events to the device, and a poke after lost events;
 //! 5. closes with `Unauthorized` when the token expires.
 
+mod devices;
 mod files;
 mod http;
+mod rest;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+pub use devices::devices_router;
 pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
 pub use http::{MAX_FRAME_BYTES, router};
 use teisync_auth::Authenticator;

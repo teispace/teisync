@@ -9,8 +9,8 @@ use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq,
 
 use crate::error::StoreError;
 use crate::types::{
-    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, Limit, Member, NewSpace, OutboxEvent,
-    OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
+    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange, Limit, Member,
+    NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -115,6 +115,37 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         blob: [u8; 16],
     ) -> impl Future<Output = Result<Vec<SpaceId>, StoreError>> + Send;
+
+    /// Registers a device's signing key (design §7.2). The account's identity key is pinned at its first device;
+    /// later devices must be certified by the same identity. `cert` is the certificate as the device sent it.
+    #[allow(clippy::too_many_arguments)]
+    fn device_register(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        identity: [u8; 32],
+        device: DeviceId,
+        sign_key: [u8; 32],
+        cert: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<DeviceRegistration, StoreError>> + Send;
+
+    /// Removes a device: its key stops verifying for good. Returns whether it was active.
+    fn device_revoke(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An active device's signing key.
+    fn device_key(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
 
     /// The bytes of files a space holds (for quotas).
     fn space_blob_bytes(

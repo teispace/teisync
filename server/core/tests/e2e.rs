@@ -3,16 +3,16 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use teisync_client::{
     Action, Envelope, Event, Incoming, MemoryKeyring, Outgoing, PushOutcome, SyncEngine, SyncStatus, seal,
 };
-use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
-use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, Seq, SpaceId, TenantId, Value};
+use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
+use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceId, TenantId, Value};
 use teisync_schema::Schema;
-use teisync_server_core::{DeviceRegistry, ROLE_ADMIN, ROLE_READER, Server, Session};
+use teisync_server_core::{ROLE_ADMIN, ROLE_READER, Server, Session};
 use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
@@ -55,22 +55,13 @@ struct Device {
     inbox: Vec<Vec<u8>>,
 }
 
-/// The server's device keys (what a stored registry will hold, #29).
-#[derive(Default)]
-struct Registry(Mutex<HashMap<DeviceId, SignPublic>>);
-impl DeviceRegistry for Registry {
-    fn signing_key(&self, _: TenantId, _: AccountId, device: DeviceId) -> Option<SignPublic> {
-        self.0.lock().unwrap().get(&device).copied()
-    }
-}
-
 struct World {
     _db: TempDb,
     tenant: TenantId,
     server: Server<SqliteStore>,
     devs: Vec<Device>,
     clock: Arc<AtomicU64>,
-    registry: Arc<Registry>,
+    accounts: HashMap<AccountId, AccountKeys>,
 }
 
 impl World {
@@ -80,9 +71,7 @@ impl World {
         let store = SqliteStore::open(&db.0).await.unwrap();
         store.migrate().await.unwrap();
         let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
-        let registry = Arc::new(Registry::default());
-        let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(Wall(clock.clone())))
-            .with_devices(registry.clone());
+        let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(Wall(clock.clone())));
         let devs = accounts
             .iter()
             .enumerate()
@@ -97,12 +86,14 @@ impl World {
                 inbox: vec![],
             })
             .collect();
-        Self { _db: db, tenant: TenantId::new_random(), server, devs, clock, registry }
+        Self { _db: db, tenant: TenantId::new_random(), server, devs, clock, accounts: HashMap::new() }
     }
 
     /// Makes `space` private: every device gets signing keys (registered with the server) and a keyring that
     /// knows every device; those marked in `with_key` also get the epoch key.
-    fn private(&mut self, space: SpaceId, key: &EpochKey, with_key: &[bool]) -> Vec<Arc<MemoryKeyring>> {
+    /// Makes `space` private for every device: device keys certified by their account and registered with the
+    /// server, and the epoch key on the devices `with_key` names.
+    async fn private(&mut self, space: SpaceId, key: &EpochKey, with_key: &[bool]) -> Vec<Arc<MemoryKeyring>> {
         let keys: Vec<_> = self.devs.iter().map(|_| Arc::new(DeviceKeys::generate().unwrap())).collect();
         let rings: Vec<_> = keys.iter().map(|k| Arc::new(MemoryKeyring::new(Some(k.clone())))).collect();
         for (i, ring) in rings.iter().enumerate() {
@@ -113,8 +104,14 @@ impl World {
             for (d, k) in self.devs.iter().zip(&keys) {
                 ring.add_device(space, d.store.device_id(), k.public().sign);
             }
-            let id = self.devs[i].store.device_id();
-            self.registry.0.lock().unwrap().insert(id, keys[i].public().sign);
+            let (id, account) = (self.devs[i].store.device_id(), self.devs[i].account);
+            let cert = self.accounts.entry(account).or_insert_with(|| AccountKeys::generate().unwrap()).certify(
+                id,
+                &keys[i].public(),
+                1,
+            );
+            let cert = postcard::to_stdvec(&cert).unwrap();
+            self.server.register_device(self.tenant, account, Some(id), &cert).await.unwrap();
             self.devs[i].engine = SyncEngine::new(i as u64 + 1).with_keyring(ring.clone());
         }
         rings
@@ -351,7 +348,7 @@ async fn private_space_converges_and_the_server_holds_ciphertext_only() {
     let mut w = World::new(&[account, account]).await;
     let space =
         w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
-    w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]);
+    w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
     w.act(0, Event::Start).await;
     w.act(1, Event::Start).await;
 
@@ -386,7 +383,7 @@ async fn a_device_without_the_key_quarantines_and_catches_up_when_it_arrives() {
     let space =
         w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
     let key = EpochKey::generate(space, 1).unwrap();
-    let rings = w.private(space, &key, &[true, false]);
+    let rings = w.private(space, &key, &[true, false]).await;
     w.act(0, Event::Start).await;
     w.act(1, Event::Start).await;
 
@@ -422,7 +419,7 @@ async fn tampered_or_misplaced_envelopes_are_refused() {
     let member = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
     let space = w.space(SpaceMode::Private, member()).await;
     let readable = w.space(SpaceMode::Readable, member()).await;
-    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]);
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
     w.act(0, Event::Start).await;
     w.act(1, Event::Start).await;
     let session = w.devs[0].session.clone().unwrap();

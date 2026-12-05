@@ -22,6 +22,8 @@ use teisync_foundation::{Clock, SpaceId};
 use teisync_server_core::{ROLE_ADMIN, ROLE_WRITER};
 use teisync_storage::{MemberState, SyncStore};
 
+use crate::rest::{fail, principal, unhex};
+
 /// How long presigned URLs work.
 pub const URL_TTL: Duration = Duration::from_secs(15 * 60);
 /// The largest chunk or manifest object (a 4 MiB chunk plus encryption overhead, with room).
@@ -101,21 +103,6 @@ pub fn files_router<S: SyncStore, A: Authenticator, BS: BlobStore>(files: Arc<Fi
         .with_state(files)
 }
 
-fn fail(status: StatusCode, msg: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": msg }))).into_response()
-}
-
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 /// The object's key, and whether its size is allowed.
 fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, bool), Response> {
     let bad = || fail(StatusCode::BAD_REQUEST, "bad object");
@@ -131,18 +118,6 @@ fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, bool), R
 }
 
 impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
-    async fn principal(&self, headers: &HeaderMap) -> Result<Principal, Response> {
-        let token = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
-        self.auth
-            .authenticate(token, self.clock.now_ms())
-            .await
-            .map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))
-    }
-
     async fn can_write(&self, p: &Principal, space: &str) -> Result<SpaceId, Response> {
         let space: SpaceId = space.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, "bad space"))?;
         let m = self
@@ -180,7 +155,7 @@ async fn batch<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     Json(body): Json<BatchIn>,
 ) -> Response {
-    let p = match f.principal(&headers).await {
+    let p = match principal(&*f.auth, &*f.clock, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -230,7 +205,7 @@ async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     Json(body): Json<CommitIn>,
 ) -> Response {
-    let p = match f.principal(&headers).await {
+    let p = match principal(&*f.auth, &*f.clock, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

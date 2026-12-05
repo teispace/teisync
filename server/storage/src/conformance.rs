@@ -92,6 +92,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     status_blocks_writes(&*store).await;
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
+    devices_register_and_revoke(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -380,6 +381,29 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
     assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 105);
     assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
+}
+
+/// Device keys: the identity is pinned at the first device, keys don't change, revoked devices stay out.
+pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
+    use crate::DeviceRegistration as R;
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let (d1, d2) = (DeviceId::new_random(), DeviceId::new_random());
+    let (id, other_id) = ([1u8; 32], [2u8; 32]);
+    assert_eq!(store.device_key(t, a, d1).await.unwrap(), None);
+    assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Registered);
+    assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Registered);
+    assert_eq!(store.device_register(t, a, id, d1, [12; 32], vec![1], NOW_MS).await.unwrap(), R::KeyChanged);
+    assert_eq!(store.device_register(t, a, other_id, d2, [21; 32], vec![2], NOW_MS).await.unwrap(), R::OtherIdentity);
+    assert_eq!(store.device_register(t, a, id, d2, [21; 32], vec![2], NOW_MS).await.unwrap(), R::Registered);
+    assert_eq!(store.device_key(t, a, d1).await.unwrap(), Some([11; 32]));
+    assert_eq!(store.device_key(t, AccountId::new_random(), d1).await.unwrap(), None, "per account");
+    assert_eq!(store.device_key(TenantId::new_random(), a, d1).await.unwrap(), None, "per tenant");
+
+    assert!(store.device_revoke(t, a, d1, NOW_MS).await.unwrap());
+    assert!(!store.device_revoke(t, a, d1, NOW_MS).await.unwrap());
+    assert_eq!(store.device_key(t, a, d1).await.unwrap(), None);
+    assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Revoked);
+    assert_eq!(store.device_key(t, a, d2).await.unwrap(), Some([21; 32]));
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

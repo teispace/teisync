@@ -14,14 +14,16 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, KnownOutcome, Limit, Member,
-    MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
-    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore, plan_commit,
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
+    KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore,
+    plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Schema migrations, applied in order; `PRAGMA user_version` records the last one.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("0002_blobs.sql")];
+const MIGRATIONS: &[&str] =
+    &[include_str!("schema.sql"), include_str!("0002_blobs.sql"), include_str!("0003_devices.sql")];
 
 type Shared = Arc<Mutex<Connection>>;
 type Guard = OwnedMutexGuard<Connection>;
@@ -410,6 +412,93 @@ impl SyncStore for SqliteStore {
             )
             .db()?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn device_register(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        d: DeviceId,
+        sign_key: [u8; 32],
+        cert: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<DeviceRegistration, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction().db()?;
+            tx.execute(
+                "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO NOTHING",
+                params![t.as_bytes(), a.as_bytes(), identity, now_ms],
+            )
+            .db()?;
+            let pinned: Vec<u8> = tx
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if pinned != identity {
+                return Ok(DeviceRegistration::OtherIdentity);
+            }
+            let known: Option<(Vec<u8>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .db()?;
+            let out = match known {
+                Some((_, Some(_))) => DeviceRegistration::Revoked,
+                Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
+                Some(_) => DeviceRegistration::Registered,
+                None => {
+                    tx.execute(
+                        "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![t.as_bytes(), a.as_bytes(), d.as_bytes(), sign_key, cert, now_ms],
+                    )
+                    .db()?;
+                    DeviceRegistration::Registered
+                }
+            };
+            tx.commit().db()?;
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE devices SET revoked_ms = ?4
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3 AND revoked_ms IS NULL",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes(), now_ms],
+                )
+                .db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        call(&self.reader, move |conn| {
+            let key: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT sign_key FROM devices
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3 AND revoked_ms IS NULL",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into())))
+                .transpose()
         })
         .await
     }

@@ -12,7 +12,7 @@ use teisync_auth::TenantAuthenticator;
 use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus};
 use teisync_foundation::{Clock, SystemClock};
-use teisync_gateway::{Files, Gateway, files_router};
+use teisync_gateway::{Files, Gateway, devices_router, files_router};
 use teisync_schema::Schema;
 use teisync_server_core::Server;
 use teisync_storage::SyncStore;
@@ -92,7 +92,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let store = Arc::new(store);
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()));
     let gw = Arc::new(Gateway { server, auth: auth.clone(), bus: Arc::new(bus), clock: clock.clone() });
-    let mut app = teisync_gateway::router(gw.clone());
+    let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone()));
     match &config.files {
         Some(config::Files::Fs { dir, public_url, secret }) => {
             let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
