@@ -612,7 +612,18 @@ pub enum SessionRotation {
         /// The device it was issued to.
         device: Option<DeviceId>,
     },
-    /// The token was already used: the whole family is gone (someone else has a copy).
+    /// The token was rotated to this same `next` within the grace window, and `next` is still unused: the device
+    /// lost the answer and asks again. Nothing changes; the device gets the pair it missed.
+    Repeated {
+        /// Whose session it is.
+        account: AccountId,
+        /// The device it was issued to.
+        device: Option<DeviceId>,
+        /// When `next` expires (Unix milliseconds), as stored at the rotation.
+        expires_at_ms: u64,
+    },
+    /// The token was already used, outside the grace window or for another successor: the whole family is gone
+    /// (someone else has a copy).
     Reused,
     /// No such token, or it expired.
     Unknown,

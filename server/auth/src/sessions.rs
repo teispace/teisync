@@ -11,11 +11,16 @@
 //! Refresh tokens are `<tenant uuid>.<43 base64url characters>`, 32 random bytes. The server stores only the
 //! SHA-256 of the random part. Reusing a rotated refresh token ends its whole family, which signs out every token
 //! derived from that sign-in: someone copied it.
+//!
+//! A rotated token's successor is not random: it is an HMAC of the old token under a key derived from the session
+//! key ([`Sessions::successor`]). A device that lost the answer to a refresh can therefore send the old token again
+//! within a short grace window and get the very same pair back, while the server still stores only hashes.
 
 use std::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,6 +44,8 @@ pub struct Sessions {
     issuer: String,
     key: EncodingKey,
     public_key: [u8; 32],
+    /// Derives a rotated refresh token's successor; never leaves the server.
+    successor_key: [u8; 32],
     access_ttl_secs: u64,
     refresh_ttl_secs: u64,
 }
@@ -99,10 +106,12 @@ impl Sessions {
         let mut der = Vec::with_capacity(48);
         der.extend_from_slice(&ED25519_PKCS8_PREFIX);
         der.extend_from_slice(&seed);
+        let successor_key = hmac_sha256(&seed, &[b"teisync/v1/refresh-successor"]);
         Ok(Self {
             issuer,
             key: EncodingKey::from_ed_der(&der),
             public_key: signing.verifying_key().to_bytes(),
+            successor_key,
             access_ttl_secs,
             refresh_ttl_secs,
         })
@@ -180,18 +189,52 @@ impl Sessions {
         })
     }
 
+    /// The successor of the refresh token `token`: its tenant, its stored hash, and the token that replaces it,
+    /// expiring a refresh TTL after `now_ms`. The same token always has the same successor (under this session
+    /// key), so a retried refresh finds the pair it missed. `None` when `token` isn't a refresh token.
+    pub fn successor(&self, token: &str, now_ms: u64) -> Option<(TenantId, [u8; 32], RefreshToken)> {
+        let (tenant, raw) = split_refresh(token)?;
+        let next = hmac_sha256(&self.successor_key, &[tenant.as_bytes(), &raw]);
+        let refresh = RefreshToken {
+            token: format!("{tenant}.{}", URL_SAFE_NO_PAD.encode(next)),
+            hash: Sha256::digest(next).into(),
+            expires_at_ms: now_ms.saturating_add(self.refresh_ttl_secs.saturating_mul(1000)),
+        };
+        Some((tenant, Sha256::digest(raw).into(), refresh))
+    }
+
     /// The tenant and stored hash of a refresh token the device sent; `None` when it isn't one.
     pub fn parse_refresh(token: &str) -> Option<(TenantId, [u8; 32])> {
-        let (tenant, rest) = token.split_once('.')?;
-        let tenant = tenant.parse().ok()?;
-        let raw = URL_SAFE_NO_PAD.decode(rest).ok()?;
-        (raw.len() == 32).then(|| (tenant, Sha256::digest(&raw).into()))
+        split_refresh(token).map(|(tenant, raw)| (tenant, Sha256::digest(raw).into()))
     }
 
     /// How long access tokens last (seconds).
     pub fn access_ttl_secs(&self) -> u64 {
         self.access_ttl_secs
     }
+
+    /// How long refresh tokens last (seconds).
+    pub fn refresh_ttl_secs(&self) -> u64 {
+        self.refresh_ttl_secs
+    }
+}
+
+/// A refresh token's tenant and its 32 random bytes.
+fn split_refresh(token: &str) -> Option<(TenantId, [u8; 32])> {
+    let (tenant, rest) = token.split_once('.')?;
+    let tenant = tenant.parse().ok()?;
+    let raw = URL_SAFE_NO_PAD.decode(rest).ok()?;
+    Some((tenant, raw.try_into().ok()?))
+}
+
+/// HMAC-SHA256 of the concatenated `parts` under `key`.
+fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    // A 32-byte key always fits HMAC-SHA256.
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    for p in parts {
+        mac.update(p);
+    }
+    mac.finalize().into_bytes().into()
 }
 
 #[cfg(test)]
@@ -237,6 +280,36 @@ mod tests {
             assert_eq!(Sessions::parse_refresh(bad), None, "{bad}");
         }
         assert!(!format!("{a:?}").contains(&a.token));
+    }
+
+    #[test]
+    fn a_successor_is_the_same_for_the_same_token_and_key() {
+        let s = sessions();
+        let t = TenantId::from_bytes([3; 16]);
+        let a = s.refresh(t, NOW).unwrap();
+        let (tenant, old, next) = s.successor(&a.token, NOW).unwrap();
+        assert_eq!((tenant, old), (t, a.hash), "the old token's tenant and stored hash");
+        assert_eq!(Sessions::parse_refresh(&next.token), Some((t, next.hash)), "a refresh token like any other");
+        assert_eq!(next.expires_at_ms, NOW + 86_400_000);
+        let (_, _, again) = s.successor(&a.token, NOW + 5_000).unwrap();
+        assert_eq!((again.token, again.hash), (next.token.clone(), next.hash), "a retry gets the same successor");
+        let (_, _, chained) = s.successor(&next.token, NOW).unwrap();
+        assert_ne!(chained.hash, next.hash, "each rotation moves on");
+        let b = s.refresh(t, NOW).unwrap();
+        assert_ne!(s.successor(&b.token, NOW).unwrap().2.hash, next.hash, "another token, another successor");
+        let other = Sessions::new("https://sync.example", [8; 32], 900, 86_400).unwrap();
+        assert_ne!(other.successor(&a.token, NOW).unwrap().2.hash, next.hash, "another key, another successor");
+        assert!(s.successor("not a token", NOW).is_none());
+        assert!(!format!("{s:?}").contains("successor_key"), "the key never shows");
+    }
+
+    #[test]
+    fn access_tokens_are_the_same_for_the_same_moment() {
+        let s = sessions();
+        let (t, a) = (TenantId::from_bytes([1; 16]), AccountId::from_bytes([2; 16]));
+        let one = s.access(t, a, None, NOW).unwrap();
+        assert_eq!(one.token, s.access(t, a, None, NOW).unwrap().token, "a retried refresh can answer the same");
+        assert_ne!(one.token, s.access(t, a, None, NOW + 1000).unwrap().token);
     }
 
     #[tokio::test]

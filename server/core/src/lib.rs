@@ -584,7 +584,9 @@ impl<S: SyncStore> Server<S> {
         }
     }
 
-    /// Removes a device; its key stops verifying at its next handshake. Returns whether it was active.
+    /// Removes a device: its key stops verifying at its next handshake, and every server-issued session bound to it
+    /// ends (its refresh tokens stop working). Returns whether there was anything to remove: an active registered
+    /// device, or a session. Close its open connections afterwards (the gateway's `publish_device_removed`).
     pub async fn revoke_device(
         &self,
         tenant: TenantId,
@@ -592,7 +594,10 @@ impl<S: SyncStore> Server<S> {
         device: DeviceId,
     ) -> Result<bool, CoreError> {
         let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
-        Ok(self.store.device_revoke(tenant, account, device, now).await?)
+        let active = self.store.device_revoke(tenant, account, device, now).await?;
+        // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
+        let ended = self.store.session_end_device(tenant, account, device).await?;
+        Ok(active || ended > 0)
     }
 
     /// The schema, when the server has one.
