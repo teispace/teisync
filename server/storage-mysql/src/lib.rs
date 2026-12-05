@@ -1,0 +1,1217 @@
+//! teisync server storage on MySQL 8.0.19 or newer (design §8.2), with the same tables and guarantees as Postgres.
+//!
+//! `mysql_async` with its own pool and hand-written SQL. A space write is one transaction:
+//! [`SyncStore::begin_write`] takes the space row's lock (`SELECT … FOR UPDATE`), so the next writer of that space
+//! waits, and [`SpaceWrite::commit`] moves the head and writes every row before `COMMIT`. Seqs are therefore
+//! gap-free and become visible in order; different spaces never wait on each other. Writes run at `READ COMMITTED`
+//! (the row lock already orders them, and it avoids InnoDB gap locks); reads that span statements run on one
+//! consistent snapshot. MySQL has no arrays, so bulk rows go in as multi-row `VALUES` in chunks.
+//!
+//! Upserts use the row alias (`INSERT … AS new ON DUPLICATE KEY UPDATE`), which needs MySQL 8.0.19; MariaDB is not
+//! supported. [`MyStore::connect`] takes a `mysql://user:pass@host:port/db` URL; TLS options go in the URL's query.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+use mysql_async::prelude::{FromValue, Queryable};
+use mysql_async::{
+    IsolationLevel, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, Transaction, TxOpts, Value,
+};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
+use teisync_storage::{
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
+    KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
+    RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+};
+
+/// Schema migrations, applied in order and recorded in `teisync_migrations`.
+const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql"), include_str!("migrations/0002_recovery.sql")];
+
+/// The named lock that serialises `migrate` across nodes.
+const MIGRATE_LOCK: &str = "teisync_migrate";
+
+/// Rows per multi-row statement: far below MySQL's 65,535 placeholders and a default `max_allowed_packet`.
+const CHUNK: usize = 500;
+
+/// MySQL error codes the store maps to kinds.
+const ER_DUP_ENTRY: u16 = 1062;
+const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
+const ER_LOCK_DEADLOCK: u16 = 1213;
+
+/// A MySQL server store.
+pub struct MyStore {
+    pool: Pool,
+    caps: StoreCaps,
+    epoch: OnceLock<BackendEpoch>,
+}
+
+impl std::fmt::Debug for MyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MyStore").field("caps", &self.caps).finish_non_exhaustive()
+    }
+}
+
+impl MyStore {
+    /// A store on a new pool of at most `max_connections` connections to `url`
+    /// (`mysql://user:pass@host:port/db`). Call [`SyncStore::migrate`] before using it.
+    pub fn connect(url: &str, max_connections: usize) -> Result<Self, StoreError> {
+        let opts = Opts::from_url(url).map_err(|e| StoreError::Invalid(format!("bad MySQL URL: {e}")))?;
+        let constraints = PoolConstraints::new(0, max_connections.max(1))
+            .ok_or_else(|| StoreError::Invalid("bad pool size".into()))?;
+        let opts = OptsBuilder::from_opts(opts).pool_opts(PoolOpts::default().with_constraints(constraints));
+        Ok(Self::from_pool(Pool::new(opts)))
+    }
+
+    /// A store on an existing pool (for custom settings).
+    pub fn from_pool(pool: Pool) -> Self {
+        Self { pool, caps: StoreCaps::default(), epoch: OnceLock::new() }
+    }
+
+    /// Closes the pool's connections.
+    pub async fn close(self) -> Result<(), StoreError> {
+        self.pool.disconnect().await.my()
+    }
+
+    async fn tx(&self, opts: TxOpts) -> Result<Transaction<'static>, StoreError> {
+        self.pool.start_transaction(opts).await.my()
+    }
+
+    async fn write_tx(&self) -> Result<Transaction<'static>, StoreError> {
+        let mut o = TxOpts::default();
+        o.with_isolation_level(IsolationLevel::ReadCommitted);
+        self.tx(o).await
+    }
+
+    async fn read_tx(&self) -> Result<Transaction<'static>, StoreError> {
+        let mut o = TxOpts::default();
+        o.with_isolation_level(IsolationLevel::RepeatableRead).with_consistent_snapshot(true).with_readonly(Some(true));
+        self.tx(o).await
+    }
+
+    async fn conn(&self) -> Result<mysql_async::Conn, StoreError> {
+        self.pool.get_conn().await.my()
+    }
+}
+
+/// Maps MySQL errors to store errors.
+trait My<T> {
+    fn my(self) -> Result<T, StoreError>;
+}
+
+impl<T> My<T> for Result<T, mysql_async::Error> {
+    fn my(self) -> Result<T, StoreError> {
+        self.map_err(|e| {
+            let kind = match &e {
+                mysql_async::Error::Server(s) => match s.code {
+                    ER_LOCK_DEADLOCK | ER_LOCK_WAIT_TIMEOUT => ErrorKind::Retry,
+                    ER_DUP_ENTRY => ErrorKind::Conflict,
+                    _ => ErrorKind::Internal,
+                },
+                mysql_async::Error::Io(_) => ErrorKind::Io,
+                _ => ErrorKind::Internal,
+            };
+            StoreError::backend(kind, e)
+        })
+    }
+}
+
+fn is_dup(e: &mysql_async::Error) -> bool {
+    matches!(e, mysql_async::Error::Server(s) if s.code == ER_DUP_ENTRY)
+}
+
+fn corrupt(what: &str) -> StoreError {
+    StoreError::Corrupt(format!("bad {what}"))
+}
+
+fn b(bytes: &[u8]) -> Value {
+    Value::Bytes(bytes.to_vec())
+}
+
+fn int(n: impl Into<i64>) -> Value {
+    Value::Int(n.into())
+}
+
+#[allow(clippy::cast_possible_wrap)] // seqs and device seqs stay far below i64::MAX
+fn u(n: u64) -> Value {
+    Value::Int(n as i64)
+}
+
+fn opt_b(bytes: Option<&[u8]>) -> Value {
+    bytes.map_or(Value::NULL, b)
+}
+
+/// `n` groups of `per` placeholders: `(?,?),(?,?)`.
+fn marks(n: usize, per: usize) -> String {
+    let one = format!("({})", vec!["?"; per].join(","));
+    vec![one; n].join(",")
+}
+
+fn get<T: FromValue>(row: &Row, i: usize) -> Result<T, StoreError> {
+    row.get_opt::<T, usize>(i).ok_or_else(|| corrupt("column"))?.map_err(|_| corrupt("column type"))
+}
+
+fn get_id<T>(row: &Row, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
+    from(&get::<Vec<u8>>(row, i)?).ok_or_else(|| corrupt(what))
+}
+
+#[allow(clippy::cast_sign_loss)] // stored from u64
+fn get_seq(row: &Row, i: usize) -> Result<Seq, StoreError> {
+    Ok(Seq(get::<i64>(row, i)? as u64))
+}
+
+async fn read_space<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    for_update: bool,
+) -> Result<Option<SpaceInfo>, StoreError> {
+    let sql = if for_update {
+        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces
+         WHERE tenant_id = ? AND space_id = ? FOR UPDATE"
+    } else {
+        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces WHERE tenant_id = ? AND space_id = ?"
+    };
+    let Some(r) = q.exec_first::<Row, _, _>(sql, (b(t.as_bytes()), b(s.as_bytes()))).await.my()? else {
+        return Ok(None);
+    };
+    Ok(Some(SpaceInfo {
+        id: s,
+        kind: get(&r, 0)?,
+        mode: SpaceMode::from_code(get(&r, 1)?).ok_or_else(|| corrupt("space mode"))?,
+        status: SpaceStatus::from_code(get(&r, 2)?).ok_or_else(|| corrupt("space status"))?,
+        parent: get::<Option<Vec<u8>>>(&r, 3)?
+            .map(|p| SpaceId::from_slice(&p).ok_or_else(|| corrupt("parent id")))
+            .transpose()?,
+        seq: get_seq(&r, 4)?,
+        floor: get_seq(&r, 5)?,
+        created_ms: get(&r, 6)?,
+    }))
+}
+
+/// A member from columns `at` (account id), `at + 1` (role) and `at + 2` (state).
+fn member_from_at(row: &Row, at: usize) -> Result<Member, StoreError> {
+    Ok(Member {
+        account: get_id(row, at, AccountId::from_slice, "account id")?,
+        role: u16::try_from(get::<i32>(row, at + 1)?).map_err(|_| corrupt("role"))?,
+        state: MemberState::from_code(get(row, at + 2)?).ok_or_else(|| corrupt("member state"))?,
+    })
+}
+
+/// Upserts members; the last entry per account wins.
+async fn upsert_members<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    members: &[Member],
+) -> Result<(), StoreError> {
+    let last: BTreeMap<AccountId, &Member> = members.iter().map(|m| (m.account, m)).collect();
+    let last: Vec<_> = last.into_values().collect();
+    for chunk in last.chunks(CHUNK) {
+        let sql = format!(
+            "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES {} AS new
+             ON DUPLICATE KEY UPDATE role = new.role, state = new.state",
+            marks(chunk.len(), 5)
+        );
+        let mut p = Vec::with_capacity(chunk.len() * 5);
+        for m in chunk {
+            p.extend([b(t.as_bytes()), b(s.as_bytes()), b(m.account.as_bytes()), int(m.role), int(m.state.code())]);
+        }
+        q.exec_drop(sql, p).await.my()?;
+    }
+    Ok(())
+}
+
+fn record_from(row: &Row) -> Result<RecordRow, StoreError> {
+    let coll = u32::try_from(get::<i64>(row, 0)?).map_err(|_| corrupt("collection id"))?;
+    Ok(RecordRow {
+        key: RecordKey { coll: CollectionId(coll), rec: get_id(row, 1, RecordId::from_slice, "record id")? },
+        seq: get_seq(row, 2)?,
+        deleted: get(row, 3)?,
+        body: get(row, 4)?,
+    })
+}
+
+/// The records at `keys` (missing ones as `None`), in `keys`' order.
+async fn read_records<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    keys: &[RecordKey],
+) -> Result<Vec<Option<RecordRow>>, StoreError> {
+    let mut found: HashMap<RecordKey, RecordRow> = HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT coll, rec, seq, deleted, body FROM records
+             WHERE tenant_id = ? AND space_id = ? AND (coll, rec) IN ({})",
+            marks(chunk.len(), 2)
+        );
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        for k in chunk {
+            p.extend([int(k.coll.0), b(k.rec.as_bytes())]);
+        }
+        for r in q.exec::<Row, _, _>(sql, p).await.my()? {
+            let row = record_from(&r)?;
+            found.insert(row.key, row);
+        }
+    }
+    Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
+}
+
+/// The last seq of each of `devices` in the space.
+async fn device_seqs<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    devices: &[DeviceId],
+) -> Result<HashMap<DeviceId, DeviceSeq>, StoreError> {
+    let mut out = HashMap::with_capacity(devices.len());
+    for chunk in devices.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT device_id, last_seq FROM device_seqs WHERE tenant_id = ? AND space_id = ? AND device_id IN ({})",
+            vec!["?"; chunk.len()].join(",")
+        );
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        p.extend(chunk.iter().map(|d| b(d.as_bytes())));
+        for r in q.exec::<Row, _, _>(sql, p).await.my()? {
+            #[allow(clippy::cast_sign_loss)]
+            out.insert(get_id(&r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(&r, 1)? as u64));
+        }
+    }
+    Ok(out)
+}
+
+async fn key_head<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId) -> Result<i64, StoreError> {
+    let row = q
+        .exec_first::<Row, _, _>(
+            "SELECT CAST(coalesce(max(seq), 0) AS SIGNED) FROM key_events WHERE tenant_id = ? AND space_id = ?",
+            (b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()?
+        .ok_or_else(|| corrupt("key head"))?;
+    get(&row, 0)
+}
+
+/// The SQL statements of a migration file: split at `;` line ends, comments dropped.
+fn statements(sql: &str) -> impl Iterator<Item = String> + '_ {
+    sql.split(";\n")
+        .map(|s| s.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n"))
+        .filter(|s| !s.trim().is_empty())
+}
+
+impl SyncStore for MyStore {
+    type Write<'a> = MyWrite;
+
+    fn caps(&self) -> &StoreCaps {
+        &self.caps
+    }
+
+    async fn migrate(&self) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        let locked: Option<i64> = c.exec_first("SELECT GET_LOCK(?, 120)", (MIGRATE_LOCK,)).await.my()?.flatten_lock();
+        if locked != Some(1) {
+            return Err(StoreError::backend(ErrorKind::Retry, "another node is migrating; timed out waiting"));
+        }
+        let result = async {
+            c.query_drop("CREATE TABLE IF NOT EXISTS teisync_migrations (version INT PRIMARY KEY) ENGINE=InnoDB")
+                .await
+                .my()?;
+            let done: i64 = c
+                .query_first::<i64, _>("SELECT CAST(coalesce(max(version), 0) AS SIGNED) FROM teisync_migrations")
+                .await
+                .my()?
+                .unwrap_or(0);
+            for (i, sql) in MIGRATIONS.iter().enumerate().skip(usize::try_from(done).unwrap_or(usize::MAX)) {
+                for stmt in statements(sql) {
+                    c.query_drop(stmt).await.my()?;
+                }
+                c.exec_drop("INSERT INTO teisync_migrations (version) VALUES (?)", (i + 1,)).await.my()?;
+            }
+            let fresh = uuid::Uuid::new_v4();
+            c.exec_drop(
+                "INSERT INTO meta (`key`, value) VALUES ('backend_epoch', ?) AS new ON DUPLICATE KEY UPDATE value = meta.value",
+                (b(fresh.as_bytes()),),
+            )
+            .await
+            .my()?;
+            let epoch: Vec<u8> = c
+                .query_first("SELECT value FROM meta WHERE `key` = 'backend_epoch'")
+                .await
+                .my()?
+                .ok_or_else(|| corrupt("backend epoch"))?;
+            <[u8; 16]>::try_from(epoch.as_slice()).map_err(|_| corrupt("backend epoch"))
+        }
+        .await;
+        let _ = c.exec_drop("SELECT RELEASE_LOCK(?)", (MIGRATE_LOCK,)).await;
+        let _ = self.epoch.set(BackendEpoch(result?));
+        Ok(())
+    }
+
+    async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
+        if let Some(e) = self.epoch.get() {
+            return Ok(*e);
+        }
+        let mut c = self.conn().await?;
+        let not_yet = || StoreError::Invalid("the store isn't migrated yet".into());
+        let v: Vec<u8> = c
+            .query_first("SELECT value FROM meta WHERE `key` = 'backend_epoch'")
+            .await
+            .map_err(|_| not_yet())?
+            .ok_or_else(not_yet)?;
+        let epoch = BackendEpoch(<[u8; 16]>::try_from(v.as_slice()).map_err(|_| corrupt("backend epoch"))?);
+        let _ = self.epoch.set(epoch);
+        Ok(epoch)
+    }
+
+    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+        let mut tx = self.write_tx().await?;
+        let r = tx
+            .exec_drop(
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
+                 VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)",
+                vec![
+                    b(t.as_bytes()),
+                    b(space.id.as_bytes()),
+                    Value::from(space.kind.as_str()),
+                    int(space.mode.code()),
+                    int(SpaceStatus::Active.code()),
+                    opt_b(space.parent.as_ref().map(|p| &p.as_bytes()[..])),
+                    int(space.created_ms),
+                ],
+            )
+            .await;
+        match r {
+            Err(e) if is_dup(&e) => return Err(StoreError::SpaceExists),
+            r => r.my()?,
+        }
+        upsert_members(&mut tx, t, space.id, &space.members).await?;
+        tx.commit().await.my()
+    }
+
+    async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
+        read_space(&mut self.conn().await?, t, s, false).await
+    }
+
+    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        // Matched rows, not changed ones, decide "not found": a status set to itself is fine.
+        let found = read_space(&mut c, t, s, false).await?.is_some();
+        if !found {
+            return Err(StoreError::SpaceNotFound);
+        }
+        c.exec_drop(
+            "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
+            (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()
+    }
+
+    async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<MyWrite, StoreError> {
+        let mut tx = self.write_tx().await?;
+        // From here on, an error drops `tx`, which rolls back.
+        let refusal = match read_space(&mut tx, t, s, true).await? {
+            None => StoreError::SpaceNotFound,
+            Some(i) if i.status != SpaceStatus::Active => StoreError::NotWritable(i.status),
+            Some(info) => return Ok(MyWrite { tx: Some(tx), tenant: t, info, caps: self.caps.clone() }),
+        };
+        let _ = tx.rollback().await;
+        Err(refusal)
+    }
+
+    async fn changes_after(&self, t: TenantId, s: SpaceId, after: Seq, limit: Limit) -> Result<ChangePage, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        if after.0.saturating_add(1) < info.floor.0 {
+            return Err(StoreError::Pruned { floor: info.floor });
+        }
+        let rows: Vec<Row> = tx
+            .exec(
+                "SELECT seq, change_id, device_id, device_seq, hlc, body FROM changes
+                 WHERE tenant_id = ? AND space_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                (b(t.as_bytes()), b(s.as_bytes()), u(after.0), int(limit.rows.max(1))),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        let mut changes = Vec::with_capacity(rows.len());
+        let mut bytes = 0usize;
+        for r in &rows {
+            let body: Vec<u8> = get(r, 5)?;
+            bytes += body.len();
+            if !changes.is_empty() && bytes > limit.bytes as usize {
+                break;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            changes.push(StoredChange {
+                seq: get_seq(r, 0)?,
+                change_id: get_id(r, 1, ChangeId::from_slice, "change id")?,
+                device_id: get_id(r, 2, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
+                hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
+                body,
+            });
+        }
+        let last = changes.last().map_or(after, |c| c.seq);
+        Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
+    }
+
+    async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError> {
+        let backend_epoch = self.backend_epoch().await?;
+        let info = self.space(t, s).await?.ok_or(StoreError::SpaceNotFound)?;
+        Ok(SpaceHead { seq: info.seq, floor: info.floor, backend_epoch })
+    }
+
+    async fn snapshot_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<SnapshotPage, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
+        let limit = limit.max(1);
+        let rows: Vec<Row> = tx
+            .exec(
+                "SELECT coll, rec, seq, deleted, body FROM records
+                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? ORDER BY rec LIMIT ?",
+                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(i64::from(limit) + 1)),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        let mut records = rows.iter().map(record_from).collect::<Result<Vec<_>, _>>()?;
+        let next = if records.len() > limit as usize {
+            records.truncate(limit as usize);
+            records.last().map(|r| r.key.rec)
+        } else {
+            None
+        };
+        Ok(SnapshotPage { as_of: info.seq, records, next })
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_first::<Row, _, _>(
+            "SELECT account_id, role, state FROM members WHERE tenant_id = ? AND space_id = ? AND account_id = ?",
+            (b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes())),
+        )
+        .await
+        .my()?
+        .as_ref()
+        .map(|r| member_from_at(r, 0))
+        .transpose()
+    }
+
+    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT space_id, account_id, role, state FROM members
+                 WHERE tenant_id = ? AND account_id = ? AND state = ? ORDER BY space_id",
+                (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code())),
+            )
+            .await
+            .my()?;
+        rows.iter().map(|r| Ok((get_id(r, 0, SpaceId::from_slice, "space id")?, member_from_at(r, 1)?))).collect()
+    }
+
+    async fn blob_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        size: u64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms) VALUES (?, ?, ?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE size = blobs.size",
+            (b(t.as_bytes()), b(&blob), b(s.as_bytes()), u(size), int(now_ms)),
+        )
+        .await
+        .my()
+    }
+
+    async fn device_register(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        d: DeviceId,
+        sign_key: [u8; 32],
+        cert: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<DeviceRegistration, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ab, db) = (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()));
+        tx.exec_drop(
+            "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES (?, ?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE identity = account_identities.identity",
+            (tb.clone(), ab.clone(), b(&identity), int(now_ms)),
+        )
+        .await
+        .my()?;
+        let pinned: Option<Vec<u8>> = tx
+            .exec_first(
+                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
+                (tb.clone(), ab.clone()),
+            )
+            .await
+            .my()?;
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(DeviceRegistration::OtherIdentity);
+        }
+        let known: Option<(Vec<u8>, Option<i64>)> = tx
+            .exec_first(
+                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ?
+                 FOR UPDATE",
+                (tb.clone(), ab.clone(), db.clone()),
+            )
+            .await
+            .my()?;
+        let out = match known {
+            Some((_, Some(_))) => DeviceRegistration::Revoked,
+            Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
+            Some(_) => DeviceRegistration::Registered,
+            None => {
+                tx.exec_drop(
+                    "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                     VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE sign_key = devices.sign_key",
+                    (tb, ab, db, b(&sign_key), Value::Bytes(cert), int(now_ms)),
+                )
+                .await
+                .my()?;
+                DeviceRegistration::Registered
+            }
+        };
+        tx.commit().await.my()?;
+        Ok(out)
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+        let pinned: Option<Vec<u8>> = tx
+            .exec_first(
+                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? LOCK IN SHARE MODE",
+                (tb.clone(), ab.clone()),
+            )
+            .await
+            .my()?;
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE envelope = new.envelope",
+            (tb, ab, method, Value::Bytes(envelope)),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_first(
+            "SELECT envelope FROM account_recovery WHERE tenant_id = ? AND account_id = ? AND method = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), method),
+        )
+        .await
+        .my()
+    }
+
+    async fn account_card_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        card: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+        let pinned: Option<Vec<u8>> = tx
+            .exec_first(
+                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
+                (tb.clone(), ab.clone()),
+            )
+            .await
+            .my()?;
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE card = new.card",
+            (tb, ab, Value::Bytes(card)),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
+    async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_first(
+            "SELECT card FROM account_cards WHERE tenant_id = ? AND account_id = ?",
+            (b(t.as_bytes()), b(a.as_bytes())),
+        )
+        .await
+        .my()
+    }
+
+    async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(
+                "SELECT account_id FROM account_identities WHERE tenant_id = ? AND identity = ?
+                 ORDER BY created_ms LIMIT 1",
+                (b(t.as_bytes()), b(&identity)),
+            )
+            .await
+            .my()?;
+        row.map(|r| get_id(&r, 0, AccountId::from_slice, "account id")).transpose()
+    }
+
+    async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
+        let mut tx = self.write_tx().await?;
+        // The space row's lock orders key appends like change commits.
+        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let indexes: Vec<Value> = batch.events.iter().filter_map(|e| e.member_index.map(u)).collect();
+        if !indexes.is_empty() {
+            let sql = format!(
+                "SELECT 1 FROM key_events WHERE tenant_id = ? AND space_id = ? AND member_index IN ({}) LIMIT 1",
+                vec!["?"; indexes.len()].join(",")
+            );
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            p.extend(indexes);
+            if tx.exec_first::<i64, _, _>(sql, p).await.my()?.is_some() {
+                return Ok(KeyAppend::IndexTaken);
+            }
+        }
+        let head = key_head(&mut tx, t, s).await?;
+        let mut seqs = Vec::with_capacity(batch.events.len());
+        for (n, e) in batch.events.iter().enumerate() {
+            let seq = head + 1 + i64::try_from(n).unwrap_or(i64::MAX);
+            tx.exec_drop(
+                "INSERT INTO key_events
+                 (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    int(seq),
+                    int(e.kind.code()),
+                    e.member_index.map_or(Value::NULL, u),
+                    opt_b(e.recipient.as_ref().map(|a| &a.as_bytes()[..])),
+                    b(e.sender.as_bytes()),
+                    int(e.epoch),
+                    b(&e.payload),
+                    int(e.created_ms),
+                ],
+            )
+            .await
+            .my()?;
+            #[allow(clippy::cast_sign_loss)]
+            seqs.push(Seq(seq as u64));
+        }
+        upsert_members(&mut tx, t, s, &batch.members).await?;
+        tx.commit().await.my()?;
+        Ok(KeyAppend::Appended(seqs))
+    }
+
+    async fn key_events_after(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        a: AccountId,
+        after: Seq,
+        limit: u32,
+    ) -> Result<KeyPage, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let head = key_head(&mut tx, t, s).await?;
+        let rows: Vec<Row> = tx
+            .exec(
+                "SELECT seq, kind, epoch, payload FROM key_events
+                 WHERE tenant_id = ? AND space_id = ? AND seq > ? AND seq <= ? AND (recipient IS NULL OR recipient = ?)
+                 ORDER BY seq LIMIT ?",
+                vec![
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    u(after.0),
+                    int(head),
+                    b(a.as_bytes()),
+                    int(i64::from(limit) + 1),
+                ],
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        let has_more = rows.len() > limit as usize;
+        let events = rows
+            .iter()
+            .take(limit as usize)
+            .map(|r| {
+                Ok(StoredKeyEvent {
+                    seq: get_seq(r, 0)?,
+                    kind: KeyEventKind::from_code(get(r, 1)?).ok_or_else(|| corrupt("key event kind"))?,
+                    epoch: u32::try_from(get::<i64>(r, 2)?).map_err(|_| corrupt("key epoch"))?,
+                    payload: get(r, 3)?,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        #[allow(clippy::cast_sign_loss)]
+        let head = Seq((head as u64).max(after.0));
+        let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
+        Ok(KeyPage { events, upto, has_more })
+    }
+
+    async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec(
+            "SELECT payload FROM key_events WHERE tenant_id = ? AND space_id = ? AND member_index IS NOT NULL
+             ORDER BY member_index",
+            (b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()
+    }
+
+    async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
+        #[allow(clippy::cast_sign_loss)]
+        Ok(Seq(key_head(&mut self.conn().await?, t, s).await? as u64))
+    }
+
+    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "UPDATE devices SET revoked_ms = ?
+             WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND revoked_ms IS NULL",
+            (int(now_ms), b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() > 0)
+    }
+
+    async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        let mut c = self.conn().await?;
+        let key: Option<Vec<u8>> = c
+            .exec_first(
+                "SELECT sign_key FROM devices
+                 WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND revoked_ms IS NULL",
+                (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+            )
+            .await
+            .my()?;
+        key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("device key"))).transpose()
+    }
+
+    async fn window_put(
+        &self,
+        t: TenantId,
+        stream: &str,
+        key: &str,
+        s: SpaceId,
+        ids: &[RecordKey],
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let list = teisync_storage::window_ids(ids);
+        tx.exec_drop(
+            "INSERT INTO windows (tenant_id, stream, `key`, space_id, version, ids, updated_ms)
+             VALUES (?, ?, ?, ?, 1, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE space_id = new.space_id, version = windows.version + 1, ids = new.ids,
+                 updated_ms = new.updated_ms",
+            (b(t.as_bytes()), stream, key, b(s.as_bytes()), Value::Bytes(list), int(now_ms)),
+        )
+        .await
+        .my()?;
+        let version: i64 = tx
+            .exec_first(
+                "SELECT version FROM windows WHERE tenant_id = ? AND stream = ? AND `key` = ?",
+                (b(t.as_bytes()), stream, key),
+            )
+            .await
+            .my()?
+            .ok_or_else(|| corrupt("window"))?;
+        tx.commit().await.my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(version as u64)
+    }
+
+    async fn window_get(&self, t: TenantId, stream: &str, key: &str) -> Result<Option<StoredWindow>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(
+                "SELECT space_id, version, ids FROM windows WHERE tenant_id = ? AND stream = ? AND `key` = ?",
+                (b(t.as_bytes()), stream, key),
+            )
+            .await
+            .my()?;
+        row.map(|r| {
+            #[allow(clippy::cast_sign_loss)]
+            Ok(StoredWindow {
+                space: get_id(&r, 0, SpaceId::from_slice, "space id")?,
+                version: get::<i64>(&r, 1)? as u64,
+                ids: teisync_storage::window_ids_from(&get::<Vec<u8>>(&r, 2)?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn records(&self, t: TenantId, s: SpaceId, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        read_records(&mut self.conn().await?, t, s, keys).await
+    }
+
+    async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Vec<u8>> = c
+            .exec(
+                "SELECT space_id FROM blobs WHERE tenant_id = ? AND blob_id = ? ORDER BY space_id",
+                (b(t.as_bytes()), b(&blob)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(|s| SpaceId::from_slice(s).ok_or_else(|| corrupt("space id"))).collect()
+    }
+
+    async fn space_blob_bytes(&self, t: TenantId, s: SpaceId) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT CAST(coalesce(sum(size), 0) AS SIGNED) FROM blobs WHERE tenant_id = ? AND space_id = ?",
+                (b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(n.unwrap_or(0) as u64)
+    }
+
+    async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT account_id, role, state FROM members WHERE tenant_id = ? AND space_id = ? ORDER BY account_id",
+                (b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+        rows.iter().map(|r| member_from_at(r, 0)).collect()
+    }
+
+    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT id, tenant_id, space_id, seq, payload FROM outbox WHERE feed = ? AND id > ? ORDER BY id LIMIT ?",
+                (feed.0.as_str(), u(after.0), int(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| {
+                #[allow(clippy::cast_sign_loss)]
+                Ok(OutboxEvent {
+                    pos: OutboxPos(get::<i64>(r, 0)? as u64),
+                    feed: feed.clone(),
+                    tenant: get_id(r, 1, TenantId::from_slice, "tenant id")?,
+                    space: get_id(r, 2, SpaceId::from_slice, "space id")?,
+                    seq: get_seq(r, 3)?,
+                    payload: get(r, 4)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let mut n = 0;
+        for chunk in events.chunks(CHUNK) {
+            let sql = format!("DELETE FROM outbox WHERE feed = ? AND id IN ({})", vec!["?"; chunk.len()].join(","));
+            let mut p = vec![Value::from(feed.0.as_str())];
+            p.extend(chunk.iter().map(|e| u(e.0)));
+            c.exec_drop(sql, p).await.my()?;
+            n += c.affected_rows();
+        }
+        Ok(n)
+    }
+
+    async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let before = before.min(info.seq.next());
+        if before <= info.floor {
+            return Ok(0);
+        }
+        let key = (b(t.as_bytes()), b(s.as_bytes()), u(before.0));
+        tx.exec_drop("DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
+        let n = tx.affected_rows();
+        tx.exec_drop("DELETE FROM dedupe WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
+        tx.exec_drop("UPDATE spaces SET floor = ? WHERE tenant_id = ? AND space_id = ?", (key.2, key.0, key.1))
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        Ok(n)
+    }
+}
+
+/// An open MySQL write: one transaction that holds the space row's lock. Dropping it without
+/// [`SpaceWrite::commit`] rolls back.
+pub struct MyWrite {
+    tx: Option<Transaction<'static>>,
+    tenant: TenantId,
+    info: SpaceInfo,
+    caps: StoreCaps,
+}
+
+impl std::fmt::Debug for MyWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MyWrite").field("tenant", &self.tenant).field("space", &self.info).finish_non_exhaustive()
+    }
+}
+
+impl MyWrite {
+    fn tx(&mut self) -> Result<&mut Transaction<'static>, StoreError> {
+        self.tx.as_mut().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "the write lost its transaction"))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cast_possible_wrap)] // one transaction, one statement per table, in order
+    async fn commit_batch(&mut self, batch: &CommitBatch) -> Result<CommitOutcome, StoreError> {
+        let (t, s, head, caps) = (self.tenant, self.info.id, self.info.seq, self.caps.clone());
+        let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+        let tx = self.tx()?;
+
+        let last = device_seqs(tx, t, s, &batch.devices()).await?;
+        let plan = plan_commit(head, batch, &last, &caps)?;
+
+        let change_ids: Vec<ChangeId> = batch.entries.iter().map(BatchEntry::change_id).collect();
+        for chunk in change_ids.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT change_id FROM dedupe WHERE tenant_id = ? AND space_id = ? AND change_id IN ({}) LIMIT 1",
+                vec!["?"; chunk.len()].join(",")
+            );
+            let mut p = vec![tb.clone(), sb.clone()];
+            p.extend(chunk.iter().map(|c| b(c.as_bytes())));
+            if let Some(id) = tx.exec_first::<Vec<u8>, _, _>(sql, p).await.my()? {
+                return Err(StoreError::DuplicateChange(
+                    ChangeId::from_slice(&id).ok_or_else(|| corrupt("change id"))?,
+                ));
+            }
+        }
+
+        // The head moves first, under the row lock this write already holds. LAST_INSERT_ID(expr) hands the new
+        // head back in the OK packet, so there is no second round trip.
+        // Nothing accepted (only refusals or membership): the head stays.
+        let new_head = if plan.accepted == 0 {
+            head.0
+        } else {
+            tx.exec_drop(
+                "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?) WHERE tenant_id = ? AND space_id = ?",
+                (u(plan.accepted as u64), tb.clone(), sb.clone()),
+            )
+            .await
+            .my()?;
+            tx.last_insert_id().ok_or_else(|| corrupt("space head"))?
+        };
+        if new_head != plan.head.0 {
+            return Err(StoreError::backend(ErrorKind::Internal, "space head moved under the write lock"));
+        }
+
+        let mut at = head;
+        let mut changes: Vec<[Value; 8]> = Vec::new();
+        let mut dedupe: Vec<[Value; 7]> = Vec::with_capacity(batch.entries.len());
+        for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
+            let rejected = match (e, seq) {
+                (BatchEntry::Accept(ch), Some(seq)) => {
+                    at = *seq;
+                    changes.push([
+                        tb.clone(),
+                        sb.clone(),
+                        u(seq.0),
+                        b(ch.change_id.as_bytes()),
+                        b(ch.device_id.as_bytes()),
+                        u(ch.device_seq.0),
+                        u(ch.hlc.as_u64()),
+                        b(&ch.body),
+                    ]);
+                    Value::NULL
+                }
+                (BatchEntry::Reject(r), _) => Value::from(r.code.as_str()),
+                (BatchEntry::Accept(_), None) => {
+                    return Err(StoreError::backend(ErrorKind::Internal, "unplanned entry"));
+                }
+            };
+            dedupe.push([
+                tb.clone(),
+                sb.clone(),
+                b(e.change_id().as_bytes()),
+                b(e.device_id().as_bytes()),
+                u(e.device_seq().0),
+                u(at.0),
+                rejected,
+            ]);
+        }
+        insert_rows(
+            tx,
+            "INSERT INTO changes (tenant_id, space_id, seq, change_id, device_id, device_seq, hlc, body) VALUES",
+            "",
+            changes,
+        )
+        .await?;
+        insert_rows(
+            tx,
+            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected) VALUES",
+            "",
+            dedupe,
+        )
+        .await?;
+        let device_rows: Vec<[Value; 4]> =
+            plan.device_seqs.iter().map(|(d, n)| [tb.clone(), sb.clone(), b(d.as_bytes()), u(n.0)]).collect();
+        insert_rows(
+            tx,
+            "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq) VALUES",
+            "AS new ON DUPLICATE KEY UPDATE last_seq = new.last_seq",
+            device_rows,
+        )
+        .await?;
+        // The last upsert per key wins.
+        let recs: BTreeMap<RecordKey, _> = batch.records.iter().map(|r| (r.key, r)).collect();
+        let record_rows: Vec<[Value; 7]> = recs
+            .iter()
+            .map(|(k, r)| {
+                [
+                    tb.clone(),
+                    sb.clone(),
+                    int(k.coll.0),
+                    b(k.rec.as_bytes()),
+                    Value::from(r.deleted),
+                    b(&r.body),
+                    u(plan.head.0),
+                ]
+            })
+            .collect();
+        insert_rows(
+            tx,
+            "INSERT INTO records (tenant_id, space_id, coll, rec, deleted, body, seq) VALUES",
+            "AS new ON DUPLICATE KEY UPDATE seq = new.seq, deleted = new.deleted, body = new.body",
+            record_rows,
+        )
+        .await?;
+        upsert_members(tx, t, s, &batch.members).await?;
+        let outbox: Vec<[Value; 5]> = batch
+            .outbox
+            .iter()
+            .map(|e| [Value::from(e.feed.0.as_str()), tb.clone(), sb.clone(), u(plan.head.0), b(&e.payload)])
+            .collect();
+        insert_rows(tx, "INSERT INTO outbox (feed, tenant_id, space_id, seq, payload) VALUES", "", outbox).await?;
+        let tx = self.tx.take().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "no transaction"))?;
+        tx.commit().await.my()?;
+        Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
+    }
+}
+
+/// Inserts `rows` with `head VALUES (…),(…) tail`, in chunks, in order.
+async fn insert_rows<const N: usize>(
+    tx: &mut Transaction<'static>,
+    head: &str,
+    tail: &str,
+    rows: Vec<[Value; N]>,
+) -> Result<(), StoreError> {
+    let mut rows = rows.into_iter().peekable();
+    while rows.peek().is_some() {
+        let chunk: Vec<[Value; N]> = rows.by_ref().take(CHUNK).collect();
+        let sql = format!("{head} {} {tail}", marks(chunk.len(), N));
+        tx.exec_drop(sql, chunk.into_iter().flatten().collect::<Vec<_>>()).await.my()?;
+    }
+    Ok(())
+}
+
+impl SpaceWrite for MyWrite {
+    fn head(&self) -> Seq {
+        self.info.seq
+    }
+
+    fn space(&self) -> &SpaceInfo {
+        &self.info
+    }
+
+    async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let tx = self.tx()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+                 WHERE tenant_id = ? AND space_id = ? AND change_id IN ({})",
+                vec!["?"; chunk.len()].join(",")
+            );
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            p.extend(chunk.iter().map(|c| b(c.as_bytes())));
+            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
+                #[allow(clippy::cast_sign_loss)]
+                out.push(KnownChange {
+                    change_id: get_id(&r, 0, ChangeId::from_slice, "change id")?,
+                    device_id: get_id(&r, 1, DeviceId::from_slice, "device id")?,
+                    device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
+                    outcome: match get::<Option<String>>(&r, 4)? {
+                        Some(code) => KnownOutcome::Rejected(code),
+                        None => KnownOutcome::Accepted(get_seq(&r, 3)?),
+                    },
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        Ok(device_seqs(self.tx()?, t, s, devices).await?.into_iter().collect())
+    }
+
+    async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        read_records(self.tx()?, t, s, keys).await
+    }
+
+    async fn commit(mut self, batch: CommitBatch) -> Result<CommitOutcome, StoreError> {
+        match self.commit_batch(&batch).await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.rollback().await;
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// `GET_LOCK` answers 1, 0 or NULL.
+trait FlattenLock {
+    fn flatten_lock(self) -> Option<i64>;
+}
+
+impl FlattenLock for Option<Option<i64>> {
+    fn flatten_lock(self) -> Option<i64> {
+        self.flatten()
+    }
+}

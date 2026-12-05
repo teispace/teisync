@@ -189,8 +189,104 @@ public object OpenRequestKt {
     public fun clearServerUrl() {
       _builder.clearServerUrl()
     }
+
+    /**
+     * ```
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * ```
+     *
+     * `string api_url = 7;`
+     */
+    public var apiUrl: kotlin.String
+      @kotlin.jvm.JvmName("getApiUrl")
+        get() = _builder.apiUrl
+      @kotlin.jvm.JvmName("setApiUrl")
+        set(value) {
+        _builder.apiUrl = value
+      }
+    /**
+     * ```
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * ```
+     *
+     * `string api_url = 7;`
+     */
+    public fun clearApiUrl() {
+      _builder.clearApiUrl()
+    }
+
+    /**
+     * ```
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * ```
+     *
+     * `.teisync.client.v1.FilesConfig files = 8;`
+     */
+    public var files: com.teispace.teisync.proto.client.v1.FilesConfig
+      @kotlin.jvm.JvmName("getFiles")
+        get() = _builder.files
+      @kotlin.jvm.JvmName("setFiles")
+        set(value) {
+        _builder.files = value
+      }
+    /**
+     * ```
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * ```
+     *
+     * `.teisync.client.v1.FilesConfig files = 8;`
+     */
+    public fun clearFiles() {
+      _builder.clearFiles()
+    }
+    /**
+     * ```
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * ```
+     *
+     * `.teisync.client.v1.FilesConfig files = 8;`
+     * @return Whether the files field is set.
+     */
+    public fun hasFiles(): kotlin.Boolean {
+      return _builder.hasFiles()
+    }
+
+    public val OpenRequestKt.Dsl.filesOrNull: com.teispace.teisync.proto.client.v1.FilesConfig?
+      get() = _builder.filesOrNull
+
+    /**
+     * ```
+     * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+     * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+     * ```
+     *
+     * `bytes account_root = 9;`
+     */
+    public var accountRoot: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getAccountRoot")
+        get() = _builder.accountRoot
+      @kotlin.jvm.JvmName("setAccountRoot")
+        set(value) {
+        _builder.accountRoot = value
+      }
+    /**
+     * ```
+     * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+     * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+     * ```
+     *
+     * `bytes account_root = 9;`
+     */
+    public fun clearAccountRoot() {
+      _builder.clearAccountRoot()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.OpenRequest.copy(block: `com.teispace.teisync.proto.client.v1`.OpenRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.OpenRequest =
   `com.teispace.teisync.proto.client.v1`.OpenRequestKt.Dsl._create(this.toBuilder()).apply { block() }._build()
+
+public val com.teispace.teisync.proto.client.v1.OpenRequestOrBuilder.filesOrNull: com.teispace.teisync.proto.client.v1.FilesConfig?
+  get() = if (hasFiles()) getFiles() else null
 

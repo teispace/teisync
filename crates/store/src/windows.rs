@@ -5,11 +5,12 @@
 //! is the authority in server spaces) and replays its own pending changes on top, so a like queued offline still
 //! shows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{CollectionId, RecordId, SpaceId, Value};
 use teisync_merge::Record;
+use teisync_schema::{CollectionKind, sqlite};
 
 use crate::codec::{dec, enc};
 use crate::read::Row;
@@ -46,7 +47,12 @@ pub struct Subscription {
     pub stream: String,
     /// Its parameters.
     pub params: BTreeMap<String, Value>,
+    /// Fingerprints of the window records this device holds, so the server sends only what changed.
+    pub have: Vec<u64>,
 }
+
+/// At most this many fingerprints go with a subscription (8 bytes each).
+const MAX_HAVE: usize = 2_000;
 
 type Ids = Vec<(u32, [u8; 16])>;
 
@@ -66,21 +72,110 @@ impl Store {
         Ok(u64::try_from(id).unwrap_or_default())
     }
 
-    /// Ends a subscription and forgets its list (the records stay until evicted).
+    /// Ends a subscription and forgets its list. Its records stay for the window TTL, then go.
     pub fn unsubscribe(&mut self, id: u64) -> Result<(), StoreError> {
         self.conn.execute("DELETE FROM _ts_sub WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1)])?;
         Ok(())
     }
 
+    /// Sets how long a record stays after the last window that listed it ([`crate::WINDOW_TTL_MS`] by default).
+    pub fn set_window_ttl(&mut self, ttl_ms: u64) {
+        self.window_ttl_ms = ttl_ms;
+    }
+
+    /// Evicts window records nobody needs any more: not in any window for longer than the window TTL, in a space
+    /// this device doesn't sync in full (it never pulled it), and with no local change waiting. Runs after every
+    /// window; returns what went, so views showing one of them refresh.
+    pub fn evict_windows(&mut self) -> Result<ChangeTags, StoreError> {
+        let cutoff = self.now_ms().saturating_sub(self.window_ttl_ms);
+        let tx = self.conn.transaction()?;
+        let expired: Vec<(Vec<u8>, u32, Vec<u8>)> = {
+            let mut st = tx.prepare_cached(
+                "SELECT l.space, l.coll, l.id FROM _ts_listed l WHERE l.at_ms < ?1 AND NOT EXISTS \
+                 (SELECT 1 FROM _ts_space s WHERE s.space = l.space AND s.cursor IS NOT NULL)",
+            )?;
+            st.query_map(params![i64::try_from(cutoff).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        if expired.is_empty() {
+            return Ok(ChangeTags::default());
+        }
+        // Still listed by a window that hasn't refreshed (offline for a week): kept.
+        let mut listed = std::collections::BTreeSet::new();
+        {
+            let mut st = tx.prepare_cached("SELECT space, ids FROM _ts_sub WHERE space IS NOT NULL")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
+            for row in rows {
+                let (space, ids) = row?;
+                for (coll, id) in ids.map(|b| dec::<Ids>(&b)).transpose()?.unwrap_or_default() {
+                    listed.insert((space.clone(), coll, id.to_vec()));
+                }
+            }
+        }
+        let mut tags = ChangeTags::default();
+        let mut pending: BTreeMap<Vec<u8>, BTreeSet<(u32, RecordId)>> = BTreeMap::new();
+        for (space_b, coll, id_b) in expired {
+            let (Some(space), Some(id)) = (SpaceId::from_slice(&space_b), RecordId::from_slice(&id_b)) else {
+                continue;
+            };
+            if listed.contains(&(space_b.clone(), coll, id_b.clone())) {
+                continue;
+            }
+            if !pending.contains_key(&space_b) {
+                let touched = pending_of(&tx, space)?
+                    .iter()
+                    .flat_map(|cs| cs.ops.iter())
+                    .filter_map(|op| op.record().map(|r| (op.collection().0, r)))
+                    .collect();
+                pending.insert(space_b.clone(), touched);
+            }
+            if pending.get(&space_b).is_some_and(|p| p.contains(&(coll, id))) {
+                continue;
+            }
+            if let Some(c) = self.schema.by_id(CollectionId(coll)).filter(|c| c.kind != CollectionKind::Kv) {
+                tx.execute(
+                    &format!("DELETE FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)),
+                    params![space_b, id_b],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![space_b, coll, id_b],
+            )?;
+            tx.execute(
+                "DELETE FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![space_b, coll, id_b],
+            )?;
+            tags.record(space, CollectionId(coll), id);
+        }
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(tags)
+    }
+
     /// Every subscription, to send after connecting.
     pub fn subscriptions(&self) -> Result<Vec<Subscription>, StoreError> {
-        let mut st = self.conn.prepare_cached("SELECT id, stream, params FROM _ts_sub ORDER BY id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
-        rows.map(|row| {
-            let (id, stream, params) = row?;
-            Ok(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)? })
-        })
-        .collect()
+        type Raw = (i64, String, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let raw: Vec<Raw> = {
+            let mut st = self.conn.prepare_cached("SELECT id, stream, params, space, ids FROM _ts_sub ORDER BY id")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut base =
+            self.conn.prepare_cached("SELECT state FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (id, stream, params, space, ids) in raw {
+            let mut have = Vec::new();
+            if let (Some(space), Some(ids)) = (space, ids) {
+                for (coll, rec) in dec::<Ids>(&ids)?.into_iter().take(MAX_HAVE) {
+                    let state: Option<Vec<u8>> =
+                        base.query_row(params![space, coll, rec.as_slice()], |r| r.get(0)).optional()?;
+                    have.extend(state.map(|b| teisync_foundation::fingerprint(&b)));
+                }
+            }
+            out.push(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)?, have });
+        }
+        Ok(out)
     }
 
     /// Takes a window from the server. An older list version than the one held is ignored.
@@ -112,6 +207,15 @@ impl Store {
         let pending = pending_of(&tx, space)?;
         let tags = rebuild_records(&tx, &self.schema, space, &pending, keys)?;
         let list: Ids = ids.iter().map(|(c, r)| (c.0, *r.as_bytes())).collect();
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO _ts_listed (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+            )?;
+            for (c, r) in &list {
+                st.execute(params![space.as_bytes(), c, r.as_slice(), i64::try_from(now).unwrap_or(i64::MAX)])?;
+            }
+        }
         tx.execute(
             "UPDATE _ts_sub SET space = ?2, list_version = ?3, ids = ?4, updated_ms = ?5, error = NULL WHERE id = ?1",
             params![
@@ -124,6 +228,9 @@ impl Store {
         )?;
         tx.commit()?;
         self.notify(&tags);
+        let evicted = self.evict_windows()?;
+        let mut tags = tags;
+        tags.merge(evicted);
         Ok(tags)
     }
 

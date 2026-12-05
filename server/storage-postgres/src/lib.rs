@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0003_devices.sql"),
     include_str!("migrations/0004_windows.sql"),
     include_str!("migrations/0005_keys.sql"),
+    include_str!("migrations/0006_recovery.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -515,6 +516,51 @@ impl SyncStore for PgStore {
         };
         tx.commit().await.pg()?;
         Ok(out)
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+        let pinned: Option<Vec<u8>> = tx
+            .query_opt(
+                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR SHARE",
+                &[&tb, &ab],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0));
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+            &[&tb, &ab, &method, &envelope],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let client = self.client().await?;
+        Ok(client
+            .query_opt(
+                "SELECT envelope FROM account_recovery WHERE tenant_id = $1 AND account_id = $2 AND method = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &method],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0)))
     }
 
     async fn account_card_set(

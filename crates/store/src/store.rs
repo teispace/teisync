@@ -32,6 +32,10 @@ pub struct Quarantined {
     pub body: Vec<u8>,
 }
 
+/// How long a record stays on the device after the last window that listed it (7 days): a post opened from a feed
+/// still reads offline after the feed moves on.
+pub const WINDOW_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// One account's local database.
 pub struct Store {
     pub(crate) conn: Connection,
@@ -40,6 +44,7 @@ pub struct Store {
     clock: HlcClock,
     wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
+    pub(crate) window_ttl_ms: u64,
 }
 
 impl std::fmt::Debug for Store {
@@ -72,7 +77,7 @@ impl Store {
             Some(b) => dec::<(u64, i64)>(&b).map(|(h, o)| HlcClock::resume(teisync_foundation::Hlc::from_u64(h), o))?,
             None => HlcClock::new(),
         };
-        Ok(Self { conn, schema, device, clock, wall, listeners: Vec::new() })
+        Ok(Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS })
     }
 
     pub(crate) fn now_ms(&self) -> u64 {

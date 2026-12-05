@@ -14,13 +14,71 @@
 
 use std::collections::BTreeMap;
 
-use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
+use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
+    SpaceStatus, Value,
+};
 use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
 use teisync_proto::{PROTO_VERSION, ProtoError};
 
 pub use teisync_proto::{decode_frame, encode_frame};
+
+fn grant_to_pb(g: SpaceGrant) -> pb::SpaceGrant {
+    let mode = match g.mode {
+        SpaceMode::Private => pb::SpaceMode::Private,
+        SpaceMode::Readable => pb::SpaceMode::Readable,
+        SpaceMode::Server => pb::SpaceMode::Server,
+        _ => pb::SpaceMode::Unspecified,
+    };
+    let status = match g.status {
+        SpaceStatus::Active => pb::SpaceStatus::Active,
+        SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
+        SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
+        SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        _ => pb::SpaceStatus::Unspecified,
+    };
+    pb::SpaceGrant {
+        space_id: g.space.as_bytes().to_vec(),
+        mode: mode as i32,
+        role: g.role,
+        head_seq: 0,
+        status: status as i32,
+        kind: g.kind,
+        parent_id: g.parent.map(|p| p.as_bytes().to_vec()).unwrap_or_default(),
+        epoch: 0,
+    }
+}
+
+fn grant_from_pb(g: pb::SpaceGrant) -> Result<SpaceGrant, ProtoError> {
+    let mode = match pb::SpaceMode::try_from(g.mode) {
+        Ok(pb::SpaceMode::Private) => SpaceMode::Private,
+        Ok(pb::SpaceMode::Readable) => SpaceMode::Readable,
+        Ok(pb::SpaceMode::Server) => SpaceMode::Server,
+        _ => return Err(ProtoError::Missing("space_grant.mode")),
+    };
+    // A status a newer server adds reads as active: the server still refuses what it doesn't allow.
+    let status = match pb::SpaceStatus::try_from(g.status) {
+        Ok(pb::SpaceStatus::ReadOnly) => SpaceStatus::ReadOnly,
+        Ok(pb::SpaceStatus::Frozen) => SpaceStatus::Frozen,
+        Ok(pb::SpaceStatus::Archived) => SpaceStatus::Archived,
+        _ => SpaceStatus::Active,
+    };
+    let parent = if g.parent_id.is_empty() {
+        None
+    } else {
+        Some(SpaceId::from_bytes(id16(&g.parent_id, "space_grant.parent_id")?))
+    };
+    Ok(SpaceGrant {
+        space: SpaceId::from_bytes(id16(&g.space_id, "space_grant.space_id")?),
+        kind: g.kind,
+        mode,
+        status,
+        role: g.role,
+        parent,
+    })
+}
 
 fn id16(b: &[u8], field: &'static str) -> Result<[u8; 16], ProtoError> {
     <[u8; 16]>::try_from(b).map_err(|_| ProtoError::IdLength { field, len: b.len() })
@@ -149,7 +207,8 @@ pub struct ClientCodec {
     pub client_build: String,
     backend_epoch: [u8; 16],
     next_request: u64,
-    pushes: BTreeMap<u64, SpaceId>,
+    /// Requests awaiting an answer, by id; at most one per kind and space, so it stays small.
+    requests: BTreeMap<u64, About>,
 }
 
 impl ClientCodec {
@@ -165,7 +224,21 @@ impl ClientCodec {
 
     /// Forgets requests sent on a closed connection (their answers will never come). Keeps the backend epoch.
     pub fn reset(&mut self) {
-        self.pushes.clear();
+        self.requests.clear();
+    }
+
+    /// A new request id for `about`, replacing an older request of the same kind and space. Ephemeral messages
+    /// are many in flight and never answered unless refused, so a space's all share one id that stays.
+    fn request(&mut self, about: About) -> u64 {
+        if matches!(about, About::Ephemeral(_))
+            && let Some((&id, _)) = self.requests.iter().find(|(_, a)| **a == about)
+        {
+            return id;
+        }
+        self.requests.retain(|_, a| *a != about);
+        self.next_request += 1;
+        self.requests.insert(self.next_request, about);
+        self.next_request
     }
 
     fn cursor(&self, seq: Seq) -> Vec<u8> {
@@ -190,17 +263,16 @@ impl ClientCodec {
                 schema_max: schema,
             }),
             Outgoing::Push { space, changes } => {
-                self.next_request += 1;
-                self.pushes.insert(self.next_request, space);
+                let request_id = self.request(About::Push(space));
                 Body::Push(pb::Push {
-                    request_id: self.next_request,
+                    request_id,
                     changes: changes.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
                 })
             }
             Outgoing::Pull { space, after } => {
-                self.next_request += 1;
+                let request_id = self.request(About::Pull(space));
                 Body::Fetch(pb::Fetch {
-                    request_id: self.next_request,
+                    request_id,
                     scope: Some(scope(space)),
                     records: Vec::new(),
                     page_token: self.cursor(after),
@@ -208,9 +280,9 @@ impl ClientCodec {
                 })
             }
             Outgoing::PullKeys { space, after } => {
-                self.next_request += 1;
+                let request_id = self.request(About::PullKeys(space));
                 Body::Fetch(pb::Fetch {
-                    request_id: self.next_request,
+                    request_id,
                     scope: Some(keys_scope(space)),
                     records: Vec::new(),
                     page_token: self.cursor(after),
@@ -218,12 +290,22 @@ impl ClientCodec {
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
-            Outgoing::Subscribe { id, stream, params } => Body::Subscribe(pb::Subscribe {
+            Outgoing::Ephemeral { space, channel, payload, ttl_ms } => Body::Ephemeral(pb::Ephemeral {
+                request_id: self.request(About::Ephemeral(space)),
+                space_id: space.as_bytes().to_vec(),
+                channel,
+                device_id: Vec::new(),
+                payload,
+                ttl_ms,
+                account_id: Vec::new(),
+            }),
+            Outgoing::Subscribe { id, stream, params, have } => Body::Subscribe(pb::Subscribe {
                 subscription_id: id,
                 stream,
                 params: params_to_pb(params),
                 priority: 0,
                 ttl_secs: 0,
+                have,
             }),
             Outgoing::Unsubscribe { id } => Body::Unsubscribe(pb::Unsubscribe { subscription_id: id }),
             _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
@@ -239,15 +321,14 @@ impl ClientCodec {
                 }
                 Incoming::Welcome {
                     server_ms: w.server_time_ms,
-                    spaces: w
-                        .spaces
-                        .iter()
-                        .map(|g| id16(&g.space_id, "space_grant.space_id").map(SpaceId::from_bytes))
-                        .collect::<Result<_, _>>()?,
+                    account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
+                    spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
                 }
             }
             Body::PushResult(r) => {
-                let space = self.pushes.remove(&r.request_id).ok_or(ProtoError::Missing("push for this result"))?;
+                let Some(About::Push(space)) = self.requests.remove(&r.request_id) else {
+                    return Err(ProtoError::Missing("push for this result"));
+                };
                 Incoming::PushResult {
                     space,
                     results: r.outcomes.into_iter().map(outcome_from_pb).collect::<Result<_, _>>()?,
@@ -273,7 +354,22 @@ impl ClientCodec {
                 payload: k.payload,
             },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
-            Body::Error(e) => Incoming::Error { kind: error_kind(e.code), message: e.message },
+            Body::Ephemeral(e) => Incoming::Ephemeral {
+                space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
+                channel: e.channel,
+                device: DeviceId::from_bytes(id16(&e.device_id, "ephemeral.device_id")?),
+                account: AccountId::from_bytes(id16(&e.account_id, "ephemeral.account_id")?),
+                payload: e.payload,
+                ttl_ms: e.ttl_ms,
+            },
+            Body::Error(e) => Incoming::Error {
+                kind: error_kind(e.code),
+                message: e.message,
+                about: match self.requests.get(&e.request_id).copied() {
+                    Some(a @ About::Ephemeral(_)) => Some(a),
+                    _ => self.requests.remove(&e.request_id),
+                },
+            },
             Body::StreamStatus(st) => match st.error {
                 Some(e) => {
                     Incoming::StreamError { id: st.subscription_id, kind: error_kind(e.code), message: e.message }
@@ -305,7 +401,8 @@ pub enum ClientFrame {
 /// The server side.
 #[derive(Debug, Default)]
 pub struct ServerCodec {
-    push_requests: BTreeMap<SpaceId, u64>,
+    /// The client's id for the newest request of each kind and space, echoed in its answer or error.
+    requests: BTreeMap<About, u64>,
 }
 
 impl ServerCodec {
@@ -342,24 +439,35 @@ impl ServerCodec {
                 if changes.iter().any(|c| c.space() != space) {
                     return Err(ProtoError::Missing("one space per push"));
                 }
-                self.push_requests.insert(space, p.request_id);
+                self.requests.insert(About::Push(space), p.request_id);
                 ClientFrame::Msg(Outgoing::Push { space, changes })
             }
             Body::Fetch(f) if f.records.is_empty() && is_keys(f.scope.as_ref()) => {
-                ClientFrame::Msg(Outgoing::PullKeys {
-                    space: space_of(f.scope.as_ref())?,
-                    after: cursor_seq(&f.page_token),
+                let space = space_of(f.scope.as_ref())?;
+                self.requests.insert(About::PullKeys(space), f.request_id);
+                ClientFrame::Msg(Outgoing::PullKeys { space, after: cursor_seq(&f.page_token) })
+            }
+            Body::Fetch(f) if f.records.is_empty() => {
+                let space = space_of(f.scope.as_ref())?;
+                self.requests.insert(About::Pull(space), f.request_id);
+                ClientFrame::Msg(Outgoing::Pull { space, after: cursor_seq(&f.page_token) })
+            }
+            Body::Ping(_) => ClientFrame::Msg(Outgoing::Ping),
+            Body::Ephemeral(e) => {
+                let space = SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?);
+                self.requests.insert(About::Ephemeral(space), e.request_id);
+                ClientFrame::Msg(Outgoing::Ephemeral {
+                    space,
+                    channel: e.channel,
+                    payload: e.payload,
+                    ttl_ms: e.ttl_ms,
                 })
             }
-            Body::Fetch(f) if f.records.is_empty() => ClientFrame::Msg(Outgoing::Pull {
-                space: space_of(f.scope.as_ref())?,
-                after: cursor_seq(&f.page_token),
-            }),
-            Body::Ping(_) => ClientFrame::Msg(Outgoing::Ping),
             Body::Subscribe(sub) => ClientFrame::Msg(Outgoing::Subscribe {
                 id: sub.subscription_id,
                 stream: sub.stream,
                 params: params_from_pb(sub.params)?,
+                have: sub.have,
             }),
             Body::Unsubscribe(u) => ClientFrame::Msg(Outgoing::Unsubscribe { id: u.subscription_id }),
             _ => return Ok(None),
@@ -369,20 +477,17 @@ impl ServerCodec {
     /// The frame for a message the server sends. `backend_epoch` and `server_ms` stamp handshakes and pongs.
     pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Incoming::Welcome { server_ms, spaces } => Body::Welcome(pb::Welcome {
+            Incoming::Welcome { server_ms, account, spaces } => Body::Welcome(pb::Welcome {
                 proto_version: PROTO_VERSION,
                 server_time_ms: server_ms,
                 backend_epoch: backend_epoch.to_vec(),
                 limits: None,
-                spaces: spaces
-                    .into_iter()
-                    .map(|s| pb::SpaceGrant { space_id: s.as_bytes().to_vec(), ..pb::SpaceGrant::default() })
-                    .collect(),
-                account_id: Vec::new(),
+                spaces: spaces.into_iter().map(grant_to_pb).collect(),
+                account_id: account.as_bytes().to_vec(),
                 token_expires_in_secs: 0,
             }),
             Incoming::PushResult { space, results } => Body::PushResult(pb::PushResult {
-                request_id: self.push_requests.remove(&space).unwrap_or(0),
+                request_id: self.requests.remove(&About::Push(space)).unwrap_or(0),
                 outcomes: results.into_iter().map(|(c, o)| outcome_to_pb(c, o)).collect::<Result<_, _>>()?,
                 server_time_ms: 0,
             }),
@@ -408,14 +513,25 @@ impl ServerCodec {
                 payload,
                 prev_seq: prev.0,
             }),
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
+                Body::Ephemeral(pb::Ephemeral {
+                    space_id: space.as_bytes().to_vec(),
+                    channel,
+                    device_id: device.as_bytes().to_vec(),
+                    payload,
+                    ttl_ms,
+                    account_id: account.as_bytes().to_vec(),
+                    request_id: 0,
+                })
+            }
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })
             }
-            Incoming::Error { kind, message } => Body::Error(pb::Error {
+            Incoming::Error { kind, message, about } => Body::Error(pb::Error {
                 code: pb::ErrorCode::from(kind) as i32,
                 message,
                 retryable: kind.is_retryable(),
-                request_id: 0,
+                request_id: about.and_then(|a| self.requests.remove(&a)).unwrap_or(0),
                 retry_after_ms: 0,
             }),
             Incoming::StreamError { id, kind, message } => Body::StreamStatus(pb::StreamStatus {
