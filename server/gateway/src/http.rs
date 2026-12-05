@@ -27,8 +27,17 @@ async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
 ) -> impl IntoResponse {
     // Larger frames close the connection (`Limits::max_frame_bytes`).
     let max = gw.server.limiter().limits().max_frame_bytes;
-    ws.protocols(["teisync.v1"]).max_message_size(max).max_frame_size(max).on_upgrade(move |socket| pump(gw, socket))
+    ws.protocols(["teisync.v1"])
+        .max_message_size(max)
+        .max_frame_size(max)
+        // Most connections sit idle between pings; a large frame grows the buffer only while it arrives. The
+        // default (128 KiB, allocated up front) cost each idle connection more than everything else together.
+        .read_buffer_size(READ_BUFFER)
+        .on_upgrade(move |socket| pump(gw, socket))
 }
+
+/// The WebSocket read buffer each connection starts with.
+const READ_BUFFER: usize = 8 * 1024;
 
 /// Moves frames between the socket and the connection task: reading and writing run side by side, so a device
 /// that is slow to read never stops the server from reading it, and the other way round. A write that takes longer
