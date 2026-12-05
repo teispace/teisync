@@ -139,7 +139,8 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
-        .with_state(admin)
+        .with_state(admin.clone())
+        .merge(crate::admin_events::routes(admin))
 }
 
 #[derive(Deserialize)]
@@ -249,7 +250,7 @@ async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
-fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
 }
 
@@ -271,7 +272,7 @@ fn core_fail(e: &CoreError) -> Response {
     }
 }
 
-fn store_fail(e: &StoreError) -> Response {
+pub(crate) fn store_fail(e: &StoreError) -> Response {
     let status = match e {
         StoreError::SpaceNotFound => StatusCode::NOT_FOUND,
         StoreError::SpaceExists => StatusCode::CONFLICT,
@@ -283,7 +284,7 @@ fn store_fail(e: &StoreError) -> Response {
 
 impl<S: SyncStore, A, B> Admin<S, A, B> {
     /// Records an admin action. A failure is logged, not returned: the action already happened.
-    async fn audit(
+    pub(crate) async fn audit(
         &self,
         rid: Option<Extension<RequestId>>,
         tenant: Option<TenantId>,
@@ -307,7 +308,7 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
 
 impl<S, A, B> Admin<S, A, B> {
     /// Fails unless the request carries the admin token.
-    fn guard(&self, headers: &HeaderMap) -> Result<(), Response> {
+    pub(crate) fn guard(&self, headers: &HeaderMap) -> Result<(), Response> {
         if self.allowed(headers) { Ok(()) } else { Err(fail(StatusCode::UNAUTHORIZED, "admin token required")) }
     }
 
@@ -432,7 +433,7 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
