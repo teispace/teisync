@@ -60,6 +60,9 @@ pub(crate) struct Config {
     /// Events for the app's backend: webhooks and pull feeds (design §8.5).
     #[serde(default)]
     pub events: EventsConfig,
+    /// TLS on the main listener; leave out behind a proxy that terminates TLS.
+    #[serde(default)]
+    pub tls: Option<Tls>,
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
@@ -779,6 +782,33 @@ pub(crate) struct Tenant {
     /// `sub` is the account id itself (a UUID). Only for an issuer that is the tenant's sole issuer.
     #[serde(default)]
     pub subject_is_account: bool,
+}
+
+/// `[tls]`: the main listener speaks TLS 1.3 itself (design §7.5).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Tls {
+    /// PEM certificate chain, leaf first.
+    pub cert: std::path::PathBuf,
+    /// PEM private key.
+    pub key: std::path::PathBuf,
+    /// How often the files are read again (0: never), so a renewed certificate needs no restart.
+    #[serde(default = "default_tls_reload")]
+    pub reload_secs: u64,
+}
+
+fn default_tls_reload() -> u64 {
+    3600
+}
+
+impl Tls {
+    pub(crate) fn files(&self) -> teisync_gateway::TlsFiles {
+        teisync_gateway::TlsFiles {
+            cert: self.cert.clone(),
+            key: self.key.clone(),
+            reload: std::time::Duration::from_secs(self.reload_secs),
+        }
+    }
 }
 
 fn default_refresh() -> u64 {

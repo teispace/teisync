@@ -5,6 +5,14 @@ listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
 # schema = "/etc/teisync/schema.toml"
 
+# TLS on the main listener (TLS 1.3 only; X25519MLKEM768, the hybrid post-quantum key exchange, preferred, with
+# X25519 for older clients). Leave out behind a proxy or load balancer that terminates TLS: give that proxy the same
+# settings. The files are read again every reload_secs, so a renewed certificate needs no restart.
+# [tls]
+# cert = "/etc/teisync/tls/fullchain.pem"
+# key = "/etc/teisync/tls/privkey.pem"
+# reload_secs = 3600
+
 [storage]
 # postgres://user:password@host/db, mysql://user:password@host/db (MySQL 8.0.19+) or sqlite:/var/lib/teisync/data.db
 url = "postgres://teisync:teisync@postgres/teisync"

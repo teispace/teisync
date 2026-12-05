@@ -16,7 +16,7 @@ default = ["bundled-sqlite", "ws", "files", "private"]
 bundled-sqlite = ["teisync-store/bundled"]
 ## A built-in WebSocket transport (rustls, webpki roots).
 ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
-## The server's HTTP API (reqwest, rustls with ring), shared by files and private spaces.
+## The server's HTTP API (reqwest, rustls with aws-lc-rs), shared by files and private spaces.
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde_json"]
 ## Files: attach, upload in the background, fetch.
 files = ["http", "dep:teisync-blobs", "tokio/fs", "reqwest/stream", "dep:tokio-util", "dep:sha2"]

@@ -32,6 +32,7 @@ mod queue;
 mod rest;
 mod sessions;
 mod signal;
+mod tls;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,7 @@ pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
 pub use queue::{Bounds, OutRx, OutTx, outbound};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
+pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
