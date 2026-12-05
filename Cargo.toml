@@ -12,7 +12,7 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/teispace/teisync"
 
 [workspace.dependencies]
-teisync-foundation = { path = "crates/foundation", version = "0.1.0" }
+# Internal crates and shared third-party versions are added here as each phase lands.
 
 [workspace.lints.rust]
 unsafe_code = "deny"            # allowed only in the FFI crates, for generated scaffolding
