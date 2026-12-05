@@ -6,6 +6,10 @@ use teisync_schema::{CollectionKind, Schema, sqlite};
 use crate::StoreError;
 
 const ENGINE_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS _ts_blob (blob BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, size INTEGER NOT NULL, \
+     objects TEXT NOT NULL, staged TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, \
+     next_at_ms INTEGER NOT NULL DEFAULT 0, error TEXT, created_ms INTEGER NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_blob_due ON _ts_blob (state, next_at_ms)",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // Per space: the device's last device_seq, the cursor, and the highest server seq applied.
     "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \

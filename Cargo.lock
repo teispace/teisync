@@ -2222,6 +2222,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -2794,7 +2796,11 @@ name = "teisync"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "reqwest",
  "rustls",
+ "serde",
+ "serde_json",
+ "teisync-blobs",
  "teisync-client",
  "teisync-foundation",
  "teisync-merge",
@@ -2809,6 +2815,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
