@@ -220,7 +220,7 @@ message WriteRequest {
   MutationCall mutation = 3;
 }
 
-// A named mutation (`ride.finish@2`).
+// A named mutation (`task.finish@2`).
 message MutationCall {
   // Its name.
   string name = 1;

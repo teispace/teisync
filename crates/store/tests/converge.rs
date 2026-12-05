@@ -11,12 +11,12 @@ use teisync_store::Store;
 
 const SCHEMA: &str = r#"
 version = 1
-[collections.bike]
+[collections.task]
 id = 1
-[collections.bike.fields]
+[collections.task.fields]
 name     = { tag = 1, type = "text" }
-odometer = { tag = 2, type = "i64", merge = "max" }
-rides    = { tag = 3, type = "i64", merge = "counter" }
+score    = { tag = 2, type = "i64", merge = "max" }
+views    = { tag = 3, type = "i64", merge = "counter" }
 tags     = { tag = 4, type = "set<text>" }
 [collections.prefs]
 id = 2
@@ -69,10 +69,10 @@ type Snapshot = Vec<(Vec<u8>, bool, Vec<(String, Value)>)>;
 
 fn snapshot(s: &Store, space: SpaceId) -> Snapshot {
     let mut rows: Vec<_> = s
-        .list(space, "bike", false)
+        .list(space, "task", false)
         .unwrap()
         .into_iter()
-        .chain(s.list(space, "bike", true).unwrap())
+        .chain(s.list(space, "task", true).unwrap())
         .map(|r| (r.id.as_bytes().to_vec(), r.deleted, r.fields.into_iter().collect()))
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -86,25 +86,24 @@ fn two_devices_converge_after_offline_edits() {
     let mut a = device(1_000);
     let mut b = device(1_000);
 
-    let (bike, _) =
-        a.write(space, |w| w.create("bike", [("name", "Commuter".into()), ("odometer", 100i64.into())])).unwrap();
+    let (task, _) = a.write(space, |w| w.create("task", [("name", "Draft".into()), ("score", 100i64.into())])).unwrap();
     server.sync(&mut a, space);
     server.sync(&mut b, space);
-    assert_eq!(b.get(space, "bike", bike).unwrap().unwrap().get("name"), Value::from("Commuter"));
+    assert_eq!(b.get(space, "task", task).unwrap().unwrap().get("name"), Value::from("Draft"));
 
     // Both offline: concurrent edits.
     a.write(space, |w| {
-        w.set("bike", bike, "name", "Daily")?;
-        w.set("bike", bike, "odometer", 250i64)?;
-        w.add("bike", bike, "rides", 2)?;
-        w.set_add("bike", bike, "tags", "city")?;
+        w.set("task", task, "name", "Final")?;
+        w.set("task", task, "score", 250i64)?;
+        w.add("task", task, "views", 2)?;
+        w.set_add("task", task, "tags", "home")?;
         w.kv_put("prefs", b"units", "km", None)
     })
     .unwrap();
     b.write(space, |w| {
-        w.set("bike", bike, "odometer", 240i64)?;
-        w.add("bike", bike, "rides", 3)?;
-        w.set_add("bike", bike, "tags", "touring")?;
+        w.set("task", task, "score", 240i64)?;
+        w.add("task", task, "views", 3)?;
+        w.set_add("task", task, "tags", "work")?;
         w.kv_put("prefs", b"units", "mi", None)?;
         w.append("points", vec![Value::F64(27.7), Value::F64(85.3)]).map(|_| ())
     })
@@ -118,26 +117,26 @@ fn two_devices_converge_after_offline_edits() {
     server.sync(&mut a, space);
 
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
-    let row = a.get(space, "bike", bike).unwrap().unwrap();
-    assert_eq!(row.get("odometer"), Value::I64(250));
-    assert_eq!(row.get("rides"), Value::I64(5));
-    assert_eq!(row.get("tags"), Value::List(vec!["city".into(), "touring".into()]));
+    let row = a.get(space, "task", task).unwrap().unwrap();
+    assert_eq!(row.get("score"), Value::I64(250));
+    assert_eq!(row.get("views"), Value::I64(5));
+    assert_eq!(row.get("tags"), Value::List(vec!["home".into(), "work".into()]));
     assert_eq!(a.kv_get(space, "prefs", b"units").unwrap(), b.kv_get(space, "prefs", b"units").unwrap());
     assert!(a.pending(space, 10).unwrap().is_empty() && b.pending(space, 10).unwrap().is_empty());
 
     // Typed columns are real SQL.
-    let hits = a.query("SELECT name, odometer FROM c_bike WHERE odometer > ?1", &[Value::I64(200)]).unwrap();
-    assert_eq!(hits, vec![vec![Value::from("Daily"), Value::I64(250)]]);
-    let by_name = a.query("SELECT odometer FROM c_bike WHERE name = ?1", &[Value::from("Daily")]).unwrap();
+    let hits = a.query("SELECT name, score FROM c_task WHERE score > ?1", &[Value::I64(200)]).unwrap();
+    assert_eq!(hits, vec![vec![Value::from("Final"), Value::I64(250)]]);
+    let by_name = a.query("SELECT score FROM c_task WHERE name = ?1", &[Value::from("Final")]).unwrap();
     assert_eq!(by_name, vec![vec![Value::I64(250)]], "text arguments bind as text");
     assert_eq!(a.query("SELECT count(*) FROM c_points", &[]).unwrap(), vec![vec![Value::I64(1)]]);
-    assert!(a.query("DELETE FROM c_bike", &[]).is_err());
+    assert!(a.query("DELETE FROM c_task", &[]).is_err());
 
     // A delete converges too.
-    b.write(space, |w| w.delete("bike", bike)).unwrap();
+    b.write(space, |w| w.delete("task", task)).unwrap();
     server.sync(&mut b, space);
     server.sync(&mut a, space);
-    assert!(a.get(space, "bike", bike).unwrap().unwrap().deleted);
+    assert!(a.get(space, "task", task).unwrap().unwrap().deleted);
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }
 
@@ -151,21 +150,21 @@ fn rejected_and_rewritten_changes_are_undone_cleanly() {
         *seen2.lock().unwrap() += t.records.values().map(std::collections::BTreeSet::len).sum::<usize>();
     });
 
-    let (keep, _) = a.write(space, |w| w.create("bike", [("name", "Keep".into())])).unwrap();
-    let (bad, change) = a.write(space, |w| w.create("bike", [("name", "Duplicate".into())])).unwrap();
+    let (keep, _) = a.write(space, |w| w.create("task", [("name", "Keep".into())])).unwrap();
+    let (bad, change) = a.write(space, |w| w.create("task", [("name", "Duplicate".into())])).unwrap();
     a.ack(a.pending(space, 1).unwrap()[0].change_id, Seq(1)).unwrap();
 
     a.reject(change.unwrap(), "invalid", "name taken").unwrap();
-    assert!(a.get(space, "bike", bad).unwrap().is_none());
+    assert!(a.get(space, "task", bad).unwrap().is_none());
     assert_eq!(a.couldnt_sync().unwrap().len(), 1);
-    assert_eq!(a.get(space, "bike", keep).unwrap().unwrap().get("name"), Value::from("Keep"));
+    assert_eq!(a.get(space, "task", keep).unwrap().unwrap().get("name"), Value::from("Keep"));
 
     // The server re-ran a mutation and changed the name it wrote.
-    let ((), ch) = a.write(space, |w| w.set("bike", keep, "name", "keep ")).unwrap();
-    let coll = a.schema().collection("bike").unwrap().id;
-    let tag = a.schema().collection("bike").unwrap().fields["name"].tag;
+    let ((), ch) = a.write(space, |w| w.set("task", keep, "name", "keep ")).unwrap();
+    let coll = a.schema().collection("task").unwrap().id;
+    let tag = a.schema().collection("task").unwrap().fields["name"].tag;
     a.rewritten(ch.unwrap(), Seq(2), vec![Op::Set { coll, rec: keep, tag, value: "Keep".into() }]).unwrap();
-    assert_eq!(a.get(space, "bike", keep).unwrap().unwrap().get("name"), Value::from("Keep"));
+    assert_eq!(a.get(space, "task", keep).unwrap().unwrap().get("name"), Value::from("Keep"));
     assert_eq!(a.pending(space, 10).unwrap(), vec![]);
     assert!(*seen.lock().unwrap() >= 4);
 }
@@ -199,24 +198,24 @@ fn adds_in_one_transaction_sum_on_the_writer_too() {
     let mut server = FakeServer::default();
     let mut a = device(1_000);
     let mut b = device(1_000);
-    let (bike, _) = a
+    let (task, _) = a
         .write(space, |w| {
-            let id = w.create("bike", [("name", "x".into()), ("rides", 5i64.into())])?;
-            w.add("bike", id, "rides", 2)?;
-            w.add("bike", id, "rides", -1)?;
+            let id = w.create("task", [("name", "x".into()), ("views", 5i64.into())])?;
+            w.add("task", id, "views", 2)?;
+            w.add("task", id, "views", -1)?;
             Ok(id)
         })
         .unwrap();
-    assert_eq!(a.get(space, "bike", bike).unwrap().unwrap().get("rides"), Value::I64(6));
+    assert_eq!(a.get(space, "task", task).unwrap().unwrap().get("views"), Value::I64(6));
     a.write(space, |w| {
-        w.add("bike", bike, "rides", 3)?;
-        w.add("bike", bike, "rides", 4)
+        w.add("task", task, "views", 3)?;
+        w.add("task", task, "views", 4)
     })
     .unwrap();
-    assert_eq!(a.get(space, "bike", bike).unwrap().unwrap().get("rides"), Value::I64(13));
+    assert_eq!(a.get(space, "task", task).unwrap().unwrap().get("views"), Value::I64(13));
     server.sync(&mut a, space);
     server.sync(&mut b, space);
-    assert_eq!(b.get(space, "bike", bike).unwrap().unwrap().get("rides"), Value::I64(13));
+    assert_eq!(b.get(space, "task", task).unwrap().unwrap().get("views"), Value::I64(13));
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }
 
@@ -228,13 +227,13 @@ fn a_restore_before_the_create_keeps_its_stamp() {
     let mut server = FakeServer::default();
     let mut a = device(1_000);
     let mut b = device(5_000);
-    let bike = teisync_foundation::RecordId::from_bytes([3; 16]);
+    let task = teisync_foundation::RecordId::from_bytes([3; 16]);
     // a deletes early; b restores later (a newer stamp); b hears of the delete only afterwards.
-    a.write(space, |w| w.delete("bike", bike)).unwrap();
-    b.write(space, |w| w.restore("bike", bike)).unwrap();
+    a.write(space, |w| w.delete("task", task)).unwrap();
+    b.write(space, |w| w.restore("task", task)).unwrap();
     server.sync(&mut a, space);
     server.sync(&mut b, space);
     server.sync(&mut a, space);
-    assert!(!b.get(space, "bike", bike).unwrap().unwrap().deleted, "the newer restore wins");
+    assert!(!b.get(space, "task", task).unwrap().unwrap().deleted, "the newer restore wins");
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }

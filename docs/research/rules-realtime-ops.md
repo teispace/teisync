@@ -45,7 +45,7 @@ GitHub on 2026-12-05. Where this note and design.md disagree, design.md wins unt
 
 **Three layers, all in the schema bundle, all compiled once:**
 
-1. **Roles per space kind.** A space has a `kind` (declared by the app: `family`, `garage`, `club`, `calendar`,
+1. **Roles per space kind.** A space has a `kind` (declared by the app: `family`, `team`, `club`, `calendar`,
    `feed`). The kind fixes the mode, the role list, who can invite and who can change roles. A member has exactly
    one role per space. Role names are strings in the schema, numbered with stable `u16` role ids on the wire
    **[frozen]**.
@@ -56,7 +56,7 @@ GitHub on 2026-12-05. Where this note and design.md disagree, design.md wins unt
    member device for private spaces.
 
 **Why not adopt an engine.** Cedar and OpenFGA answer "may principal P do action A on resource R", which suits the
-admin API and maybe Tithipatra org policies later. Sync rules also need *old vs new record*, *which fields changed*,
+admin API and maybe organisation policies later. Sync rules also need *old vs new record*, *which fields changed*,
 *field projection per role*, and they must run identically on a phone. A matrix plus a CEL subset says all of that,
 and a ~1,500-line interpreter fits the size budget.
 
@@ -108,16 +108,16 @@ invite = ["owner", "adult"]
 change_roles = ["owner"]
 history_for_new_members = true
 
-[space_kinds.club]                     # Teiride riding club: server checks rosters and uniqueness
+[space_kinds.club]                     # a club: server checks rosters and uniqueness
 mode = "readable"
-roles = { owner = 1, captain = 2, rider = 3, guest = 4 }
-invite = ["owner", "captain"]
+roles = { owner = 1, organiser = 2, member = 3, guest = 4 }
+invite = ["owner", "organiser"]
 
-[space_kinds.calendar_org]             # Tithipatra organisation calendar
+[space_kinds.calendar_org]             # an organisation's calendar
 mode = "readable"
 roles = { admin = 1, editor = 2, member = 3, guest = 4 }
 
-[collections.ride.rules]
+[collections.task.rules]
 read   = "*"                                   # every role
 create = ["owner", "adult", "child"]
 update = "role in ['owner','adult'] || old.created_by == account"
@@ -182,7 +182,7 @@ and kind (`records` or `window`). The compiler normalises `where` into a conjunc
 
 | Term shape | Becomes | Example |
 |---|---|---|
-| `record.f == P` or `P in record.f` (P built from params/auth/lookups) | **Partition key**: bucket id = `H(stream, plan_version, space, role_class, key values)` | `record.ride == params.ride` |
+| `record.f == P` or `P in record.f` (P built from params/auth/lookups) | **Partition key**: bucket id = `H(stream, plan_version, space, role_class, key values)` | `record.post == params.post` |
 | Term on `record` only | **Row filter**, evaluated when a change is written into buckets | `record.kind == 'public'` |
 | Term on params/auth only | **Subscription check**, evaluated once at subscribe | `params.limit <= 200` |
 | `P` from a lookup collection | **Parameter index**: a server-maintained map from lookup rows to bucket keys | `record.author in lookup('follow', 'followee', where: follower == account)` |
@@ -213,11 +213,11 @@ where  = "collection.load in ['instant', 'pinned']"
 auto = true
 priority = 0
 
-[streams.ride_points]               # lazy GPS chunks of one ride (private space)
-source = "ride_point_chunk"         # append collection
+[streams.trip_points]               # lazy GPS chunks of one trip (private space)
+source = "trip_point_chunk"         # append collection
 spaces = "member"
-params = { ride = "uuid" }
-where  = "record.exposed.ride == params.ride"     # `ride` is an exposed, blinded field
+params = { trip = "uuid" }
+where  = "record.exposed.trip == params.trip"     # `trip` is an exposed, blinded field
 priority = 2
 ttl = "7d"
 
@@ -280,17 +280,17 @@ starts when the last handle drops (Zero's TTL rule).
   state, never written to the database or backups, and dropped at TTL (default 5 min, max 1 h).
 - **Demand-driven publishing (the battery win).** The server tracks watchers per `(space, channel)` (devices that
   sent `Watch{channel}` with the app in the foreground) and sends the publisher `Demand{channel, watchers,
-  suggested_interval}` when the count crosses zero. With no watchers, a rider's phone publishes every 60–300 s (or
+  suggested_interval}` when the count crosses zero. With no watchers, a sharer's phone publishes every 60–300 s (or
   only on significant change); with watchers, every 3–5 s while moving and on change while still. A family where
   nobody looks costs almost nothing.
 - **Background publishing:** a phone in the background posts location through the HTTP fallback (`POST
   /v1/ephemeral`) from its location callback; no socket needed. **Watchers in the background get nothing:** never one
   push per location update. They read the latest-value cache when they open the app.
-- **Durable when it matters:** "share my ride" history and SOS are **records** (append collection and a `sos`
+- **Durable when it matters:** "share my trip" history and SOS are **records** (append collection and a `sos`
   collection), not ephemeral. Ephemeral is for "where is she now", typing and presence.
 - **Presence** comes from sockets: the gateway knows which devices are connected. Presence state = `{device, status,
   last_active_bucket}` kept as Valkey keys with TTL refreshed by Ping; join/leave diffs published on the space's
-  ephemeral channel. Rich presence (status text, "riding") is a sealed payload in a `presence` channel. No CRDT
+  ephemeral channel. Rich presence (status text, "driving") is a sealed payload in a `presence` channel. No CRDT
   needed: one key per device, TTL decides.
 - **E2EE:** payload = XChaCha20-Poly1305 under `HKDF(EK[n], "teisync/v1/ephemeral")`, AAD = `(space, channel, epoch,
   sender_device, counter)`, signed with the device key (Ed25519, ~50 µs, cheap at these rates). The counter (inside
@@ -298,7 +298,7 @@ starts when the last handle drops (Zero's TTL rule).
   signature (`sign = false`). Payloads are padded to the channel's `max_bytes`.
 - **Rate limits** are enforced by the gateway per `(device, channel)` with `governor` (GCRA): excess frames are
   dropped silently (ephemeral data is lossy by contract), and repeat offenders get `retry_after`.
-- **Cost.** A family of 5, one rider moving, 4 watchers at 5 s: 0.2 msg/s in, 0.8 msg/s out, ~250 B each. 100,000
+- **Cost.** A family of 5, one person moving, 4 watchers at 5 s: 0.2 msg/s in, 0.8 msg/s out, ~250 B each. 100,000
   such families with 10 % active ≈ 8,000 msg/s out at peak, well within one Valkey shard and a few gateways. The
   latest-value cache for 1 M devices at 300 B is ~300 MB.
 
@@ -382,7 +382,7 @@ latest = { ttl_s = 120 }
      device and sends it. The extension decrypts with no network: fast and reliable. WhatsApp-like.
 - **Collapse and coalescing:** `apns-collapse-id` / FCM `collapse_key` = `base32(HMAC(tenant_push_secret, space ‖
   kind))[..20]`, so a burst of chat messages shows the latest and Apple/Google can't link the id to a space across
-  tenants. Silent pushes: at most one per device per 15 min (Tithipatra rule); alert pushes: per `(device, space)`
+  tenants. Silent pushes: at most one per device per 15 min (an earlier in-house rule); alert pushes: per `(device, space)`
   token bucket (e.g. 10/min, then one summary push).
 - **Priorities:** `message`, `mention`, `invite` → alert, high/10. `sync` → background, normal/5. `sos` → alert,
   high/10, `interruption-level: critical` when the app holds the entitlement, else `time-sensitive`; on Android a
@@ -390,7 +390,7 @@ latest = { ttl_s = 120 }
 - **SOS** is a record in a `sos` collection plus `notify = "sos"`. Retries with backoff until each recipient device
   acks (`Ack{sos_id}` over the socket or HTTP), with an SMS or call hook (§5) as a backend option after N minutes.
 - **Live Activities:** the device updates its own Live Activity locally while it runs. Remote Live Activity pushes are
-  opt-in per space kind and may carry only coarse, user-approved fields (e.g. "Riding, ETA 12 min"), because the
+  opt-in per space kind and may carry only coarse, user-approved fields (e.g. "On the way, ETA 12 min"), because the
   content is plaintext to the server and Apple. Documented in the privacy manifest.
 - **Crates:** [`apns-h2`](https://github.com/threema-ch/apns-h2) 0.11.0 (MIT; Threema's maintained fork of `a2`) over
   HTTP/2; FCM v1 is a ~200-line client on `reqwest` + [`gcp_auth`](https://crates.io/crates/gcp_auth) 0.13.0 (MIT)
@@ -497,8 +497,8 @@ space_kind = "shop"
 handler = "backend"
 timeout = "10m"                    # then rejected with `retryable`
 
-[mutations."ride.publish@1"]
-handler = "wasm:social#publish_ride"
+[mutations."post.publish@1"]
+handler = "wasm:social#publish_post"
 ```
 
 ---
@@ -652,7 +652,7 @@ PowerSync and Electric publish benchmark pages; FoundationDB's simulation and Ti
 - **Transports:** [iroh](https://github.com/n0-computer/iroh) 1.6.0 (MIT OR Apache-2.0; QUIC, hole-punching, relays,
   `iroh-gossip`) is the likely pick: dialing by public key fits our device keys. libp2p 0.57 (MIT) is broader and
   heavier. LAN discovery with `mdns-sd` 0.22; Bluetooth through host ports (CoreBluetooth, Android BLE), not
-  `btleplug`, on phones. Rider groups on a mountain road with no signal are the use case.
+  `btleplug`, on phones. Groups travelling together with no signal (hiking, a convoy) are the use case.
 - **What must stay open now:**
   1. Merge stays order-independent (HLC, design §3) — already so.
   2. Change sets are self-contained, signed and carry `device_seq` + `prev_hash`, so peers exchange **per-device heads**
@@ -687,7 +687,7 @@ PowerSync and Electric publish benchmark pages; FoundationDB's simulation and Ti
 ## 11. Spikes to add before B6
 
 1. Rule IR interpreter: size on iOS arm64 (target < 150 KB), differential fuzz against `cel` 0.16.
-2. Stream compiler on the example streams in §2.3: bucket counts for a Teiride-sized tenant (1 M accounts, 50 follows
+2. Stream compiler on the example streams in §2.3: bucket counts for a large social tenant (1 M accounts, 50 follows
    each).
 3. Notification extension: decrypt a sealed preview with `teisync-push` + HPKE; measure RSS under 24 MB; test the
    filtering entitlement.

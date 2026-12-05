@@ -196,7 +196,7 @@ mod tests {
             device: DeviceId::new_random(),
             device_seq: 1,
             hlc: Hlc::from_u64(1 << 20),
-            collection: "ride",
+            collection: "note",
             prev_hash: [0; 32],
             exposed: BTreeMap::new(),
             body,
@@ -207,11 +207,11 @@ mod tests {
     fn seal_open_and_tamper() {
         let key = EpochKey::generate(SpaceId::new_v7(1), 3).unwrap();
         let dev = DeviceKeys::generate().unwrap();
-        let s = SealedChange::seal(&key, &dev, &input(b"hello ride")).unwrap();
+        let s = SealedChange::seal(&key, &dev, &input(b"hello note")).unwrap();
         assert_eq!(s.ciphertext.len(), 256 + 16);
         assert_eq!(s.header.size_class, 8);
         s.verify(&dev.public().sign).unwrap();
-        assert_eq!(s.open(&key, &dev.public().sign).unwrap(), b"hello ride");
+        assert_eq!(s.open(&key, &dev.public().sign).unwrap(), b"hello note");
 
         let mut t = s.clone();
         t.ciphertext[0] ^= 1;

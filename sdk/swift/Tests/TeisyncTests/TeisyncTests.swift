@@ -110,7 +110,7 @@ final class TeisyncTests: XCTestCase {
             [
                 .set("note", id: id, "body", .text("final")),
                 .add("note", id: id, "likes", 3),
-                .setAdd("note", id: id, "tags", .text("ride")),
+                .setAdd("note", id: id, "tags", .text("work")),
                 .setAdd("note", id: id, "tags", .text("gone")),
                 .setRemove("note", id: id, "tags", .text("gone")),
                 .put("note", id: id, "meta", key: "mood", .text("sunny")),
@@ -124,7 +124,7 @@ final class TeisyncTests: XCTestCase {
         let row = try await client.get(space: space, collection: "note", id: id)
         XCTAssertEqual(row?.fields["body"]?.textValue, "final")
         XCTAssertEqual(row?.fields["likes"]?.i64Value, 3)
-        XCTAssertEqual(row?.fields["tags"]?.listValue.items.map(\.textValue), ["ride"])
+        XCTAssertEqual(row?.fields["tags"]?.listValue.items.map(\.textValue), ["work"])
         XCTAssertEqual(row?.fields["meta"]?.mapValue.entries["mood"]?.textValue, "sunny")
         XCTAssertNil(row?.fields["meta"]?.mapValue.entries["drop"])
         let kv = try await client.kvEntries(space: space, collection: "prefs")
@@ -143,8 +143,8 @@ final class TeisyncTests: XCTestCase {
 
     func testWindowsAreKeptOnTheDevice() async throws {
         let client = try TeisyncClient(schema: schema)
-        let id = try await client.subscribe(stream: "comments", params: ["ride": .text("r1")])
-        let again = try await client.subscribe(stream: "comments", params: ["ride": .text("r1")])
+        let id = try await client.subscribe(stream: "comments", params: ["post": .text("p1")])
+        let again = try await client.subscribe(stream: "comments", params: ["post": .text("p1")])
         XCTAssertEqual(id, again)
         let window = try await client.window(id)
         XCTAssertEqual(window?.stream, "comments")
@@ -167,7 +167,7 @@ final class TeisyncTests: XCTestCase {
         let inlineBytes = try await client.fetch(inline)
         XCTAssertEqual(inlineBytes, Data("tiny".utf8))
         let photo = Data((0..<50_000).map { UInt8($0 % 251) })
-        let value = try await client.attach(space: space, photo, mediaType: "image/jpeg", name: "ride.jpg")
+        let value = try await client.attach(space: space, photo, mediaType: "image/jpeg", name: "photo.jpg")
         try await client.write(space: space, [.create("note", ["photo": value])])
         let state = try await client.uploadState(value)
         XCTAssertEqual(state?.phase, .queued)
@@ -202,8 +202,8 @@ final class TeisyncTests: XCTestCase {
         }
 
         let tenant = newSpace()
-        let account = try await client.accountID(tenant: tenant, issuer: "https://auth.test", subject: "rider-1")
-        let same = try await client.accountID(tenant: tenant, issuer: "https://auth.test", subject: "rider-1")
+        let account = try await client.accountID(tenant: tenant, issuer: "https://auth.test", subject: "user-1")
+        let same = try await client.accountID(tenant: tenant, issuer: "https://auth.test", subject: "user-1")
         XCTAssertEqual(account.count, 16)
         XCTAssertEqual(account, same)
         let personal = try await client.personalSpace(tenant: tenant, account: account)

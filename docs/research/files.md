@@ -64,7 +64,7 @@ cryptography](https://proton.me/blog/drive-cryptography-update).
 | Mode | Server reads bytes | Transport | Chunking | Use |
 |---|---|---|---|---|
 | **`direct`** | Yes | Presigned single PUT (≤ 64 MiB) or presigned S3 multipart (larger); browser can use presigned POST with `content-length-range` | Multipart parts (8–64 MiB) | Public media: reels, post photos, profile photos, business listings; anything needing server transcoding, moderation or CDN delivery |
-| **`sealed`** (default in private spaces) | No | Presigned PUT per chunk object | Fixed 4 MiB plaintext chunks | Papers, medical documents, chat media, ride tracks, exports |
+| **`sealed`** (default in private spaces) | No | Presigned PUT per chunk object | Fixed 4 MiB plaintext chunks | Documents, medical records, chat media, recorded tracks, exports |
 | **`sealed_cdc`** | No | Same | Keyed FastCDC (min 512 KiB, avg 2 MiB, max 8 MiB) | Large files edited in place (backups, a growing archive, document versions); dedupe inside a space |
 | `inline` | Per space mode | Inside the change | — | Files ≤ 16 KiB (a signature image, a tiny GPX), carried in the record itself |
 
@@ -84,9 +84,9 @@ successor) is watched; supported by Apple's URLSession since iOS 17.
 Schema:
 
 ```toml
-[collections.paper]
+[collections.document]
 mode = "inherit"                       # private in a private space
-[collections.paper.fields.front_photo]
+[collections.document.fields.scan]
 kind = "blob"
 upload = "sealed"
 variants = ["thumb_256", "preview_1024"]
@@ -116,8 +116,8 @@ BlobRef
   url_hint       optional CDN path for public variants
 ```
 
-- **One blob, many references:** forwarding a chat photo or attaching the same paper to two bikes copies the
-  `BlobRef` (with its file key). No re-upload, no re-encryption. Moving a record to another space or selling a bike
+- **One blob, many references:** forwarding a chat photo or attaching the same document to two projects copies the
+  `BlobRef` (with its file key). No re-upload, no re-encryption. Moving a record to another space or handing a project over
   copies the `BlobRef` into the new space's encrypted change; the server is told only "space B now also holds blob
   X" (`blob.share`), and the object stays where it is.
 - **Records sync before their bytes.** The mutation referencing a blob can be pushed while the upload runs; other
@@ -212,7 +212,7 @@ ChunkObject (stored at  {prefix}/{space_id}/c/{hex(SHA-256(entire object))})
   manifest.
 - **Range reads:** byte offset `o` in the plaintext maps to chunk `o / 4 MiB` and segment `(o mod 4 MiB) / 64 KiB`;
   fetch that segment with an HTTP `Range` on the chunk object and decrypt. Overhead is 16 B per 64 KiB (0.02%).
-- **Compression:** zstd before chunking for compressible types (GPS tracks, OBD logs, JSON exports), flagged in the
+- **Compression:** zstd before chunking for compressible types (GPS tracks, sensor logs, JSON exports), flagged in the
   manifest; never for already-compressed media.
 
 ### 5.3 Manifest
@@ -283,7 +283,7 @@ Playback streams through a local decrypting source: iOS `AVAssetResourceLoaderDe
 (or a loopback HTTP server for AirPlay), Android Media3 custom `DataSource`, web a Service Worker that decrypts
 `Range` requests. Seeking is cheap because of 64 KiB segments (§5.2). Client-side HLS segmentation of sealed video
 (encrypting each segment as its own blob) is possible later for adaptive playback but not needed for chat clips and
-ride videos.
+screen recordings.
 
 Sources: [S3 multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html),
 [R2 multipart](https://developers.cloudflare.com/r2/objects/multipart-objects/), [Mux direct
@@ -433,5 +433,5 @@ are immutable and safe to cache anywhere, including a public CDN behind signed U
   first; the state machine supports both.
 - Whether chat media should default to `sealed` with a short retention (WhatsApp-style) and how that interacts with
   forwards (shared holders keep it alive).
-- Teiride-specific: ride tracks as `sealed` with zstd (compressible) vs as `append` records; probably blobs for full
-  point streams and records for summaries (cloud-sync §5).
+- Location tracks (an app's choice): `sealed` with zstd (compressible) vs `append` records; probably blobs for full
+  point streams and records for summaries.

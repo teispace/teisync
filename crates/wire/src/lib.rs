@@ -203,7 +203,7 @@ fn window_from_pb(w: pb::Window) -> Result<Incoming, ProtoError> {
 pub struct ClientCodec {
     /// The auth token sent in `Hello`.
     pub auth_token: String,
-    /// This client's build, such as `teiride-ios/2.3.1`.
+    /// This client's build, such as `notes-ios/2.3.1`.
     pub client_build: String,
     backend_epoch: [u8; 16],
     next_request: u64,

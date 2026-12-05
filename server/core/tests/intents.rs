@@ -58,7 +58,7 @@ async fn an_offline_like_lands_once() {
 
     // The app's backend posts.
     let post = RecordId::new_v7(1);
-    let create = Op::Create { coll: POST, rec: post, fields: vec![(FieldTag(3), Value::from("first ride"))] };
+    let create = Op::Create { coll: POST, rec: post, fields: vec![(FieldTag(3), Value::from("first post"))] };
     let pushed = server.write_as_server(tenant, space, vec![create]).await.unwrap();
     assert_eq!(plain(&pushed.accepted[0].1).device_id, server_device(tenant));
 

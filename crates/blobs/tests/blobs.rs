@@ -166,7 +166,7 @@ fn bad_cdc_bounds_are_invalid() {
 
 #[test]
 fn blob_ref_encoding_round_trips() {
-    let (mut blob, _, _) = seal(&data(1000, 12)[..], SealOptions::new("image/jpeg").with_name("ride.jpg")).unwrap();
+    let (mut blob, _, _) = seal(&data(1000, 12)[..], SealOptions::new("image/jpeg").with_name("photo.jpg")).unwrap();
     blob.thumbhash = Some(vec![1, 2, 3]);
     blob.dims = Some(Dims { width: 4032, height: 3024 });
     let thumb = inline(data(500, 13), "image/webp", None).unwrap();

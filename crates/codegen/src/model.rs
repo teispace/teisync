@@ -84,7 +84,7 @@ pub(crate) fn is_identifier(s: &str) -> bool {
     c.next().is_some_and(|f| f.is_ascii_alphabetic()) && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// `ride_log` → `RideLog`.
+/// `task_log` → `TaskLog`.
 fn upper_camel(s: &str) -> String {
     s.split('_')
         .filter(|p| !p.is_empty())
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(upper_camel("ride_log"), "RideLog");
+        assert_eq!(upper_camel("task_log"), "TaskLog");
         assert_eq!(lower_camel("started_at"), "startedAt");
         assert_eq!(lower_camel("x"), "x");
         assert!(is_identifier("a_1") && !is_identifier("1a") && !is_identifier("a-b") && !is_identifier(""));

@@ -7,7 +7,7 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * A named mutation (`ride.finish&#64;2`).
+ * A named mutation (`task.finish&#64;2`).
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.MutationCall}
@@ -279,7 +279,7 @@ public  final class MutationCall extends
 
   /**
    * <pre>
-   * A named mutation (`ride.finish&#64;2`).
+   * A named mutation (`task.finish&#64;2`).
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.MutationCall}

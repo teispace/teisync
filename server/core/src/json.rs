@@ -1,10 +1,10 @@
 //! Ops as JSON, named by the schema, for backends in any language:
 //!
 //! ```json
-//! [{"op": "create", "collection": "post", "id": "0193…", "fields": {"body": "First ride"}},
+//! [{"op": "create", "collection": "post", "id": "0193…", "fields": {"body": "First post"}},
 //!  {"op": "set", "collection": "post", "id": "0193…", "field": "body", "value": "Edited"},
 //!  {"op": "add", "collection": "post", "id": "0193…", "field": "likes", "delta": 1},
-//!  {"op": "set_add", "collection": "post", "id": "0193…", "field": "tags", "value": "ride"},
+//!  {"op": "set_add", "collection": "post", "id": "0193…", "field": "tags", "value": "work"},
 //!  {"op": "delete", "collection": "post", "id": "0193…"},
 //!  {"op": "restore", "collection": "post", "id": "0193…"}]
 //! ```
@@ -152,13 +152,13 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
         let j = serde_json::json!([
             {"op": "create", "collection": "post", "id": id, "fields": {"body": "hi"}},
             {"op": "add", "collection": "post", "id": id, "field": "likes", "delta": 2},
-            {"op": "set_add", "collection": "post", "id": id, "field": "tags", "value": "ride"},
+            {"op": "set_add", "collection": "post", "id": id, "field": "tags", "value": "work"},
             {"op": "delete", "collection": "post", "id": id}
         ]);
         let ops = ops_from_json(&schema, &j).unwrap();
         assert!(matches!(&ops[0], Op::Create { fields, .. } if fields == &vec![(FieldTag(3), Value::from("hi"))]));
         assert!(matches!(ops[1], Op::Add { tag: FieldTag(1), delta: 2, .. }));
-        assert!(matches!(&ops[2], Op::SetAdd { elem: Value::Text(t), .. } if t == "ride"));
+        assert!(matches!(&ops[2], Op::SetAdd { elem: Value::Text(t), .. } if t == "work"));
         assert!(matches!(ops[3], Op::Delete { .. }));
 
         for bad in [
