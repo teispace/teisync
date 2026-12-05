@@ -7,8 +7,8 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
+    FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
     OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
     SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredWindow, SyncStore,
 };

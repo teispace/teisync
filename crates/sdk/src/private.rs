@@ -177,11 +177,11 @@ impl Keys {
         let url = format!("{}/v1/account/box", self.url);
         match json(self.http.get(url).bearer_auth(self.token()).send().await).await {
             Ok(out) => {
-                let bytes = out
-                    .get("box")
-                    .and_then(|c| c.as_str())
-                    .and_then(unhex)
-                    .ok_or_else(|| Error::Server { status: 502, message: "the server sent no box".into(), kind: None })?;
+                let bytes = out.get("box").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| Error::Server {
+                    status: 502,
+                    message: "the server sent no box".into(),
+                    kind: None,
+                })?;
                 Ok(Some(AccountBox::from_bytes(&bytes).map_err(keys_err)?))
             }
             Err(Error::Server { status: 404, .. }) => Ok(None),
