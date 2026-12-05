@@ -1035,6 +1035,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-wire"
+version = "0.1.0"
+dependencies = [
+ "teisync-client",
+ "teisync-foundation",
+ "teisync-merge",
+ "teisync-proto",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
