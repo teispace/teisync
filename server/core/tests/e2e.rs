@@ -23,6 +23,11 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, stars = { tag = 2, type = "i64", merge = "counter" } }
+"#;
+
+/// [`SCHEMA`] plus rides that own a track (design §9b). Series live only in the log, so this schema turns
+/// retention off.
+const SERIES: &str = r#"
 [collections.ride]
 id = 2
 fields = { name = { tag = 1, type = "text" } }
@@ -73,11 +78,15 @@ struct World {
 
 impl World {
     async fn new(accounts: &[AccountId]) -> Self {
+        Self::with_schema(accounts, SCHEMA).await
+    }
+
+    async fn with_schema(accounts: &[AccountId], schema: &str) -> Self {
         let clock = Arc::new(AtomicU64::new(10_000));
         let db = TempDb(std::env::temp_dir().join(format!("teisync-core-{}.db", uuid::Uuid::new_v4())));
         let store = SqliteStore::open(&db.0).await.unwrap();
         store.migrate().await.unwrap();
-        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        let schema = Arc::new(Schema::from_toml(schema).unwrap());
         let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(Wall(clock.clone())));
         let devs = accounts
             .iter()
@@ -567,7 +576,7 @@ fn series_keys(
 async fn a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(mode: SpaceMode) {
     use teisync_store::SeriesRange;
     let account = AccountId::new_random();
-    let mut w = World::new(&[account, account]).await;
+    let mut w = World::with_schema(&[account, account], &format!("{SCHEMA}{SERIES}")).await;
     let space = w.space(mode, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
     if mode == SpaceMode::Private {
         w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
@@ -579,6 +588,8 @@ async fn a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(mode: SpaceMod
     let series = teisync_storage::SeriesKey { coll: TRACK, parent: ride };
     assert_eq!(store.series_chunks(tenant, space, series, None, 100).await.unwrap().len(), 24);
     let full = store.space(tenant, space).await.unwrap().unwrap().bytes;
+    // Chunks live only in the log, so the server can't answer for this space from records (no retention).
+    assert!(!w.server.keeps_records(&store.space(tenant, space).await.unwrap().unwrap()));
 
     // The second device reads minute 30 to 35, and pages through the whole track 1000 points at a time.
     let r = SeriesRange { from: Some(1_800_000), to: Some(2_100_000), limit: 0 };
@@ -638,7 +649,7 @@ async fn a_ride_track_in_a_private_space() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_checks_series_ops() {
     let account = AccountId::new_random();
-    let mut w = World::new(&[account]).await;
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{SERIES}")).await;
     let space =
         w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
     w.act(0, Event::Start).await;
@@ -705,4 +716,81 @@ async fn the_server_checks_series_ops() {
     // The server materialised the ride and nothing of its track.
     let page = w.server.store().snapshot_page(w.tenant, space, TRACK, None, 10).await.unwrap();
     assert_eq!(page.records.len(), 0);
+}
+
+/// Past the history window the server drops the log (§6.5): a device that was offline below the new floor, and a
+/// brand-new one, bootstrap from the space's records, page by page. The offline device keeps and pushes what it
+/// wrote, deletes stay deleted, and everyone converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devices_behind_the_floor_bootstrap_from_the_snapshot_and_keep_their_outbox() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account, account]).await;
+    // Two records a page, so the snapshot takes several.
+    let schema = w.server.schema().cloned();
+    let config = teisync_server_core::Config { pull_rows: 2, ..teisync_server_core::Config::default() };
+    w.server = Server::new(w.server.store().clone(), schema, Arc::new(Wall(w.clock.clone()))).with_config(config);
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let mut notes = Vec::new();
+    for i in 0..5 {
+        let (n, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", format!("n{i}").into())])).unwrap();
+        notes.push(n);
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.get(space, "note", notes[4]).unwrap().unwrap().get("body"), Value::from("n4"));
+
+    // Device 1 goes offline and writes: an edit and a new note.
+    let now = w.now();
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, now, Event::Disconnected).unwrap();
+    d.session = None;
+    w.clock.store(20_000, Ordering::Relaxed);
+    w.devs[1].store.write(space, |x| x.set("note", notes[0], "body", "offline edit")).unwrap();
+    let (mine, _) = w.devs[1].store.write(space, |x| x.create("note", [("body", "offline new".into())])).unwrap();
+
+    // Meanwhile device 0 deletes one, edits one and adds more.
+    w.clock.store(21_000, Ordering::Relaxed);
+    w.devs[0].store.write(space, |x| x.delete("note", notes[1])).unwrap();
+    w.devs[0].store.write(space, |x| x.set("note", notes[2], "body", "edited")).unwrap();
+    for i in 5..8 {
+        let (n, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", format!("n{i}").into())])).unwrap();
+        notes.push(n);
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+
+    // The window passes: everything stamped before now goes.
+    w.clock.store(100_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    let dropped = w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap();
+    assert_eq!(dropped, 10);
+    let head = w.server.store().space_head(w.tenant, space).await.unwrap();
+    assert_eq!((head.seq, head.floor), (Seq(10), Seq(11)));
+    // A second pass has nothing left to drop; private spaces are never compacted.
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap(), 0);
+    let private = teisync_storage::SpaceInfo { mode: SpaceMode::Private, ..info };
+    assert!(!w.server.keeps_records(&private));
+
+    // Device 1 returns, and device 2 starts fresh.
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    w.act(2, Event::Start).await;
+    w.act(0, Event::Tick).await;
+
+    for (i, d) in w.devs.iter().enumerate() {
+        let body = |n| d.store.get(space, "note", n).unwrap().map(|r| r.get("body"));
+        assert_eq!(body(notes[0]), Some(Value::from("offline edit")), "device {i}");
+        let trash: Vec<_> = d.store.list(space, "note", true).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(trash, vec![notes[1]], "device {i}: deleted stays deleted");
+        assert_eq!(d.store.list(space, "note", false).unwrap().len(), 8, "device {i}");
+        assert_eq!(body(notes[2]), Some(Value::from("edited")), "device {i}");
+        assert_eq!(body(notes[7]), Some(Value::from("n7")), "device {i}");
+        assert_eq!(body(mine), Some(Value::from("offline new")), "device {i}");
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![], "device {i}");
+        assert_eq!(d.store.applied_seq(space).unwrap(), Seq(12), "device {i}");
+    }
 }

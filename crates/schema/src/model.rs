@@ -220,6 +220,12 @@ impl Collection {
         self.field_by_tag(tag).map(|f| f.merge)
     }
 
+    /// Whether the collection's data lives only in the change log: key-value entries and series chunks, which a
+    /// server doesn't fold into records (so it can't bootstrap a device from records without them).
+    pub fn log_only(&self) -> bool {
+        self.kind == CollectionKind::Kv || (self.kind == CollectionKind::Append && self.parent.is_some())
+    }
+
     /// The append collections whose series belong to records of this collection and go when one is deleted.
     pub fn cascades<'a>(&'a self, schema: &'a Schema) -> impl Iterator<Item = &'a Collection> + 'a {
         schema.collections.values().filter(move |c| {

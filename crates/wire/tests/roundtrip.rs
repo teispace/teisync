@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use teisync_client::{
-    About, Envelope, Incoming, Keyring, MemoryKeyring, NoKeys, Outgoing, PushOutcome, SealError, open, seal,
+    About, Envelope, Incoming, Keyring, MemoryKeyring, NoKeys, Outgoing, PushOutcome, SealError, SnapshotPos, open,
+    seal,
 };
 use teisync_crypto::keys::{DeviceKeys, EpochKey};
 use teisync_foundation::{
@@ -37,6 +38,30 @@ fn to_server(c: &mut ClientCodec, s: &mut ServerCodec, m: Outgoing) -> ClientFra
 fn to_client(c: &mut ClientCodec, s: &mut ServerCodec, m: Incoming) -> Incoming {
     let bytes = encode_frame(&s.encode(m, [9; 16]).unwrap());
     c.decode(decode_frame(&bytes).unwrap()).unwrap().unwrap()
+}
+
+/// A bootstrap snapshot: its pages and the pull that continues it.
+#[test]
+fn snapshot_pages_survive_the_wire() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let space = SpaceId::new_v7(1);
+    for (upto, after) in [
+        (Seq(9), SnapshotPos::START),
+        (Seq(9), SnapshotPos { coll: CollectionId(2), after: None }),
+        (Seq(u64::MAX), SnapshotPos { coll: CollectionId(7), after: Some(RecordId::new_v7(4)) }),
+    ] {
+        let more = Outgoing::PullSnapshot { space, upto, after };
+        assert_eq!(to_server(&mut c, &mut s, more.clone()), ClientFrame::Msg(more));
+        let page = Incoming::Snapshot {
+            space,
+            upto,
+            after,
+            next: SnapshotPos { coll: CollectionId(3), after: Some(RecordId::new_v7(5)) },
+            records: vec![teisync_merge::Record::new(CollectionId(3), RecordId::new_v7(5))],
+            more: true,
+        };
+        assert_eq!(to_client(&mut c, &mut s, page.clone()), page);
+    }
 }
 
 #[test]

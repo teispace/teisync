@@ -402,6 +402,20 @@ who = "members"                    # members (default) | anyone (server spaces o
   deletes.
 - **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
   device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
+- **Today** (`[retention]`): readable and server spaces under a schema without key-value collections. The server's
+  materialised records are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
+  changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
+  floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
+  from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
+  (`pull_rows` records, empty collections skipped, tombstones included), each naming the snapshot's seq and the
+  next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for the next. The device
+  takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
+  that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
+  named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
+  pulls the log after it. A brand-new device bootstraps the same way. Metrics: `teisync_retention_*`,
+  `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
+  member-built sealed snapshot lands; key-value entries and series chunks (§9b) are not materialised yet, so a schema
+  with either turns retention off.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
 
@@ -1324,4 +1338,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §7.5: rustls on aws-lc-rs with X25519MLKEM768 first (SDK and server); optional TLS on the server's own listener with certificate reload | Post-quantum transport before 1.0 (#45, D-045) |
 | 2026-12-05 | §8.1: `teisync-server probe` for image health checks; the image runs as nonroot and is built for amd64 and arm64; WebSocket read buffers start at 8 KiB (idle connection about 20 KiB on the server); R1 load test, 10,000 devices | Run teisync in production (#45, B2) |
 | 2026-12-05 | §2, §4.3, §7.2, §8.2, §8b, §9b: series: append collections with a `parent` and `on_delete`; packed chunks numbered per parent (`Append` fields 4–6), `DeleteSeries` (16); the series index in the sealed header's `ext[2]`; `_ts_series` and range reads on devices; `series` and `series_deleted` on the server, which drops a deleted series' changes and refuses its late chunks | Teiride stores ride tracks: a track read by ride and range, gone with its ride (#106) |
+| 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

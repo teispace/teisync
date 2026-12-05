@@ -1,0 +1,109 @@
+//! Taking a space's bootstrap snapshot (design §6.5): the server dropped the log below where this device was, and
+//! sends the space's records instead, a page at a time.
+//!
+//! Each page's records become the confirmed base, with the outbox applied on top, so what the device wrote and
+//! hasn't had confirmed stays visible and is pushed again. The last page drops the records the device holds that
+//! no page named (the server forgot them: emptied Trash) unless the outbox still changes them, and moves the
+//! space's applied seq to the snapshot's, from where the device pulls the log. A page that doesn't follow on from
+//! the last one taken (lost, or from an older snapshot) is not taken; the device starts over.
+
+use rusqlite::{OptionalExtension, params};
+use teisync_foundation::{RecordId, Seq, SpaceId};
+use teisync_merge::Record;
+
+use crate::rules::{Key, drop_unless_pending};
+use crate::sql::Cached;
+use crate::store::{advance_seq, pending_of, rebuild_records, save_base};
+use crate::{ChangeTags, Store, StoreError};
+
+/// What taking a snapshot page did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnapshotTook {
+    /// Taken; ask for the next page.
+    More,
+    /// Taken, and it was the last: pull the log after the snapshot's seq.
+    Done,
+    /// Not taken: it doesn't follow on from what this device has taken. Start over.
+    Stale,
+}
+
+impl Store {
+    /// Takes one page of `space`'s bootstrap snapshot at `upto`. `after` and `next` are the page's opaque start and
+    /// end positions; `start` says it begins the snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_snapshot(
+        &mut self,
+        space: SpaceId,
+        upto: Seq,
+        start: bool,
+        after: &[u8],
+        next: &[u8],
+        records: &[Record],
+        more: bool,
+    ) -> Result<SnapshotTook, StoreError> {
+        let s = space.as_bytes().as_slice();
+        let tx = self.conn.transaction()?;
+        if start {
+            tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
+            tx.exec(
+                "INSERT INTO _ts_boot (space, upto, pos) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (space) DO UPDATE SET upto = excluded.upto, pos = excluded.pos",
+                params![s, upto.0 as i64, after],
+            )?;
+        } else {
+            let at: Option<(i64, Vec<u8>)> = tx
+                .row("SELECT upto, pos FROM _ts_boot WHERE space = ?1", [s], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if at.is_none_or(|(u, p)| u as u64 != upto.0 || p != after) {
+                return Ok(SnapshotTook::Stale);
+            }
+        }
+        let mut keys: Vec<Key> = Vec::with_capacity(records.len());
+        {
+            let mut seen =
+                tx.prepare_cached("INSERT OR IGNORE INTO _ts_boot_seen (space, coll, id) VALUES (?1, ?2, ?3)")?;
+            for r in records {
+                save_base(&tx, space, r)?;
+                seen.execute(params![s, r.coll.0, r.id.as_bytes()])?;
+                keys.push((space, r.coll, r.id));
+            }
+        }
+        let pending = pending_of(&tx, space)?;
+        let mut tags = rebuild_records(&tx, &self.schema, space, &pending, keys.iter().map(|(_, c, i)| (*c, *i)))?;
+        let took = if more {
+            tx.exec("UPDATE _ts_boot SET pos = ?2 WHERE space = ?1", params![s, next])?;
+            SnapshotTook::More
+        } else {
+            tags.merge(drop_unseen(&tx, &self.schema, space)?);
+            tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
+            tx.exec("DELETE FROM _ts_boot WHERE space = ?1", [s])?;
+            advance_seq(&tx, space, upto)?;
+            SnapshotTook::Done
+        };
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(took)
+    }
+}
+
+/// Drops the space's confirmed records that no page of the snapshot named, unless the outbox changes them.
+fn drop_unseen(
+    conn: &rusqlite::Connection,
+    schema: &teisync_schema::Schema,
+    space: SpaceId,
+) -> Result<ChangeTags, StoreError> {
+    let gone: Vec<Key> = {
+        let mut st = conn.prepare_cached(
+            "SELECT b.coll, b.id FROM _ts_base b WHERE b.space = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM _ts_boot_seen s WHERE s.space = b.space AND s.coll = b.coll AND s.id = b.id)",
+        )?;
+        let rows = st.query_map([space.as_bytes()], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.map(|r| {
+            let (coll, id) = r?;
+            let id = RecordId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("record id".into()))?;
+            Ok((space, teisync_foundation::CollectionId(coll), id))
+        })
+        .collect::<Result<_, StoreError>>()?
+    };
+    drop_unless_pending(conn, schema, gone)
+}
