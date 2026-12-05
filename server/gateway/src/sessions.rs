@@ -5,12 +5,19 @@
 //!   `{"access_token", "expires_in", "refresh_token", "refresh_expires_in"}` (seconds). The access token is what the
 //!   device sends to sync and the HTTP APIs; `device` (a UUID) binds it to that device.
 //! - `POST /v1/auth/refresh` `{"refresh_token"}`: the same answer with a new refresh token; the old one stops
-//!   working. Sending a used refresh token again signs that sign-in out everywhere (someone has a copy).
+//!   working. Sending the old token again within [`REFRESH_GRACE`] of that refresh, while the new one is unused,
+//!   answers the very same pair: the device lost the first answer. Any other reuse signs that sign-in out
+//!   everywhere (someone has a copy).
 //! - `POST /v1/auth/logout` `{"refresh_token"}`: ends that sign-in (204, also when it was already gone).
+//!
+//! Removing a device (`DELETE /v1/devices/{id}`) ends every session bound to it. A removed registered device can
+//! neither refresh nor sign in again bound to its id (403). Its access tokens stop working for sync at once (the
+//! handshake checks the device) and lapse within the access TTL elsewhere.
 //!
 //! A refused token answers 401 (sign in again); a busy server 429 with `Retry-After`, or 503.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -18,12 +25,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::Deserialize;
-use teisync_auth::{Authenticator, Sessions};
+use teisync_auth::{Authenticator, RefreshToken, Sessions};
 use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
 use teisync_server_core::{Limited, Limiter};
 use teisync_storage::{NewSession, SessionRotation, SyncStore};
 
 use crate::rest::{fail, limited};
+
+/// How long after a refresh its old refresh token still answers the same new pair, for a device that lost the
+/// answer (a dropped connection, an app killed mid-request). Past it, or once the new token was used, reuse ends
+/// the sign-in.
+pub const REFRESH_GRACE: Duration = Duration::from_secs(30);
 
 /// What the session routes need.
 pub struct SessionApi<S, A> {
@@ -96,6 +108,11 @@ async fn exchange<S: SyncStore, A: Authenticator>(
     }
     // A device the issuer named wins over one the device claims.
     let device = p.device.or(device);
+    match removed(&api, p.tenant, p.account, device).await {
+        Ok(false) => {}
+        Ok(true) => return fail(StatusCode::FORBIDDEN, "this device was removed"),
+        Err(r) => return r,
+    }
     let mut family = [0u8; 16];
     if getrandom::fill(&mut family).is_err() {
         return busy();
@@ -114,16 +131,51 @@ async fn refresh<S: SyncStore, A: Authenticator>(
     State(api): State<Arc<SessionApi<S, A>>>,
     Json(body): Json<RefreshIn>,
 ) -> Response {
-    let Some((tenant, old)) = Sessions::parse_refresh(&body.refresh_token) else { return signed_out() };
+    let now = api.clock.now_ms();
+    let Some((tenant, old, next)) = api.sessions.successor(&body.refresh_token, now) else { return signed_out() };
     if let Err(r) = api.limiter.check(Limited::Http, None, tenant, None) {
         return limited(&r);
     }
-    let now = api.clock.now_ms();
-    let Ok(next) = api.sessions.refresh(tenant, now) else { return busy() };
-    match api.store.session_rotate(tenant, old, next.hash, next.expires_at_ms, now).await {
-        Ok(SessionRotation::Rotated { account, device }) => answer(&api, tenant, account, device, now, &next),
-        Ok(SessionRotation::Reused | SessionRotation::Unknown) => signed_out(),
-        Err(_) => busy(),
+    let grace = u64::try_from(REFRESH_GRACE.as_millis()).unwrap_or(u64::MAX);
+    let (account, device, issued, next) =
+        match api.store.session_rotate(tenant, old, next.hash, next.expires_at_ms, now, grace).await {
+            Ok(SessionRotation::Rotated { account, device }) => (account, device, now, next),
+            Ok(SessionRotation::Repeated { account, device, expires_at_ms }) => {
+                // The pair the device missed: the same refresh token, and the access token signed at that rotation.
+                let at = expires_at_ms.saturating_sub(api.sessions.refresh_ttl_secs().saturating_mul(1000)).min(now);
+                (account, device, at, RefreshToken { expires_at_ms, ..next })
+            }
+            Ok(SessionRotation::Reused | SessionRotation::Unknown) => return signed_out(),
+            Err(_) => return busy(),
+        };
+    // A device removed while this refresh ran (its sessions were deleted before the new token was stored).
+    match removed(&api, tenant, account, device).await {
+        Ok(false) => {}
+        Ok(true) => {
+            if let Some(d) = device {
+                let _ = api.store.session_end_device(tenant, account, d).await;
+            }
+            return signed_out();
+        }
+        Err(r) => return r,
+    }
+    // An access token from the first answer that has lapsed since is not worth resending.
+    let issued =
+        if issued.saturating_add(api.sessions.access_ttl_secs().saturating_mul(1000)) > now { issued } else { now };
+    answer(&api, tenant, account, device, issued, now, &next)
+}
+
+/// Whether `device` was removed from `account` (no device: no).
+async fn removed<S: SyncStore, A>(
+    api: &SessionApi<S, A>,
+    tenant: TenantId,
+    account: AccountId,
+    device: Option<DeviceId>,
+) -> Result<bool, Response> {
+    let Some(d) = device else { return Ok(false) };
+    match api.store.device(tenant, account, d).await {
+        Ok(row) => Ok(row.is_some_and(|r| r.revoked_ms.is_some())),
+        Err(_) => Err(busy()),
     }
 }
 
@@ -156,18 +208,21 @@ async fn issue<S: SyncStore, A: Authenticator>(
     if api.store.session_create(tenant, row(&next), now).await.is_err() {
         return busy();
     }
-    answer(api, tenant, account, device, now, &next)
+    answer(api, tenant, account, device, now, now, &next)
 }
 
+/// The tokens as JSON: an access token signed as of `issued` (an earlier rotation's, for a retry), lifetimes counted
+/// from `now`.
 fn answer<S, A>(
     api: &SessionApi<S, A>,
     tenant: TenantId,
     account: AccountId,
     device: Option<DeviceId>,
+    issued: u64,
     now: u64,
-    refresh: &teisync_auth::RefreshToken,
+    refresh: &RefreshToken,
 ) -> Response {
-    let Ok(access) = api.sessions.access(tenant, account, device, now) else { return busy() };
+    let Ok(access) = api.sessions.access(tenant, account, device, issued) else { return busy() };
     let secs = |at: u64| at.saturating_sub(now).div_ceil(1000);
     let mut res = Json(serde_json::json!({
         "access_token": access.token,

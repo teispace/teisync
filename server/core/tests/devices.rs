@@ -1,13 +1,13 @@
-//! Device registration: certificates, the pinned identity, the token's device, revocation.
+//! Device registration: certificates, the pinned identity, the token's device, revocation and the sessions it ends.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
 
 use teisync_client::Outgoing;
 use teisync_crypto::keys::{AccountKeys, DeviceKeys};
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, SystemClock, TenantId};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SystemClock, TenantId};
 use teisync_server_core::{CoreError, Server};
-use teisync_storage::SyncStore;
+use teisync_storage::{NewSession, SessionRotation, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 
 fn cert(account: &AccountKeys, device: DeviceId, keys: &DeviceKeys) -> Vec<u8> {
@@ -65,6 +65,27 @@ async fn devices_register_once_per_identity_and_can_be_removed() {
         refused(server.register_device(tenant, account, Some(d1), &cert(&me, d1, &k1)).await),
         ErrorKind::Forbidden
     );
+
+    // Removing a device ends its server-issued sessions, also for a device that never registered keys; other
+    // devices' sessions stay.
+    let session = |hash: u8, device| NewSession {
+        hash: [hash; 32],
+        family: [hash; 16],
+        account,
+        device: Some(device),
+        expires_at_ms: u64::MAX / 2,
+    };
+    let (d3, now) = (DeviceId::new_random(), SystemClock.now_ms());
+    for (hash, device) in [(1, d2), (2, d3), (3, d1)] {
+        server.store().session_create(tenant, session(hash, device), now).await.unwrap();
+    }
+    assert!(server.revoke_device(tenant, account, d2).await.unwrap());
+    assert!(server.revoke_device(tenant, account, d3).await.unwrap(), "a session to end is something to remove");
+    assert!(!server.revoke_device(tenant, account, d3).await.unwrap(), "nothing left");
+    let rotate = |hash: u8| server.store().session_rotate(tenant, [hash; 32], [9; 32], u64::MAX / 2, now, 0);
+    assert_eq!(rotate(1).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(rotate(2).await.unwrap(), SessionRotation::Unknown);
+    assert!(matches!(rotate(3).await.unwrap(), SessionRotation::Rotated { .. }), "another device's session stays");
 
     drop(server);
     for suffix in ["", "-wal", "-shm"] {

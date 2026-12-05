@@ -520,6 +520,12 @@ Change capture from an app's existing database (Postgres logical replication, My
   an opaque refresh token (about 60 days). Refreshing (`/v1/auth/refresh`) rotates it; a rotated token used again
   ends its whole family (theft detection, as in OAuth 2.0 Security BCP §4.14); `/v1/auth/logout` ends it. The server
   stores only SHA-256 of a refresh token's random part. A session token can't be exchanged for another.
+  - **Grace window:** a rotated token's successor is an HMAC of it under a key derived from the session key, so a
+    device that lost the answer and sends the old token again within 30 s, while the successor is unused, gets the
+    same pair back. Later, or after the successor was used, reuse ends the family as above.
+  - **Removing a device** (`DELETE /v1/devices/{id}`) ends every session bound to it and closes its connections;
+    a removed registered device can't refresh or sign in bound to its id again. A member removed from a space leaves
+    its live topic at once on every open connection, and the presence it shared there clears.
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
@@ -879,6 +885,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
+| 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
 | 2026-12-05 | §8.3: quotas on private spaces: how many an account administers and the change bytes each stores (`spaces.bytes`, kept by commit and prune); a push past the size waits | Spaces devices create can't grow without bound (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

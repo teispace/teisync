@@ -56,6 +56,21 @@ impl<B: Bus> Ephemerals<B> {
         }
     }
 
+    /// The connection left `space` (its member was removed): tells the space at once that this device is gone from
+    /// every channel it spoke on there, instead of leaving its presence until the TTL, and forgets those channels.
+    pub(crate) async fn leave(&mut self, space: SpaceId) {
+        let spoken: Vec<String> =
+            self.buckets.keys().filter(|(s, _)| *s == space).map(|(_, channel)| channel.clone()).collect();
+        for channel in spoken {
+            self.buckets.remove(&(space, channel.clone()));
+            let gone = gone(space, channel, self.device, self.account);
+            if let Some(ev) = event(self.tenant, space, gone, self.epoch) {
+                // Lossy by design, as every ephemeral: receivers drop it at the TTL anyway.
+                let _ = self.bus.publish(ev).await;
+            }
+        }
+    }
+
     /// Sends `msg` to every connection following its space (this one drops its own).
     pub(crate) async fn fan_out(&self, space: SpaceId, msg: Incoming) {
         if let Some(ev) = event(self.tenant, space, msg, self.epoch) {
@@ -63,6 +78,11 @@ impl<B: Bus> Ephemerals<B> {
             let _ = self.bus.publish(ev).await;
         }
     }
+}
+
+/// The message that clears a device's state on a channel: empty, with no TTL.
+fn gone(space: SpaceId, channel: String, device: DeviceId, account: AccountId) -> Incoming {
+    Incoming::Ephemeral { space, channel, device, account, payload: Vec::new(), ttl_ms: 0 }
 }
 
 fn event(tenant: TenantId, space: SpaceId, msg: Incoming, epoch: [u8; 16]) -> Option<BusEvent> {
@@ -82,8 +102,7 @@ impl<B: Bus> Drop for Ephemerals<B> {
         let spoken: Vec<(SpaceId, String)> = self.buckets.drain().map(|(k, _)| k).collect();
         rt.spawn(async move {
             for (space, channel) in spoken {
-                let gone = Incoming::Ephemeral { space, channel, device, account, payload: Vec::new(), ttl_ms: 0 };
-                if let Some(ev) = event(tenant, space, gone, epoch) {
+                if let Some(ev) = event(tenant, space, gone(space, channel, device, account), epoch) {
                     let _ = bus.publish(ev).await;
                 }
             }

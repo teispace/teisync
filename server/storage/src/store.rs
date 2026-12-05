@@ -256,7 +256,13 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Rotates the refresh token hashed `old` to `next` (whose family, account and device are taken from `old`'s), in
-    /// one transaction. A token used before ends its family ([`SessionRotation::Reused`]).
+    /// one transaction.
+    ///
+    /// A token used before is a retry when its successor in the same family is `next`, still unused, and was stored
+    /// at most `grace_ms` before this rotation would store it (its expiry is at least `next_expires_at_ms -
+    /// grace_ms`): the answer is [`SessionRotation::Repeated`] and nothing changes. Any other reuse ends the family
+    /// ([`SessionRotation::Reused`]). `next` must therefore be a function of `old` (the server derives it).
+    #[allow(clippy::too_many_arguments)]
     fn session_rotate(
         &self,
         tenant: TenantId,
@@ -264,7 +270,17 @@ pub trait SyncStore: Send + Sync + 'static {
         next: [u8; 32],
         next_expires_at_ms: u64,
         now_ms: u64,
+        grace_ms: u64,
     ) -> impl Future<Output = Result<SessionRotation, StoreError>> + Send;
+
+    /// Ends every session issued to `device` of `account` (the device was removed). Returns how many refresh tokens
+    /// were deleted.
+    fn session_end_device(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Ends the family of the refresh token hashed `token` (sign-out). Returns whether there was one.
     fn session_revoke(
