@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_store::{Quarantined, Store, StoreError};
 
@@ -422,6 +422,44 @@ impl SyncEngine {
         }
     }
 
+    /// The server's answer to a push: acks, rewrites and rejections; a change refused for now waits behind a
+    /// growing pause, holding the space's later changes (FIFO).
+    fn push_result(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        results: Vec<(ChangeId, PushOutcome)>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        self.in_flight.remove(&space);
+        let mut retry_later = false;
+        for (change, outcome) in results {
+            match outcome {
+                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
+                PushOutcome::Rewritten(seq, ops) => {
+                    store.rewritten(change, seq, ops)?;
+                }
+                PushOutcome::Rejected { retryable: true, .. } => {
+                    // FIFO: later changes of this space wait behind this one, and it goes up again after a
+                    // growing pause (the server's clock catches up with ours, a busy server recovers).
+                    retry_later = true;
+                    let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
+                    let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
+                    self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
+                    break;
+                }
+                PushOutcome::Rejected { kind, message, retryable: false } => {
+                    store.reject(change, kind.code(), &message)?;
+                }
+            }
+        }
+        if !retry_later {
+            self.retry.remove(&space);
+            self.push_next(store, space, out)?;
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, account, spaces } => {
@@ -464,34 +502,7 @@ impl SyncEngine {
             Incoming::KeyEvent { space, seq, prev, payload } => {
                 self.key_event(store, space, seq, prev, &payload, out)?;
             }
-            Incoming::PushResult { space, results } => {
-                self.in_flight.remove(&space);
-                let mut retry_later = false;
-                for (change, outcome) in results {
-                    match outcome {
-                        PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
-                        PushOutcome::Rewritten(seq, ops) => {
-                            store.rewritten(change, seq, ops)?;
-                        }
-                        PushOutcome::Rejected { retryable: true, .. } => {
-                            // FIFO: later changes of this space wait behind this one, and it goes up again after a
-                            // growing pause (the server's clock catches up with ours, a busy server recovers).
-                            retry_later = true;
-                            let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
-                            let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
-                            self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
-                            break;
-                        }
-                        PushOutcome::Rejected { kind, message, retryable: false } => {
-                            store.reject(change, kind.code(), &message)?;
-                        }
-                    }
-                }
-                if !retry_later {
-                    self.retry.remove(&space);
-                    self.push_next(store, space, out)?;
-                }
-            }
+            Incoming::PushResult { space, results } => self.push_result(store, space, results, out)?,
             Incoming::Changes { space, after, changes } => {
                 let have = store.applied_seq(space)?;
                 if after > have {
