@@ -12,10 +12,11 @@ categories = ["database", "asynchronous"]
 [features]
 default = ["ws"]
 ## A built-in WebSocket transport (rustls, webpki roots).
-ws = ["dep:tokio-tungstenite", "dep:futures-util"]
+ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
 
 [dependencies]
 futures-util = { workspace = true, optional = true, features = ["sink"] }
+rustls = { workspace = true, optional = true }
 teisync-client.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true

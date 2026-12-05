@@ -120,7 +120,8 @@ impl Store {
             return Err(StoreError::Invalid("raw SQL must not write; use Store::write".into()));
         }
         let n = st.column_count();
-        let params = args.iter().map(|v| crate::codec::to_column(v, &teisync_schema::FieldType::Any));
+        // Text binds as plain text (not JSON) so `WHERE textcol = ?` matches; lists and maps bind as JSON.
+        let params = args.iter().map(|v| crate::codec::to_column(v, &teisync_schema::FieldType::Text));
         let mut rows = st.query(rusqlite::params_from_iter(params))?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
