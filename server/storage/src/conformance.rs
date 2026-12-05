@@ -93,6 +93,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     devices_register_and_revoke(&*store).await;
+    windows_publish_and_read(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -404,6 +405,34 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.device_key(t, a, d1).await.unwrap(), None);
     assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Revoked);
     assert_eq!(store.device_key(t, a, d2).await.unwrap(), Some([21; 32]));
+}
+
+/// Windows: published per stream and key, versioned, and their records readable without the write lock.
+pub async fn windows_publish_and_read<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let coll = CollectionId(3);
+    let recs: Vec<RecordKey> = (0..3).map(|i| RecordKey { coll, rec: RecordId::new_v7(NOW_MS as u64 + i) }).collect();
+    assert_eq!(store.window_get(t, "feed", "").await.unwrap(), None);
+    assert_eq!(store.window_put(t, "feed", "", s, &recs, NOW_MS).await.unwrap(), 1);
+    let reversed: Vec<_> = recs.iter().rev().copied().collect();
+    assert_eq!(store.window_put(t, "feed", "", s, &reversed, NOW_MS).await.unwrap(), 2);
+    assert_eq!(store.window_put(t, "feed", "account:x", s, &recs[..1], NOW_MS).await.unwrap(), 1);
+    let w = store.window_get(t, "feed", "").await.unwrap().unwrap();
+    assert_eq!((w.space, w.version, w.ids), (s, 2, reversed));
+    assert_eq!(store.window_get(t, "feed", "account:x").await.unwrap().unwrap().ids, recs[..1].to_vec());
+    assert_eq!(store.window_get(TenantId::new_random(), "feed", "").await.unwrap(), None);
+
+    let w = store.begin_write(t, s).await.unwrap();
+    let batch = CommitBatch {
+        records: vec![RecordUpsert { key: recs[1], deleted: false, body: vec![7] }],
+        ..CommitBatch::default()
+    };
+    w.commit(batch).await.unwrap();
+    let got = store.records(t, s, &recs).await.unwrap();
+    assert_eq!(
+        got.iter().map(|r| r.as_ref().map(|r| r.body.clone())).collect::<Vec<_>>(),
+        vec![None, Some(vec![7]), None]
+    );
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

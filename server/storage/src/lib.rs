@@ -26,5 +26,5 @@ pub use types::{
     BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
     KnownOutcome, Limit, Member, MemberState, NewChange, NewOutboxEvent, NewSpace, OutboxEvent, OutboxPos, RecordKey,
     RecordRow, RecordUpsert, Rejection, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps,
-    StoredChange,
+    StoredChange, StoredWindow, window_ids, window_ids_from,
 };

@@ -19,8 +19,8 @@ use teisync_foundation::{
 use teisync_storage::{
     BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
     KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore,
-    plan_commit,
+    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredWindow,
+    SyncStore, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_init.sql"),
     include_str!("migrations/0002_blobs.sql"),
     include_str!("migrations/0003_devices.sql"),
+    include_str!("migrations/0004_windows.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -543,6 +544,72 @@ impl SyncStore for PgStore {
             <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))
         })
         .transpose()
+    }
+
+    async fn window_put(
+        &self,
+        t: TenantId,
+        stream: &str,
+        key: &str,
+        s: SpaceId,
+        ids: &[RecordKey],
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let list = teisync_storage::window_ids(ids);
+        let row = client
+            .query_one(
+                "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
+                 VALUES ($1, $2, $3, $4, 1, $5, $6)
+                 ON CONFLICT (tenant_id, stream, key) DO UPDATE
+                 SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
+                     updated_ms = excluded.updated_ms
+                 RETURNING version",
+                &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms],
+            )
+            .await
+            .pg()?;
+        Ok(row.get::<_, i64>(0) as u64)
+    }
+
+    async fn window_get(&self, t: TenantId, stream: &str, key: &str) -> Result<Option<StoredWindow>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT space_id, version, ids FROM windows WHERE tenant_id = $1 AND stream = $2 AND key = $3",
+                &[&&t.as_bytes()[..], &stream, &key],
+            )
+            .await
+            .pg()?;
+        row.map(|r| {
+            Ok(StoredWindow {
+                space: get_id(&r, 0, SpaceId::from_slice, "space id")?,
+                version: r.get::<_, i64>(1) as u64,
+                ids: teisync_storage::window_ids_from(&r.get::<_, Vec<u8>>(2))?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn records(&self, t: TenantId, s: SpaceId, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        let client = self.client().await?;
+        let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
+        let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
+        let rows = client
+            .query(
+                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body
+                 FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+                 JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids],
+            )
+            .await
+            .pg()?;
+        let mut found: HashMap<RecordKey, RecordRow> = HashMap::with_capacity(rows.len());
+        for r in &rows {
+            let row = record_from(r)?;
+            found.insert(row.key, row);
+        }
+        Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
     }
 
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {

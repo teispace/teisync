@@ -14,8 +14,10 @@ use teisync_auth::{Authenticator, account_id};
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, SpaceId, TenantId};
 use teisync_gateway::Gateway;
-use teisync_server_core::{CoreError, ops_from_json};
-use teisync_storage::{CommitBatch, Member, MemberState, NewSpace, SpaceMode, SpaceWrite, StoreError, SyncStore};
+use teisync_server_core::{CoreError, account_key, ops_from_json};
+use teisync_storage::{
+    CommitBatch, Member, MemberState, NewSpace, RecordKey, SpaceMode, SpaceWrite, StoreError, SyncStore,
+};
 
 pub(crate) struct Admin<S, A, B> {
     pub store: Arc<S>,
@@ -70,7 +72,76 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces", post(create_space::<S, A, B>))
         .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>))
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
+        .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .with_state(admin)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowIn {
+    tenant: String,
+    space: String,
+    /// One account's list, by the subject it signs in with.
+    #[serde(default)]
+    subject: Option<String>,
+    /// Any other key the app subscribes with (a post id for its comments); neither means everyone.
+    #[serde(default)]
+    key: Option<String>,
+    /// The records in order: `{"collection": "post", "id": "<uuid>"}`.
+    ids: Vec<WindowIdIn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowIdIn {
+    collection: String,
+    id: String,
+}
+
+/// The app's backend publishes a window: a ranked feed, a post's comments, one account's list.
+async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(stream): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<WindowIn>,
+) -> Response {
+    if !a.allowed(&headers) {
+        return fail(StatusCode::UNAUTHORIZED, "admin token required");
+    }
+    let parsed = (|| {
+        let tenant: TenantId = parse("tenant", &body.tenant)?;
+        let space: SpaceId = parse("space", &body.space)?;
+        let key = match (&body.subject, &body.key) {
+            (Some(_), Some(_)) => return Err(fail(StatusCode::BAD_REQUEST, "give subject or key, not both")),
+            (Some(sub), None) => {
+                let issuer = a.issuers.get(&tenant).ok_or_else(|| fail(StatusCode::NOT_FOUND, "unknown tenant"))?;
+                account_key(account_id(tenant, issuer, sub))
+            }
+            (None, Some(k)) => k.clone(),
+            (None, None) => String::new(),
+        };
+        let schema = a.gw.server.schema().ok_or_else(|| fail(StatusCode::BAD_REQUEST, "the server has no schema"))?;
+        let ids = body
+            .ids
+            .iter()
+            .map(|i| {
+                let coll = schema
+                    .collection(&i.collection)
+                    .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "unknown collection"))?;
+                Ok(RecordKey { coll: coll.id, rec: parse("record", &i.id)? })
+            })
+            .collect::<Result<Vec<_>, Response>>()?;
+        Ok::<_, Response>((tenant, space, key, ids))
+    })();
+    let (tenant, space, key, ids) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match a.gw.server.publish_window(tenant, &stream, &key, space, &ids).await {
+        Ok(version) => (StatusCode::OK, Json(serde_json::json!({ "version": version }))).into_response(),
+        Err(CoreError::Store(e)) => store_fail(&e),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 /// The app's backend writes into a readable or server space as the server device; connected devices get the

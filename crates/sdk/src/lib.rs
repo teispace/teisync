@@ -32,7 +32,7 @@ pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, Value,
 };
 pub use teisync_schema::Schema;
-pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Writer};
+pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Window, Writer};
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
 pub use transport::WsTransport;
@@ -136,6 +136,8 @@ pub(crate) enum Cmd {
     Stop,
     Wrote(SpaceId),
     Token(String),
+    Subscribed(u64),
+    Unsubscribed(u64),
 }
 
 /// A local database that syncs. Cheap to clone; the background task ends when the last clone is dropped.
@@ -239,6 +241,31 @@ impl Client {
     /// Reads from the local database.
     pub fn read<R>(&self, f: impl FnOnce(&Store) -> Result<R, StoreError>) -> Result<R, Error> {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)
+    }
+
+    /// Subscribes to a server stream, such as a ranked feed or a post's comments (design §6.4). The window is kept
+    /// on this device and read with [`Client::window`], offline too; [`Client::changes`] tells when it changes.
+    pub fn subscribe(&self, stream: &str, params: &std::collections::BTreeMap<String, Value>) -> Result<u64, Error> {
+        let id = self.store.lock().unwrap_or_else(PoisonError::into_inner).subscribe(stream, params)?;
+        let _ = self.cmds.send(Cmd::Subscribed(id));
+        Ok(id)
+    }
+
+    /// Asks the server for the subscription's window again (pull to refresh).
+    pub fn refresh(&self, id: u64) {
+        let _ = self.cmds.send(Cmd::Subscribed(id));
+    }
+
+    /// Ends a subscription.
+    pub fn unsubscribe(&self, id: u64) -> Result<(), Error> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner).unsubscribe(id)?;
+        let _ = self.cmds.send(Cmd::Unsubscribed(id));
+        Ok(())
+    }
+
+    /// A subscription's window as this device has it: the records in order, when it was loaded, any error.
+    pub fn window(&self, id: u64) -> Result<Option<Window>, Error> {
+        self.read(|s| s.window(id))
     }
 
     /// The sync status, live.

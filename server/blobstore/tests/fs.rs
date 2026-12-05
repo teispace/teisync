@@ -15,9 +15,19 @@ async fn http(addr: &str, method: &str, url: &str, body: &[u8]) -> (u16, Vec<u8>
         body.len()
     );
     s.write_all(head.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    // A server that refuses early (413) answers and closes without reading the body: the write or the read can
+    // then see a reset after the answer arrived, so keep whatever was read.
+    let _ = s.write_all(body).await;
     let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
+    let mut buf = [0u8; 8192];
+    loop {
+        match s.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if !out.is_empty() && e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
     let status = std::str::from_utf8(&out[9..12]).unwrap().parse().unwrap();
     let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     (status, out[at..].to_vec())

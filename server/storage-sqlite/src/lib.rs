@@ -16,14 +16,18 @@ use teisync_foundation::{
 use teisync_storage::{
     BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KnownChange,
     KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore,
-    plan_commit,
+    SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredWindow,
+    SyncStore, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Schema migrations, applied in order; `PRAGMA user_version` records the last one.
-const MIGRATIONS: &[&str] =
-    &[include_str!("schema.sql"), include_str!("0002_blobs.sql"), include_str!("0003_devices.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("0002_blobs.sql"),
+    include_str!("0003_devices.sql"),
+    include_str!("0004_windows.sql"),
+];
 
 type Shared = Arc<Mutex<Connection>>;
 type Guard = OwnedMutexGuard<Connection>;
@@ -499,6 +503,80 @@ impl SyncStore for SqliteStore {
                 .db()?;
             key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into())))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn window_put(
+        &self,
+        t: TenantId,
+        stream: &str,
+        key: &str,
+        s: SpaceId,
+        ids: &[RecordKey],
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let (stream, key) = (stream.to_owned(), key.to_owned());
+        let list = teisync_storage::window_ids(ids);
+        call(&self.writer, move |conn| {
+            let v: i64 = conn
+                .query_row(
+                    "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
+                     ON CONFLICT (tenant_id, stream, key) DO UPDATE
+                     SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
+                         updated_ms = excluded.updated_ms
+                     RETURNING version",
+                    params![t.as_bytes(), stream, key, s.as_bytes(), list, now_ms],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(v as u64)
+        })
+        .await
+    }
+
+    async fn window_get(&self, t: TenantId, stream: &str, key: &str) -> Result<Option<StoredWindow>, StoreError> {
+        let (stream, key) = (stream.to_owned(), key.to_owned());
+        call(&self.reader, move |conn| {
+            let row: Option<(Vec<u8>, i64, Vec<u8>)> = conn
+                .query_row(
+                    "SELECT space_id, version, ids FROM windows WHERE tenant_id = ?1 AND stream = ?2 AND key = ?3",
+                    params![t.as_bytes(), stream, key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .db()?;
+            row.map(|(space, version, ids)| {
+                Ok(StoredWindow {
+                    space: SpaceId::from_slice(&space).ok_or_else(|| StoreError::Corrupt("space id".into()))?,
+                    version: version as u64,
+                    ids: teisync_storage::window_ids_from(&ids)?,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn records(&self, t: TenantId, s: SpaceId, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        let keys = keys.to_vec();
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT seq, deleted, body FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
+                )
+                .db()?;
+            keys.into_iter()
+                .map(|key| {
+                    stmt.query_row(params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()], |r| {
+                        Ok(record_row(key, r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()
+                    .db()
+                })
+                .collect()
         })
         .await
     }

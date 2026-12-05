@@ -63,7 +63,7 @@ async fn an_offline_like_lands_once() {
     assert_eq!(plain(&pushed.accepted[0].1).device_id, server_device(tenant));
 
     // A reader's device gets the post.
-    let mut dev = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
     let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
     let (session, out) = server.hello(tenant, account, &hello).await.unwrap();
     let Some(Incoming::Changes { changes, .. }) = out.into_iter().find(|m| matches!(m, Incoming::Changes { .. }))
@@ -104,6 +104,22 @@ async fn an_offline_like_lands_once() {
     let row = dev.get(space, "post", post).unwrap().unwrap();
     assert_eq!(row.get("likes"), Value::I64(1), "counted once");
     assert_eq!(dev.pending(space, 10).unwrap(), vec![]);
+
+    // A feed reader who isn't a member can like too (the handler decides), but can't write plainly.
+    let stranger = AccountId::new_random();
+    let mut other = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let hello = Outgoing::Hello { device: other.device_id(), schema: 1, cursors: vec![] };
+    let (s2, _) = server.hello(tenant, stranger, &hello).await.unwrap();
+    other
+        .write(space, |w| {
+            w.mutation("post.like", 1, Value::Text(post.to_string()));
+            Ok(())
+        })
+        .unwrap();
+    let call: Vec<Envelope> = other.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect();
+    let r = server.push(&s2, space, call).await.unwrap();
+    let Incoming::PushResult { results, .. } = r.reply else { panic!() };
+    assert!(matches!(results[0].1, PushOutcome::Rewritten(..)), "{results:?}");
 
     // An unknown call in a server space is refused.
     dev.write(space, |w| {

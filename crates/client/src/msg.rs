@@ -1,7 +1,9 @@
 //! Protocol messages as plain Rust (design §6.2). `teisync-proto` maps them to and from the wire.
 
-use teisync_foundation::{ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
-use teisync_merge::Op;
+use std::collections::BTreeMap;
+
+use teisync_foundation::{ChangeId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
+use teisync_merge::{Op, Record};
 
 use crate::seal::Envelope;
 
@@ -54,6 +56,20 @@ pub enum Outgoing {
     },
     /// Keepalive.
     Ping,
+    /// Subscribes to a named stream (design §6.3), such as a ranked feed.
+    Subscribe {
+        /// Chosen by the client; names the subscription in later messages.
+        id: u64,
+        /// The stream's name, as declared on the server.
+        stream: String,
+        /// Its parameters.
+        params: BTreeMap<String, Value>,
+    },
+    /// Ends a subscription.
+    Unsubscribe {
+        /// The subscription.
+        id: u64,
+    },
 }
 
 /// Server to client.
@@ -94,6 +110,28 @@ pub enum Incoming {
     Pong {
         /// The server's time.
         server_ms: u64,
+    },
+    /// A subscription failed (a stream that doesn't exist, or no access).
+    StreamError {
+        /// The subscription.
+        id: u64,
+        /// Why.
+        kind: ErrorKind,
+        /// Details.
+        message: String,
+    },
+    /// An ordered list of records for a subscription (design §6.4), with their current state.
+    Window {
+        /// The subscription.
+        id: u64,
+        /// The space the records are in.
+        space: SpaceId,
+        /// The list's version; a newer one replaces the list.
+        list_version: u64,
+        /// The records, in order.
+        ids: Vec<(CollectionId, RecordId)>,
+        /// Their state (records the device may already have are sent too, for now).
+        records: Vec<Record>,
     },
     /// A session-level error.
     Error {

@@ -24,7 +24,7 @@ mod intents;
 mod json;
 mod materialise;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
@@ -36,13 +36,13 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId, within_drift,
+    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId, Value, within_drift,
 };
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
 use teisync_storage::{
-    BatchEntry, CommitBatch, KnownOutcome, Limit, MemberState, NewChange, Rejection, SpaceInfo, SpaceMode, SpaceWrite,
-    StoreError, SyncStore,
+    BatchEntry, CommitBatch, KnownOutcome, Limit, MemberState, NewChange, RecordKey, Rejection, SpaceInfo, SpaceMode,
+    SpaceWrite, StoreError, SyncStore,
 };
 
 /// Limits and sizes.
@@ -201,9 +201,72 @@ impl<S: SyncStore> Server<S> {
             }
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
+            Outgoing::Subscribe { id, stream, params } => {
+                Ok((vec![self.subscribe(session, id, &stream, &params).await?], None))
+            }
+            // Windows aren't live yet, so there is nothing to stop.
+            Outgoing::Unsubscribe { .. } => Ok((vec![], None)),
             Outgoing::Hello { .. } => Err(CoreError::Protocol("hello was already sent")),
             _ => Err(CoreError::Protocol("unknown message")),
         }
+    }
+
+    /// Publishes a window (design §6.4): the ordered records stream `stream` shows under `key` (`""` for
+    /// everyone, [`account_key`] for one account, or any key the app passes as the `key` parameter, such as a
+    /// post id for its comments). The window itself grants read access to its records. Returns its version.
+    pub async fn publish_window(
+        &self,
+        tenant: TenantId,
+        stream: &str,
+        key: &str,
+        space: SpaceId,
+        ids: &[RecordKey],
+    ) -> Result<u64, CoreError> {
+        if ids.len() > MAX_WINDOW {
+            return Err(CoreError::Refused(
+                ErrorKind::TooLarge,
+                format!("a window holds at most {MAX_WINDOW} records"),
+            ));
+        }
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        if info.mode == SpaceMode::Private {
+            return Err(CoreError::Refused(ErrorKind::Invalid, "windows can't show private spaces".into()));
+        }
+        let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
+        Ok(self.store.window_put(tenant, stream, key, space, ids, now).await?)
+    }
+
+    /// Answers a subscription with its window: the `key` parameter's window, else the account's, else everyone's.
+    pub async fn subscribe(
+        &self,
+        session: &Session,
+        id: u64,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Incoming, CoreError> {
+        let mut keys = Vec::with_capacity(3);
+        if let Some(Value::Text(k)) = params.get("key") {
+            keys.push(k.clone());
+        }
+        keys.push(account_key(session.account));
+        keys.push(String::new());
+        let mut found = None;
+        for k in &keys {
+            if let Some(w) = self.store.window_get(session.tenant, stream, k).await? {
+                found = Some(w);
+                break;
+            }
+        }
+        let Some(w) = found else {
+            return Ok(Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") });
+        };
+        let rows = self.store.records(session.tenant, w.space, &w.ids).await?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows.into_iter().flatten() {
+            records.push(postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?);
+        }
+        let ids = w.ids.iter().map(|k| (k.coll, k.rec)).collect();
+        Ok(Incoming::Window { id, space: w.space, list_version: w.version, ids, records })
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
@@ -474,9 +537,7 @@ impl<S: SyncStore> Server<S> {
         if e.device() != session.device {
             return Err((ErrorKind::Forbidden, "the change is from another device".into()));
         }
-        if !member.is_some_and(|m| m.state == MemberState::Active) {
-            return Err((ErrorKind::Forbidden, "not a member of this space".into()));
-        }
+        // Calls with a handler check access themselves (`Access::can_call`); everything else needs an active member.
         if let Envelope::Plain(cs) = e
             && let Some(call) = &cs.mutation
             && info.mode != SpaceMode::Private
@@ -505,6 +566,9 @@ impl<S: SyncStore> Server<S> {
                 None => {}
             }
         }
+        if !member.is_some_and(|m| m.state == MemberState::Active) {
+            return Err((ErrorKind::Forbidden, "not a member of this space".into()));
+        }
         self.access.can_write(info, member, e)?;
         match (info.mode, e) {
             (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s).map(|()| None),
@@ -527,6 +591,14 @@ impl<S: SyncStore> Server<S> {
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
         }
     }
+}
+
+/// The most records a window holds.
+pub const MAX_WINDOW: usize = 1000;
+
+/// The window key for one account's own list (a personal feed).
+pub fn account_key(account: AccountId) -> String {
+    format!("account:{account}")
 }
 
 /// The device id the server writes as in `tenant`: the first 16 bytes of
