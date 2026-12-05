@@ -137,7 +137,7 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    match a.gw.server.publish_window(tenant, &stream, &key, space, &ids).await {
+    match a.gw.publish_window(tenant, &stream, &key, space, &ids).await {
         Ok(version) => (StatusCode::OK, Json(serde_json::json!({ "version": version }))).into_response(),
         Err(CoreError::Store(e)) => store_fail(&e),
         Err(e) => fail(StatusCode::BAD_REQUEST, e.to_string()),

@@ -1,5 +1,5 @@
 //! A feed through the real binary: the backend posts into a server space and publishes a window; a device that
-//! isn't a member subscribes, reads it, refreshes it, and still reads it offline after a restart.
+//! isn't a member subscribes, reads it, gets a new order live, and still reads it offline after a restart.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -61,10 +61,10 @@ async fn a_feed_reads_offline() {
         c.window(id)
     );
 
-    // The backend reorders; pull to refresh shows it.
+    // The backend reorders; the connected rider gets it live, and pull to refresh asks again.
     assert_eq!(http(&addr, "PUT", "/v1/admin/windows/feed", ADMIN, &window(P1, P2)).await.0, 200);
-    c.refresh(id);
     assert!(eventually(|| bodies(&c) == vec![Value::from("first ride"), Value::from("second ride")]).await);
+    c.refresh(id);
     let w = c.window(id).unwrap().unwrap();
     assert_eq!(w.list_version, 2);
     assert!(w.updated_ms > 0);
