@@ -50,7 +50,8 @@ pub use ephemeral::Ephemeral;
 pub use files::{FileMode, FilesConfig};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, TenantId, Value,
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
+    SpaceStatus, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Window, Writer};
@@ -429,6 +430,17 @@ impl Client {
     /// Reads from the local database.
     pub fn read<R>(&self, f: impl FnOnce(&Store) -> Result<R, StoreError>) -> Result<R, Error> {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)
+    }
+
+    /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.
+    /// Refreshed at every handshake: read it again when [`Client::status`] turns live.
+    pub fn spaces(&self) -> Result<Vec<SpaceGrant>, Error> {
+        self.read(Store::grants)
+    }
+
+    /// The signed-in account, once the server has told it (after the first connection).
+    pub fn account(&self) -> Result<Option<AccountId>, Error> {
+        self.read(Store::account)
     }
 
     /// Subscribes to a server stream, such as a ranked feed or a post's comments (design §6.4). The window is kept

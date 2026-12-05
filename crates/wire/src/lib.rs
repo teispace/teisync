@@ -16,13 +16,69 @@ use std::collections::BTreeMap;
 
 use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value,
+    AccountId, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
+    SpaceStatus, Value,
 };
 use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
 use teisync_proto::{PROTO_VERSION, ProtoError};
 
 pub use teisync_proto::{decode_frame, encode_frame};
+
+fn grant_to_pb(g: SpaceGrant) -> pb::SpaceGrant {
+    let mode = match g.mode {
+        SpaceMode::Private => pb::SpaceMode::Private,
+        SpaceMode::Readable => pb::SpaceMode::Readable,
+        SpaceMode::Server => pb::SpaceMode::Server,
+        _ => pb::SpaceMode::Unspecified,
+    };
+    let status = match g.status {
+        SpaceStatus::Active => pb::SpaceStatus::Active,
+        SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
+        SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
+        SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        _ => pb::SpaceStatus::Unspecified,
+    };
+    pb::SpaceGrant {
+        space_id: g.space.as_bytes().to_vec(),
+        mode: mode as i32,
+        role: g.role,
+        head_seq: 0,
+        status: status as i32,
+        kind: g.kind,
+        parent_id: g.parent.map(|p| p.as_bytes().to_vec()).unwrap_or_default(),
+        epoch: 0,
+    }
+}
+
+fn grant_from_pb(g: pb::SpaceGrant) -> Result<SpaceGrant, ProtoError> {
+    let mode = match pb::SpaceMode::try_from(g.mode) {
+        Ok(pb::SpaceMode::Private) => SpaceMode::Private,
+        Ok(pb::SpaceMode::Readable) => SpaceMode::Readable,
+        Ok(pb::SpaceMode::Server) => SpaceMode::Server,
+        _ => return Err(ProtoError::Missing("space_grant.mode")),
+    };
+    // A status a newer server adds reads as active: the server still refuses what it doesn't allow.
+    let status = match pb::SpaceStatus::try_from(g.status) {
+        Ok(pb::SpaceStatus::ReadOnly) => SpaceStatus::ReadOnly,
+        Ok(pb::SpaceStatus::Frozen) => SpaceStatus::Frozen,
+        Ok(pb::SpaceStatus::Archived) => SpaceStatus::Archived,
+        _ => SpaceStatus::Active,
+    };
+    let parent = if g.parent_id.is_empty() {
+        None
+    } else {
+        Some(SpaceId::from_bytes(id16(&g.parent_id, "space_grant.parent_id")?))
+    };
+    Ok(SpaceGrant {
+        space: SpaceId::from_bytes(id16(&g.space_id, "space_grant.space_id")?),
+        kind: g.kind,
+        mode,
+        status,
+        role: g.role,
+        parent,
+    })
+}
 
 fn id16(b: &[u8], field: &'static str) -> Result<[u8; 16], ProtoError> {
     <[u8; 16]>::try_from(b).map_err(|_| ProtoError::IdLength { field, len: b.len() })
@@ -264,11 +320,8 @@ impl ClientCodec {
                 }
                 Incoming::Welcome {
                     server_ms: w.server_time_ms,
-                    spaces: w
-                        .spaces
-                        .iter()
-                        .map(|g| id16(&g.space_id, "space_grant.space_id").map(SpaceId::from_bytes))
-                        .collect::<Result<_, _>>()?,
+                    account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
+                    spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
                 }
             }
             Body::PushResult(r) => {
@@ -422,16 +475,13 @@ impl ServerCodec {
     /// The frame for a message the server sends. `backend_epoch` and `server_ms` stamp handshakes and pongs.
     pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Incoming::Welcome { server_ms, spaces } => Body::Welcome(pb::Welcome {
+            Incoming::Welcome { server_ms, account, spaces } => Body::Welcome(pb::Welcome {
                 proto_version: PROTO_VERSION,
                 server_time_ms: server_ms,
                 backend_epoch: backend_epoch.to_vec(),
                 limits: None,
-                spaces: spaces
-                    .into_iter()
-                    .map(|s| pb::SpaceGrant { space_id: s.as_bytes().to_vec(), ..pb::SpaceGrant::default() })
-                    .collect(),
-                account_id: Vec::new(),
+                spaces: spaces.into_iter().map(grant_to_pb).collect(),
+                account_id: account.as_bytes().to_vec(),
                 token_expires_in_secs: 0,
             }),
             Incoming::PushResult { space, results } => Body::PushResult(pb::PushResult {

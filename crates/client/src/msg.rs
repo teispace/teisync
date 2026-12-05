@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, Value};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, Value,
+};
 use teisync_merge::{Op, Record};
 
 use crate::seal::Envelope;
@@ -125,8 +127,10 @@ pub enum Incoming {
     Welcome {
         /// The server's time, for the clock offset.
         server_ms: u64,
+        /// The signed-in account.
+        account: AccountId,
         /// The spaces this account belongs to.
-        spaces: Vec<SpaceId>,
+        spaces: Vec<SpaceGrant>,
     },
     /// Results for one `Push`, in the same order.
     PushResult {

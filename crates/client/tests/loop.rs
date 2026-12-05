@@ -42,7 +42,11 @@ impl Server {
     fn handle(&mut self, msg: Outgoing, now: u64) -> (Vec<Incoming>, Vec<Incoming>) {
         match msg {
             Outgoing::Hello { cursors, .. } => {
-                let mut out = vec![Incoming::Welcome { server_ms: now, spaces: self.logs.keys().copied().collect() }];
+                let mut out = vec![Incoming::Welcome {
+                    server_ms: now,
+                    account: teisync_foundation::AccountId::from_bytes([1; 16]),
+                    spaces: self.logs.keys().map(|&space| grant(space)).collect(),
+                }];
                 for (space, after) in cursors {
                     out.push(self.changes(space, after));
                 }
@@ -215,4 +219,15 @@ fn refused_changes_and_dead_connections() {
     let acts = d.engine.handle(&mut d.store, 76_002, Event::Tick).unwrap();
     assert_eq!(acts[0], Action::Close);
     assert!(matches!(acts[1], Action::ConnectAfter(_)));
+}
+
+fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
+    teisync_foundation::SpaceGrant {
+        space,
+        kind: "notes".into(),
+        mode: teisync_foundation::SpaceMode::Readable,
+        status: teisync_foundation::SpaceStatus::Active,
+        role: 1,
+        parent: None,
+    }
 }

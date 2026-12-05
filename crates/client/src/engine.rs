@@ -400,11 +400,12 @@ impl SyncEngine {
 
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
-            Incoming::Welcome { server_ms, spaces } => {
+            Incoming::Welcome { server_ms, account, spaces } => {
                 store.set_server_time(server_ms);
+                store.set_grants(account, &spaces)?;
                 self.conn = Conn::Live;
                 self.failures = 0;
-                self.spaces.extend(spaces);
+                self.spaces.extend(spaces.iter().map(|g| g.space));
                 let spaces: Vec<_> = self.spaces.iter().copied().collect();
                 for s in spaces {
                     self.push_next(store, s, out)?;
