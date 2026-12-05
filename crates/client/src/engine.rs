@@ -131,6 +131,9 @@ pub struct SyncEngine {
     last_ping_ms: u64,
     now_ms: u64,
     keyring: Arc<dyn Keyring>,
+    /// Subscriptions asked for again with exact fingerprints, after a window's checksum showed the device's filter
+    /// let the server skip a record it doesn't hold. Asked once per mismatch, so a lasting difference can't loop.
+    exact_windows: BTreeSet<u64>,
 }
 
 impl SyncEngine {
@@ -152,6 +155,7 @@ impl SyncEngine {
             last_ping_ms: 0,
             now_ms: 0,
             keyring: Arc::new(NoKeys),
+            exact_windows: BTreeSet::new(),
         }
     }
 
@@ -222,12 +226,7 @@ impl SyncEngine {
                 if self.conn == Conn::Live
                     && let Some(sub) = store.subscriptions()?.into_iter().find(|s| s.id == id)
                 {
-                    out.push(Action::Send(Outgoing::Subscribe {
-                        id,
-                        stream: sub.stream,
-                        params: sub.params,
-                        have: sub.have,
-                    }));
+                    out.push(Action::Send(self.subscribe_msg(sub)));
                 }
             }
             Event::Unsubscribed(id) => {
@@ -489,12 +488,7 @@ impl SyncEngine {
                     self.push_next(store, s, out)?;
                 }
                 for sub in store.subscriptions()? {
-                    out.push(Action::Send(Outgoing::Subscribe {
-                        id: sub.id,
-                        stream: sub.stream,
-                        params: sub.params,
-                        have: sub.have,
-                    }));
+                    out.push(Action::Send(self.subscribe_msg(sub)));
                 }
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
@@ -503,8 +497,17 @@ impl SyncEngine {
                     self.heard(space, channel, device, account, payload, ttl_ms, out);
                 }
             }
-            Incoming::Window { id, space, list_version, ids, records } => {
+            Incoming::Window { id, space, list_version, ids, records, checksum } => {
                 store.apply_window(id, space, list_version, &ids, &records)?;
+                // The server skipped a record the device's filter wrongly claimed (or a version changed in
+                // between): ask once more with exact fingerprints, which can't be wrong that way.
+                if checksum != 0 && store.window_checksum(id)? != checksum && self.exact_windows.insert(id) {
+                    if let Some(sub) = store.subscriptions()?.into_iter().find(|s| s.id == id) {
+                        out.push(Action::Send(self.subscribe_msg(sub)));
+                    }
+                } else {
+                    self.exact_windows.remove(&id);
+                }
             }
             Incoming::StreamError { id, message, .. } => store.window_error(id, &message)?,
             Incoming::KeyPoke { space, seq } => {
@@ -600,6 +603,12 @@ impl SyncEngine {
             store.apply_remote(space, &changes)?;
         }
         Ok(())
+    }
+
+    /// A subscription as sent: what the device holds as exact fingerprints or a filter.
+    fn subscribe_msg(&self, sub: teisync_store::Subscription) -> Outgoing {
+        let (have, have_filter) = sub.have(self.exact_windows.contains(&sub.id));
+        Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter }
     }
 
     fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {

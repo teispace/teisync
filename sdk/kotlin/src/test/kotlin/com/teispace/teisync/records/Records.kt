@@ -13,8 +13,8 @@ import com.teispace.teisync.Value as TeisyncValue
 import com.teispace.teisync.Values as TeisyncValues
 import com.teispace.teisync.WriteOp as TeisyncWriteOp
 
-/** A `ride` record (collection 1). */
-public data class Ride(
+/** A `todo` record (collection 1). */
+public data class Todo(
     /** Its space (16 bytes). */
     public val space: ByteString,
     /** Its id (16 bytes). */
@@ -23,90 +23,90 @@ public data class Ride(
     public val deleted: Boolean,
     /** `title`: text, merged review. */
     public val title: String?,
-    /** `distance_km`: f64, merged max. */
-    public val distanceKm: Double?,
-    /** `laps`: i64, merged counter. */
-    public val laps: Long?,
+    /** `estimate_hours`: f64, merged max. */
+    public val estimateHours: Double?,
+    /** `votes`: i64, merged counter. */
+    public val votes: Long?,
     /** `done`: bool, merged lww. */
     public val done: Boolean?,
     /** `raw`: bytes, merged lww. */
     public val raw: ByteString?,
-    /** `route_id`: uuid, merged lww. */
-    public val routeId: ByteString?,
-    /** `rider`: ref<rider_profile>, merged ref. */
-    public val rider: ByteString?,
+    /** `project_id`: uuid, merged lww. */
+    public val projectId: ByteString?,
+    /** `owner`: ref<user_profile>, merged ref. */
+    public val owner: ByteString?,
     /** `photo`: blob, merged lww. */
     public val photo: TeisyncValue?,
     /** `tags`: set<text>, merged set. */
     public val tags: List<String>?,
-    /** `splits`: list<f64>, merged lww. */
-    public val splits: List<Double>?,
+    /** `durations`: list<f64>, merged lww. */
+    public val durations: List<Double>?,
     /** `notes`: map<text>, merged map. */
     public val notes: Map<String, String>?,
     /** `extra`: any, merged lww. */
     public val extra: TeisyncValue?,
-    /** `legs`: list<list<i64>>, merged lww. */
-    public val legs: List<List<Long>>?,
+    /** `grid`: list<list<i64>>, merged lww. */
+    public val grid: List<List<Long>>?,
 ) {
     public companion object {
         /** The collection's name. */
-        public const val COLLECTION: String = "ride"
+        public const val COLLECTION: String = "todo"
 
-        /** A `ride` row as a record; throws [TeisyncException] when a field doesn't hold its schema type. */
-        public fun fromRow(row: TeisyncRow): Ride =
-            Ride(
+        /** A `todo` row as a record; throws [TeisyncException] when a field doesn't hold its schema type. */
+        public fun fromRow(row: TeisyncRow): Todo =
+            Todo(
                 space = row.space,
                 id = row.id,
                 deleted = row.deleted,
                 title = TeisyncRecordValue.field(row, "title", TeisyncRecordValue::text),
-                distanceKm = TeisyncRecordValue.field(row, "distance_km", TeisyncRecordValue::double),
-                laps = TeisyncRecordValue.field(row, "laps", TeisyncRecordValue::int),
+                estimateHours = TeisyncRecordValue.field(row, "estimate_hours", TeisyncRecordValue::double),
+                votes = TeisyncRecordValue.field(row, "votes", TeisyncRecordValue::int),
                 done = TeisyncRecordValue.field(row, "done", TeisyncRecordValue::bool),
                 raw = TeisyncRecordValue.field(row, "raw", TeisyncRecordValue::bytes),
-                routeId = TeisyncRecordValue.field(row, "route_id", TeisyncRecordValue::uuid),
-                rider = TeisyncRecordValue.field(row, "rider", TeisyncRecordValue::uuid),
+                projectId = TeisyncRecordValue.field(row, "project_id", TeisyncRecordValue::uuid),
+                owner = TeisyncRecordValue.field(row, "owner", TeisyncRecordValue::uuid),
                 photo = TeisyncRecordValue.field(row, "photo", TeisyncRecordValue::blob),
                 tags = TeisyncRecordValue.field(row, "tags", { v0 -> TeisyncRecordValue.list(v0, TeisyncRecordValue::text) }),
-                splits = TeisyncRecordValue.field(row, "splits", { v0 -> TeisyncRecordValue.list(v0, TeisyncRecordValue::double) }),
+                durations = TeisyncRecordValue.field(row, "durations", { v0 -> TeisyncRecordValue.list(v0, TeisyncRecordValue::double) }),
                 notes = TeisyncRecordValue.field(row, "notes", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::text) }),
                 extra = TeisyncRecordValue.field(row, "extra", TeisyncRecordValue::any),
-                legs = TeisyncRecordValue.field(row, "legs", { v0 -> TeisyncRecordValue.list(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::int) }) }),
+                grid = TeisyncRecordValue.field(row, "grid", { v0 -> TeisyncRecordValue.list(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::int) }) }),
             )
 
         /**
-         * Creates a `ride` record (a new id unless [id] is given; it comes back in `WriteReply.createdList`).
+         * Creates a `todo` record (a new id unless [id] is given; it comes back in `WriteReply.createdList`).
          * Fields left null stay unset.
          */
         public fun create(
             id: ByteString = ByteString.EMPTY,
             title: String? = null,
-            distanceKm: Double? = null,
-            laps: Long? = null,
+            estimateHours: Double? = null,
+            votes: Long? = null,
             done: Boolean? = null,
             raw: ByteString? = null,
-            routeId: ByteString? = null,
-            rider: ByteString? = null,
+            projectId: ByteString? = null,
+            owner: ByteString? = null,
             photo: TeisyncValue? = null,
             tags: List<String>? = null,
-            splits: List<Double>? = null,
+            durations: List<Double>? = null,
             notes: Map<String, String>? = null,
             extra: TeisyncValue? = null,
-            legs: List<List<Long>>? = null,
+            grid: List<List<Long>>? = null,
         ): TeisyncWriteOp {
             val _fields = LinkedHashMap<String, TeisyncValue>()
             if (title != null) _fields["title"] = TeisyncValues.text(title)
-            if (distanceKm != null) _fields["distance_km"] = TeisyncValues.double(distanceKm)
-            if (laps != null) _fields["laps"] = TeisyncValues.int(laps)
+            if (estimateHours != null) _fields["estimate_hours"] = TeisyncValues.double(estimateHours)
+            if (votes != null) _fields["votes"] = TeisyncValues.int(votes)
             if (done != null) _fields["done"] = TeisyncValues.bool(done)
             if (raw != null) _fields["raw"] = TeisyncValues.bytes(raw)
-            if (routeId != null) _fields["route_id"] = TeisyncValues.uuid(routeId)
-            if (rider != null) _fields["rider"] = TeisyncValues.uuid(rider)
+            if (projectId != null) _fields["project_id"] = TeisyncValues.uuid(projectId)
+            if (owner != null) _fields["owner"] = TeisyncValues.uuid(owner)
             if (photo != null) _fields["photo"] = photo
             if (tags != null) _fields["tags"] = TeisyncValues.list(tags.map { e0 -> TeisyncValues.text(e0) })
-            if (splits != null) _fields["splits"] = TeisyncValues.list(splits.map { e0 -> TeisyncValues.double(e0) })
+            if (durations != null) _fields["durations"] = TeisyncValues.list(durations.map { e0 -> TeisyncValues.double(e0) })
             if (notes != null) _fields["notes"] = TeisyncValues.map(notes.mapValues { (_, e0) -> TeisyncValues.text(e0) })
             if (extra != null) _fields["extra"] = extra
-            if (legs != null) _fields["legs"] = TeisyncValues.list(legs.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) })
+            if (grid != null) _fields["grid"] = TeisyncValues.list(grid.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) })
             return TeisyncOps.create(COLLECTION, _fields, id)
         }
 
@@ -118,13 +118,13 @@ public data class Ride(
         public fun resolveTitle(id: ByteString, value: String?): TeisyncWriteOp =
             TeisyncOps.resolve(COLLECTION, id, "title", if (value == null) TeisyncValues.NULL else TeisyncValues.text(value))
 
-        /** Writes `distance_km` (null clears it). */
-        public fun setDistanceKm(id: ByteString, value: Double?): TeisyncWriteOp =
-            TeisyncOps.set(COLLECTION, id, "distance_km", if (value == null) TeisyncValues.NULL else TeisyncValues.double(value))
+        /** Writes `estimate_hours` (null clears it). */
+        public fun setEstimateHours(id: ByteString, value: Double?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "estimate_hours", if (value == null) TeisyncValues.NULL else TeisyncValues.double(value))
 
-        /** Adds [delta] (may be negative) to `laps`. */
-        public fun addLaps(id: ByteString, delta: Long): TeisyncWriteOp =
-            TeisyncOps.add(COLLECTION, id, "laps", delta)
+        /** Adds [delta] (may be negative) to `votes`. */
+        public fun addVotes(id: ByteString, delta: Long): TeisyncWriteOp =
+            TeisyncOps.add(COLLECTION, id, "votes", delta)
 
         /** Writes `done` (null clears it). */
         public fun setDone(id: ByteString, value: Boolean?): TeisyncWriteOp =
@@ -134,13 +134,13 @@ public data class Ride(
         public fun setRaw(id: ByteString, value: ByteString?): TeisyncWriteOp =
             TeisyncOps.set(COLLECTION, id, "raw", if (value == null) TeisyncValues.NULL else TeisyncValues.bytes(value))
 
-        /** Writes `route_id` (null clears it). */
-        public fun setRouteId(id: ByteString, value: ByteString?): TeisyncWriteOp =
-            TeisyncOps.set(COLLECTION, id, "route_id", if (value == null) TeisyncValues.NULL else TeisyncValues.uuid(value))
+        /** Writes `project_id` (null clears it). */
+        public fun setProjectId(id: ByteString, value: ByteString?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "project_id", if (value == null) TeisyncValues.NULL else TeisyncValues.uuid(value))
 
-        /** Writes `rider` (null clears it). */
-        public fun setRider(id: ByteString, value: ByteString?): TeisyncWriteOp =
-            TeisyncOps.set(COLLECTION, id, "rider", if (value == null) TeisyncValues.NULL else TeisyncValues.uuid(value))
+        /** Writes `owner` (null clears it). */
+        public fun setOwner(id: ByteString, value: ByteString?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "owner", if (value == null) TeisyncValues.NULL else TeisyncValues.uuid(value))
 
         /** Writes `photo` (null clears it). */
         public fun setPhoto(id: ByteString, value: TeisyncValue?): TeisyncWriteOp =
@@ -154,9 +154,9 @@ public data class Ride(
         public fun removeTags(id: ByteString, element: String): TeisyncWriteOp =
             TeisyncOps.setRemove(COLLECTION, id, "tags", TeisyncValues.text(element))
 
-        /** Writes `splits` (null clears it). */
-        public fun setSplits(id: ByteString, value: List<Double>?): TeisyncWriteOp =
-            TeisyncOps.set(COLLECTION, id, "splits", if (value == null) TeisyncValues.NULL else TeisyncValues.list(value.map { e0 -> TeisyncValues.double(e0) }))
+        /** Writes `durations` (null clears it). */
+        public fun setDurations(id: ByteString, value: List<Double>?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "durations", if (value == null) TeisyncValues.NULL else TeisyncValues.list(value.map { e0 -> TeisyncValues.double(e0) }))
 
         /** Puts [key] in `notes`. */
         public fun putNotes(id: ByteString, key: String, value: String): TeisyncWriteOp =
@@ -170,9 +170,9 @@ public data class Ride(
         public fun setExtra(id: ByteString, value: TeisyncValue?): TeisyncWriteOp =
             TeisyncOps.set(COLLECTION, id, "extra", value ?: TeisyncValues.NULL)
 
-        /** Writes `legs` (null clears it). */
-        public fun setLegs(id: ByteString, value: List<List<Long>>?): TeisyncWriteOp =
-            TeisyncOps.set(COLLECTION, id, "legs", if (value == null) TeisyncValues.NULL else TeisyncValues.list(value.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) }))
+        /** Writes `grid` (null clears it). */
+        public fun setGrid(id: ByteString, value: List<List<Long>>?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "grid", if (value == null) TeisyncValues.NULL else TeisyncValues.list(value.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) }))
 
         /** Moves a record to Trash. */
         public fun delete(id: ByteString): TeisyncWriteOp = TeisyncOps.delete(COLLECTION, id)
@@ -180,18 +180,18 @@ public data class Ride(
         /** Brings a record back from Trash. */
         public fun restore(id: ByteString): TeisyncWriteOp = TeisyncOps.restore(COLLECTION, id)
 
-        /** A `ride` record (also when in Trash), or null. */
-        public suspend fun get(client: TeisyncClient, space: ByteString, id: ByteString): Ride? =
+        /** A `todo` record (also when in Trash), or null. */
+        public suspend fun get(client: TeisyncClient, space: ByteString, id: ByteString): Todo? =
             client.get(space, COLLECTION, id)?.let(::fromRow)
 
-        /** The `ride` records in a space, oldest first; [trash] lists deleted ones instead. */
-        public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<Ride> =
+        /** The `todo` records in a space, oldest first; [trash] lists deleted ones instead. */
+        public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<Todo> =
             client.list(space, COLLECTION, trash).map(::fromRow)
     }
 }
 
-/** A `rider_profile` record (collection 2). */
-public data class RiderProfile(
+/** A `user_profile` record (collection 2). */
+public data class UserProfile(
     /** Its space (16 bytes). */
     public val space: ByteString,
     /** Its id (16 bytes). */
@@ -205,11 +205,11 @@ public data class RiderProfile(
 ) {
     public companion object {
         /** The collection's name. */
-        public const val COLLECTION: String = "rider_profile"
+        public const val COLLECTION: String = "user_profile"
 
-        /** A `rider_profile` row as a record; throws [TeisyncException] when a field doesn't hold its schema type. */
-        public fun fromRow(row: TeisyncRow): RiderProfile =
-            RiderProfile(
+        /** A `user_profile` row as a record; throws [TeisyncException] when a field doesn't hold its schema type. */
+        public fun fromRow(row: TeisyncRow): UserProfile =
+            UserProfile(
                 space = row.space,
                 id = row.id,
                 deleted = row.deleted,
@@ -218,7 +218,7 @@ public data class RiderProfile(
             )
 
         /**
-         * Creates a `rider_profile` record (a new id unless [id] is given; it comes back in `WriteReply.createdList`).
+         * Creates a `user_profile` record (a new id unless [id] is given; it comes back in `WriteReply.createdList`).
          * Fields left null stay unset.
          */
         public fun create(
@@ -246,12 +246,12 @@ public data class RiderProfile(
         /** Brings a record back from Trash. */
         public fun restore(id: ByteString): TeisyncWriteOp = TeisyncOps.restore(COLLECTION, id)
 
-        /** A `rider_profile` record (also when in Trash), or null. */
-        public suspend fun get(client: TeisyncClient, space: ByteString, id: ByteString): RiderProfile? =
+        /** A `user_profile` record (also when in Trash), or null. */
+        public suspend fun get(client: TeisyncClient, space: ByteString, id: ByteString): UserProfile? =
             client.get(space, COLLECTION, id)?.let(::fromRow)
 
-        /** The `rider_profile` records in a space, oldest first; [trash] lists deleted ones instead. */
-        public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<RiderProfile> =
+        /** The `user_profile` records in a space, oldest first; [trash] lists deleted ones instead. */
+        public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<UserProfile> =
             client.list(space, COLLECTION, trash).map(::fromRow)
     }
 }

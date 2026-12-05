@@ -68,7 +68,7 @@ fn change_set() -> ChangeSet {
         base_seq: Seq(99),
         hlc: Hlc::new(1_700_000_000_123, 4),
         schema: 3,
-        mutation: Some(MutationCall { name: "ride.finish".into(), version: 2, args: every_value() }),
+        mutation: Some(MutationCall { name: "task.finish".into(), version: 2, args: every_value() }),
         ops: every_op(),
     }
 }

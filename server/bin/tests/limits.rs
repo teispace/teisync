@@ -31,11 +31,11 @@ account = { per_sec = 1, burst = 3 }
 async fn limits_refuse_with_a_kind_and_a_wait() {
     let server = common::start_with(SCHEMA, &Options { extra: LIMITS, ..Options::default() }).await;
     let addr = server.addr.clone();
-    let riders: Vec<String> = (0..3).map(|_| common::subject("limits")).collect();
+    let users: Vec<String> = (0..3).map(|_| common::subject("limits")).collect();
 
     // Spaces per account: one; a retry of the same create still answers.
-    let rider = token(&riders[0]);
-    let auth = format!("Bearer {rider}");
+    let user = token(&users[0]);
+    let auth = format!("Bearer {user}");
     let hdr = [("Authorization", auth.as_str())];
     let (a, b) = (SpaceId::new_v7(1), SpaceId::new_v7(1));
     let create = |s: SpaceId| format!(r#"{{"id":"{s}","kind":"notes"}}"#);
@@ -53,14 +53,14 @@ async fn limits_refuse_with_a_kind_and_a_wait() {
     assert_eq!(v["kind"], "quota");
     assert!((1..=1000).contains(&v["retry_after_ms"].as_u64().unwrap()), "{v}");
     // Another account has its own bucket.
-    let other = format!("Bearer {}", token(&riders[1]));
+    let other = format!("Bearer {}", token(&users[1]));
     let c = SpaceId::new_v7(1);
     assert_eq!(http_full(&addr, "POST", "/v1/spaces", &[("Authorization", other.as_str())], &create(c)).await.0, 201);
 
     // A readable space for syncing.
     let space_json = format!(
         r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{{"subject":"{}","role":1}}]}}"#,
-        riders[2]
+        users[2]
     );
     let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &space_json).await;
     assert_eq!(status, 201, "{body}");
@@ -68,7 +68,7 @@ async fn limits_refuse_with_a_kind_and_a_wait() {
     let space: SpaceId = v["id"].as_str().unwrap().parse().unwrap();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let client =
-        Client::open(Config::new(schema).token(token(&riders[2])), WsTransport::new(format!("ws://{addr}/v1/sync")))
+        Client::open(Config::new(schema).token(token(&users[2])), WsTransport::new(format!("ws://{addr}/v1/sync")))
             .unwrap();
     client.start();
     tokio::time::timeout(Duration::from_secs(5), client.status().wait_for(|s| *s == SyncStatus::Live))

@@ -44,18 +44,18 @@ async fn probes_metrics_request_ids_and_json_logs() {
     assert!(id.is_some_and(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit())), "{head}");
 
     // A device syncs one note.
-    let rider = common::subject("ops");
+    let user = common::subject("ops");
     let space_json = format!(
-        r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{{"subject":"{rider}","role":1}}]}}"#
+        r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{{"subject":"{user}","role":1}}]}}"#
     );
     let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &space_json).await;
     assert_eq!(status, 201, "{body}");
     let id: serde_json::Value = serde_json::from_str(&body).unwrap();
     let space: SpaceId = id["id"].as_str().unwrap().parse().unwrap();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
-    let rider_token = token(&rider);
+    let user_token = token(&user);
     let c =
-        Client::open(Config::new(schema).token(rider_token.clone()), WsTransport::new(format!("ws://{addr}/v1/sync")))
+        Client::open(Config::new(schema).token(user_token.clone()), WsTransport::new(format!("ws://{addr}/v1/sync")))
             .unwrap();
     c.start();
     tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
@@ -102,5 +102,5 @@ async fn probes_metrics_request_ids_and_json_logs() {
     assert_eq!(open["span"]["name"], "conn");
     assert!(open["span"]["id"].is_u64(), "{open}");
     assert!(lines.iter().any(|v| v["fields"]["message"] == "connection closed" && v["fields"]["reason"] == "client"));
-    assert!(!logs.contains(&rider_token), "tokens are never logged");
+    assert!(!logs.contains(&user_token), "tokens are never logged");
 }

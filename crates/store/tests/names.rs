@@ -22,11 +22,11 @@ fn keyword_names_open_write_and_read() {
     let space = SpaceId::new_v7(1);
     let (id, _) = store
         .write(space, |w| {
-            w.create("order", [("default", Value::from("ride")), ("in", Value::I64(3)), ("select", Value::Bool(true))])
+            w.create("order", [("default", Value::from("work")), ("in", Value::I64(3)), ("select", Value::Bool(true))])
         })
         .unwrap();
     let row = store.get(space, "order", id).unwrap().unwrap();
-    assert_eq!(row.get("default"), Value::from("ride"));
+    assert_eq!(row.get("default"), Value::from("work"));
     assert_eq!(row.get("in"), Value::I64(3));
     assert_eq!(row.get("select"), Value::Bool(true));
 }

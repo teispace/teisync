@@ -210,7 +210,13 @@ async fn live_subscriptions_per_connection_are_capped() {
     f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
     let (mut ws, mut codec) = raw(&f).await;
     assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
-    let subscribe = |id| Outgoing::Subscribe { id, stream: "feed".into(), params: BTreeMap::new(), have: Vec::new() };
+    let subscribe = |id| Outgoing::Subscribe {
+        id,
+        stream: "feed".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+    };
     let mut answers = Vec::new();
     for id in 1..=3 {
         send(&mut ws, &mut codec, subscribe(id)).await;

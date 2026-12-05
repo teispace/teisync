@@ -993,7 +993,7 @@ public nonisolated struct Teisync_Client_V1_WriteRequest: Sendable {
   fileprivate var _mutation: Teisync_Client_V1_MutationCall? = nil
 }
 
-/// A named mutation (`ride.finish@2`).
+/// A named mutation (`task.finish@2`).
 public nonisolated struct Teisync_Client_V1_MutationCall: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for

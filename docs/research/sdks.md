@@ -59,7 +59,7 @@ stateful service living inside the app:
    set, not per row.
 5. **Host ports** called *from* Rust: `Transport` (URLSession, OkHttp on phones), `KeyStore` (Keychain, Keystore,
    WebCrypto), `PushToken`, `Log`. They are async too.
-6. **Megazord**: Teiride's and Tithipatra's cores embed teisync crates in one native library (design §11).
+6. **Megazord**: apps with their own Rust core embed teisync crates in one native library (design §11).
 7. **Size**: under 4 MB compressed per platform (design §1).
 
 The tools in §3 are judged against these seven.
@@ -232,7 +232,7 @@ Rules (taken from teistro and extended for async):
 
 ### 5.3 Megazord: apps with their own Rust core
 
-Teiride (`teiride-core`) and Tithipatra (`tithipatra-core`) link teisync as crates. With this design:
+An app with its own Rust core (say `notes-core`) links teisync as crates. With this design:
 
 1. The host core depends on `teisync` (Rust API) for its own logic and on `teisync-capi` (as an rlib) so the
    `tsync_*` symbols are **exported from the host's single library**. No UniFFI types from teisync; the host keeps
@@ -349,8 +349,8 @@ with our own small plugin (only the messages `client.v1` uses; no reflection). B
 | Ids | `RecordId` (UUIDv7) | `UUID` | `Uuid` | `string` (canonical) | `String` | `uuid.UUID` | `Guid` | `[16]byte` type |
 
 Further rules:
-1. **Same nouns everywhere**: `Teisync.open` → `Engine`; `engine.space(id)`; `space.collection<Ride>()`;
-   `mutate("ride.finish@1", args)` plus generated typed helpers; `query`, `watch`, `subscribe`. Concepts, docs and
+1. **Same nouns everywhere**: `Teisync.open` → `Engine`; `engine.space(id)`; `space.collection<Note>()`;
+   `mutate("task.finish@1", args)` plus generated typed helpers; `query`, `watch`, `subscribe`. Concepts, docs and
    examples line up across languages.
 2. Generated schema types are **plain values** (structs/data classes/records/interfaces), immutable, `Sendable`/
    `Serializable` where idiomatic; unknown fields are preserved by holding the raw field map.
@@ -454,10 +454,10 @@ rotation triggers, kill switches). Private spaces stay unreadable; no server SDK
 
 | # | SDK | When | Why this place |
 |---|---|---|---|
-| 0 | Rust (`teisync`) | S1 | Hosts (Teiride, Tithipatra/Tauri), server, sim and every other SDK sit on it |
-| 1 | Swift | S1 | Teiride and Tithipatra on iPhone first; the S1 example |
-| 2 | Kotlin / Android (+ JVM) | S1 | Teiride Android; the S1 example |
-| 3 | TS web (`@teisync/web`) | S1 | S1 example on the web; Tithipatra web |
+| 0 | Rust (`teisync`) | S1 | Host cores (mobile, Tauri), server, sim and every other SDK sit on it |
+| 1 | Swift | S1 | iPhone apps first; the S1 example |
+| 2 | Kotlin / Android (+ JVM) | S1 | Android apps; the S1 example |
+| 3 | TS web (`@teisync/web`) | S1 | S1 example on the web; web apps |
 | 4 | Node (`@teisync/node`) | S1 | Nearly free once the TS SDK exists; drives conformance in CI, Electron, scripts |
 | 5 | React Native | S2–S3 | Largest third-party mobile audience; reuses the TS SDK, adds the JSI module only |
 | 6 | Flutter / Dart | S3 | Big audience; `dart:ffi` path proven in teistro |
@@ -498,7 +498,7 @@ per SDK; release pipeline; server SDK generation.
 | Error kinds and codes | Stable enum + append-only numeric codes | Apps branch and localize on them |
 | Stream semantics | Watch coalesces, Subscription reports `Lagged`, credit backpressure | UI code everywhere depends on it |
 | `RowBuffer` layout | Versioned header; columns aligned; offsets for strings | Decoders in every language (versioned, so evolvable) |
-| Megazord story | Host exports `tsync_*`; SDKs ship a "no natives" variant | Teiride and Tithipatra integrate once |
+| Megazord story | Host exports `tsync_*`; SDKs ship a "no natives" variant | Apps with a Rust core integrate once |
 | Package coordinates and SPM repo URL | §9 names, `teisync-swift` repo | Users' manifests point at them forever |
 | Lockstep versioning | One version for engine and all SDKs | Switching to per-SDK versions later confuses users |
 | Minimum platforms | iOS 15, macOS 12, Android API 24, Node 20, Python 3.10, Dart 3.10, .NET 8, JDK 17 (Android/JVM) | Raising later breaks apps; lowering costs testing |
