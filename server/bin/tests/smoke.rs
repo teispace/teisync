@@ -21,10 +21,12 @@ fields = { body = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" }
 async fn the_binary_serves_sync_and_admin() {
     let server = common::start(SCHEMA).await;
     let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    // A rider of its own, so the suite can run again on a shared database (an account's identity is pinned).
+    let rider = format!("rider-{}", uuid::Uuid::new_v4());
 
     // The admin API needs its token.
     let space_json = format!(
-        r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{{"subject":"rider-1","role":1}}]}}"#
+        r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{{"subject":"{rider}","role":1}}]}}"#
     );
     assert_eq!(http(&addr, "POST", "/v1/admin/spaces", "wrong", &space_json).await.0, 401);
     let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &space_json).await;
@@ -42,24 +44,22 @@ async fn the_binary_serves_sync_and_admin() {
     });
     let body = format!(r#"{{"cert":"{hex}"}}"#);
     assert_eq!(http(&addr, "POST", "/v1/devices", "wrong", &body).await.0, 401);
-    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), &body).await.0, 204);
-    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), &body).await.0, 204, "idempotent");
-    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), r#"{"cert":"00"}"#).await.0, 400);
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&rider), &body).await.0, 204);
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&rider), &body).await.0, 204, "idempotent");
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&rider), r#"{"cert":"00"}"#).await.0, 400);
     let gone = format!("/v1/devices/{device}");
-    assert_eq!(http(&addr, "DELETE", &gone, &token("rider-1"), "").await.0, 204);
-    assert_eq!(http(&addr, "DELETE", &gone, &token("rider-1"), "").await.0, 404);
-    assert_eq!(http(&addr, "POST", "/v1/devices", &token("rider-1"), &body).await.0, 403, "removed for good");
+    assert_eq!(http(&addr, "DELETE", &gone, &token(&rider), "").await.0, 204);
+    assert_eq!(http(&addr, "DELETE", &gone, &token(&rider), "").await.0, 404);
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&rider), &body).await.0, 403, "removed for good");
 
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let url = format!("ws://{addr}/v1/sync");
     let files = |name: &str| FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
-    let a = Client::open(
-        Config::new(schema.clone()).token(token("rider-1")).files(files("a-files")),
-        WsTransport::new(&url),
-    )
-    .unwrap();
-    let b = Client::open(Config::new(schema).token(token("rider-1")).files(files("b-files")), WsTransport::new(&url))
-        .unwrap();
+    let a =
+        Client::open(Config::new(schema.clone()).token(token(&rider)).files(files("a-files")), WsTransport::new(&url))
+            .unwrap();
+    let b =
+        Client::open(Config::new(schema).token(token(&rider)).files(files("b-files")), WsTransport::new(&url)).unwrap();
     a.start();
     b.start();
     for c in [&a, &b] {

@@ -1,0 +1,261 @@
+//! The C ABI against the real binary, the way the Swift and Kotlin SDKs drive it: windows, files and private spaces,
+//! every one through `tsync_v1_call` with `teisync.client.v1` messages.
+//!
+//! This test is a C host, so it calls `extern "C"` functions: the one place outside the FFI crates where `unsafe`
+//! is allowed, as in `crates/capi/tests/abi.rs`. It lives here because it needs the real binary (files store,
+//! keys and admin API).
+#![allow(unsafe_code, clippy::unwrap_used, clippy::panic, clippy::undocumented_unsafe_blocks)]
+
+mod common;
+
+use std::ffi::c_void;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use common::{ADMIN, TENANT, http, token};
+use prost::Message;
+use teisync_capi::{
+    TsyncBytes, TsyncHandle, TsyncStatus, tsync_v1_call, tsync_v1_close, tsync_v1_free_bytes, tsync_v1_open,
+};
+use teisync_client_proto::pb::{self, ErrorCode, Method, add_member_request, derive_id_request, remove_member_request};
+use teisync_foundation::{SpaceId, Value};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+[collections.note]
+id = 2
+fields = { body = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" } }
+"#;
+const P1: &str = "0193a1b2-0000-7000-8000-0000000000a1";
+const P2: &str = "0193a1b2-0000-7000-8000-0000000000a2";
+
+type Event = (TsyncStatus, Vec<u8>);
+
+unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *const u8, len: usize) {
+    let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
+    let _ = unsafe { &*ctx.cast::<mpsc::Sender<Event>>() }.send((status, bytes));
+}
+
+/// An engine behind the C ABI, closed on drop.
+struct Engine(*mut TsyncHandle);
+
+impl Engine {
+    fn open(req: &pb::OpenRequest) -> Self {
+        let bytes = req.encode_to_vec();
+        let mut handle = std::ptr::null_mut();
+        let mut reply = TsyncBytes { data: std::ptr::null_mut(), len: 0, cap: 0 };
+        let status = unsafe { tsync_v1_open(bytes.as_ptr(), bytes.len(), &raw mut handle, &raw mut reply) };
+        unsafe { tsync_v1_free_bytes(&raw mut reply) };
+        assert_eq!(status, TsyncStatus::Ok);
+        Self(handle)
+    }
+
+    fn call<R: Message + Default>(&self, method: Method, req: &impl Message) -> Result<R, pb::Error> {
+        let (tx, rx) = mpsc::channel::<Event>();
+        let ctx = Box::into_raw(Box::new(tx));
+        let bytes = req.encode_to_vec();
+        let id =
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.cast()) };
+        assert_ne!(id, 0);
+        let (status, out) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(unsafe { Box::from_raw(ctx) });
+        match status {
+            TsyncStatus::Ok => Ok(R::decode(out.as_slice()).unwrap()),
+            TsyncStatus::Error => Err(pb::Error::decode(out.as_slice()).unwrap()),
+            s => panic!("{method:?} ended with {s:?}"),
+        }
+    }
+
+    fn ok<R: Message + Default>(&self, method: Method, req: &impl Message) -> R {
+        self.call(method, req).unwrap_or_else(|e| panic!("{method:?}: {e:?}"))
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { tsync_v1_close(self.0) };
+    }
+}
+
+/// Polls `f` for up to 10 s.
+fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out: {what}");
+}
+
+fn text(v: Option<&teisync_client_proto::ValueMsg>) -> Value {
+    v.cloned().map_or(Value::Null, |v| Value::try_from(v).unwrap())
+}
+
+fn space_of(out: &str) -> SpaceId {
+    serde_json::from_str::<serde_json::Value>(out).unwrap()["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one story: a feed, a file, a private space
+fn the_c_abi_reaches_windows_files_and_private_spaces() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(common::start(SCHEMA));
+    let addr = server.addr.clone();
+    let admin =
+        |method: &'static str, path: String, body: String| rt.block_on(http(&addr, method, &path, ADMIN, &body));
+
+    // The backend: a feed in a server space, and a readable space for Alice and Bob.
+    let (status, out) = admin(
+        "POST",
+        "/v1/admin/spaces".into(),
+        format!(r#"{{"tenant":"{TENANT}","kind":"feed","mode":"server","members":[]}}"#),
+    );
+    assert_eq!(status, 201, "{out}");
+    let feed = space_of(&out);
+    let ops = format!(
+        r#"{{"tenant":"{TENANT}","ops":[{{"op":"create","collection":"post","id":"{P1}","fields":{{"body":"first ride"}}}},
+           {{"op":"create","collection":"post","id":"{P2}","fields":{{"body":"second ride"}}}}]}}"#
+    );
+    assert_eq!(admin("POST", format!("/v1/admin/spaces/{feed}/changes"), ops).0, 201);
+    let window = format!(
+        r#"{{"tenant":"{TENANT}","space":"{feed}","ids":[{{"collection":"post","id":"{P2}"}},{{"collection":"post","id":"{P1}"}}]}}"#
+    );
+    assert_eq!(admin("PUT", "/v1/admin/windows/feed".into(), window).0, 200);
+    let (status, out) = admin(
+        "POST",
+        "/v1/admin/spaces".into(),
+        format!(
+            r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{{"subject":"alice","role":1}},{{"subject":"bob","role":2}}]}}"#
+        ),
+    );
+    assert_eq!(status, 201, "{out}");
+    let shared = space_of(&out).as_bytes().to_vec();
+
+    // Two devices, opened with everything the Rust SDK's Config takes.
+    let open = |who: &str, root: u8| {
+        Engine::open(&pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: server.dir.join(format!("{who}.db")).display().to_string(),
+            token: token(who),
+            build: "capi-e2e/1".into(),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            files: Some(pb::FilesConfig {
+                url: String::new(),
+                dir: server.dir.join(format!("{who}-files")).display().to_string(),
+            }),
+            account_root: vec![root; 32],
+            ..Default::default()
+        })
+    };
+    let (alice, bob) = (open("alice", 0xa1), open("bob", 0xb0));
+    for e in [&alice, &bob] {
+        let _: pb::StartReply = e.ok(Method::Start, &pb::StartRequest {});
+    }
+
+    // Windows: subscribe, read the feed in order, refresh, unsubscribe.
+    let id = alice
+        .ok::<pb::SubscribeReply>(Method::Subscribe, &pb::SubscribeRequest { stream: "feed".into(), params: [].into() })
+        .id;
+    let bodies = |e: &Engine| -> Vec<Value> {
+        let w = e.ok::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).window;
+        w.map(|w| w.rows.iter().map(|r| text(r.fields.get("body"))).collect()).unwrap_or_default()
+    };
+    eventually("the feed arrives in order", || {
+        bodies(&alice) == [Value::from("second ride"), Value::from("first ride")]
+    });
+    let w = alice.ok::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).window.unwrap();
+    assert_eq!(w.space, feed.as_bytes());
+    assert!(w.list_version > 0 && w.updated_ms > 0 && w.error.is_none());
+    let _: pb::RefreshReply = alice.ok(Method::Refresh, &pb::RefreshRequest { id });
+    let _: pb::UnsubscribeReply = alice.ok(Method::Unsubscribe, &pb::UnsubscribeRequest { id });
+    assert_eq!(alice.ok::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).window, None);
+
+    // Files: Alice attaches a sealed photo, the upload finishes in the background, Bob downloads and opens it.
+    let photo: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let attach = pb::AttachRequest {
+        space: shared.clone(),
+        data: photo.clone(),
+        mode: pb::FileMode::Sealed.into(),
+        media_type: "image/jpeg".into(),
+        name: Some("ride.jpg".into()),
+    };
+    let value = alice.ok::<pb::AttachReply>(Method::Attach, &attach).value.unwrap();
+    let create = pb::write_op::Op::Create(pb::write_op::Create {
+        collection: "note".into(),
+        id: vec![],
+        fields: [("body".to_owned(), Value::from("with a photo").into()), ("photo".to_owned(), value.clone())].into(),
+    });
+    let req = pb::WriteRequest { space: shared.clone(), ops: vec![pb::WriteOp { op: Some(create) }], mutation: None };
+    let note = alice.ok::<pb::WriteReply>(Method::Write, &req).created.remove(0);
+    eventually("the photo is uploaded", || {
+        let state = alice
+            .ok::<pb::UploadStateReply>(Method::UploadState, &pb::UploadStateRequest { value: Some(value.clone()) });
+        state.state.is_some_and(|s| s.phase() == pb::UploadPhase::Done)
+    });
+    let get = pb::GetRequest { space: shared.clone(), collection: "note".into(), id: note };
+    eventually("bob gets the note", || bob.ok::<pb::GetReply>(Method::Get, &get).row.is_some());
+    let row = bob.ok::<pb::GetReply>(Method::Get, &get).row.unwrap();
+    let fetched =
+        bob.ok::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value: row.fields.get("photo").cloned() });
+    assert_eq!(fetched.data, photo, "bob downloaded and opened the sealed photo");
+
+    // Private spaces: Alice creates one, adds Bob by his derived account id, then removes him by identity.
+    let account_of = |subject: &str| {
+        let kind = derive_id_request::Kind::Account(derive_id_request::AccountOf {
+            tenant: TENANT.parse::<teisync_foundation::TenantId>().unwrap().as_bytes().to_vec(),
+            issuer: "https://auth.test".into(),
+            subject: subject.into(),
+        });
+        alice.ok::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) }).id
+    };
+    let (alice_account, bob_account) = (account_of("alice"), account_of("bob"));
+    let space = alice
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "notes".into() },
+        )
+        .space;
+    let has_key =
+        |e: &Engine| e.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: space.clone() }).has_key;
+    eventually("alice holds the key", || has_key(&alice));
+    let add = pb::AddMemberRequest {
+        space: space.clone(),
+        who: Some(add_member_request::Who::Account(bob_account.clone())),
+        role: pb::Role::Writer.into(),
+    };
+    // Bob's card reaches the server once his device registers.
+    eventually("bob is added", || match alice.call::<pb::AddMemberReply>(Method::AddMember, &add) {
+        Ok(_) => true,
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("add: {e:?}"),
+    });
+    let members =
+        |e: &Engine| e.ok::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).members;
+    let roles: Vec<_> = members(&alice).iter().map(pb::Member::role).collect();
+    assert_eq!(roles.len(), 2);
+    assert!(roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer), "{roles:?}");
+    eventually("bob gets the key", || has_key(&bob));
+
+    // Cards: Bob reads Alice's from the server and it matches the one her device makes.
+    let own = alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
+    let looked_up =
+        bob.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: alice_account });
+    assert_eq!(looked_up, own);
+
+    let bob_card =
+        alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: bob_account });
+    let remove = pb::RemoveMemberRequest {
+        space: space.clone(),
+        who: Some(remove_member_request::Who::Identity(bob_card.identity)),
+    };
+    let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
+    assert_eq!(members(&alice).len(), 1);
+
+    drop((alice, bob));
+    drop(server);
+}

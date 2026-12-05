@@ -32,6 +32,7 @@ teisync-client.workspace = true
 teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
+prost.workspace = true
 teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-store.workspace = true

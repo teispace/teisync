@@ -6,7 +6,7 @@ listen = "0.0.0.0:8080"
 # schema = "/etc/teisync/schema.toml"
 
 [storage]
-# postgres://user:password@host/db or sqlite:/var/lib/teisync/data.db
+# postgres://user:password@host/db, mysql://user:password@host/db (MySQL 8.0.19+) or sqlite:/var/lib/teisync/data.db
 url = "postgres://teisync:teisync@postgres/teisync"
 max_connections = 16
 

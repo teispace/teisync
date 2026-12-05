@@ -12,6 +12,21 @@ pub struct Schema {
     pub version: u32,
     /// Collections by name.
     pub collections: BTreeMap<String, Collection>,
+    /// Ephemeral channels by name (presence, typing, live location): never stored.
+    pub channels: BTreeMap<String, Channel>,
+}
+
+/// An ephemeral channel (design §6.6): messages fan out to the space's connected members and are never stored.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Channel {
+    /// Its name.
+    pub name: String,
+    /// The largest payload, in bytes (sealed size in private spaces).
+    pub max_bytes: u32,
+    /// Messages one connection may send per second on it, per space (bursts up to twice that).
+    pub per_second: u32,
+    /// How long receivers keep a message (presence expires unless refreshed), in milliseconds.
+    pub ttl_ms: u32,
 }
 
 impl Schema {

@@ -183,6 +183,9 @@ message Subscribe {
   uint32 priority = 4;
   // Seconds to keep the data after unsubscribing (0 = server default).
   uint32 ttl_secs = 5;
+  // Fingerprints of the records the device already holds (teisync_foundation::fingerprint of each record's encoded
+  // state): the server leaves those out of the window.
+  repeated fixed64 have = 6;
 }
 
 // C to S: ends a subscription.
@@ -338,7 +341,7 @@ message Window {
   uint64 list_version = 2;
   // The records, in order.
   repeated RecordKey ids = 3;
-  // A filter of records the device may keep from its cache.
+  // Unused: the device sends what it holds in Subscribe.have instead, which saves a round trip.
   bytes existence_filter = 4;
   // The records the device doesn't have yet.
   repeated SnapshotRecord records = 5;
@@ -390,6 +393,10 @@ message Ephemeral {
   bytes payload = 4;
   // Milliseconds after which receivers drop it.
   uint32 ttl_ms = 5;
+  // S to C: the sending account (16 bytes), stamped by the server like device_id.
+  bytes account_id = 6;
+  // C to S: chosen by the client, echoed in an Error that refuses this message.
+  uint64 request_id = 7;
 }
 
 // S to C: a scope has reached seq (also the silent-push payload).

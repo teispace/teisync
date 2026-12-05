@@ -12,6 +12,7 @@
 //! and never printed.
 
 pub mod delivery;
+pub mod ephemeral;
 mod error;
 pub mod keys;
 pub mod membership;

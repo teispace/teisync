@@ -192,6 +192,26 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
 
+    /// Stores an account's recovery envelope for `method` (design §7.4: the root key sealed under a recovery code,
+    /// a passkey or another secret the server never sees). Returns `false` when the account has no pinned identity
+    /// or another one.
+    fn recovery_set(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An account's recovery envelope for `method`, as it was stored.
+    fn recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
     /// The account whose pinned identity key is `identity`.
     fn account_by_identity(
         &self,
