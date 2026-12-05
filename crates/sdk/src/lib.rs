@@ -49,6 +49,8 @@ mod link;
 mod mailbox;
 #[cfg(feature = "private")]
 mod private;
+#[cfg(any(feature = "ws", feature = "http"))]
+mod tls;
 mod transport;
 
 use std::path::PathBuf;
