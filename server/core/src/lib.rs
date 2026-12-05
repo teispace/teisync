@@ -288,7 +288,8 @@ impl<S: SyncStore> Server<S> {
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
             Outgoing::Subscribe { id, stream, params, have } => {
-                let have: HashSet<u64> = have.into_iter().collect();
+                // A window lists at most MAX_WINDOW records; fingerprints past that can't match.
+                let have: HashSet<u64> = have.into_iter().take(MAX_WINDOW).collect();
                 Ok((vec![self.subscribe(session, id, &stream, &params, &have).await?.0], None))
             }
             // Windows aren't live yet, so there is nothing to stop.

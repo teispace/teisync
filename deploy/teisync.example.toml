@@ -13,6 +13,8 @@ max_connections = 16
 [bus]
 # Valkey/Redis pub/sub between server nodes. Leave out for a single node.
 url = "redis://valkey:6379"
+# Events each topic holds on this node for its slowest connection; one further behind re-reads from storage.
+# capacity = 1024
 
 # Every account gets a personal space at its first handshake (SpaceId::personal on devices). Leave out when the
 # backend creates every space.
@@ -52,6 +54,15 @@ listen = "0.0.0.0:9464"
 # idle_secs = 90               # a sync connection with nothing from the device (devices ping every 30 s)
 # request_secs = 30            # an HTTP API request, body included (file bytes are exempt)
 # connection_idle_secs = 120   # a TCP connection with no bytes either way
+
+[connection]
+# What one sync connection may hold in memory (design §8.4). A device that leaves its outbound queue full, or a
+# socket write pending, for slow_send_secs is closed (WebSocket 1013, metric reason "slow") and pulls on reconnect.
+# send_queue_frames = 256
+# send_queue_bytes = 8388608
+# slow_send_secs = 15
+# receive_queue_frames = 8     # frames read and not yet answered; times max_frame_bytes stays within 1 GiB
+# max_subscriptions = 128      # live windows per connection; more are refused with quota
 
 [shutdown]
 # On SIGTERM: /readyz answers 503 for delay_secs (so load balancers stop sending), then the server stops
