@@ -1,6 +1,7 @@
 //! `teisync-server [config.toml]` (or `TEISYNC_CONFIG`): the sync server.
 
 mod admin;
+mod admin_events;
 mod config;
 mod events;
 mod export;
