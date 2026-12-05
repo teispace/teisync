@@ -1,0 +1,757 @@
+//! teisync server storage on Postgres (design §8.2), the first-class backend.
+//!
+//! `tokio-postgres` with a `deadpool-postgres` pool and hand-written SQL. A space write is one transaction:
+//! [`SyncStore::begin_write`] takes the space row's lock (`SELECT … FOR UPDATE`), so the next writer of that space
+//! waits, and [`SpaceWrite::commit`] moves the head with `UPDATE spaces SET seq = seq + n … RETURNING seq` and
+//! writes every row before `COMMIT`. Seqs are therefore gap-free and become visible in order. Different spaces never
+//! wait on each other. Bulk rows go in with `UNNEST`, one statement per table.
+//!
+//! [`PgStore::connect`] makes a plain-TCP pool; for TLS, build a pool with your connector and use
+//! [`PgStore::from_pool`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+use deadpool_postgres::{GenericClient, ManagerConfig, Object, Pool, RecyclingMethod};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
+use teisync_storage::{
+    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, FeedId, KnownChange, KnownOutcome, Limit, Member,
+    MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
+    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, SyncStore, plan_commit,
+};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{FromSql, ToSql};
+use tokio_postgres::{IsolationLevel, Row};
+
+/// Schema migrations, applied in order and recorded in `teisync_migrations`.
+const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql")];
+
+/// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
+const MIGRATE_LOCK: i64 = 0x0074_6569_7379_6e63;
+
+/// A Postgres server store.
+pub struct PgStore {
+    pool: Pool,
+    caps: StoreCaps,
+    epoch: OnceLock<BackendEpoch>,
+}
+
+impl std::fmt::Debug for PgStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgStore").field("pool", &self.pool.status()).field("caps", &self.caps).finish_non_exhaustive()
+    }
+}
+
+impl PgStore {
+    /// A store on a new pool of at most `max_connections` plain-TCP connections to `url`
+    /// (`postgres://user:pass@host:port/db`). Call [`SyncStore::migrate`] before using it.
+    pub fn connect(url: &str, max_connections: usize) -> Result<Self, StoreError> {
+        let cfg: tokio_postgres::Config =
+            url.parse().map_err(|e| StoreError::Invalid(format!("bad Postgres URL: {e}")))?;
+        let mgr = deadpool_postgres::Manager::from_config(
+            cfg,
+            tokio_postgres::NoTls,
+            ManagerConfig { recycling_method: RecyclingMethod::Fast },
+        );
+        let pool = Pool::builder(mgr)
+            .max_size(max_connections.max(1))
+            .build()
+            .map_err(|e| StoreError::backend(ErrorKind::Internal, e))?;
+        Ok(Self::from_pool(pool))
+    }
+
+    /// A store on an existing pool (for TLS or custom settings).
+    pub fn from_pool(pool: Pool) -> Self {
+        Self { pool, caps: StoreCaps { native_notify: true, ..StoreCaps::default() }, epoch: OnceLock::new() }
+    }
+
+    async fn client(&self) -> Result<Object, StoreError> {
+        self.pool.get().await.map_err(|e| StoreError::backend(ErrorKind::Io, e))
+    }
+}
+
+/// Maps Postgres errors to store errors.
+trait Pg<T> {
+    fn pg(self) -> Result<T, StoreError>;
+}
+
+impl<T> Pg<T> for Result<T, tokio_postgres::Error> {
+    fn pg(self) -> Result<T, StoreError> {
+        self.map_err(|e| {
+            let kind = match e.code() {
+                Some(c) if *c == SqlState::T_R_SERIALIZATION_FAILURE || *c == SqlState::T_R_DEADLOCK_DETECTED => {
+                    ErrorKind::Retry
+                }
+                Some(c) if *c == SqlState::UNIQUE_VIOLATION => ErrorKind::Conflict,
+                Some(_) => ErrorKind::Internal,
+                None => ErrorKind::Io,
+            };
+            StoreError::backend(kind, e)
+        })
+    }
+}
+
+fn corrupt(what: &str) -> StoreError {
+    StoreError::Corrupt(format!("bad {what}"))
+}
+
+fn get<'a, T: FromSql<'a>>(row: &'a Row, i: usize) -> Result<T, StoreError> {
+    row.try_get(i).pg()
+}
+
+fn get_id<T>(row: &Row, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
+    from(get::<&[u8]>(row, i)?).ok_or_else(|| corrupt(what))
+}
+
+fn get_seq(row: &Row, i: usize) -> Result<Seq, StoreError> {
+    Ok(Seq(get::<i64>(row, i)? as u64))
+}
+
+async fn read_space<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    for_update: bool,
+) -> Result<Option<SpaceInfo>, StoreError> {
+    let sql = if for_update {
+        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces
+         WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE"
+    } else {
+        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces WHERE tenant_id = $1 AND space_id = $2"
+    };
+    let stmt = c.prepare_cached(sql).await.pg()?;
+    let Some(r) = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()? else {
+        return Ok(None);
+    };
+    Ok(Some(SpaceInfo {
+        id: s,
+        kind: get(&r, 0)?,
+        mode: SpaceMode::from_code(get(&r, 1)?).ok_or_else(|| corrupt("space mode"))?,
+        status: SpaceStatus::from_code(get(&r, 2)?).ok_or_else(|| corrupt("space status"))?,
+        parent: get::<Option<&[u8]>>(&r, 3)?
+            .map(|p| SpaceId::from_slice(p).ok_or_else(|| corrupt("parent id")))
+            .transpose()?,
+        seq: get_seq(&r, 4)?,
+        floor: get_seq(&r, 5)?,
+        created_ms: get(&r, 6)?,
+    }))
+}
+
+fn member_from(row: &Row) -> Result<Member, StoreError> {
+    Ok(Member {
+        account: get_id(row, 0, AccountId::from_slice, "account id")?,
+        role: u16::try_from(get::<i32>(row, 1)?).map_err(|_| corrupt("role"))?,
+        state: MemberState::from_code(get(row, 2)?).ok_or_else(|| corrupt("member state"))?,
+    })
+}
+
+/// Upserts members; the last entry per account wins (one statement can't touch a row twice).
+async fn upsert_members<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    members: &[Member],
+) -> Result<(), StoreError> {
+    if members.is_empty() {
+        return Ok(());
+    }
+    let last: BTreeMap<AccountId, &Member> = members.iter().map(|m| (m.account, m)).collect();
+    let accounts: Vec<&[u8]> = last.keys().map(|a| &a.as_bytes()[..]).collect();
+    let roles: Vec<i32> = last.values().map(|m| i32::from(m.role)).collect();
+    let states: Vec<i16> = last.values().map(|m| m.state.code()).collect();
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO members (tenant_id, space_id, account_id, role, state)
+             SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::integer[], $5::smallint[])
+             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &accounts, &roles, &states]).await.pg()?;
+    Ok(())
+}
+
+fn record_from(row: &Row) -> Result<RecordRow, StoreError> {
+    let coll = u32::try_from(get::<i64>(row, 0)?).map_err(|_| corrupt("collection id"))?;
+    Ok(RecordRow {
+        key: RecordKey { coll: CollectionId(coll), rec: get_id(row, 1, RecordId::from_slice, "record id")? },
+        seq: get_seq(row, 2)?,
+        deleted: get(row, 3)?,
+        body: get(row, 4)?,
+    })
+}
+
+impl SyncStore for PgStore {
+    type Write<'a> = PgWrite;
+
+    fn caps(&self) -> &StoreCaps {
+        &self.caps
+    }
+
+    async fn migrate(&self) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATE_LOCK]).await.pg()?;
+        tx.batch_execute("CREATE TABLE IF NOT EXISTS teisync_migrations (version integer PRIMARY KEY)").await.pg()?;
+        let done: i32 =
+            get(&tx.query_one("SELECT coalesce(max(version), 0) FROM teisync_migrations", &[]).await.pg()?, 0)?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(usize::try_from(done).unwrap_or(usize::MAX)) {
+            tx.batch_execute(sql).await.pg()?;
+            tx.execute("INSERT INTO teisync_migrations (version) VALUES ($1)", &[&(i as i32 + 1)]).await.pg()?;
+        }
+        let fresh = uuid::Uuid::new_v4();
+        let fresh = &fresh.as_bytes()[..];
+        tx.execute("INSERT INTO meta (key, value) VALUES ('backend_epoch', $1) ON CONFLICT DO NOTHING", &[&fresh])
+            .await
+            .pg()?;
+        let row = tx.query_one("SELECT value FROM meta WHERE key = 'backend_epoch'", &[]).await.pg()?;
+        let epoch = <[u8; 16]>::try_from(get::<&[u8]>(&row, 0)?).map_err(|_| corrupt("backend epoch"))?;
+        tx.commit().await.pg()?;
+        let _ = self.epoch.set(BackendEpoch(epoch));
+        Ok(())
+    }
+
+    async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
+        if let Some(e) = self.epoch.get() {
+            return Ok(*e);
+        }
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT value FROM meta WHERE key = 'backend_epoch'", &[])
+            .await
+            .map_err(|_| StoreError::Invalid("the store isn't migrated yet".into()))?
+            .ok_or_else(|| StoreError::Invalid("the store isn't migrated yet".into()))?;
+        let epoch = BackendEpoch(<[u8; 16]>::try_from(get::<&[u8]>(&row, 0)?).map_err(|_| corrupt("backend epoch"))?);
+        let _ = self.epoch.set(epoch);
+        Ok(epoch)
+    }
+
+    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let parent = space.parent.as_ref().map(|p| &p.as_bytes()[..]);
+        let stmt = tx
+            .prepare_cached(
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
+                 VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7) ON CONFLICT DO NOTHING",
+            )
+            .await
+            .pg()?;
+        let n = tx
+            .execute(
+                &stmt,
+                &[
+                    &&t.as_bytes()[..],
+                    &&space.id.as_bytes()[..],
+                    &space.kind,
+                    &space.mode.code(),
+                    &SpaceStatus::Active.code(),
+                    &parent,
+                    &space.created_ms,
+                ],
+            )
+            .await
+            .pg()?;
+        if n == 0 {
+            return Err(StoreError::SpaceExists);
+        }
+        upsert_members(&tx, t, space.id, &space.members).await?;
+        tx.commit().await.pg()
+    }
+
+    async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
+        read_space(&self.client().await?, t, s, false).await
+    }
+
+    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
+            )
+            .await
+            .pg()?;
+        if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+    }
+
+    async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<PgWrite, StoreError> {
+        let mut tx = Tx(Some(self.client().await?));
+        tx.conn()?.batch_execute("BEGIN").await.pg()?;
+        // From here on, an error drops `tx`, which closes the connection and so rolls back.
+        let info = read_space(tx.conn()?, t, s, true).await?;
+        let refusal = match info {
+            None => StoreError::SpaceNotFound,
+            Some(i) if i.status != SpaceStatus::Active => StoreError::NotWritable(i.status),
+            Some(info) => return Ok(PgWrite { tx, tenant: t, info, caps: self.caps.clone() }),
+        };
+        tx.rollback().await;
+        Err(refusal)
+    }
+
+    async fn changes_after(&self, t: TenantId, s: SpaceId, after: Seq, limit: Limit) -> Result<ChangePage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .pg()?;
+        let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        if after.0.saturating_add(1) < info.floor.0 {
+            return Err(StoreError::Pruned { floor: info.floor });
+        }
+        let stmt = tx
+            .prepare_cached(
+                "SELECT seq, change_id, device_id, device_seq, hlc, body FROM changes
+                 WHERE tenant_id = $1 AND space_id = $2 AND seq > $3 ORDER BY seq LIMIT $4",
+            )
+            .await
+            .pg()?;
+        let rows = tx
+            .query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(after.0 as i64), &i64::from(limit.rows.max(1))])
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        let mut changes = Vec::with_capacity(rows.len());
+        let mut bytes = 0usize;
+        for r in &rows {
+            let body: Vec<u8> = get(r, 5)?;
+            bytes += body.len();
+            if !changes.is_empty() && bytes > limit.bytes as usize {
+                break;
+            }
+            changes.push(StoredChange {
+                seq: get_seq(r, 0)?,
+                change_id: get_id(r, 1, ChangeId::from_slice, "change id")?,
+                device_id: get_id(r, 2, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
+                hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
+                body,
+            });
+        }
+        let last = changes.last().map_or(after, |c| c.seq);
+        Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
+    }
+
+    async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError> {
+        let backend_epoch = self.backend_epoch().await?;
+        let info = self.space(t, s).await?.ok_or(StoreError::SpaceNotFound)?;
+        Ok(SpaceHead { seq: info.seq, floor: info.floor, backend_epoch })
+    }
+
+    async fn snapshot_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<SnapshotPage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .pg()?;
+        let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
+        let limit = limit.max(1);
+        let stmt = tx
+            .prepare_cached(
+                "SELECT coll, rec, seq, deleted, body FROM records
+                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 ORDER BY rec LIMIT $5",
+            )
+            .await
+            .pg()?;
+        let rows = tx
+            .query(
+                &stmt,
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &(i64::from(limit) + 1)],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        let mut records = rows.iter().map(record_from).collect::<Result<Vec<_>, _>>()?;
+        let next = if records.len() > limit as usize {
+            records.truncate(limit as usize);
+            records.last().map(|r| r.key.rec)
+        } else {
+            None
+        };
+        Ok(SnapshotPage { as_of: info.seq, records, next })
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT account_id, role, state FROM members
+                 WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3",
+            )
+            .await
+            .pg()?;
+        client
+            .query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&a.as_bytes()[..]])
+            .await
+            .pg()?
+            .as_ref()
+            .map(member_from)
+            .transpose()
+    }
+
+    async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT account_id, role, state FROM members WHERE tenant_id = $1 AND space_id = $2
+                 ORDER BY account_id",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
+        rows.iter().map(member_from).collect()
+    }
+
+    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT id, tenant_id, space_id, seq, payload FROM outbox WHERE feed = $1 AND id > $2
+                 ORDER BY id LIMIT $3",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&feed.0, &(after.0 as i64), &i64::from(limit)]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok(OutboxEvent {
+                    pos: OutboxPos(get::<i64>(r, 0)? as u64),
+                    feed: feed.clone(),
+                    tenant: get_id(r, 1, TenantId::from_slice, "tenant id")?,
+                    space: get_id(r, 2, SpaceId::from_slice, "space id")?,
+                    seq: get_seq(r, 3)?,
+                    payload: get(r, 4)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
+        let ids: Vec<i64> = events.iter().map(|p| p.0 as i64).collect();
+        let client = self.client().await?;
+        client.execute("DELETE FROM outbox WHERE feed = $1 AND id = ANY($2)", &[&feed.0, &ids]).await.pg()
+    }
+
+    async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let before = before.min(info.seq.next());
+        if before <= info.floor {
+            return Ok(0);
+        }
+        let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64)];
+        let n =
+            tx.execute("DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
+        tx.execute("DELETE FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
+        tx.execute("UPDATE spaces SET floor = $3 WHERE tenant_id = $1 AND space_id = $2", &key).await.pg()?;
+        tx.commit().await.pg()?;
+        Ok(n)
+    }
+}
+
+/// A connection inside an open transaction. Dropped without [`Tx::finish`] or [`Tx::rollback`], it detaches the
+/// connection from the pool and closes it, which rolls the transaction back on the server, so an open transaction
+/// never goes back to the pool.
+struct Tx(Option<Object>);
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(Object::take(client));
+        }
+    }
+}
+
+impl Tx {
+    fn conn(&self) -> Result<&Object, StoreError> {
+        self.0.as_ref().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "the write lost its connection"))
+    }
+
+    /// The transaction ended: the connection goes back to the pool.
+    fn finish(&mut self) {
+        drop(self.0.take());
+    }
+
+    /// Rolls back and returns the connection to the pool (or, if that fails, closes it).
+    async fn rollback(&mut self) {
+        if let Some(client) = self.0.take() {
+            if client.batch_execute("ROLLBACK").await.is_ok() {
+                drop(client);
+            } else {
+                drop(Object::take(client));
+            }
+        }
+    }
+}
+
+/// An open Postgres write: one connection inside a transaction that holds the space row's lock. Dropping it
+/// without [`SpaceWrite::commit`] rolls back.
+pub struct PgWrite {
+    tx: Tx,
+    tenant: TenantId,
+    info: SpaceInfo,
+    caps: StoreCaps,
+}
+
+impl std::fmt::Debug for PgWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWrite").field("tenant", &self.tenant).field("space", &self.info).finish_non_exhaustive()
+    }
+}
+
+impl PgWrite {
+    fn key(&self) -> (TenantId, SpaceId) {
+        (self.tenant, self.info.id)
+    }
+
+    #[allow(clippy::too_many_lines)] // one transaction, one statement per table, in order
+    async fn commit_batch(&self, batch: &CommitBatch) -> Result<CommitOutcome, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let head = self.head();
+
+        let devices = batch.devices();
+        let device_bytes: Vec<&[u8]> = devices.iter().map(|d| &d.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT device_id, last_seq FROM device_seqs
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id = ANY($3)",
+            )
+            .await
+            .pg()?;
+        let mut last = HashMap::new();
+        for r in c.query(&stmt, &[&tb, &sb, &device_bytes]).await.pg()? {
+            last.insert(get_id(&r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(&r, 1)? as u64));
+        }
+        let plan = plan_commit(head, batch, &last, &self.caps)?;
+
+        let change_ids: Vec<ChangeId> = batch.entries.iter().map(BatchEntry::change_id).collect();
+        let ids: Vec<&[u8]> = change_ids.iter().map(|i| &i.as_bytes()[..]).collect();
+        if !ids.is_empty() {
+            let stmt = c
+                .prepare_cached(
+                    "SELECT change_id FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)
+                     LIMIT 1",
+                )
+                .await
+                .pg()?;
+            if let Some(r) = c.query_opt(&stmt, &[&tb, &sb, &ids]).await.pg()? {
+                return Err(StoreError::DuplicateChange(get_id(&r, 0, ChangeId::from_slice, "change id")?));
+            }
+        }
+
+        // The head moves first, under the row lock this write already holds.
+        let stmt = c
+            .prepare_cached("UPDATE spaces SET seq = seq + $3 WHERE tenant_id = $1 AND space_id = $2 RETURNING seq")
+            .await
+            .pg()?;
+        let new_head = get_seq(&c.query_one(&stmt, &[&tb, &sb, &(plan.accepted as i64)]).await.pg()?, 0)?;
+        if new_head != plan.head {
+            return Err(StoreError::backend(ErrorKind::Internal, "space head moved under the write lock"));
+        }
+
+        let mut at = head;
+        let mut dedupe_seq = Vec::with_capacity(batch.entries.len());
+        let mut rejected: Vec<Option<&str>> = Vec::with_capacity(batch.entries.len());
+        let (mut col_seq, mut col_device, mut col_device_seq, mut col_hlc, mut col_body, mut col_change) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
+            match (e, seq) {
+                (BatchEntry::Accept(ch), Some(seq)) => {
+                    at = *seq;
+                    col_seq.push(seq.0 as i64);
+                    col_change.push(&ch.change_id.as_bytes()[..]);
+                    col_device.push(&ch.device_id.as_bytes()[..]);
+                    col_device_seq.push(ch.device_seq.0 as i64);
+                    col_hlc.push(ch.hlc.as_u64() as i64);
+                    col_body.push(ch.body.as_slice());
+                    rejected.push(None);
+                }
+                (BatchEntry::Reject(r), _) => rejected.push(Some(r.code.as_str())),
+                (BatchEntry::Accept(_), None) => {
+                    return Err(StoreError::backend(ErrorKind::Internal, "unplanned entry"));
+                }
+            }
+            dedupe_seq.push(at.0 as i64);
+        }
+        if !col_seq.is_empty() {
+            let stmt = c
+                .prepare_cached(
+                    "INSERT INTO changes (tenant_id, space_id, seq, change_id, device_id, device_seq, hlc, body)
+                     SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bytea[], $5::bytea[], $6::bigint[],
+                                                  $7::bigint[], $8::bytea[])",
+                )
+                .await
+                .pg()?;
+            c.execute(&stmt, &[&tb, &sb, &col_seq, &col_change, &col_device, &col_device_seq, &col_hlc, &col_body])
+                .await
+                .pg()?;
+        }
+        if !ids.is_empty() {
+            let e_devices: Vec<DeviceId> = batch.entries.iter().map(BatchEntry::device_id).collect();
+            let e_dev: Vec<&[u8]> = e_devices.iter().map(|d| &d.as_bytes()[..]).collect();
+            let e_dseq: Vec<i64> = batch.entries.iter().map(|e| e.device_seq().0 as i64).collect();
+            let stmt = c
+                .prepare_cached(
+                    "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected)
+                     SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bytea[], $5::bigint[], $6::bigint[], $7::text[])",
+                )
+                .await
+                .pg()?;
+            c.execute(&stmt, &[&tb, &sb, &ids, &e_dev, &e_dseq, &dedupe_seq, &rejected]).await.pg()?;
+
+            let d_id: Vec<&[u8]> = plan.device_seqs.iter().map(|(d, _)| &d.as_bytes()[..]).collect();
+            let d_seq: Vec<i64> = plan.device_seqs.iter().map(|(_, n)| n.0 as i64).collect();
+            let stmt = c
+                .prepare_cached(
+                    "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq)
+                     SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[])
+                     ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+                )
+                .await
+                .pg()?;
+            c.execute(&stmt, &[&tb, &sb, &d_id, &d_seq]).await.pg()?;
+        }
+        if !batch.records.is_empty() {
+            // The last upsert per key wins (one statement can't touch a row twice).
+            let recs: BTreeMap<RecordKey, _> = batch.records.iter().map(|r| (r.key, r)).collect();
+            let colls: Vec<i64> = recs.keys().map(|k| i64::from(k.coll.0)).collect();
+            let ids: Vec<&[u8]> = recs.keys().map(|k| &k.rec.as_bytes()[..]).collect();
+            let deleted: Vec<bool> = recs.values().map(|r| r.deleted).collect();
+            let bodies: Vec<&[u8]> = recs.values().map(|r| r.body.as_slice()).collect();
+            let stmt = c
+                .prepare_cached(
+                    "INSERT INTO records (tenant_id, space_id, coll, rec, deleted, body, seq)
+                     SELECT $1, $2, u.*, $7 FROM UNNEST($3::bigint[], $4::bytea[], $5::boolean[], $6::bytea[]) AS u
+                     ON CONFLICT (tenant_id, space_id, coll, rec)
+                     DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, body = excluded.body",
+                )
+                .await
+                .pg()?;
+            c.execute(&stmt, &[&tb, &sb, &colls, &ids, &deleted, &bodies, &(plan.head.0 as i64)]).await.pg()?;
+        }
+        upsert_members(c, t, s, &batch.members).await?;
+        if !batch.outbox.is_empty() {
+            let feeds: Vec<&str> = batch.outbox.iter().map(|e| e.feed.0.as_str()).collect();
+            let payloads: Vec<&[u8]> = batch.outbox.iter().map(|e| e.payload.as_slice()).collect();
+            let stmt = c
+                .prepare_cached(
+                    "INSERT INTO outbox (feed, tenant_id, space_id, seq, payload)
+                     SELECT u.feed, $1, $2, $3, u.payload
+                     FROM UNNEST($4::text[], $5::bytea[]) WITH ORDINALITY AS u(feed, payload, ord) ORDER BY u.ord",
+                )
+                .await
+                .pg()?;
+            c.execute(&stmt, &[&tb, &sb, &(plan.head.0 as i64), &feeds, &payloads]).await.pg()?;
+        }
+        c.batch_execute("COMMIT").await.pg()?;
+        Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
+    }
+}
+
+impl SpaceWrite for PgWrite {
+    fn head(&self) -> Seq {
+        self.info.seq
+    }
+
+    fn space(&self) -> &SpaceInfo {
+        &self.info
+    }
+
+    async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let ids: Vec<&[u8]> = ids.iter().map(|i| &i.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+                 WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok(KnownChange {
+                    change_id: get_id(r, 0, ChangeId::from_slice, "change id")?,
+                    device_id: get_id(r, 1, DeviceId::from_slice, "device id")?,
+                    device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
+                    outcome: match get::<Option<String>>(r, 4)? {
+                        Some(code) => KnownOutcome::Rejected(code),
+                        None => KnownOutcome::Accepted(get_seq(r, 3)?),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let ids: Vec<&[u8]> = devices.iter().map(|d| &d.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT device_id, last_seq FROM device_seqs
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id = ANY($3)",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
+        rows.iter()
+            .map(|r| Ok((get_id(r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
+            .collect()
+    }
+
+    async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
+        let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body
+                 FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+                 JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids]).await.pg()?;
+        let mut found: HashMap<RecordKey, RecordRow> = HashMap::with_capacity(rows.len());
+        for r in &rows {
+            let row = record_from(r)?;
+            found.insert(row.key, row);
+        }
+        Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
+    }
+
+    async fn commit(mut self, batch: CommitBatch) -> Result<CommitOutcome, StoreError> {
+        match self.commit_batch(&batch).await {
+            Ok(out) => {
+                self.tx.finish();
+                Ok(out)
+            }
+            Err(e) => {
+                self.tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "teisync-storage"
+description = "teisync's server storage contract: the SyncStore and SpaceWrite traits, row types, errors and a conformance suite every backend runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Async test functions any backend runs against itself (tests only).
+conformance = ["dep:tokio"]
+
+[dependencies]
+teisync-foundation.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt"] }
+
+[lints]
+workspace = true
