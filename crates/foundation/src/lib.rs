@@ -1,3 +1,19 @@
-//! Identifiers, clocks, errors and bytes shared by every teisync crate.
+//! Identifiers, clocks, sequence numbers, cursors, values and error kinds shared by every teisync crate.
 //!
-//! Filled in by phase B1 (teispace/teisync#4) once the design (docs/design.md v2) fixes the formats.
+//! Everything here is part of the frozen formats in `docs/design.md` §3 and §4.1: ids are 16 bytes, the hybrid
+//! logical clock is a `u64` (48-bit milliseconds, 16-bit counter), the space sequence is a gap-free `u64`, and a
+//! cursor is opaque versioned bytes. Changing any of them needs a new format version and a migration.
+
+mod cursor;
+mod error;
+mod hlc;
+mod ids;
+mod seq;
+mod value;
+
+pub use cursor::{Cursor, CursorError};
+pub use error::ErrorKind;
+pub use hlc::{Clock, Hlc, HlcClock, HlcError, MAX_DRIFT_MS, Stamp, SystemClock, within_drift};
+pub use ids::{AccountId, ChangeId, CollectionId, DeviceId, FieldTag, IdParseError, RecordId, SpaceId, TenantId};
+pub use seq::{DeviceSeq, Seq};
+pub use value::{BlobRefBytes, Value};

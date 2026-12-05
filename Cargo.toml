@@ -12,7 +12,10 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/teispace/teisync"
 
 [workspace.dependencies]
-# Internal crates and shared third-party versions are added here as each phase lands.
+# Internal crates are added as their first dependent lands (cargo warns about unused ones).
+# Third-party (one version for the whole workspace)
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"            # allowed only in the FFI crates, for generated scaffolding
@@ -31,6 +34,10 @@ print_stdout = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+doc_markdown = "allow"            # UUIDv7, SQLite, WebSocket… read fine without backticks
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
 
 [profile.release]
 opt-level = 3
