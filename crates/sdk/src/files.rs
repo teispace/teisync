@@ -307,6 +307,15 @@ impl Files {
 
     /// Downloads objects (in order) through one batch.
     async fn download(&self, blob: &BlobRef, objects: &[FileObject]) -> Result<Vec<Vec<u8>>, Fail> {
+        let mut bytes = Vec::with_capacity(objects.len());
+        for a in self.download_urls(blob, objects).await? {
+            bytes.push(self.get(&a).await?.bytes().await.map_err(|e| Fail::Retry(e.to_string()))?.to_vec());
+        }
+        Ok(bytes)
+    }
+
+    /// Presigned download actions for `objects`, in order.
+    async fn download_urls(&self, blob: &BlobRef, objects: &[FileObject]) -> Result<Vec<Presigned>, Fail> {
         let batch = serde_json::json!({
             "operation": "download",
             "blob": blob.blob_id.to_hex(),
@@ -314,17 +323,119 @@ impl Files {
         });
         let out: BatchOut =
             self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
-        let mut bytes = Vec::with_capacity(objects.len());
-        for o in out.objects {
-            let a = o.action.ok_or_else(|| Fail::Retry("the file isn't stored yet".into()))?;
-            let mut req = self.http.get(&a.url);
-            for (k, v) in &a.headers {
-                req = req.header(k, v);
-            }
-            let r = check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await?;
-            bytes.push(r.bytes().await.map_err(|e| Fail::Retry(e.to_string()))?.to_vec());
+        out.objects
+            .into_iter()
+            .map(|o| o.action.ok_or_else(|| Fail::Retry("the file isn't stored yet".into())))
+            .collect()
+    }
+
+    /// One presigned GET, its response checked.
+    async fn get(&self, a: &Presigned) -> Result<reqwest::Response, Fail> {
+        let mut req = self.http.get(&a.url);
+        for (k, v) in &a.headers {
+            req = req.header(k, v);
         }
-        Ok(bytes)
+        check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await
+    }
+
+    /// Writes a file's bytes to `dest` without holding the file in memory: chunk by chunk, each checked against
+    /// its address and the whole against the file's hash. `dest` appears only once complete and checked.
+    pub(crate) async fn fetch_to_path(&self, value: &BlobRefBytes, dest: &Path) -> Result<(), Error> {
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+        let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+        let id = *blob.blob_id.as_bytes();
+        let net = |f: Fail| match f {
+            Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
+        };
+        if matches!(blob.body, Body::Inline { .. }) {
+            let b = teisync_blobs::open_inline(&blob).map_err(invalid)?;
+            return tokio::fs::write(dest, b).await.map_err(invalid);
+        }
+        let tmp = dest.with_file_name(format!(
+            ".{}.teisync-{}",
+            dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            hex(&rand_id())
+        ));
+        let result = async {
+            let staged = self.staging(&id);
+            let cached = self.cached(&id);
+            let mut hash = sha2::Sha256::new();
+            let mut out = tokio::io::BufWriter::new(tokio::fs::File::create(&tmp).await.map_err(invalid)?);
+            let mut size = 0u64;
+            match &blob.body {
+                Body::Direct { .. } => {
+                    let o = FileObject { kind: "d".into(), name: String::new(), size: blob.size };
+                    let local = [cached, staged.join(staged_name(&o))];
+                    if let Some(p) = local.iter().find(|p| p.exists()) {
+                        let mut f = tokio::fs::File::open(p).await.map_err(invalid)?;
+                        let mut buf = vec![0; 1 << 16];
+                        loop {
+                            let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await.map_err(invalid)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hash.update(&buf[..n]);
+                            size += n as u64;
+                            out.write_all(&buf[..n]).await.map_err(invalid)?;
+                        }
+                    } else {
+                        let a = self.download_urls(&blob, &[o]).await.map_err(net)?;
+                        let mut r = self.get(a.first().ok_or_else(|| invalid("no download"))?).await.map_err(net)?;
+                        while let Some(part) = r.chunk().await.map_err(invalid)? {
+                            hash.update(&part);
+                            size += part.len() as u64;
+                            out.write_all(&part).await.map_err(invalid)?;
+                        }
+                    }
+                }
+                Body::Sealed(s) | Body::SealedCdc(s) => {
+                    let m = FileObject { kind: "m".into(), name: s.manifest_addr.to_hex(), size: 0 };
+                    let manifest = match tokio::fs::read(staged.join(staged_name(&m))).await {
+                        Ok(b) => b,
+                        Err(_) => self.download(&blob, &[m]).await.map_err(net)?.pop().unwrap_or_default(),
+                    };
+                    let opened = teisync_blobs::open_manifest(&blob, &manifest).map_err(invalid)?;
+                    let wanted: Vec<FileObject> = opened
+                        .chunks()
+                        .iter()
+                        .map(|c| FileObject { kind: "c".into(), name: c.addr.to_hex(), size: 0 })
+                        .collect();
+                    // URLs in batches, so none expires before its turn on a slow link.
+                    for (b, group) in wanted.chunks(DOWNLOAD_BATCH).enumerate() {
+                        let mut urls: Option<Vec<Presigned>> = None;
+                        for (j, o) in group.iter().enumerate() {
+                            let i = b * DOWNLOAD_BATCH + j;
+                            let bytes = if let Ok(local) = tokio::fs::read(staged.join(staged_name(o))).await {
+                                local
+                            } else {
+                                if urls.is_none() {
+                                    urls = Some(self.download_urls(&blob, group).await.map_err(net)?);
+                                }
+                                let a = urls.as_ref().and_then(|u| u.get(j)).ok_or_else(|| invalid("no download"))?;
+                                self.get(a).await.map_err(net)?.bytes().await.map_err(invalid)?.to_vec()
+                            };
+                            let plain = teisync_blobs::open_chunk(&blob, &opened, i as u64, &bytes).map_err(invalid)?;
+                            hash.update(&plain);
+                            size += plain.len() as u64;
+                            out.write_all(&plain).await.map_err(invalid)?;
+                        }
+                    }
+                }
+                _ => return Err(invalid("this file is stored outside teisync")),
+            }
+            out.flush().await.map_err(invalid)?;
+            out.into_inner().sync_all().await.map_err(invalid)?;
+            if size != blob.size || <[u8; 32]>::from(hash.finalize()) != blob.plain_hash {
+                return Err(invalid("the downloaded file doesn't match its hash"));
+            }
+            tokio::fs::rename(&tmp, dest).await.map_err(invalid)
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result
     }
 
     /// A file's bytes.
@@ -404,6 +515,9 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
         Err(Fail::Retry(why))
     }
 }
+
+/// Chunks whose download URLs are asked for at once by [`Files::fetch_to_path`].
+const DOWNLOAD_BATCH: usize = 64;
 
 /// A reader that copies what it reads into `out`.
 struct Tee<R, W> {

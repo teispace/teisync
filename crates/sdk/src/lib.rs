@@ -646,6 +646,15 @@ impl Client {
         self.files()?.fetch(b).await
     }
 
+    /// Writes a file's bytes (a `blob` field's value) to `dest` without holding the file in memory: downloaded
+    /// chunk by chunk, each checked, and the whole checked against the file's hash. `dest` appears only once
+    /// it is complete; a failed download leaves nothing behind. For large files; [`Client::fetch`] for small ones.
+    #[cfg(feature = "files")]
+    pub async fn fetch_to_path(&self, value: &Value, dest: &std::path::Path) -> Result<(), Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch_to_path(b, dest).await
+    }
+
     /// Where this device's upload of a file stands (`None`: not uploaded from here).
     #[cfg(feature = "files")]
     pub fn upload_state(&self, value: &Value) -> Result<Option<UploadState>, Error> {
