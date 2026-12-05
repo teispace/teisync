@@ -13,7 +13,7 @@ use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
-use crate::{StoreError, engine};
+use crate::{StoreError, engine, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -131,6 +131,13 @@ impl Store {
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
+        if ops.iter().any(|op| op.series_chunk().is_some()) && teisync_merge::series_index(&ops).chunk.is_none() {
+            // The server drops a chunk's whole change when its series is deleted, so a change that writes chunks
+            // writes nothing else.
+            return Err(StoreError::Invalid(
+                "series chunks are written alone: one series per write, no other ops".into(),
+            ));
+        }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(
             "UPDATE _ts_space SET device_seq = device_seq + 1 WHERE space = ?1 RETURNING device_seq, applied_seq",
@@ -241,7 +248,8 @@ impl Store {
                 "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
             )?;
-            for (coll, rec) in cs.ops.iter().filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+            let records = cs.ops.iter().filter(|op| op.series_chunk().is_none());
+            for (coll, rec) in records.filter_map(|op| op.record().map(|r| (op.collection(), r))) {
                 st.execute(params![space.as_bytes(), coll.0, rec.as_bytes(), now])?;
             }
         }
@@ -257,7 +265,8 @@ impl Store {
             "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
         )?;
-        let tags = rebuild(&tx, &self.schema, space, &cs.ops)?;
+        let mut tags = rebuild(&tx, &self.schema, space, &cs.ops)?;
+        series::unwrite(&tx, space, &cs.ops, &mut tags)?;
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
@@ -269,6 +278,8 @@ impl Store {
         let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
         let mut touched = std::mem::replace(&mut cs.ops, ops);
+        let mut tags = ChangeTags::default();
+        series::unwrite(&tx, space, &touched, &mut tags)?;
         let stamp = Stamp::new(cs.hlc, cs.device_id);
         let mut counted = CountedIn::new();
         for op in &cs.ops {
@@ -276,7 +287,7 @@ impl Store {
         }
         mark_applied(&tx, space, change, seq, false)?;
         touched.extend(cs.ops);
-        let tags = rebuild(&tx, &self.schema, space, &touched)?;
+        tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
@@ -442,6 +453,10 @@ fn apply_base(
     change: ChangeId,
     counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
+    // Series chunks have one copy, visible from the start (see `series`); the tags go with the visible apply.
+    if series::apply(conn, schema, space, op, &mut ChangeTags::default())? {
+        return Ok(());
+    }
     match op {
         Op::KvPut { coll, key, value, expires_at } => {
             kv_merge(conn, space, *coll, key, Some(value.clone()), stamp, *expires_at, true)
@@ -469,6 +484,9 @@ pub(crate) fn apply_visible(
     tags: &mut ChangeTags,
     counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
+    if series::apply(conn, schema, space, op, tags)? {
+        return Ok(());
+    }
     match op {
         Op::KvPut { coll, key, value, expires_at } => {
             kv_merge(conn, space, *coll, key, Some(value.clone()), stamp, *expires_at, false)?;
@@ -668,6 +686,8 @@ fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Re
             Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } => {
                 keys.insert((*coll, key.clone()));
             }
+            // Series chunks aren't records; `series::unwrite` handles them.
+            _ if op.series_chunk().is_some() => {}
             _ => {
                 if let Some(id) = op.record() {
                     recs.insert((op.collection(), id));

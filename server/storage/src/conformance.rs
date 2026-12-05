@@ -23,7 +23,7 @@ use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, Rejection,
-    SessionRotation, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    SeriesKey, SessionRotation, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -54,6 +54,7 @@ fn change(device: DeviceId, n: u64, body: Vec<u8>) -> NewChange {
         device_seq: DeviceSeq(n),
         hlc: Hlc::new(NOW_MS as u64, n as u16),
         body,
+        series: None,
     }
 }
 
@@ -87,6 +88,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     dedupes_by_change_and_device_seq(&*store).await;
     dropped_and_failed_writes_roll_back(&*store).await;
     changes_after_pages(&*store).await;
+    series_index_and_delete(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
@@ -313,6 +315,77 @@ pub async fn changes_after_pages<S: SyncStore>(store: &S) {
     assert_eq!((seqs(&p), p.has_more), (vec![3], true));
     let p = store.changes_after(t, s, Seq(10), Limit::rows(4)).await.unwrap();
     assert!(p.changes.is_empty() && !p.has_more);
+}
+
+/// Series (design §9b): chunk changes are indexed by series; deleting a series drops its changes from the log and
+/// the byte count, leaves its other changes and other series alone, and is remembered so later chunks are refused.
+pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let d = DeviceId::new_random();
+    let ride = |b: u8| SeriesKey { coll: CollectionId(2), parent: RecordId::from_bytes([b; 16]) };
+    let (track, other, log) =
+        (ride(1), ride(2), SeriesKey { coll: CollectionId(3), parent: RecordId::from_bytes([1; 16]) });
+    let chunk =
+        |n: u64, key: SeriesKey, seq: u64| NewChange { series: Some((key, seq)), ..change(d, n, vec![n as u8; 10]) };
+    // seq 1: a plain change; 2–4: the track; 5: another ride's; 6: another collection under the same parent.
+    let first = vec![change(d, 1, vec![0; 7]), chunk(2, track, 1), chunk(3, track, 2), chunk(4, track, 3)];
+    commit(store, t, s, accepts(&first)).await.unwrap();
+    commit(store, t, s, accepts(&[chunk(5, other, 1), chunk(6, log, 1)])).await.unwrap();
+    let bytes = |info: Option<SpaceInfo>| info.unwrap().bytes;
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 57);
+
+    let rows = store.series_chunks(t, s, track, None, 10).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| (r.seq, r.change.0, r.bytes)).collect::<Vec<_>>(),
+        vec![(1, 2, 10), (2, 3, 10), (3, 4, 10)]
+    );
+    let page = store.series_chunks(t, s, track, Some((1, Seq(2))), 1).await.unwrap();
+    assert_eq!(page.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![2]);
+    assert!(store.series_chunks(t, s, ride(9), None, 10).await.unwrap().is_empty());
+    assert!(store.series_chunks(TenantId::new_random(), s, track, None, 10).await.unwrap().is_empty());
+
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(w.series_deleted(&[track, other]).await.unwrap().is_empty());
+    drop(w);
+
+    // seq 7 deletes the track (and a series that never had chunks).
+    let batch = CommitBatch { series_deleted: vec![track, ride(8)], ..accepts(&[change(d, 7, vec![0; 5])]) };
+    let out = commit(store, t, s, batch).await.unwrap();
+    assert_eq!(out.head, Seq(7));
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 57 - 30 + 5, "the track's bytes leave the count");
+    let p = store.changes_after(t, s, Seq::ZERO, Limit::rows(100)).await.unwrap();
+    assert_eq!(p.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>(), vec![1, 5, 6, 7]);
+    assert!(!p.has_more);
+    // Paging past the holes still reaches the head.
+    let p = store.changes_after(t, s, Seq(1), Limit::rows(1)).await.unwrap();
+    assert_eq!((p.changes[0].seq, p.has_more), (Seq(5), true));
+    assert!(store.series_chunks(t, s, track, None, 10).await.unwrap().is_empty());
+    assert_eq!(store.series_chunks(t, s, other, None, 10).await.unwrap().len(), 1);
+    assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap().len(), 1);
+
+    let mut w = store.begin_write(t, s).await.unwrap();
+    let mut gone = w.series_deleted(&[track, other, ride(8), log]).await.unwrap();
+    gone.sort();
+    assert_eq!(gone, vec![track, ride(8)]);
+    // A retry of a dropped chunk still gets its answer from the dedupe record.
+    let known = w.known_changes(&[first[1].change_id]).await.unwrap();
+    assert_eq!(known.len(), 1);
+    drop(w);
+    // Deleting again is harmless.
+    commit(store, t, s, CommitBatch { series_deleted: vec![track], ..accepts(&[change(d, 8, vec![1])]) })
+        .await
+        .unwrap();
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 33);
+
+    // Pruning drops index rows below the floor; deleting the space drops everything.
+    store.prune(t, s, Seq(6)).await.unwrap();
+    assert!(store.series_chunks(t, s, other, None, 10).await.unwrap().is_empty());
+    assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap().len(), 1);
+    store.space_delete(t, s, vec![]).await.unwrap();
+    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    assert!(store.series_chunks(t, s, log, None, 10).await.unwrap().is_empty());
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(w.series_deleted(&[track]).await.unwrap().is_empty());
 }
 
 /// Pruning drops old changes, raises the floor, sends old cursors to bootstrap, and still refuses old retries.

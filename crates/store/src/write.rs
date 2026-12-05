@@ -2,8 +2,8 @@
 //! visible state at once (so later calls in the same transaction see it), and records it for the change set.
 
 use rusqlite::Connection;
-use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
-use teisync_merge::{FieldState, MutationCall, Op};
+use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
+use teisync_merge::{FieldState, MutationCall, Op, SeriesChunk};
 use teisync_schema::{Collection, CollectionKind, Schema};
 
 use crate::store::{CountedIn, apply_visible, load_visible};
@@ -210,10 +210,16 @@ impl<'a> Writer<'a> {
         self.push(Op::Del { coll: cid, rec, tag, key: key.into() })
     }
 
-    /// Deletes a record (to Trash).
+    /// Deletes a record (to Trash). Its series in append collections that cascade (`on_delete = "cascade"`, the
+    /// default for a parent) are deleted for good in the same change: restoring the record doesn't bring them back.
     pub fn delete(&mut self, coll: &str, rec: RecordId) -> Result<(), StoreError> {
-        let (_, cid) = self.table(coll)?;
-        self.push(Op::Delete { coll: cid, rec })
+        let (c, cid) = self.table(coll)?;
+        self.push(Op::Delete { coll: cid, rec })?;
+        let schema = self.schema;
+        for child in c.cascades(schema) {
+            self.push(Op::DeleteSeries { coll: child.id, parent: rec })?;
+        }
+        Ok(())
     }
 
     /// Brings a deleted record back.
@@ -222,12 +228,36 @@ impl<'a> Writer<'a> {
         self.push(Op::Restore { coll: cid, rec })
     }
 
-    /// Writes one chunk of an `append` collection (GPS points, samples, messages).
+    /// Writes one chunk of an `append` collection (samples, messages). Collections with a parent take series
+    /// chunks instead ([`Writer::append_series`]).
     pub fn append(&mut self, coll: &str, items: Vec<Value>) -> Result<RecordId, StoreError> {
         let c = self.coll(coll, CollectionKind::Append)?;
+        if c.parent.is_some() {
+            return Err(StoreError::Invalid(format!("collection `{coll}` holds series: use append_series")));
+        }
         let rec = RecordId::new_v7(self.stamp.hlc.ms());
-        self.push(Op::Append { coll: c.id, rec, items })?;
+        self.push(Op::Append { coll: c.id, rec, items, series: None })?;
         Ok(rec)
+    }
+
+    /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say), numbered
+    /// one past the series' last chunk on this device. Returns the chunk's number. A write that adds a chunk adds
+    /// nothing else (other series or ops): batch a series' points into chunks of a few hundred, one write each.
+    pub fn append_series(&mut self, coll: &str, parent: RecordId, points: &Points) -> Result<u64, StoreError> {
+        let c = crate::series::series_collection(self.schema, coll)?;
+        let key = SeriesKey { coll: c.id, parent };
+        let seq = crate::series::next_seq(self.conn, self.space, key)?;
+        let rec = RecordId::new_v7(self.stamp.hlc.ms());
+        let series = Some(SeriesChunk { parent, seq, points: points.encode() });
+        self.push(Op::Append { coll: c.id, rec, items: Vec::new(), series })?;
+        Ok(seq)
+    }
+
+    /// Deletes every chunk of `parent`'s series in append collection `coll`, for good. The server drops them from
+    /// its log (they stop counting for quotas) and refuses chunks of the series written afterwards.
+    pub fn delete_series(&mut self, coll: &str, parent: RecordId) -> Result<(), StoreError> {
+        let c = crate::series::series_collection(self.schema, coll)?;
+        self.push(Op::DeleteSeries { coll: c.id, parent })
     }
 
     /// Puts an entry in a `kv` collection.

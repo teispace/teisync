@@ -3655,6 +3655,7 @@ dependencies = [
 name = "teisync-wire"
 version = "0.1.0"
 dependencies = [
+ "prost",
  "teisync-client",
  "teisync-crypto",
  "teisync-foundation",

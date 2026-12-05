@@ -246,3 +246,50 @@ fn sealed_changes_survive_the_wire_and_open() {
     // Plain spaces stay plain.
     assert_eq!(seal(cs.clone(), &NoKeys, &schema).unwrap(), Envelope::Plain(cs));
 }
+
+#[test]
+fn sealed_series_changes_show_their_index_and_must_not_lie() {
+    use prost::Message as _;
+    use teisync_crypto::sealed::{SealInput, SealedChange};
+    use teisync_foundation::SeriesKey;
+    use teisync_merge::SeriesChunk;
+
+    let schema = Schema::from_toml(SCHEMA).unwrap();
+    let space = SpaceId::new_v7(1);
+    let (coll, parent) = (CollectionId(1), RecordId::new_v7(2));
+    let mut cs = change(space);
+    cs.ops = vec![Op::Append {
+        coll,
+        rec: RecordId::new_v7(3),
+        items: Vec::new(),
+        series: Some(SeriesChunk { parent, seq: 7, points: vec![1, 1, 1, 0, 2] }),
+    }];
+    let keys = keyring(space, cs.device_id);
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    // The server sees the series and the chunk number, and nothing else of the body.
+    let index = sealed.series_index().unwrap();
+    assert_eq!(index.chunk, Some((SeriesKey { coll, parent }, 7)));
+    assert_eq!(open(space, &sealed, &keys).unwrap(), cs);
+    // A plain change tells the same from its ops.
+    assert_eq!(Envelope::Plain(cs.clone()).series_index().unwrap(), index);
+    // A change with no series says nothing in its header.
+    let Envelope::Sealed(plain_one) = seal(change(space), &keys, &schema).unwrap() else { panic!() };
+    assert!(plain_one.header.ext.is_empty());
+
+    // A writer whose header claims another series than its body is caught by every member that opens it.
+    let lie =
+        teisync_merge::SeriesIndex { chunk: None, deleted: vec![SeriesKey { coll, parent: RecordId::new_v7(9) }] };
+    let input = SealInput {
+        change_id: cs.change_id,
+        device: cs.device_id,
+        device_seq: cs.device_seq.0,
+        hlc: cs.hlc,
+        collection: "note",
+        prev_hash: [0; 32],
+        exposed: std::collections::BTreeMap::new(),
+        ext: std::collections::BTreeMap::from([(teisync_proto::EXT_SERIES, teisync_proto::series_ext(&lie).unwrap())]),
+        body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
+    };
+    let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
+    assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
+}

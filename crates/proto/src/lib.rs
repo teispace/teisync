@@ -11,6 +11,7 @@ mod error;
 mod sealed;
 
 pub use codec::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ZSTD_LEVEL, decode_frame, encode_frame};
+pub use convert::{EXT_SERIES, series_ext, series_from_ext};
 pub use error::ProtoError;
 
 /// The generated `teisync.sync.v1` types.

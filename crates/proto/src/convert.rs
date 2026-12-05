@@ -5,15 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use teisync_foundation::{
-    BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
-    Value,
+    BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SeriesKey,
+    SpaceId, Stamp, Value,
 };
-use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement, Tally};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SeriesChunk, SeriesIndex, SetElement, Tally};
 
 use crate::error::ProtoError;
 use crate::pb::{
-    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, MutationCallMsg, OpMsg, RecordMsg, StampMsg, ValueList,
-    ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
+    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, MutationCallMsg, OpMsg, RecordMsg, SeriesIndexMsg, SeriesRef,
+    StampMsg, ValueList, ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
 };
 
 fn id16(field: &'static str, bytes: &[u8]) -> Result<[u8; 16], ProtoError> {
@@ -145,11 +145,18 @@ impl TryFrom<Op> for OpMsg {
                 P::Put(op_msg::Put { coll: coll.0, rec: r(rec), tag: tag.0, key, value: Some(value.into()) })
             }
             Op::Del { coll, rec, tag, key } => P::Del(op_msg::Del { coll: coll.0, rec: r(rec), tag: tag.0, key }),
-            Op::Append { coll, rec, items } => P::Append(op_msg::Append {
-                coll: coll.0,
-                rec: r(rec),
-                items: items.into_iter().map(Into::into).collect(),
-            }),
+            Op::Append { coll, rec, items, series } => {
+                let (parent, seq, points) =
+                    series.map_or((Vec::new(), 0, Vec::new()), |s| (r(s.parent), s.seq, s.points));
+                P::Append(op_msg::Append {
+                    coll: coll.0,
+                    rec: r(rec),
+                    items: items.into_iter().map(Into::into).collect(),
+                    parent,
+                    seq,
+                    points,
+                })
+            }
             Op::Text { coll, rec, tag, update } => {
                 P::Text(op_msg::Text { coll: coll.0, rec: r(rec), tag: tag.0, update })
             }
@@ -162,6 +169,9 @@ impl TryFrom<Op> for OpMsg {
                 P::KvPut(op_msg::KvPut { coll: coll.0, key, value: Some(value.into()), expires_at })
             }
             Op::KvDel { coll, key } => P::KvDel(op_msg::KvDel { coll: coll.0, key }),
+            Op::DeleteSeries { coll, parent } => {
+                P::DeleteSeries(op_msg::DeleteSeries { coll: coll.0, parent: r(parent) })
+            }
             _ => return Err(ProtoError::UnsupportedOp),
         };
         Ok(Self { op: Some(op) })
@@ -224,6 +234,14 @@ impl TryFrom<OpMsg> for Op {
             P::Append(o) => Self::Append {
                 coll: c(o.coll),
                 rec: record_id("Append.rec", &o.rec)?,
+                series: if o.parent.is_empty() {
+                    None
+                } else {
+                    if !o.items.is_empty() {
+                        return Err(ProtoError::Bad("Append.items (a series chunk has none)"));
+                    }
+                    Some(SeriesChunk { parent: record_id("Append.parent", &o.parent)?, seq: o.seq, points: o.points })
+                },
                 items: o.items.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
             },
             P::Text(o) => {
@@ -243,8 +261,53 @@ impl TryFrom<OpMsg> for Op {
                 expires_at: o.expires_at,
             },
             P::KvDel(o) => Self::KvDel { coll: c(o.coll), key: o.key },
+            P::DeleteSeries(o) => {
+                Self::DeleteSeries { coll: c(o.coll), parent: record_id("DeleteSeries.parent", &o.parent)? }
+            }
         })
     }
+}
+
+// ---- series index (the sealed header's ext slot) ----
+
+/// The sealed header's `ext` key that carries a change's [`SeriesIndex`] (design §7.2).
+pub const EXT_SERIES: u32 = 2;
+
+fn series_ref(k: SeriesKey) -> SeriesRef {
+    SeriesRef { coll: k.coll.0, parent: k.parent.as_bytes().to_vec() }
+}
+
+fn series_key(m: &SeriesRef) -> Result<SeriesKey, ProtoError> {
+    Ok(SeriesKey { coll: CollectionId(m.coll), parent: record_id("SeriesRef.parent", &m.parent)? })
+}
+
+/// The ext entry for a change's series index; `None` when the change says nothing about series.
+pub fn series_ext(index: &SeriesIndex) -> Option<Vec<u8>> {
+    use prost::Message as _;
+    if index.is_empty() {
+        return None;
+    }
+    let msg = SeriesIndexMsg {
+        chunk: index.chunk.map(|(k, _)| series_ref(k)),
+        chunk_seq: index.chunk.map_or(0, |(_, s)| s),
+        deleted: index.deleted.iter().copied().map(series_ref).collect(),
+    };
+    Some(msg.encode_to_vec())
+}
+
+/// Reads the series index from a sealed header's ext slot (empty when absent).
+pub fn series_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<SeriesIndex, ProtoError> {
+    use prost::Message as _;
+    let Some(b) = ext.get(&EXT_SERIES) else { return Ok(SeriesIndex::default()) };
+    let m = SeriesIndexMsg::decode(b.as_slice())?;
+    let index = SeriesIndex {
+        chunk: m.chunk.as_ref().map(series_key).transpose()?.map(|k| (k, m.chunk_seq)),
+        deleted: m.deleted.iter().map(series_key).collect::<Result<_, _>>()?,
+    };
+    if index.is_empty() {
+        return Err(ProtoError::Bad("SeriesIndexMsg (empty)"));
+    }
+    Ok(index)
 }
 
 // ---- change sets ----

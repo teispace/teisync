@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message;
 use teisync_foundation::{
-    BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
-    Value,
+    BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SeriesKey,
+    SpaceId, Stamp, Value,
 };
-use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement, Tally};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SeriesChunk, SeriesIndex, SetElement, Tally};
 use teisync_proto::pb::{self, ChangeSetMsg, ErrorCode, Frame, OpMsg, RecordMsg, frame::Body};
-use teisync_proto::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ProtoError, decode_frame, encode_frame};
+use teisync_proto::{
+    COMPRESS_ABOVE, EXT_SERIES, MAX_FRAME_BYTES, ProtoError, decode_frame, encode_frame, series_ext, series_from_ext,
+};
 
 fn every_value() -> Value {
     let mut map = BTreeMap::new();
@@ -48,7 +50,13 @@ fn every_op() -> Vec<Op> {
         },
         Op::Put { coll, rec, tag, key: "k".into(), value: Value::Uuid([5; 16]) },
         Op::Del { coll, rec, tag, key: "k".into() },
-        Op::Append { coll, rec, items: vec![Value::I64(1), Value::I64(2)] },
+        Op::Append { coll, rec, items: vec![Value::I64(1), Value::I64(2)], series: None },
+        Op::Append {
+            coll,
+            rec,
+            items: Vec::new(),
+            series: Some(SeriesChunk { parent: RecordId::from_bytes([8; 16]), seq: 3, points: vec![1, 1, 1, 0, 4] }),
+        },
         Op::Text { coll, rec, tag, update: vec![7, 7, 7] },
         Op::Delete { coll, rec },
         Op::Restore { coll, rec },
@@ -56,6 +64,7 @@ fn every_op() -> Vec<Op> {
         Op::KvPut { coll, key: b"theme".to_vec(), value: "dark".into(), expires_at: Some(1_700_000_000_000) },
         Op::KvPut { coll, key: b"flag".to_vec(), value: Value::Bool(true), expires_at: None },
         Op::KvDel { coll, key: b"theme".to_vec() },
+        Op::DeleteSeries { coll, parent: RecordId::from_bytes([8; 16]) },
     ]
 }
 
@@ -81,6 +90,33 @@ fn every_op_round_trips() {
         let back = Op::try_from(OpMsg::decode(bytes.as_slice()).unwrap()).unwrap();
         assert_eq!(back, op);
     }
+}
+
+#[test]
+fn series_index_round_trips_through_ext() {
+    let (coll, parent) = (CollectionId(4), RecordId::from_bytes([8; 16]));
+    let chunk = |seq| Op::Append {
+        coll,
+        rec: RecordId::from_bytes([9; 16]),
+        items: Vec::new(),
+        series: Some(SeriesChunk { parent, seq, points: vec![1] }),
+    };
+    let key = SeriesKey { coll, parent };
+    // Only chunks of one series: indexed by its first chunk.
+    let index = teisync_merge::series_index(&[chunk(5), chunk(4)]);
+    assert_eq!(index, SeriesIndex { chunk: Some((key, 4)), deleted: Vec::new() });
+    // A chunk beside another op isn't indexed (the change must stay in the log); a delete always is.
+    let del = Op::DeleteSeries { coll, parent };
+    let index = teisync_merge::series_index(&[chunk(1), del.clone(), del]);
+    assert_eq!(index, SeriesIndex { chunk: None, deleted: vec![key] });
+    let mut ext = BTreeMap::new();
+    ext.insert(EXT_SERIES, series_ext(&index).unwrap());
+    assert_eq!(series_from_ext(&ext).unwrap(), index);
+    // Nothing to say: no entry; an entry that says nothing is refused.
+    assert_eq!(series_ext(&SeriesIndex::default()), None);
+    assert_eq!(series_from_ext(&BTreeMap::new()).unwrap(), SeriesIndex::default());
+    ext.insert(EXT_SERIES, Vec::new());
+    assert!(series_from_ext(&ext).is_err());
 }
 
 #[test]

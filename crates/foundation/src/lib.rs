@@ -12,6 +12,7 @@ mod error;
 mod hlc;
 mod ids;
 mod seq;
+mod series;
 mod space;
 mod value;
 
@@ -23,5 +24,6 @@ pub use error::ErrorKind;
 pub use hlc::{Clock, Hlc, HlcClock, HlcError, MAX_DRIFT_MS, Stamp, SystemClock, within_drift};
 pub use ids::{AccountId, ChangeId, CollectionId, DeviceId, FieldTag, IdParseError, RecordId, SpaceId, TenantId};
 pub use seq::{DeviceSeq, Seq};
+pub use series::{MAX_COLUMNS, MAX_VALUES, Points, SeriesError, SeriesKey};
 pub use space::{SpaceGrant, SpaceMode, SpaceStatus};
 pub use value::{BlobRefBytes, Value};

@@ -14,8 +14,9 @@ use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed,
+    StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -650,6 +651,17 @@ pub trait SyncStore: Send + Sync + 'static {
     /// many rows went.
     fn rules_retire(&self, keep: &[[u8; 16]]) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// One page of a series' index (design §9b): the changes that hold its chunks, in `(chunk number, change seq)`
+    /// order after `after`, at most `limit`.
+    fn series_chunks(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        series: SeriesKey,
+        after: Option<(u64, Seq)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SeriesChunkRow>, StoreError>> + Send;
+
     /// Drops changes (and their dedupe rows) below `before`, once a snapshot covers them, and raises the floor.
     /// Bucket rows of records that left their bucket below it go too (a device behind the floor starts its
     /// buckets over). Device sequences stay, so an old retry is still refused. Returns how many changes were
@@ -679,6 +691,13 @@ pub trait SpaceWrite {
         &mut self,
         devices: &[DeviceId],
     ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
+
+    /// Which of `series` the space has deleted (any order; others are left out). Chunks of a deleted series are
+    /// refused.
+    fn series_deleted(
+        &mut self,
+        series: &[SeriesKey],
+    ) -> impl Future<Output = Result<Vec<SeriesKey>, StoreError>> + Send;
 
     /// Materialised records, one slot per key (readable and server spaces).
     fn read_records(

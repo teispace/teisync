@@ -14,6 +14,7 @@ teisync-merge.workspace = true
 teisync-proto.workspace = true
 
 [dev-dependencies]
+prost.workspace = true
 teisync-crypto.workspace = true
 teisync-schema.workspace = true
 

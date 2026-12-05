@@ -47,6 +47,11 @@ const ENGINE_DDL: &[&str] = &[
     // Confirmed merge state of each record (only for records the server has confirmed changes to).
     "CREATE TABLE IF NOT EXISTS _ts_base (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      state BLOB NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Series chunks (append collections with a parent): one immutable row per chunk, in series order, with the
+    // chunk's first and last key so a range read decodes only the chunks it overlaps.
+    "CREATE TABLE IF NOT EXISTS _ts_series (space BLOB NOT NULL, coll INTEGER NOT NULL, parent BLOB NOT NULL, \
+     seq INTEGER NOT NULL, id BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, points BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, parent, seq, id)) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",

@@ -6,7 +6,7 @@ use std::time::Duration;
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
-pub use teisync_foundation::{BucketId, BucketPos, SpaceMode, SpaceStatus};
+pub use teisync_foundation::{BucketId, BucketPos, SeriesKey, SpaceMode, SpaceStatus};
 
 /// What a backend can hold in one call. The engine splits batches to fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +162,20 @@ pub struct NewChange {
     pub hlc: Hlc,
     /// The opaque body: an encoded change set, or a sealed change in private spaces.
     pub body: Vec<u8>,
+    /// When the change holds only chunks of one series: the series and its first chunk number. The store indexes
+    /// it, so deleting the series drops the change (design §9b).
+    pub series: Option<(SeriesKey, u64)>,
+}
+
+/// A series chunk change in a store's index (design §9b).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SeriesChunkRow {
+    /// The first chunk number the change holds.
+    pub seq: u64,
+    /// The change's seq in the space's log.
+    pub change: Seq,
+    /// The change's stored bytes.
+    pub bytes: u64,
 }
 
 /// A change the engine refused for good. It takes no seq, but uses up its device seq and is remembered, so a retry
@@ -473,6 +487,9 @@ pub struct CommitBatch {
     pub outbox: Vec<NewOutboxEvent>,
     /// Sync rule bucket rows (design §6.3), stamped with the commit's head.
     pub buckets: Vec<BucketUpsert>,
+    /// Series deleted by the accepted changes, applied after the entries: each series' indexed changes leave the
+    /// log (and the space's byte count), and the series is remembered as deleted (design §9b).
+    pub series_deleted: Vec<SeriesKey>,
 }
 
 impl CommitBatch {
