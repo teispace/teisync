@@ -146,12 +146,15 @@ async fn list_export_purge_delete_and_audit() {
     assert!(common::eventually(|| c.read(|s| s.pending(other, 10)).unwrap().is_empty()).await);
 
     // The audit log has every change and the export, in order, with request ids.
-    let (status, body) = http(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}"), ADMIN, "").await;
-    assert_eq!(status, 200, "{body}");
+    let all = all_audit(&addr).await;
+    // The database may be shared with other runs and test files: keep this test's entries, from its first space on
+    // (a tenant-wide purge of an earlier run names only the tenant).
     let ours = [space.to_string(), other.to_string(), TENANT.to_owned()];
-    let entries: Vec<serde_json::Value> = json(&body)["entries"]
-        .as_array()
-        .unwrap()
+    let first = all
+        .iter()
+        .position(|e| e["target"].as_str().is_some_and(|t| t == space.to_string() || t == other.to_string()))
+        .unwrap();
+    let entries: Vec<serde_json::Value> = all[first..]
         .iter()
         .filter(|e| e["target"].as_str().is_some_and(|t| ours.iter().any(|o| o == t)))
         .cloned()
@@ -165,7 +168,23 @@ async fn list_export_purge_delete_and_audit() {
         (Some(&*space.to_string()), Some("ops-delete-1"))
     );
     assert_eq!(delete["detail"]["files"], 1);
-    assert!(!body.contains("note "), "values never reach the audit log");
+    assert!(!serde_json::Value::Array(all).to_string().contains("note "), "values never reach the audit log");
+}
+
+/// Every audit entry of the test tenant, oldest first, following `next`.
+async fn all_audit(addr: &str) -> Vec<serde_json::Value> {
+    let (mut out, mut after) = (Vec::new(), String::new());
+    loop {
+        let path = format!("/v1/admin/audit?tenant={TENANT}{after}");
+        let (status, body) = http(addr, "GET", &path, ADMIN, "").await;
+        assert_eq!(status, 200, "{body}");
+        let page = json(&body);
+        out.extend(page["entries"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => after = format!("&after={next}"),
+            None => return out,
+        }
+    }
 }
 
 /// Every space in the test tenant, following `next` a page of two at a time.

@@ -92,7 +92,30 @@ async fn limits_refuse_with_a_kind_and_a_wait() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), synced).await.unwrap();
+    if tokio::time::timeout(Duration::from_secs(10), synced).await.is_err() {
+        let st = *client.status().borrow();
+        let pending = client.read(|s| s.pending(space, 10)).unwrap();
+        let refused = client.read(teisync::Store::couldnt_sync).unwrap();
+        let (_, _, text) = http_full(&server.metrics, "GET", "/metrics", &[], "").await;
+        let counters: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                l.starts_with("teisync_limited")
+                    || l.starts_with("teisync_push")
+                    || l.starts_with("teisync_errors")
+                    || l.starts_with("teisync_connections")
+            })
+            .collect();
+        panic!(
+            "the change didn't sync in 10 s: status {st:?}, {} pending, {} refused\n{}",
+            pending.len(),
+            refused.len(),
+            counters.join(
+                "
+"
+            )
+        );
+    }
     let (_, _, text) = http_full(&server.metrics, "GET", "/metrics", &[], "").await;
     for want in [
         "teisync_limited_total{op=\"push\",scope=\"connection\"}",

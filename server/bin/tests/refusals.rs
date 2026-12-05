@@ -17,9 +17,9 @@ id = 1
 fields = { body = { tag = 1, type = "text" } }
 "#;
 
-async fn space(addr: &str) -> SpaceId {
+async fn space(addr: &str, subject: &str) -> SpaceId {
     let body = format!(
-        r#"{{"tenant":"{TENANT}","kind":"club","mode":"readable","members":[{{"subject":"rider-1","role":2}}]}}"#
+        r#"{{"tenant":"{TENANT}","kind":"club","mode":"readable","members":[{{"subject":"{subject}","role":2}}]}}"#
     );
     let (status, out) = http(addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
     assert_eq!(status, 201, "{out}");
@@ -30,11 +30,13 @@ async fn space(addr: &str) -> SpaceId {
 async fn a_refusal_fails_one_request_not_the_connection() {
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
-    let (kept, left) = (space(&addr).await, space(&addr).await);
+    // A subject of its own: the database may hold earlier runs' spaces, and the test counts this account's.
+    let rider = common::subject("rider");
+    let (kept, left) = (space(&addr, &rider).await, space(&addr, &rider).await);
 
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let c = Client::open(
-        Config::new(schema).path(server.dir.join("device.db")).token(token("rider-1")),
+        Config::new(schema).path(server.dir.join("device.db")).token(token(&rider)),
         WsTransport::new(format!("ws://{addr}/v1/sync")),
     )
     .unwrap();
@@ -50,7 +52,7 @@ async fn a_refusal_fails_one_request_not_the_connection() {
     assert!(c.account().unwrap().is_some());
 
     // Removed from one space while connected.
-    let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"rider-1","role":2,"removed":true}}]}}"#);
+    let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{rider}","role":2,"removed":true}}]}}"#);
     assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{left}/members"), ADMIN, &removal).await.0, 204);
 
     let (refused, _) = c.write(left, |w| w.create("note", [("body", "too late".into())])).unwrap();

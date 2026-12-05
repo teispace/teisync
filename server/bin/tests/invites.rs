@@ -106,7 +106,10 @@ hs256_dev_secret = "{SECRET}"
         c.start();
         c
     };
-    let (a, b, c) = (client("alice"), client("bob"), client("carol"));
+    // Subjects of their own: the database may hold earlier runs' accounts with other identity keys.
+    let unique = |name: &str| format!("{name}-{}", uuid::Uuid::new_v4().simple());
+    let (alice, bob, carol) = (unique("alice"), unique("bob"), unique("carol"));
+    let (a, b, c) = (client(&alice), client(&bob), client(&carol));
     for x in [&a, &b, &c] {
         tokio::time::timeout(Duration::from_secs(10), x.status().wait_for(|s| *s == SyncStatus::Live))
             .await
@@ -121,7 +124,7 @@ hs256_dev_secret = "{SECRET}"
     eventually("alice's note is stored", || a.read(|s| s.pending(space, 10)).unwrap().is_empty()).await;
 
     // Bob is invited without history: he sees the invitation, and no data, until he accepts.
-    invite(&a, space, account("bob"), false).await;
+    invite(&a, space, account(&bob), false).await;
     eventually("bob sees the invitation", || b.invitations().unwrap().iter().any(|i| i.space == space)).await;
     assert_eq!(b.invitations().unwrap()[0].role, ROLE_WRITER);
     assert_eq!(a.members(space).unwrap().len(), 1, "bob isn't a member yet");
@@ -141,7 +144,7 @@ hs256_dev_secret = "{SECRET}"
     eventually("alice reads bob's note", || body(&a, space, reply) == Some(Value::from("in"))).await;
 
     // Carol is invited with history and declines: she never joins.
-    invite(&a, space, account("carol"), true).await;
+    invite(&a, space, account(&carol), true).await;
     eventually("carol sees the invitation", || !c.invitations().unwrap().is_empty()).await;
     c.decline(space).await.unwrap();
     eventually("carol's invitation is gone", || c.invitations().unwrap().is_empty()).await;
