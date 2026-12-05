@@ -763,7 +763,15 @@ impl Sim {
                         c.session = Some(session);
                         (out, None)
                     }
-                    Err(e) => (vec![Incoming::Error { kind: e.kind(), message: e.to_string(), about: None }], None),
+                    Err(e) => (
+                        vec![Incoming::Error {
+                            kind: e.kind(),
+                            message: e.to_string(),
+                            about: None,
+                            retry_after_ms: 0,
+                        }],
+                        None,
+                    ),
                 }
             }
             ClientFrame::Msg(m) => {
@@ -773,7 +781,10 @@ impl Sim {
                 let about = m.about();
                 match self.rt.block_on(server.handle(&session, m)) {
                     Ok(r) => r,
-                    Err(e) => (vec![Incoming::Error { kind: e.kind(), message: e.to_string(), about }], None),
+                    Err(e) => (
+                        vec![Incoming::Error { kind: e.kind(), message: e.to_string(), about, retry_after_ms: 0 }],
+                        None,
+                    ),
                 }
             }
         };
