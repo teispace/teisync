@@ -28,6 +28,7 @@ mod json;
 mod keys;
 pub mod limits;
 mod materialise;
+pub mod rules;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -39,12 +40,13 @@ pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json};
 pub use keys::{KeyPosted, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
+pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceGrant, SpaceId, TenantId, Value,
-    within_drift,
+    AccountId, BucketId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceGrant, SpaceId, TenantId,
+    Value, within_drift,
 };
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
@@ -124,6 +126,10 @@ pub struct Pushed {
     pub accepted: Vec<(Seq, Envelope)>,
     /// The space's head after the commit.
     pub head: Seq,
+    /// The sync-rule buckets the commit changed (design §6.3): their subscribers read them again.
+    pub buckets: Vec<BucketId>,
+    /// The space syncs by rules: its log goes to nobody, so the changes aren't published to its topic.
+    pub rules: bool,
 }
 
 /// The sync server over a storage backend.
@@ -248,8 +254,12 @@ impl<S: SyncStore> Server<S> {
         }
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
         let mut grants = Vec::with_capacity(spaces.len());
+        let mut by_rules = HashSet::new();
         for &space in &spaces {
             let Some(info) = self.store.space(tenant, space).await? else { continue };
+            if self.syncs_by_rules(&info) {
+                by_rules.insert(space);
+            }
             let role =
                 memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
             grants.push(SpaceGrant {
@@ -263,8 +273,11 @@ impl<S: SyncStore> Server<S> {
         }
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
-            let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
-            out.extend(self.pull(&session, space, after).await?);
+            // A space that syncs by rules is read through subscriptions only.
+            if !by_rules.contains(&space) {
+                let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
+                out.extend(self.pull(&session, space, after).await?);
+            }
             let keys = self.store.key_head(tenant, space).await?;
             if keys > Seq::ZERO {
                 out.push(Incoming::KeyPoke { space, seq: keys });
@@ -291,7 +304,10 @@ impl<S: SyncStore> Server<S> {
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
-            Outgoing::Subscribe { id, stream, params, have, have_filter } => {
+            Outgoing::Subscribe { id, stream, params, have, have_filter, positions } => {
+                if let Some(a) = self.subscribe_rules(session, id, &stream, &params, &positions, None).await? {
+                    return Ok((a.msgs, None));
+                }
                 let have = Have::new(have, &have_filter);
                 Ok((vec![self.subscribe(session, id, &stream, &params, &have).await?.0], None))
             }
@@ -425,6 +441,12 @@ impl<S: SyncStore> Server<S> {
         if !self.access.can_read(&info, member.as_ref()) {
             return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
         }
+        if self.syncs_by_rules(&info) {
+            return Err(CoreError::Refused(
+                ErrorKind::Forbidden,
+                "this space syncs by rules: subscribe to its streams".into(),
+            ));
+        }
         let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         let page = self.store.changes_after(session.tenant, space, after, limit).await?;
         let changes = page
@@ -513,8 +535,10 @@ impl<S: SyncStore> Server<S> {
                     _ => None,
                 })
                 .collect();
-            batch.records = materialise::fold(&mut w, schema, &accepted).await?;
+            let streams = self.streams_for(&info);
+            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &accepted, &streams).await?;
         }
+        let buckets = rules::touched(&batch.buckets);
 
         let (head, seqs) = if batch.entries.is_empty() {
             drop(w);
@@ -548,7 +572,8 @@ impl<S: SyncStore> Server<S> {
             };
             results.push((e.change_id(), outcome));
         }
-        Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head })
+        let rules = self.syncs_by_rules(&info);
+        Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
@@ -578,8 +603,10 @@ impl<S: SyncStore> Server<S> {
         let mut batch = CommitBatch::default();
         if let Some(schema) = &self.schema {
             materialise::validate(schema, &cs).map_err(|(k, why)| CoreError::Refused(k, why))?;
-            batch.records = materialise::fold(&mut w, schema, &[&cs]).await?;
+            let streams = self.streams_for(&info);
+            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &[&cs], &streams).await?;
         }
+        let buckets = rules::touched(&batch.buckets);
         let e = Envelope::Plain(cs);
         batch.entries.push(BatchEntry::Accept(NewChange {
             change_id: e.change_id(),
@@ -591,7 +618,8 @@ impl<S: SyncStore> Server<S> {
         let out = w.commit(batch).await?;
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
-        Ok(Pushed { reply, space, accepted: vec![(seq, e)], head: out.head })
+        let rules = self.syncs_by_rules(&info);
+        Ok(Pushed { reply, space, accepted: vec![(seq, e)], head: out.head, buckets, rules })
     }
 
     /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the

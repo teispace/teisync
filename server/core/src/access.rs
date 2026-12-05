@@ -3,6 +3,7 @@
 use teisync_client::Envelope;
 use teisync_foundation::ErrorKind;
 use teisync_merge::MutationCall;
+use teisync_schema::Who;
 use teisync_storage::{Member, MemberState, SpaceInfo, SpaceMode};
 
 /// Manages the space and its members.
@@ -37,6 +38,17 @@ pub trait Access: Send + Sync {
             Ok(())
         } else {
             Err((ErrorKind::Forbidden, "not a member of this space".into()))
+        }
+    }
+
+    /// Whether this membership (or none) may read a sync-rule stream's bucket in the space (design §6.3). Default:
+    /// active members; anyone signed in when the stream is for anyone and the space is a server space (the stream is
+    /// the grant: a public catalogue). Private spaces never (the server can't read them to select).
+    fn can_subscribe(&self, space: &SpaceInfo, member: Option<&Member>, who: Who) -> bool {
+        match space.mode {
+            SpaceMode::Private => false,
+            SpaceMode::Server if who == Who::Anyone => true,
+            _ => active(member),
         }
     }
 }

@@ -6,7 +6,10 @@ use serde::Deserialize;
 use teisync_foundation::{CollectionId, ErrorKind, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
+use teisync_foundation::Value;
+
 use crate::model::{Channel, Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
+use crate::rules::{Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
 
 /// Why a schema was refused. Every message names the collection and field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -35,6 +38,10 @@ struct RawSchema {
     collections: BTreeMap<String, RawCollection>,
     #[serde(default)]
     channels: BTreeMap<String, RawChannel>,
+    #[serde(default)]
+    streams: BTreeMap<String, RawStream>,
+    #[serde(default)]
+    spaces: BTreeMap<String, RawSpace>,
 }
 
 #[derive(Deserialize)]
@@ -226,7 +233,202 @@ impl Schema {
                 Channel { name: name.clone(), max_bytes: rc.max_bytes, per_second: rc.per_second, ttl_ms: rc.ttl_ms },
             );
         }
-        Ok(Schema { version: raw.version, collections, channels })
+        let spaces = validate_spaces(&raw.spaces)?;
+        let mut streams = BTreeMap::new();
+        for (name, rs) in &raw.streams {
+            streams.insert(name.clone(), validate_stream(name, rs, &collections)?);
+        }
+        Ok(Schema { version: raw.version, collections, channels, streams, spaces })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpace {
+    #[serde(default)]
+    sync: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStream {
+    collection: String,
+    #[serde(default)]
+    kinds: Vec<String>,
+    #[serde(default, rename = "where")]
+    filters: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    by: BTreeMap<String, String>,
+    #[serde(default)]
+    since: Option<RawSince>,
+    #[serde(default)]
+    who: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSince {
+    field: String,
+    days: u32,
+}
+
+/// The most filters and keys a stream may have.
+const STREAM_MAX_PARTS: usize = 8;
+
+fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, SpaceKind>, SchemaError> {
+    let mut out = BTreeMap::new();
+    for (name, rs) in raw {
+        if !is_ident(name) {
+            return Err(bad(format!("space kind `{name}` must be lower_snake_case, 1–48 characters")));
+        }
+        let sync = match rs.sync.as_deref() {
+            None | Some("full") => SyncMode::Full,
+            Some("rules") => SyncMode::Rules,
+            Some(m) => return Err(bad(format!("space kind `{name}`: unknown sync `{m}` (full, rules)"))),
+        };
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync });
+    }
+    Ok(out)
+}
+
+fn validate_stream(
+    name: &str,
+    rs: &RawStream,
+    collections: &BTreeMap<String, Collection>,
+) -> Result<Stream, SchemaError> {
+    let at = |m: String| bad(format!("stream `{name}`: {m}"));
+    if !is_ident(name) {
+        return Err(bad(format!("stream name `{name}` must be lower_snake_case, 1–48 characters")));
+    }
+    let coll = collections.get(&rs.collection).ok_or_else(|| at(format!("unknown collection `{}`", rs.collection)))?;
+    if coll.kind != CollectionKind::Table {
+        return Err(at(format!("collection `{}` isn't a table", coll.name)));
+    }
+    if coll.privacy == Privacy::Private {
+        return Err(at(format!("collection `{}` is private: the server can't read it to select", coll.name)));
+    }
+    for k in &rs.kinds {
+        if !is_ident(k) {
+            return Err(at(format!("kind `{k}` must be lower_snake_case")));
+        }
+    }
+    if rs.filters.len() > STREAM_MAX_PARTS || rs.by.len() > STREAM_MAX_PARTS {
+        return Err(at(format!("at most {STREAM_MAX_PARTS} filters and {STREAM_MAX_PARTS} keys")));
+    }
+    let field = |f: &str| -> Result<&Field, SchemaError> {
+        coll.fields.get(f).filter(|f| !f.retired).ok_or_else(|| at(format!("no live field `{f}` in `{}`", coll.name)))
+    };
+    let mut filters = Vec::new();
+    for (fname, spec) in &rs.filters {
+        let f = field(fname)?;
+        if !scalar(&f.ty) {
+            return Err(at(format!("field `{fname}` can't be filtered (only bool, i64, f64, text, uuid and ref)")));
+        }
+        let value = |v: &serde_json::Value| {
+            json_value(v, &f.ty).ok_or_else(|| at(format!("value {v} doesn't fit field `{fname}`")))
+        };
+        match spec {
+            serde_json::Value::Array(vs) => {
+                if vs.is_empty() || vs.len() > 64 {
+                    return Err(at(format!("field `{fname}`: a list of 1–64 values")));
+                }
+                filters.push(Filter { tag: f.tag, test: Test::In(vs.iter().map(value).collect::<Result<_, _>>()?) });
+            }
+            serde_json::Value::Object(ops) => {
+                if ops.is_empty() {
+                    return Err(at(format!("field `{fname}`: an empty test")));
+                }
+                for (op, v) in ops {
+                    let v = value(v)?;
+                    let test = match op.as_str() {
+                        "eq" => Test::Eq(v),
+                        "ne" => Test::Ne(v),
+                        "lt" => Test::Lt(v),
+                        "le" => Test::Le(v),
+                        "gt" => Test::Gt(v),
+                        "ge" => Test::Ge(v),
+                        o => return Err(at(format!("field `{fname}`: unknown test `{o}` (eq, ne, lt, le, gt, ge)"))),
+                    };
+                    filters.push(Filter { tag: f.tag, test });
+                }
+            }
+            v => filters.push(Filter { tag: f.tag, test: Test::Eq(value(v)?) }),
+        }
+    }
+    let mut keys = Vec::new();
+    for (fname, from) in &rs.by {
+        let f = field(fname)?;
+        let ty = match &f.ty {
+            FieldType::Set(t) | FieldType::List(t) => (**t).clone(),
+            t => t.clone(),
+        };
+        if !matches!(
+            ty,
+            FieldType::Bool | FieldType::I64 | FieldType::Text | FieldType::Uuid | FieldType::Ref(_) | FieldType::Bytes
+        ) {
+            return Err(at(format!(
+                "field `{fname}` can't be a bucket key (bool, i64, text, bytes, uuid, ref, or a set of them)"
+            )));
+        }
+        let from = match from.as_str() {
+            "account" => {
+                if !matches!(ty, FieldType::Text | FieldType::Uuid | FieldType::Ref(_)) {
+                    return Err(at(format!("field `{fname}` can't hold an account (uuid, ref or text)")));
+                }
+                KeyFrom::Account
+            }
+            p => match p.strip_prefix("param:") {
+                Some(p) if is_ident(p) => KeyFrom::Param(p.to_owned()),
+                _ => return Err(at(format!("key `{fname}`: `account` or `param:<name>`, not `{p}`"))),
+            },
+        };
+        keys.push(Key { tag: f.tag, ty, from });
+    }
+    let since = rs.since.as_ref().map(|s| since_of(s, &field, &at)).transpose()?;
+    let who = match rs.who.as_deref() {
+        None | Some("members") => Who::Members,
+        Some("anyone") => Who::Anyone,
+        Some(w) => return Err(at(format!("unknown who `{w}` (members, anyone)"))),
+    };
+    let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
+    Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
+}
+
+/// A stream's `since`: an i64 field (Unix ms) and a window of 1–36500 days.
+fn since_of<'a>(
+    s: &RawSince,
+    field: &impl Fn(&str) -> Result<&'a Field, SchemaError>,
+    at: &impl Fn(String) -> SchemaError,
+) -> Result<Since, SchemaError> {
+    let f = field(&s.field)?;
+    if f.ty != FieldType::I64 {
+        return Err(at(format!("since: field `{}` must be i64 (Unix milliseconds)", s.field)));
+    }
+    if s.days == 0 || s.days > 36_500 {
+        return Err(at("since: days must be 1–36500".into()));
+    }
+    Ok(Since { tag: f.tag, days: s.days })
+}
+
+fn scalar(ty: &FieldType) -> bool {
+    matches!(
+        ty,
+        FieldType::Bool | FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Uuid | FieldType::Ref(_)
+    )
+}
+
+/// A filter's constant as the field's type.
+fn json_value(v: &serde_json::Value, ty: &FieldType) -> Option<Value> {
+    use serde_json::Value as J;
+    match (ty, v) {
+        (FieldType::Bool, J::Bool(b)) => Some(Value::Bool(*b)),
+        (FieldType::I64, J::Number(n)) => n.as_i64().map(Value::I64),
+        (FieldType::F64, J::Number(n)) => n.as_f64().map(Value::F64),
+        (FieldType::Text, J::String(s)) => Some(Value::Text(s.clone())),
+        (FieldType::Uuid | FieldType::Ref(_), J::String(s)) => {
+            s.parse::<teisync_foundation::AccountId>().ok().map(|a| Value::Uuid(*a.as_bytes()))
+        }
+        _ => None,
     }
 }
 

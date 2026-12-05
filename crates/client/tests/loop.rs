@@ -370,3 +370,106 @@ fn a_push_stops_at_its_byte_budget() {
     let acts = engine.handle(&mut store, now, Event::Received(welcome)).unwrap();
     assert_eq!(pushes(&acts), vec![2], "the first push carries what fits in its byte budget");
 }
+
+const RULES: &str = r#"
+version = 1
+[spaces.team]
+sync = "rules"
+[collections.task]
+id = 1
+fields = { owner = { tag = 1, type = "uuid" }, title = { tag = 2, type = "text" } }
+[streams.mine]
+collection = "task"
+by = { owner = "account" }
+"#;
+
+/// A space that syncs by rules is never pulled: no cursor in hello, pokes and changes ignored. Bucket pages are
+/// taken in order; one that says more follow, or one that doesn't follow on, makes the device subscribe again
+/// from its positions once the stream status arrives.
+#[test]
+fn a_rule_space_syncs_through_bucket_pages_only() {
+    use teisync_foundation::{BucketId, BucketPos, CollectionId, RecordId};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(RULES).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock.clone()))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let team = SpaceId::new_v7(1);
+    let account = teisync_foundation::AccountId::from_bytes([1; 16]);
+    let team_grant = teisync_foundation::SpaceGrant { kind: "team".into(), ..grant(team) };
+    let sends = |acts: &[Action]| -> Vec<Outgoing> {
+        acts.iter().filter_map(|a| if let Action::Send(m) = a { Some(m.clone()) } else { None }).collect()
+    };
+    let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome { server_ms: 1_000, account, spaces: vec![team_grant.clone()] };
+    let acts = engine.handle(&mut store, 1_001, Event::Received(welcome.clone())).unwrap();
+    assert!(store.syncs_by_rules(team).unwrap());
+    let first = sends(&acts);
+    assert!(
+        matches!(&first[..], [Outgoing::Subscribe { id: i, positions, .. }] if *i == id && positions.is_empty()),
+        "{first:?}"
+    );
+
+    // A first page with more to come, then the status: the device asks again from where it got to.
+    let bucket = BucketId([3; 16]);
+    let rec = RecordId::new_v7(2);
+    let mut r = teisync_merge::Record::new(CollectionId(1), rec);
+    r.created = Some(teisync_foundation::Stamp::new(teisync_foundation::Hlc::new(1, 0), store.device_id()));
+    let upto = BucketPos::inside(Seq(4), CollectionId(1), rec).based(Seq(6));
+    let page = Incoming::Rows {
+        id,
+        space: team,
+        bucket,
+        after: BucketPos::START,
+        upto,
+        records: vec![r],
+        removed: vec![],
+        reset: false,
+        more: true,
+    };
+    assert_eq!(sends(&engine.handle(&mut store, 1_002, Event::Received(page)).unwrap()).len(), 0);
+    let status = Incoming::StreamStatus { id, buckets: vec![(team, bucket)], since: None };
+    let again = sends(&engine.handle(&mut store, 1_003, Event::Received(status.clone())).unwrap());
+    assert!(
+        matches!(&again[..], [Outgoing::Subscribe { positions, .. }] if *positions == vec![(team, bucket, upto)]),
+        "{again:?}"
+    );
+    assert_eq!(store.rule_held(id).unwrap(), vec![(team, CollectionId(1), rec)]);
+
+    // The log of the space is nobody's business here: a poke pulls nothing.
+    let poke = Incoming::Poke { space: team, seq: Seq(9) };
+    assert_eq!(sends(&engine.handle(&mut store, 1_004, Event::Received(poke)).unwrap()).len(), 0);
+
+    // A page that skips ahead isn't taken; the device asks again once the status comes.
+    let ahead = BucketPos::at(Seq(20));
+    let gap = Incoming::Rows {
+        id,
+        space: team,
+        bucket,
+        after: ahead,
+        upto: BucketPos::at(Seq(21)),
+        records: vec![],
+        removed: vec![(CollectionId(1), rec)],
+        reset: false,
+        more: false,
+    };
+    engine.handle(&mut store, 1_005, Event::Received(gap)).unwrap();
+    assert_eq!(store.rule_held(id).unwrap().len(), 1, "the gap page changed nothing");
+    let again = sends(&engine.handle(&mut store, 1_006, Event::Received(status)).unwrap());
+    assert_eq!(again.len(), 1);
+
+    // Reconnecting: hello carries no cursor for the space.
+    engine.handle(&mut store, 1_007, Event::Disconnected).unwrap();
+    engine.handle(&mut store, 60_000, Event::Tick).unwrap();
+    let hello = sends(&engine.handle(&mut store, 60_001, Event::Connected).unwrap());
+    let [Outgoing::Hello { cursors, .. }] = &hello[..] else { panic!("{hello:?}") };
+    assert!(cursors.iter().all(|(s, _)| *s != team), "{cursors:?}");
+
+    // The status that no longer lists the space lets go of what the subscription held there.
+    let left = Incoming::StreamStatus { id, buckets: vec![], since: None };
+    engine.handle(&mut store, 60_002, Event::Received(welcome)).unwrap();
+    engine.handle(&mut store, 60_003, Event::Received(left)).unwrap();
+    assert_eq!(store.rule_held(id).unwrap(), vec![]);
+    assert_eq!(store.list(team, "task", false).unwrap().len(), 0);
+}

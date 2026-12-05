@@ -5,6 +5,7 @@
 //! cursor is opaque versioned bytes. Changing any of them needs a new format version and a migration.
 
 mod bloom;
+mod bucket;
 mod cursor;
 mod digest;
 mod error;
@@ -15,6 +16,7 @@ mod space;
 mod value;
 
 pub use bloom::{BLOOM_MAX_BYTES, Bloom};
+pub use bucket::{BucketId, BucketPos};
 pub use cursor::{Cursor, CursorError};
 pub use digest::{fingerprint, fingerprint_sum};
 pub use error::ErrorKind;
