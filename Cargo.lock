@@ -3058,6 +3058,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "uuid",
  "webpki-roots 1.0.12",
 ]
@@ -3169,6 +3170,15 @@ dependencies = [
  "protoc-bin-vendored",
  "teisync-foundation",
  "teisync-proto",
+]
+
+[[package]]
+name = "teisync-codegen"
+version = "0.1.0"
+dependencies = [
+ "teisync-merge",
+ "teisync-schema",
+ "thiserror",
 ]
 
 [[package]]

@@ -62,6 +62,7 @@ pub use transport::{BoxFuture, Link, Transport};
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
+    pub use teisync_client::Invitation;
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
@@ -603,6 +604,56 @@ impl Client {
         self.keys()?.post(space, events).await
     }
 
+    /// Invites the account of `card` to `space` with `role`. It joins only when it accepts
+    /// ([`Client::accept`]); until then it reads nothing and isn't a member. With `history` it reads everything
+    /// written before too once it accepts; without, only what is written from now on. Only an admin can. The
+    /// keys travel with the invitation, so no admin has to be online when it accepts.
+    #[cfg(feature = "private")]
+    pub async fn invite(
+        &self,
+        space: SpaceId,
+        card: &keys::AccountCard,
+        role: u16,
+        history: bool,
+    ) -> Result<(), Error> {
+        let events = self.ring()?.invite_events(space, card, role, history)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Invites an account by its id (see [`Client::invite`]).
+    #[cfg(feature = "private")]
+    pub async fn invite_account(
+        &self,
+        space: SpaceId,
+        account: AccountId,
+        role: u16,
+        history: bool,
+    ) -> Result<(), Error> {
+        let card = self.card_of(account).await?;
+        self.invite(space, &card, role, history).await
+    }
+
+    /// The private spaces this account is invited to and hasn't answered, as this device knows them: an
+    /// invitation arrives over the sync connection, live or at the next connect.
+    #[cfg(feature = "private")]
+    pub fn invitations(&self) -> Result<Vec<keys::Invitation>, Error> {
+        Ok(self.ring()?.invitations())
+    }
+
+    /// Accepts the invitation to `space`: this account becomes a member and the space syncs. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn accept(&self, space: SpaceId) -> Result<(), Error> {
+        let events = self.ring()?.answer_events(space, true, self.clock.0.now_ms())?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Declines the invitation to `space`. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn decline(&self, space: SpaceId) -> Result<(), Error> {
+        let events = self.ring()?.answer_events(space, false, self.clock.0.now_ms())?;
+        self.keys()?.post(space, events).await
+    }
+
     /// Removes an account by its id (its card names its identity).
     #[cfg(feature = "private")]
     pub async fn remove_account(&self, space: SpaceId, account: AccountId) -> Result<(), Error> {
@@ -622,6 +673,21 @@ impl Client {
         name: Option<String>,
     ) -> Result<Value, Error> {
         self.files()?.attach(space, bytes, mode, media_type, name)
+    }
+
+    /// Attaches the file at `path` like [`Client::attach`], without reading it into memory: it is sealed and
+    /// staged chunk by chunk, so a large video costs one chunk of memory. The upload resumes after a restart and
+    /// skips chunks the server already holds.
+    #[cfg(feature = "files")]
+    pub fn attach_path(
+        &self,
+        space: SpaceId,
+        path: &std::path::Path,
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach_path(space, path, mode, media_type, name)
     }
 
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
