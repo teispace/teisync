@@ -1290,6 +1290,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-server-core"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "teisync-client",
+ "teisync-foundation",
+ "teisync-merge",
+ "teisync-schema",
+ "teisync-storage",
+ "teisync-storage-sqlite",
+ "teisync-store",
+ "teisync-wire",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "teisync-storage"
 version = "0.1.0"
 dependencies = [

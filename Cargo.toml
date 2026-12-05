@@ -20,6 +20,8 @@ teisync-proto = { path = "crates/proto", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
 teisync-store = { path = "crates/store", version = "0.1.0" }
 teisync-storage = { path = "server/storage", version = "0.1.0" }
+teisync-storage-sqlite = { path = "server/storage-sqlite", version = "0.1.0" }
+teisync-wire = { path = "crates/wire", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
 aead-stream = { version = "0.6.0", features = ["alloc"] }
 deadpool-postgres = "0.15.0"

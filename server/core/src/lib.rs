@@ -1,0 +1,355 @@
+//! The server's sync logic (design §4.5), independent of transport, auth and storage backend.
+//!
+//! A gateway authenticates a connection, calls [`Server::hello`] to open a [`Session`], then passes each client
+//! message to [`Server::handle`] and sends back what it returns. After a push it publishes [`Pushed::accepted`] on
+//! the bus so other connections learn of the new changes.
+//!
+//! Acceptance, per space and in one storage transaction:
+//! 1. dedupe by change id (a retry gets the first answer again) and by device sequence;
+//! 2. check membership, role and the write rule, the device, the clock and the collections;
+//! 3. in readable and server spaces, fold the ops into the materialised records;
+//! 4. commit: each accepted change gets the next seq; refusals are remembered so a retry gets the same answer.
+//!
+//! Not yet: re-running named mutations on the server, quotas and rates, sealed (private-space) envelopes.
+
+mod access;
+mod error;
+mod materialise;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
+pub use error::CoreError;
+use teisync_client::{Incoming, Outgoing, PushOutcome};
+use teisync_foundation::{
+    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Seq, SpaceId, TenantId, within_drift,
+};
+use teisync_merge::ChangeSet;
+use teisync_schema::Schema;
+use teisync_storage::{
+    BatchEntry, CommitBatch, KnownOutcome, Limit, MemberState, NewChange, Rejection, SpaceInfo, SpaceMode, SpaceWrite,
+    StoreError, SyncStore,
+};
+
+/// Limits and sizes.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// Changes per pull page.
+    pub pull_rows: u32,
+    /// Bytes per pull page (at least one change is always sent).
+    pub pull_bytes: u32,
+    /// Changes at most this size are published whole; larger ones as a poke.
+    pub inline_publish_bytes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { pull_rows: 500, pull_bytes: 1 << 20, inline_publish_bytes: 4096 }
+    }
+}
+
+/// One authenticated connection.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Session {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The signed-in account.
+    pub account: AccountId,
+    /// The device, from `Hello`.
+    pub device: DeviceId,
+    /// The spaces the account was a member of at the handshake.
+    pub spaces: Vec<SpaceId>,
+}
+
+/// What a push produced.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pushed {
+    /// The answer for the pushing device.
+    pub reply: Incoming,
+    /// The space.
+    pub space: SpaceId,
+    /// The changes now in the log, with their seqs, for the bus.
+    pub accepted: Vec<(Seq, ChangeSet)>,
+    /// The space's head after the commit.
+    pub head: Seq,
+}
+
+/// The sync server over a storage backend.
+pub struct Server<S> {
+    store: Arc<S>,
+    schema: Option<Arc<Schema>>,
+    clock: Arc<dyn Clock>,
+    access: Arc<dyn Access>,
+    config: Config,
+}
+
+impl<S> std::fmt::Debug for Server<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server").field("config", &self.config).finish_non_exhaustive()
+    }
+}
+
+/// A change's fate before commit.
+enum Verdict {
+    /// Already answered: send the same answer again.
+    Known(PushOutcome),
+    /// Goes into the log.
+    Accept,
+    /// Refused for good; remembered.
+    Refuse(ErrorKind, String),
+    /// Can't be decided now (a gap, a clock ahead): stop here, the device retries this and the rest.
+    Later(ErrorKind, String),
+}
+
+impl<S: SyncStore> Server<S> {
+    /// A server. `schema` enables validation and materialised records in readable and server spaces.
+    pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
+        Self { store, schema, clock, access: Arc::new(MemberAccess), config: Config::default() }
+    }
+
+    /// Replaces the access rules.
+    #[must_use]
+    pub fn with_access(mut self, access: Arc<dyn Access>) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// Replaces the limits.
+    #[must_use]
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// The storage backend.
+    pub fn store(&self) -> &Arc<S> {
+        &self.store
+    }
+
+    /// Opens a session for an authenticated account and answers its `Hello`: `Welcome`, then each space's
+    /// changes after the device's cursor (or from the start), so the device catches up at once.
+    pub async fn hello(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        hello: &Outgoing,
+    ) -> Result<(Session, Vec<Incoming>), CoreError> {
+        let Outgoing::Hello { device, schema, cursors } = hello else {
+            return Err(CoreError::Protocol("the first message must be hello"));
+        };
+        if let Some(s) = &self.schema
+            && *schema > s.version
+        {
+            return Err(CoreError::Refused(
+                ErrorKind::UpgradeRequired,
+                "the server's schema is older than the app's".into(),
+            ));
+        }
+        let spaces: Vec<SpaceId> =
+            self.store.account_spaces(tenant, account).await?.into_iter().map(|(s, _)| s).collect();
+        let session = Session { tenant, account, device: *device, spaces: spaces.clone() };
+        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), spaces: spaces.clone() }];
+        for space in spaces {
+            let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
+            out.extend(self.pull(&session, space, after).await?);
+        }
+        Ok((session, out))
+    }
+
+    /// Answers one client message (not `Hello`). An error here is for this request only; send it as
+    /// `Incoming::Error` and keep the connection.
+    pub async fn handle(&self, session: &Session, msg: Outgoing) -> Result<(Vec<Incoming>, Option<Pushed>), CoreError> {
+        match msg {
+            Outgoing::Push { space, changes } => {
+                let pushed = self.push(session, space, changes).await?;
+                Ok((vec![pushed.reply.clone()], Some(pushed)))
+            }
+            Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
+            Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
+            Outgoing::Hello { .. } => Err(CoreError::Protocol("hello was already sent")),
+            _ => Err(CoreError::Protocol("unknown message")),
+        }
+    }
+
+    /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
+    /// pulls again.
+    pub async fn pull(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
+        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        if !self.access.can_read(&info, member.as_ref()) {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
+        let page = self.store.changes_after(session.tenant, space, after, limit).await?;
+        let changes = page
+            .changes
+            .iter()
+            .map(|c| Ok((c.seq, postcard::from_bytes::<ChangeSet>(&c.body).map_err(|_| CoreError::Corrupt(c.seq))?)))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let last = changes.last().map_or(after, |(s, _)| *s);
+        let mut out = vec![Incoming::Changes { space, after, changes }];
+        if page.has_more || page.head > last {
+            out.push(Incoming::Poke { space, seq: page.head });
+        }
+        Ok(out)
+    }
+
+    /// Accepts what it can of one device's changes to one space (§4.5).
+    pub async fn push(&self, session: &Session, space: SpaceId, changes: Vec<ChangeSet>) -> Result<Pushed, CoreError> {
+        let t = session.tenant;
+        let member = self.store.membership(t, space, session.account).await?;
+        let mut w = self.store.begin_write(t, space).await?;
+        let info = w.space().clone();
+
+        let ids: Vec<ChangeId> = changes.iter().map(|c| c.change_id).collect();
+        let known: HashMap<ChangeId, KnownOutcome> =
+            w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
+        let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
+
+        let verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
+
+        let mut batch = CommitBatch::default();
+        for (cs, v) in changes.iter().zip(&verdicts) {
+            match v {
+                Verdict::Accept => batch.entries.push(BatchEntry::Accept(NewChange {
+                    change_id: cs.change_id,
+                    device_id: cs.device_id,
+                    device_seq: cs.device_seq,
+                    hlc: cs.hlc,
+                    body: postcard::to_allocvec(cs).map_err(|_| CoreError::Encode)?,
+                })),
+                Verdict::Refuse(kind, _) => batch.entries.push(BatchEntry::Reject(Rejection {
+                    change_id: cs.change_id,
+                    device_id: cs.device_id,
+                    device_seq: cs.device_seq,
+                    code: kind.code().to_owned(),
+                })),
+                Verdict::Known(_) | Verdict::Later(..) => {}
+            }
+        }
+        if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
+            && let Some(schema) = &self.schema
+        {
+            let accepted: Vec<&ChangeSet> =
+                changes.iter().zip(&verdicts).filter(|(_, v)| matches!(v, Verdict::Accept)).map(|(c, _)| c).collect();
+            batch.records = materialise::fold(&mut w, schema, &accepted).await?;
+        }
+
+        let (head, seqs) = if batch.entries.is_empty() {
+            drop(w);
+            (info.seq, Vec::new())
+        } else {
+            let out = w.commit(batch).await?;
+            (out.head, out.seqs)
+        };
+
+        let mut seqs = seqs.into_iter();
+        let mut results = Vec::with_capacity(changes.len());
+        let mut accepted = Vec::new();
+        for (cs, v) in changes.into_iter().zip(verdicts) {
+            let outcome = match v {
+                Verdict::Known(o) => o,
+                Verdict::Accept => {
+                    let seq = seqs.next().flatten().ok_or(CoreError::Encode)?;
+                    let o = PushOutcome::Accepted(seq);
+                    results.push((cs.change_id, o));
+                    accepted.push((seq, cs));
+                    continue;
+                }
+                Verdict::Refuse(kind, why) => {
+                    seqs.next();
+                    rejected(kind, why)
+                }
+                Verdict::Later(kind, why) => PushOutcome::Rejected { kind, message: why, retryable: true },
+            };
+            results.push((cs.change_id, outcome));
+        }
+        Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head })
+    }
+
+    /// Decides each change in order; after the first change that must wait, the rest wait too.
+    #[allow(clippy::too_many_arguments)]
+    fn judge(
+        &self,
+        session: &Session,
+        info: &SpaceInfo,
+        member: Option<&teisync_storage::Member>,
+        space: SpaceId,
+        changes: &[ChangeSet],
+        known: &HashMap<ChangeId, KnownOutcome>,
+        last: &mut HashMap<DeviceId, DeviceSeq>,
+    ) -> Vec<Verdict> {
+        let now = self.clock.now_ms();
+        let mut verdicts = Vec::with_capacity(changes.len());
+        let mut stopped = None;
+        for cs in changes {
+            let v = if let Some((kind, why)) = &stopped {
+                Verdict::Later(*kind, format!("waiting for an earlier change: {why}"))
+            } else if let Some(k) = known.get(&cs.change_id) {
+                Verdict::Known(match k {
+                    KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
+                    KnownOutcome::Rejected(code) => {
+                        rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
+                    }
+                })
+            } else {
+                let prev = last.get(&cs.device_id).copied().unwrap_or_default();
+                if cs.device_seq <= prev {
+                    // Answered long ago and its dedupe row was pruned: the device already has the outcome's effect.
+                    Verdict::Known(PushOutcome::Duplicate(info.floor))
+                } else if cs.device_seq != prev.next() {
+                    Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
+                } else if !within_drift(cs.hlc, now) {
+                    Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
+                } else {
+                    match self.check(session, info, member, space, cs) {
+                        Ok(()) => Verdict::Accept,
+                        Err((kind, why)) => Verdict::Refuse(kind, why),
+                    }
+                }
+            };
+            match &v {
+                Verdict::Accept | Verdict::Refuse(..) => {
+                    last.insert(cs.device_id, cs.device_seq);
+                }
+                Verdict::Later(kind, why) if stopped.is_none() => stopped = Some((*kind, why.clone())),
+                _ => {}
+            }
+            verdicts.push(v);
+        }
+
+        verdicts
+    }
+
+    /// The rules for one new change.
+    fn check(
+        &self,
+        session: &Session,
+        info: &SpaceInfo,
+        member: Option<&teisync_storage::Member>,
+        space: SpaceId,
+        cs: &ChangeSet,
+    ) -> Result<(), (ErrorKind, String)> {
+        if cs.space_id != space {
+            return Err((ErrorKind::Invalid, "the change is for another space".into()));
+        }
+        if cs.device_id != session.device {
+            return Err((ErrorKind::Forbidden, "the change is from another device".into()));
+        }
+        if !member.is_some_and(|m| m.state == MemberState::Active) {
+            return Err((ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        self.access.can_write(info, member, cs)?;
+        if info.mode != SpaceMode::Private
+            && let Some(schema) = &self.schema
+        {
+            materialise::validate(schema, cs)?;
+        }
+        Ok(())
+    }
+}
+
+fn rejected(kind: ErrorKind, message: String) -> PushOutcome {
+    PushOutcome::Rejected { kind, message, retryable: false }
+}

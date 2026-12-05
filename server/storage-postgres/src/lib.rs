@@ -140,10 +140,15 @@ async fn read_space<C: GenericClient>(
 }
 
 fn member_from(row: &Row) -> Result<Member, StoreError> {
+    member_from_at(row, 0)
+}
+
+/// A member from columns `at` (account id), `at + 1` (role) and `at + 2` (state).
+fn member_from_at(row: &Row, at: usize) -> Result<Member, StoreError> {
     Ok(Member {
-        account: get_id(row, 0, AccountId::from_slice, "account id")?,
-        role: u16::try_from(get::<i32>(row, 1)?).map_err(|_| corrupt("role"))?,
-        state: MemberState::from_code(get(row, 2)?).ok_or_else(|| corrupt("member state"))?,
+        account: get_id(row, at, AccountId::from_slice, "account id")?,
+        role: u16::try_from(get::<i32>(row, at + 1)?).map_err(|_| corrupt("role"))?,
+        state: MemberState::from_code(get(row, at + 2)?).ok_or_else(|| corrupt("member state"))?,
     })
 }
 
@@ -403,6 +408,27 @@ impl SyncStore for PgStore {
             .as_ref()
             .map(member_from)
             .transpose()
+    }
+
+    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT space_id, account_id, role, state FROM members
+                 WHERE tenant_id = $1 AND account_id = $2 AND state = $3 ORDER BY space_id",
+            )
+            .await
+            .pg()?;
+        let rows =
+            client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &MemberState::Active.code()]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                let s: Vec<u8> = r.get(0);
+                let space = SpaceId::from_slice(&s).ok_or_else(|| corrupt("space id"))?;
+                // Columns 1.. are what member_from reads from a members row.
+                Ok((space, member_from_at(r, 1)?))
+            })
+            .collect()
     }
 
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
