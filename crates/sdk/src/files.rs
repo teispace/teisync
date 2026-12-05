@@ -6,6 +6,7 @@
 //! [`Client::fetch`] returns a file's bytes: inline, from this device's staging or cache, or downloaded,
 //! checked and cached.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -135,44 +136,99 @@ impl Files {
         media_type: &str,
         name: Option<String>,
     ) -> Result<Value, Error> {
-        let (blob, objects): (BlobRef, Vec<(FileObject, Vec<u8>)>) = match mode {
-            FileMode::Inline => {
-                let blob = teisync_blobs::inline(bytes.to_vec(), media_type, name).map_err(invalid)?;
-                return Ok(Value::Blob(blob.to_bytes().map_err(invalid)?));
-            }
+        if mode == FileMode::Inline {
+            let blob = teisync_blobs::inline(bytes.to_vec(), media_type, name).map_err(invalid)?;
+            return Ok(Value::Blob(blob.to_bytes().map_err(invalid)?));
+        }
+        self.attach_reader(space, bytes, mode, media_type, name)
+    }
+
+    /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload.
+    pub(crate) fn attach_path(
+        &self,
+        space: SpaceId,
+        path: &Path,
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        if mode == FileMode::Inline {
+            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name);
+        }
+        let file = std::io::BufReader::new(std::fs::File::open(path).map_err(invalid)?);
+        self.attach_reader(space, file, mode, media_type, name)
+    }
+
+    /// Stages what `reader` yields, object by object, and queues the upload.
+    fn attach_reader<R: Read>(
+        &self,
+        space: SpaceId,
+        reader: R,
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        let (blob, objects, dir) = match mode {
+            FileMode::Inline => return Err(invalid("inline files are attached from bytes")),
             FileMode::Direct => {
-                let blob = teisync_blobs::direct(bytes, media_type, name, None).map_err(invalid)?;
+                // Hash while copying into a staging file; its blob id is known only at the end.
+                let tmp = self.dir.join("up").join(format!("tmp-{}", hex(&rand_id())));
+                std::fs::create_dir_all(&tmp).map_err(invalid)?;
+                let staged = tmp.join("d");
+                let out = std::fs::File::create(&staged).map_err(invalid)?;
+                let tee = Tee { reader, out: std::io::BufWriter::new(out) };
+                let blob = teisync_blobs::direct(tee, media_type, name, None);
+                let blob = match blob {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&tmp);
+                        return Err(invalid(e));
+                    }
+                };
                 let o = FileObject { kind: "d".into(), name: String::new(), size: blob.size };
-                (blob, vec![(o, bytes.to_vec())])
+                let dir = self.staging(blob.blob_id.as_bytes());
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::rename(&staged, tmp.join(staged_name(&o))).map_err(invalid)?;
+                std::fs::rename(&tmp, &dir).map_err(invalid)?;
+                (blob, vec![o], dir)
             }
             FileMode::Sealed => {
                 let mut opts = SealOptions::new(media_type);
                 opts.name = name;
-                let (blob, chunks, manifest) = teisync_blobs::seal(bytes, opts).map_err(invalid)?;
-                let mut objects: Vec<_> = chunks
-                    .into_iter()
-                    .map(|c| {
-                        (FileObject { kind: "c".into(), name: c.addr.to_hex(), size: c.bytes.len() as u64 }, c.bytes)
-                    })
-                    .collect();
-                objects.push((
-                    FileObject { kind: "m".into(), name: manifest.addr.to_hex(), size: manifest.bytes.len() as u64 },
-                    manifest.bytes,
-                ));
-                (blob, objects)
+                let mut sealer = teisync_blobs::Sealer::new(reader, opts).map_err(invalid)?;
+                let dir = self.staging(sealer.blob_id().as_bytes());
+                std::fs::create_dir_all(&dir).map_err(invalid)?;
+                let mut objects = Vec::new();
+                let staged = (|| -> Result<_, Error> {
+                    while let Some(c) = sealer.next_chunk().map_err(invalid)? {
+                        let o = FileObject { kind: "c".into(), name: c.addr.to_hex(), size: c.bytes.len() as u64 };
+                        std::fs::write(dir.join(staged_name(&o)), &c.bytes).map_err(invalid)?;
+                        objects.push(o);
+                    }
+                    let (blob, manifest) = sealer.finish().map_err(invalid)?;
+                    let o = FileObject {
+                        kind: "m".into(),
+                        name: manifest.addr.to_hex(),
+                        size: manifest.bytes.len() as u64,
+                    };
+                    std::fs::write(dir.join(staged_name(&o)), &manifest.bytes).map_err(invalid)?;
+                    objects.push(o);
+                    Ok(blob)
+                })();
+                match staged {
+                    Ok(blob) => (blob, objects, dir),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(e);
+                    }
+                }
             }
         };
-        let id = *blob.blob_id.as_bytes();
-        let dir = self.staging(&id);
-        std::fs::create_dir_all(&dir).map_err(invalid)?;
-        for (o, b) in &objects {
-            std::fs::write(dir.join(staged_name(o)), b).map_err(invalid)?;
-        }
         let up = NewUpload {
-            blob: id,
+            blob: *blob.blob_id.as_bytes(),
             space,
             size: blob.size,
-            objects: objects.into_iter().map(|(o, _)| o).collect(),
+            objects,
             staged: dir.to_string_lossy().into_owned(),
         };
         self.store.lock().unwrap_or_else(PoisonError::into_inner).queue_upload(&up)?;
@@ -231,11 +287,14 @@ impl Files {
             self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
         for (o, out) in u.new.objects.iter().zip(out.objects) {
             let Some(a) = out.action else { continue };
-            let bytes = tokio::fs::read(Path::new(&u.new.staged).join(staged_name(o)))
+            // Streamed from the staged file with its length (object stores refuse chunked uploads), so a large
+            // direct file never sits in memory.
+            let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
                 .await
                 .map_err(|e| Fail::Never(format!("staged file: {e}")))?;
+            let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
             let method = reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
-            let mut req = self.http.request(method, &a.url).body(bytes);
+            let mut req = self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size).body(body);
             for (k, v) in &a.headers {
                 req = req.header(k, v);
             }
@@ -248,6 +307,15 @@ impl Files {
 
     /// Downloads objects (in order) through one batch.
     async fn download(&self, blob: &BlobRef, objects: &[FileObject]) -> Result<Vec<Vec<u8>>, Fail> {
+        let mut bytes = Vec::with_capacity(objects.len());
+        for a in self.download_urls(blob, objects).await? {
+            bytes.push(self.get(&a).await?.bytes().await.map_err(|e| Fail::Retry(e.to_string()))?.to_vec());
+        }
+        Ok(bytes)
+    }
+
+    /// Presigned download actions for `objects`, in order.
+    async fn download_urls(&self, blob: &BlobRef, objects: &[FileObject]) -> Result<Vec<Presigned>, Fail> {
         let batch = serde_json::json!({
             "operation": "download",
             "blob": blob.blob_id.to_hex(),
@@ -255,17 +323,119 @@ impl Files {
         });
         let out: BatchOut =
             self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
-        let mut bytes = Vec::with_capacity(objects.len());
-        for o in out.objects {
-            let a = o.action.ok_or_else(|| Fail::Retry("the file isn't stored yet".into()))?;
-            let mut req = self.http.get(&a.url);
-            for (k, v) in &a.headers {
-                req = req.header(k, v);
-            }
-            let r = check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await?;
-            bytes.push(r.bytes().await.map_err(|e| Fail::Retry(e.to_string()))?.to_vec());
+        out.objects
+            .into_iter()
+            .map(|o| o.action.ok_or_else(|| Fail::Retry("the file isn't stored yet".into())))
+            .collect()
+    }
+
+    /// One presigned GET, its response checked.
+    async fn get(&self, a: &Presigned) -> Result<reqwest::Response, Fail> {
+        let mut req = self.http.get(&a.url);
+        for (k, v) in &a.headers {
+            req = req.header(k, v);
         }
-        Ok(bytes)
+        check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await
+    }
+
+    /// Writes a file's bytes to `dest` without holding the file in memory: chunk by chunk, each checked against
+    /// its address and the whole against the file's hash. `dest` appears only once complete and checked.
+    pub(crate) async fn fetch_to_path(&self, value: &BlobRefBytes, dest: &Path) -> Result<(), Error> {
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+        let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+        let id = *blob.blob_id.as_bytes();
+        let net = |f: Fail| match f {
+            Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
+        };
+        if matches!(blob.body, Body::Inline { .. }) {
+            let b = teisync_blobs::open_inline(&blob).map_err(invalid)?;
+            return tokio::fs::write(dest, b).await.map_err(invalid);
+        }
+        let tmp = dest.with_file_name(format!(
+            ".{}.teisync-{}",
+            dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            hex(&rand_id())
+        ));
+        let result = async {
+            let staged = self.staging(&id);
+            let cached = self.cached(&id);
+            let mut hash = sha2::Sha256::new();
+            let mut out = tokio::io::BufWriter::new(tokio::fs::File::create(&tmp).await.map_err(invalid)?);
+            let mut size = 0u64;
+            match &blob.body {
+                Body::Direct { .. } => {
+                    let o = FileObject { kind: "d".into(), name: String::new(), size: blob.size };
+                    let local = [cached, staged.join(staged_name(&o))];
+                    if let Some(p) = local.iter().find(|p| p.exists()) {
+                        let mut f = tokio::fs::File::open(p).await.map_err(invalid)?;
+                        let mut buf = vec![0; 1 << 16];
+                        loop {
+                            let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await.map_err(invalid)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hash.update(&buf[..n]);
+                            size += n as u64;
+                            out.write_all(&buf[..n]).await.map_err(invalid)?;
+                        }
+                    } else {
+                        let a = self.download_urls(&blob, &[o]).await.map_err(net)?;
+                        let mut r = self.get(a.first().ok_or_else(|| invalid("no download"))?).await.map_err(net)?;
+                        while let Some(part) = r.chunk().await.map_err(invalid)? {
+                            hash.update(&part);
+                            size += part.len() as u64;
+                            out.write_all(&part).await.map_err(invalid)?;
+                        }
+                    }
+                }
+                Body::Sealed(s) | Body::SealedCdc(s) => {
+                    let m = FileObject { kind: "m".into(), name: s.manifest_addr.to_hex(), size: 0 };
+                    let manifest = match tokio::fs::read(staged.join(staged_name(&m))).await {
+                        Ok(b) => b,
+                        Err(_) => self.download(&blob, &[m]).await.map_err(net)?.pop().unwrap_or_default(),
+                    };
+                    let opened = teisync_blobs::open_manifest(&blob, &manifest).map_err(invalid)?;
+                    let wanted: Vec<FileObject> = opened
+                        .chunks()
+                        .iter()
+                        .map(|c| FileObject { kind: "c".into(), name: c.addr.to_hex(), size: 0 })
+                        .collect();
+                    // URLs in batches, so none expires before its turn on a slow link.
+                    for (b, group) in wanted.chunks(DOWNLOAD_BATCH).enumerate() {
+                        let mut urls: Option<Vec<Presigned>> = None;
+                        for (j, o) in group.iter().enumerate() {
+                            let i = b * DOWNLOAD_BATCH + j;
+                            let bytes = if let Ok(local) = tokio::fs::read(staged.join(staged_name(o))).await {
+                                local
+                            } else {
+                                if urls.is_none() {
+                                    urls = Some(self.download_urls(&blob, group).await.map_err(net)?);
+                                }
+                                let a = urls.as_ref().and_then(|u| u.get(j)).ok_or_else(|| invalid("no download"))?;
+                                self.get(a).await.map_err(net)?.bytes().await.map_err(invalid)?.to_vec()
+                            };
+                            let plain = teisync_blobs::open_chunk(&blob, &opened, i as u64, &bytes).map_err(invalid)?;
+                            hash.update(&plain);
+                            size += plain.len() as u64;
+                            out.write_all(&plain).await.map_err(invalid)?;
+                        }
+                    }
+                }
+                _ => return Err(invalid("this file is stored outside teisync")),
+            }
+            out.flush().await.map_err(invalid)?;
+            out.into_inner().sync_all().await.map_err(invalid)?;
+            if size != blob.size || <[u8; 32]>::from(hash.finalize()) != blob.plain_hash {
+                return Err(invalid("the downloaded file doesn't match its hash"));
+            }
+            tokio::fs::rename(&tmp, dest).await.map_err(invalid)
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result
     }
 
     /// A file's bytes.
@@ -344,4 +514,36 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
     } else {
         Err(Fail::Retry(why))
     }
+}
+
+/// Chunks whose download URLs are asked for at once by [`Files::fetch_to_path`].
+const DOWNLOAD_BATCH: usize = 64;
+
+/// A reader that copies what it reads into `out`.
+struct Tee<R, W> {
+    reader: R,
+    out: W,
+}
+
+impl<R: Read, W: Write> Read for Tee<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        if n == 0 {
+            self.out.flush()?;
+        } else {
+            self.out.write_all(&buf[..n])?;
+        }
+        Ok(n)
+    }
+}
+
+/// A name no other attach in this process uses at the same time, for a temporary staging directory.
+fn rand_id() -> [u8; 16] {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let mut out = [0; 16];
+    out[..8].copy_from_slice(&t.to_le_bytes());
+    out[8..].copy_from_slice(&(n ^ u64::from(std::process::id()) << 40).to_le_bytes());
+    out
 }

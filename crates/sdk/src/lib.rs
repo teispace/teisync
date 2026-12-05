@@ -675,11 +675,35 @@ impl Client {
         self.files()?.attach(space, bytes, mode, media_type, name)
     }
 
+    /// Attaches the file at `path` like [`Client::attach`], without reading it into memory: it is sealed and
+    /// staged chunk by chunk, so a large video costs one chunk of memory. The upload resumes after a restart and
+    /// skips chunks the server already holds.
+    #[cfg(feature = "files")]
+    pub fn attach_path(
+        &self,
+        space: SpaceId,
+        path: &std::path::Path,
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach_path(space, path, mode, media_type, name)
+    }
+
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
     #[cfg(feature = "files")]
     pub async fn fetch(&self, value: &Value) -> Result<Vec<u8>, Error> {
         let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
         self.files()?.fetch(b).await
+    }
+
+    /// Writes a file's bytes (a `blob` field's value) to `dest` without holding the file in memory: downloaded
+    /// chunk by chunk, each checked, and the whole checked against the file's hash. `dest` appears only once
+    /// it is complete; a failed download leaves nothing behind. For large files; [`Client::fetch`] for small ones.
+    #[cfg(feature = "files")]
+    pub async fn fetch_to_path(&self, value: &Value, dest: &std::path::Path) -> Result<(), Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch_to_path(b, dest).await
     }
 
     /// Where this device's upload of a file stands (`None`: not uploaded from here).

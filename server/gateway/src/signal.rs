@@ -1,0 +1,82 @@
+//! Signals to an account's open connections, sent on the account's bus topic: membership changes and device
+//! removals take effect on connections that are already open, on every node.
+//!
+//! The account topic carries two kinds of payload: encoded server frames (key events, design §7.3), which start
+//! with the frame codec's encoding byte (0 plain, 1 zstd), and signals, which start with [`TAG`]. A frame can never
+//! start with [`TAG`], so the two never mix up.
+
+use bytes::Bytes;
+use teisync_foundation::{DeviceId, SpaceId};
+
+/// The first byte of every signal.
+const TAG: u8 = 0xf5;
+const JOINED: u8 = 1;
+const LEFT: u8 = 2;
+const DEVICE_REMOVED: u8 = 3;
+const LEN: usize = 2 + 16;
+
+/// What changed for an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// The account is an active member of the space now: its connections follow the space.
+    Joined(SpaceId),
+    /// The account is no longer an active member (removed, left, invited again): its connections stop following
+    /// the space at once.
+    Left(SpaceId),
+    /// The device was removed: its connections close.
+    DeviceRemoved(DeviceId),
+}
+
+impl Signal {
+    /// The bytes on the bus.
+    pub(crate) fn encode(self) -> Bytes {
+        let (kind, id) = match self {
+            Self::Joined(s) => (JOINED, *s.as_bytes()),
+            Self::Left(s) => (LEFT, *s.as_bytes()),
+            Self::DeviceRemoved(d) => (DEVICE_REMOVED, *d.as_bytes()),
+        };
+        let mut out = Vec::with_capacity(LEN);
+        out.extend_from_slice(&[TAG, kind]);
+        out.extend_from_slice(&id);
+        Bytes::from(out)
+    }
+
+    /// The signal in a payload, or `None` when the payload is a frame (or a signal this build doesn't know).
+    pub(crate) fn decode(b: &[u8]) -> Option<Self> {
+        let [TAG, kind, id @ ..] = b else { return None };
+        let id: [u8; 16] = (*id).try_into().ok()?;
+        match *kind {
+            JOINED => Some(Self::Joined(SpaceId::from_bytes(id))),
+            LEFT => Some(Self::Left(SpaceId::from_bytes(id))),
+            DEVICE_REMOVED => Some(Self::DeviceRemoved(DeviceId::from_bytes(id))),
+            _ => None,
+        }
+    }
+
+    /// Whether the payload is a signal at all (known or not), so it is never sent to a device as a frame.
+    pub(crate) fn is_signal(b: &[u8]) -> bool {
+        b.first() == Some(&TAG)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn signals_round_trip_and_frames_are_not_signals() {
+        let (s, d) = (SpaceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
+        for sig in [Signal::Joined(s), Signal::Left(s), Signal::DeviceRemoved(d)] {
+            let b = sig.encode();
+            assert_eq!(b.len(), LEN);
+            assert!(Signal::is_signal(&b));
+            assert_eq!(Signal::decode(&b), Some(sig));
+        }
+        let frame = teisync_proto::encode_frame(&teisync_proto::pb::Frame::default());
+        assert!(!Signal::is_signal(&frame));
+        assert_eq!(Signal::decode(&frame), None);
+        assert_eq!(Signal::decode(&[TAG, 9, 0]), None, "unknown or short");
+        assert!(Signal::is_signal(&[TAG, 9, 0]));
+    }
+}

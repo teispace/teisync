@@ -15,6 +15,12 @@ pub fn table_name(c: &Collection) -> String {
     format!("c_{}", c.name)
 }
 
+/// A column name quoted for SQL, so a field may be named like a keyword (`order`, `default`, `in`). Field
+/// names are lowercase letters, digits and `_` (checked by the parser), so nothing needs escaping.
+pub fn quote(name: &str) -> String {
+    format!("\"{name}\"")
+}
+
 /// The SQLite column type of a field type.
 pub fn column_type(ty: &FieldType) -> &'static str {
     match ty {
@@ -40,7 +46,7 @@ pub fn collection_ddl(c: &Collection) -> Vec<String> {
         ],
         CollectionKind::Table => {
             let cols: String = std::iter::once(header.to_owned())
-                .chain(c.live_fields().into_iter().map(|f| format!("{} {}", f.name, column_type(&f.ty))))
+                .chain(c.live_fields().into_iter().map(|f| format!("{} {}", quote(&f.name), column_type(&f.ty))))
                 .chain(std::iter::once(key.to_owned()))
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -49,7 +55,8 @@ pub fn collection_ddl(c: &Collection) -> Vec<String> {
                 format!("CREATE INDEX IF NOT EXISTS {t}__id ON {t}(id)"),
             ];
             for (name, fields) in &c.indexes {
-                out.push(format!("CREATE INDEX IF NOT EXISTS {t}_{name} ON {t}(_space, {})", fields.join(", ")));
+                let cols = fields.iter().map(|f| quote(f)).collect::<Vec<_>>().join(", ");
+                out.push(format!("CREATE INDEX IF NOT EXISTS \"{t}_{name}\" ON {t}(_space, {cols})"));
             }
             out
         }
@@ -63,7 +70,7 @@ pub fn added_columns(old: &Collection, new: &Collection) -> Vec<String> {
     new.live_fields()
         .into_iter()
         .filter(|f| !old.fields.contains_key(&f.name))
-        .map(|f| format!("ALTER TABLE {t} ADD COLUMN {} {}", f.name, column_type(&f.ty)))
+        .map(|f| format!("ALTER TABLE {t} ADD COLUMN {} {}", quote(&f.name), column_type(&f.ty)))
         .collect()
 }
 
@@ -97,9 +104,9 @@ kind = "kv"
         assert_eq!(ddl.len(), 5);
         assert!(ddl.iter().any(|d| d.contains("c_ride__id ON c_ride(id)")));
         let ride = ddl.iter().find(|d| d.contains("TABLE IF NOT EXISTS c_ride")).unwrap();
-        assert!(ride.contains("title TEXT") && ride.contains("km REAL") && ride.contains("tags TEXT"));
+        assert!(ride.contains("\"title\" TEXT") && ride.contains("\"km\" REAL") && ride.contains("\"tags\" TEXT"));
         assert!(!ride.contains("gone"));
-        assert!(ddl.iter().any(|d| d.contains("c_ride_by_km ON c_ride(_space, km)")));
+        assert!(ddl.iter().any(|d| d.contains("\"c_ride_by_km\" ON c_ride(_space, \"km\")")));
         assert!(ddl.iter().any(|d| d.contains("c_points (") && d.contains("items BLOB")));
     }
 
@@ -112,7 +119,7 @@ kind = "kv"
         .unwrap();
         assert_eq!(
             added_columns(&a.collections["n"], &b.collections["n"]),
-            vec!["ALTER TABLE c_n ADD COLUMN b INTEGER"]
+            vec!["ALTER TABLE c_n ADD COLUMN \"b\" INTEGER"]
         );
     }
 }

@@ -12,5 +12,9 @@ serde.workspace = true
 teisync-foundation.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+postcard.workspace = true
+
 [lints]
 workspace = true

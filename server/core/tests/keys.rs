@@ -94,6 +94,7 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     assert_eq!(posted.seqs, vec![Seq(4), Seq(5)]);
     let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
     assert_eq!((m.role, m.state), (ROLE_WRITER, MemberState::Active));
+    assert_eq!(posted.members, vec![m], "open connections are told");
     assert_eq!(seqs_for(&posted, bob.account), vec![(4, 3, false), (5, 4, false)]);
     assert_eq!(seqs_for(&posted, alice.account), vec![(4, 3, false), (5, 4, true)], "bob's key isn't hers");
     for (i, e) in add.iter().enumerate() {
@@ -138,6 +139,7 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     assert_eq!(seqs_for(&posted, bob.account), vec![(6, 5, false), (7, 6, false), (8, 7, true)]);
     let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
     assert_eq!(m.state, MemberState::Removed);
+    assert_eq!(posted.members, vec![m], "bob's open connections leave the space");
 
     // Pulls: everything for the account after its cursor, closed by an empty event at the head.
     let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![] };

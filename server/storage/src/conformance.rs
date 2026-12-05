@@ -20,9 +20,9 @@ use teisync_foundation::{
 };
 
 use crate::{
-    BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, Member,
-    MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSpace, OutboxPos, RecordKey, RecordUpsert, Rejection,
-    SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    AuditEntry, BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit,
+    Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, RecordKey,
+    RecordUpsert, Rejection, SessionRotation, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -79,6 +79,7 @@ async fn fill<S: SyncStore>(store: &S, t: TenantId, s: SpaceId, n: u64, size: us
 
 /// Runs every check except [`backend_epoch_is_stable`].
 pub async fn run_all<S: SyncStore>(store: Arc<S>) {
+    store.ping().await.unwrap();
     spaces_are_created_once(&*store).await;
     commits_assign_gap_free_seqs(&*store).await;
     concurrent_writers_commit_in_order(store.clone()).await;
@@ -96,7 +97,12 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
+    sessions_rotate_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
+    spaces_and_members_page(&*store).await;
+    space_delete_removes_everything(&*store).await;
+    purge_trash_empties_old_tombstones(&*store).await;
+    audit_log_appends_and_pages(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -384,6 +390,10 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     want.sort_unstable();
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
     assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 105);
+    assert_eq!(store.space_blob_bytes(t, s2).await.unwrap(), 100);
+    // A file in two spaces counts once for the tenant.
+    assert_eq!(store.tenant_blob_bytes(t).await.unwrap(), 105);
+    assert_eq!(store.tenant_blob_bytes(TenantId::new_random()).await.unwrap(), 0);
     assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
 }
 
@@ -403,9 +413,16 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.device_key(t, AccountId::new_random(), d1).await.unwrap(), None, "per account");
     assert_eq!(store.device_key(TenantId::new_random(), a, d1).await.unwrap(), None, "per tenant");
 
+    let active = crate::StoredDevice { sign_key: [11; 32], revoked_ms: None };
+    assert_eq!(store.device(t, a, d1).await.unwrap(), Some(active));
+    assert_eq!(store.device(t, a, DeviceId::new_random()).await.unwrap(), None, "never registered");
+    assert_eq!(store.device(TenantId::new_random(), a, d1).await.unwrap(), None, "per tenant");
+
     assert!(store.device_revoke(t, a, d1, NOW_MS).await.unwrap());
-    assert!(!store.device_revoke(t, a, d1, NOW_MS).await.unwrap());
+    assert!(!store.device_revoke(t, a, d1, NOW_MS + 5).await.unwrap());
     assert_eq!(store.device_key(t, a, d1).await.unwrap(), None);
+    let revoked = crate::StoredDevice { revoked_ms: Some(NOW_MS), ..active };
+    assert_eq!(store.device(t, a, d1).await.unwrap(), Some(revoked), "the first revocation's time stays");
     assert_eq!(store.device_register(t, a, id, d1, [11; 32], vec![1], NOW_MS).await.unwrap(), R::Revoked);
     assert_eq!(store.device_key(t, a, d2).await.unwrap(), Some([21; 32]));
 }
@@ -452,6 +469,47 @@ pub async fn recovery_envelopes<S: SyncStore>(store: &S) {
     assert_eq!(store.recovery(t, a, "passkey").await.unwrap(), Some(vec![3]));
     assert_eq!(store.recovery(t, a, "other").await.unwrap(), None);
     assert_eq!(store.recovery(TenantId::new_random(), a, "code").await.unwrap(), None, "per tenant");
+}
+
+/// Refresh tokens rotate once; a reused one ends its family; sign-out ends it too; expired ones are unknown.
+pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
+    let (t, a, d) = (TenantId::new_random(), AccountId::new_random(), DeviceId::new_random());
+    let now = NOW_MS.unsigned_abs();
+    let later = now + 60_000;
+    let s = |hash: u8, family: u8, device: Option<DeviceId>| NewSession {
+        hash: [hash; 32],
+        family: [family; 16],
+        account: a,
+        device,
+        expires_at_ms: later,
+    };
+    store.session_create(t, s(1, 1, Some(d)), now).await.unwrap();
+    let rotated = SessionRotation::Rotated { account: a, device: Some(d) };
+    assert_eq!(store.session_rotate(t, [1; 32], [2; 32], later, now).await.unwrap(), rotated);
+    assert_eq!(store.session_rotate(t, [2; 32], [3; 32], later, now).await.unwrap(), rotated, "the new one works");
+    assert_eq!(
+        store.session_rotate(TenantId::new_random(), [3; 32], [9; 32], later, now).await.unwrap(),
+        SessionRotation::Unknown,
+        "per tenant"
+    );
+    // [1] was rotated already: someone has a copy, so the family ends, [3] included.
+    assert_eq!(store.session_rotate(t, [1; 32], [4; 32], later, now).await.unwrap(), SessionRotation::Reused);
+    assert_eq!(store.session_rotate(t, [3; 32], [5; 32], later, now).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(store.session_rotate(t, [4; 32], [6; 32], later, now).await.unwrap(), SessionRotation::Unknown);
+
+    // Sign-out ends a family; another family of the same account lives on.
+    store.session_create(t, s(10, 2, None), now).await.unwrap();
+    store.session_create(t, s(20, 3, None), now).await.unwrap();
+    assert!(store.session_revoke(t, [10; 32]).await.unwrap());
+    assert!(!store.session_revoke(t, [10; 32]).await.unwrap());
+    assert_eq!(store.session_rotate(t, [10; 32], [11; 32], later, now).await.unwrap(), SessionRotation::Unknown);
+    let plain = SessionRotation::Rotated { account: a, device: None };
+    assert_eq!(store.session_rotate(t, [20; 32], [21; 32], later, now).await.unwrap(), plain);
+
+    // Expired: unknown, and gone after the next sign-in sweeps them.
+    assert_eq!(store.session_rotate(t, [21; 32], [22; 32], later, later).await.unwrap(), SessionRotation::Unknown);
+    store.session_create(t, s(30, 4, None), later + 1).await.unwrap();
+    assert!(!store.session_revoke(t, [21; 32]).await.unwrap(), "swept");
 }
 
 /// Account cards sit next to the pinned identity and find their account by identity.
@@ -659,4 +717,137 @@ pub async fn backend_epoch_is_stable<S: SyncStore>(first: &S, reopened: &S) {
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
     reopened.migrate().await.unwrap();
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
+}
+
+/// Spaces and members list in id order, a page at a time, per tenant.
+pub async fn spaces_and_members_page<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let mut members: Vec<Member> =
+        (0..5).map(|_| Member { account: AccountId::new_random(), role: 2, state: MemberState::Active }).collect();
+    members.sort_by_key(|m| m.account);
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let ns = new_space(SpaceMode::Readable, members.clone());
+        ids.push(ns.id);
+        store.create_space(t, ns).await.unwrap();
+    }
+    ids.sort_unstable();
+    let p1 = store.spaces_page(t, None, 2).await.unwrap();
+    assert_eq!(p1.iter().map(|s| s.id).collect::<Vec<_>>(), ids[..2]);
+    assert_eq!((p1[0].kind.as_str(), p1[0].mode, p1[0].created_ms), ("test", SpaceMode::Readable, NOW_MS));
+    let p2 = store.spaces_page(t, Some(p1[1].id), 10).await.unwrap();
+    assert_eq!(p2.iter().map(|s| s.id).collect::<Vec<_>>(), ids[2..]);
+    assert_eq!(store.spaces_page(TenantId::new_random(), None, 10).await.unwrap(), vec![]);
+
+    let m1 = store.members_page(t, ids[0], None, 3).await.unwrap();
+    assert_eq!(m1, members[..3]);
+    let m2 = store.members_page(t, ids[0], Some(m1[2].account), 3).await.unwrap();
+    assert_eq!(m2, members[3..]);
+    assert_eq!(store.members_page(t, SpaceId::new_v7(1), None, 3).await.unwrap(), vec![]);
+}
+
+/// Deleting a space removes all of it, and names the files no other space holds.
+pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let owner = Member { account: AccountId::new_random(), role: 1, state: MemberState::Active };
+    let (doomed, kept) = (new_space(SpaceMode::Readable, vec![owner]), new_space(SpaceMode::Readable, vec![owner]));
+    let (s, k) = (doomed.id, kept.id);
+    store.create_space(t, doomed).await.unwrap();
+    store.create_space(t, kept).await.unwrap();
+    let feed = FeedId(format!("delete-{}", SpaceId::new_v7(1)));
+    let rec = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) };
+    for space in [s, k] {
+        let batch = CommitBatch {
+            entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![1]))],
+            records: vec![RecordUpsert { key: rec, deleted: false, body: vec![2] }],
+            outbox: vec![NewOutboxEvent { feed: feed.clone(), payload: vec![3] }],
+            ..CommitBatch::default()
+        };
+        commit(store, t, space, batch).await.unwrap();
+    }
+    let (shared, own) = ([1u8; 16], [2u8; 16]);
+    store.blob_attach(t, s, shared, 10, NOW_MS).await.unwrap();
+    store.blob_attach(t, k, shared, 10, NOW_MS).await.unwrap();
+    store.blob_attach(t, s, own, 20, NOW_MS).await.unwrap();
+    store.window_put(t, "feed", "", s, &[rec], NOW_MS).await.unwrap();
+    let batch =
+        KeyBatch { events: vec![key_event(KeyEventKind::Device, None, None, owner.account, 1)], members: vec![] };
+    store.key_append(t, s, batch).await.unwrap();
+
+    assert_eq!(store.space_delete(t, s).await.unwrap(), vec![own], "only the file no other space holds");
+    assert_eq!(store.space(t, s).await.unwrap(), None);
+    assert_eq!(store.members(t, s).await.unwrap(), vec![]);
+    assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), vec![(k, owner)]);
+    // Backends differ on a missing space here (SQLite: empty, Postgres: not found); neither has records.
+    assert!(store.snapshot_page(t, s, rec.coll, None, 10).await.map_or(true, |p| p.records.is_empty()));
+    assert_eq!(store.key_head(t, s).await.unwrap(), Seq::ZERO);
+    assert_eq!(store.blob_spaces(t, shared).await.unwrap(), vec![k]);
+    assert_eq!(store.blob_spaces(t, own).await.unwrap(), vec![]);
+    assert_eq!(store.window_get(t, "feed", "").await.unwrap(), None);
+    let pending = store.outbox_claim(&feed, OutboxPos(0), 10).await.unwrap();
+    assert_eq!(pending.iter().map(|e| e.space).collect::<Vec<_>>(), vec![k]);
+    assert!(
+        store
+            .changes_after(t, s, Seq::ZERO, Limit { rows: 10, bytes: 1 << 20 })
+            .await
+            .map_or(true, |p| p.changes.is_empty())
+    );
+    assert!(matches!(store.begin_write(t, s).await, Err(StoreError::SpaceNotFound)));
+    assert!(matches!(store.space_delete(t, s).await, Err(StoreError::SpaceNotFound)));
+    // The other space is whole, and the id can be used again.
+    assert_eq!(
+        store.changes_after(t, k, Seq::ZERO, Limit { rows: 10, bytes: 1 << 20 }).await.unwrap().changes.len(),
+        1
+    );
+    assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
+    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().seq, Seq::ZERO);
+}
+
+/// Emptying Trash removes tombstones whose deleting change is older than the cutoff, and nothing else.
+pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let coll = CollectionId(4);
+    let (old, new, live) = (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3));
+    let d = DeviceId::new_random();
+    let at = |ms: u64, n: u64| NewChange { hlc: Hlc::new(ms, 0), ..change(d, n, vec![]) };
+    let up = |rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1] };
+    let steps = [(1_000, vec![up(old, true), up(live, false)]), (5_000, vec![up(new, true)])];
+    for (n, (ms, records)) in steps.into_iter().enumerate() {
+        let batch =
+            CommitBatch { entries: vec![BatchEntry::Accept(at(ms, n as u64 + 1))], records, ..CommitBatch::default() };
+        commit(store, t, s, batch).await.unwrap();
+    }
+    assert_eq!(store.purge_trash(TenantId::new_random(), Hlc::new(10_000, 0)).await.unwrap(), 0);
+    assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 1);
+    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![new, live]);
+    assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
+}
+
+/// The audit log keeps entries in order, per tenant or all together.
+pub async fn audit_log_appends_and_pages<S: SyncStore>(store: &S) {
+    let (a, b) = (TenantId::new_random(), TenantId::new_random());
+    let entry = |tenant, action: &str| AuditEntry {
+        at_ms: NOW_MS,
+        tenant,
+        action: action.into(),
+        target: "space".into(),
+        request_id: Some("req-1".into()),
+        detail: "{}".into(),
+    };
+    let first = store.audit_append(entry(Some(a), "space.create")).await.unwrap();
+    let second = store.audit_append(entry(Some(b), "space.create")).await.unwrap();
+    let third = store.audit_append(entry(Some(a), "space.delete")).await.unwrap();
+    let fourth = store.audit_append(AuditEntry { request_id: None, ..entry(None, "trash.purge") }).await.unwrap();
+    assert!(first < second && second < third && third < fourth);
+    let mine = store.audit_page(Some(a), 0, 10).await.unwrap();
+    assert_eq!(mine.iter().map(|r| r.id).collect::<Vec<_>>(), vec![first, third]);
+    assert_eq!(mine[1].entry, entry(Some(a), "space.delete"));
+    assert_eq!(store.audit_page(Some(a), first, 10).await.unwrap().len(), 1);
+    let all = store.audit_page(None, first - 1, 3).await.unwrap();
+    assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), vec![first, second, third]);
+    let last = store.audit_page(None, third, 10).await.unwrap();
+    assert_eq!(last[0].id, fourth);
+    assert_eq!((last[0].entry.tenant, last[0].entry.request_id.as_ref()), (None, None));
 }

@@ -1,0 +1,333 @@
+//! [`MeteredStore`]: any [`SyncStore`] with every call timed and every failure counted by kind.
+
+use std::future::Future;
+use std::time::Instant;
+
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
+use teisync_storage::{
+    AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredDevice, StoredWindow, SyncStore,
+};
+
+use crate::metrics;
+
+/// Times `f` as storage operation `op`.
+async fn timed<T>(op: &'static str, f: impl Future<Output = Result<T, StoreError>>) -> Result<T, StoreError> {
+    let start = Instant::now();
+    let r = f.await;
+    metrics().storage(op, start.elapsed(), r.as_ref().err().map(StoreError::kind));
+    r
+}
+
+/// A store that records each call's latency (`teisync_storage_seconds{op}`) and failures
+/// (`teisync_storage_errors_total{op, kind}`). `begin_write` includes the wait for the space's lock.
+#[derive(Debug)]
+pub struct MeteredStore<S>(S);
+
+impl<S> MeteredStore<S> {
+    /// Wraps `store`.
+    pub const fn new(store: S) -> Self {
+        Self(store)
+    }
+
+    /// The store underneath.
+    pub const fn inner(&self) -> &S {
+        &self.0
+    }
+}
+
+/// A metered [`SpaceWrite`].
+#[derive(Debug)]
+pub struct MeteredWrite<W>(W);
+
+impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
+    fn head(&self) -> Seq {
+        self.0.head()
+    }
+
+    fn space(&self) -> &SpaceInfo {
+        self.0.space()
+    }
+
+    async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        timed("known_changes", self.0.known_changes(ids)).await
+    }
+
+    async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
+        timed("device_seqs", self.0.device_seqs(devices)).await
+    }
+
+    async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        timed("read_records", self.0.read_records(keys)).await
+    }
+
+    async fn commit(self, batch: CommitBatch) -> Result<CommitOutcome, StoreError> {
+        timed("commit", self.0.commit(batch)).await
+    }
+}
+
+impl<S: SyncStore> SyncStore for MeteredStore<S> {
+    type Write<'a> = MeteredWrite<S::Write<'a>>;
+
+    fn caps(&self) -> &StoreCaps {
+        self.0.caps()
+    }
+
+    async fn migrate(&self) -> Result<(), StoreError> {
+        timed("migrate", self.0.migrate()).await
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        timed("ping", self.0.ping()).await
+    }
+
+    async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
+        // Cached after the first call: timing it would only blur the histogram.
+        self.0.backend_epoch().await
+    }
+
+    async fn create_space(&self, t: TenantId, space: NewSpace) -> Result<(), StoreError> {
+        timed("create_space", self.0.create_space(t, space)).await
+    }
+
+    async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
+        timed("space", self.0.space(t, s)).await
+    }
+
+    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
+        timed("set_space_status", self.0.set_space_status(t, s, status)).await
+    }
+
+    async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<Self::Write<'_>, StoreError> {
+        timed("begin_write", self.0.begin_write(t, s)).await.map(MeteredWrite)
+    }
+
+    async fn changes_after(&self, t: TenantId, s: SpaceId, after: Seq, limit: Limit) -> Result<ChangePage, StoreError> {
+        timed("changes_after", self.0.changes_after(t, s, after, limit)).await
+    }
+
+    async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError> {
+        timed("space_head", self.0.space_head(t, s)).await
+    }
+
+    async fn snapshot_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<SnapshotPage, StoreError> {
+        timed("snapshot_page", self.0.snapshot_page(t, s, coll, after, limit)).await
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        timed("membership", self.0.membership(t, s, a)).await
+    }
+
+    async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+        timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn account_spaces_in(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        state: MemberState,
+    ) -> Result<Vec<(SpaceId, Member)>, StoreError> {
+        timed("account_spaces_in", self.0.account_spaces_in(t, a, state)).await
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        timed("recovery_set", self.0.recovery_set(t, a, identity, method, envelope)).await
+    }
+
+    async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
+        timed("session_create", self.0.session_create(t, s, now_ms)).await
+    }
+
+    async fn session_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRotation, StoreError> {
+        timed("session_rotate", self.0.session_rotate(t, old, next, next_expires_at_ms, now_ms)).await
+    }
+
+    async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
+        timed("session_revoke", self.0.session_revoke(t, token)).await
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        timed("recovery", self.0.recovery(t, a, method)).await
+    }
+
+    async fn blob_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        size: u64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        timed("blob_attach", self.0.blob_attach(t, s, blob, size, now_ms)).await
+    }
+
+    async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
+        timed("blob_spaces", self.0.blob_spaces(t, blob)).await
+    }
+
+    async fn device_register(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        d: DeviceId,
+        sign_key: [u8; 32],
+        cert: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<DeviceRegistration, StoreError> {
+        timed("device_register", self.0.device_register(t, a, identity, d, sign_key, cert, now_ms)).await
+    }
+
+    async fn device_revoke(&self, t: TenantId, a: AccountId, d: DeviceId, now_ms: i64) -> Result<bool, StoreError> {
+        timed("device_revoke", self.0.device_revoke(t, a, d, now_ms)).await
+    }
+
+    async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        timed("device_key", self.0.device_key(t, a, d)).await
+    }
+
+    async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
+        timed("device", self.0.device(t, a, d)).await
+    }
+
+    async fn window_put(
+        &self,
+        t: TenantId,
+        stream: &str,
+        key: &str,
+        s: SpaceId,
+        ids: &[RecordKey],
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        timed("window_put", self.0.window_put(t, stream, key, s, ids, now_ms)).await
+    }
+
+    async fn window_get(&self, t: TenantId, stream: &str, key: &str) -> Result<Option<StoredWindow>, StoreError> {
+        timed("window_get", self.0.window_get(t, stream, key)).await
+    }
+
+    async fn records(&self, t: TenantId, s: SpaceId, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
+        timed("records", self.0.records(t, s, keys)).await
+    }
+
+    async fn account_card_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        card: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        timed("account_card_set", self.0.account_card_set(t, a, identity, card)).await
+    }
+
+    async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
+        timed("account_card", self.0.account_card(t, a)).await
+    }
+
+    async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
+        timed("account_by_identity", self.0.account_by_identity(t, identity)).await
+    }
+
+    async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
+        timed("key_append", self.0.key_append(t, s, batch)).await
+    }
+
+    async fn key_events_after(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        a: AccountId,
+        after: Seq,
+        limit: u32,
+    ) -> Result<KeyPage, StoreError> {
+        timed("key_events_after", self.0.key_events_after(t, s, a, after, limit)).await
+    }
+
+    async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
+        timed("membership_log", self.0.membership_log(t, s)).await
+    }
+
+    async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
+        timed("key_head", self.0.key_head(t, s)).await
+    }
+
+    async fn space_blob_bytes(&self, t: TenantId, s: SpaceId) -> Result<u64, StoreError> {
+        timed("space_blob_bytes", self.0.space_blob_bytes(t, s)).await
+    }
+
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        timed("tenant_blob_bytes", self.0.tenant_blob_bytes(t)).await
+    }
+
+    async fn spaces_page(&self, t: TenantId, after: Option<SpaceId>, limit: u32) -> Result<Vec<SpaceInfo>, StoreError> {
+        timed("spaces_page", self.0.spaces_page(t, after, limit)).await
+    }
+
+    async fn members_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<Member>, StoreError> {
+        timed("members_page", self.0.members_page(t, s, after, limit)).await
+    }
+
+    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+        timed("space_delete", self.0.space_delete(t, s)).await
+    }
+
+    async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
+        timed("purge_trash", self.0.purge_trash(t, before)).await
+    }
+
+    async fn audit_append(&self, entry: AuditEntry) -> Result<u64, StoreError> {
+        timed("audit_append", self.0.audit_append(entry)).await
+    }
+
+    async fn audit_page(&self, t: Option<TenantId>, after: u64, limit: u32) -> Result<Vec<AuditRecord>, StoreError> {
+        timed("audit_page", self.0.audit_page(t, after, limit)).await
+    }
+
+    async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
+        timed("members", self.0.members(t, s)).await
+    }
+
+    async fn outbox_claim(&self, feed: &FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError> {
+        timed("outbox_claim", self.0.outbox_claim(feed, after, limit)).await
+    }
+
+    async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> Result<u64, StoreError> {
+        timed("outbox_ack", self.0.outbox_ack(feed, events)).await
+    }
+
+    async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
+        timed("prune", self.0.prune(t, s, before)).await
+    }
+}

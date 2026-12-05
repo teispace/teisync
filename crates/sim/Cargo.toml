@@ -1,0 +1,26 @@
+[package]
+name = "teisync-sim"
+description = "Deterministic simulation of teisync: devices with real stores and engines, the real server core on SQLite, and a network that drops, delays, cuts and restarts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+teisync-client.workspace = true
+teisync-crypto.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-schema.workspace = true
+teisync-server-core.workspace = true
+teisync-storage.workspace = true
+teisync-storage-sqlite.workspace = true
+teisync-store.workspace = true
+teisync-wire.workspace = true
+postcard.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

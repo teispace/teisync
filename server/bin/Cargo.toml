@@ -12,21 +12,25 @@ name = "teisync-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["json", "http1", "tokio"] }
+axum = { workspace = true, features = ["json", "http1", "tokio", "query"] }
 base64.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 teisync-auth.workspace = true
+teisync-blobs.workspace = true
 teisync-blobstore = { workspace = true, features = ["s3"] }
 teisync-bus = { workspace = true, features = ["valkey"] }
 teisync-foundation.workspace = true
 teisync-gateway.workspace = true
+teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
 teisync-storage-mysql.workspace = true
 teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
+teisync-telemetry.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml.workspace = true

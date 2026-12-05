@@ -32,6 +32,9 @@ pub struct TenantConfig {
     /// The claim holding the tenant id (UUID text). Required when several tenants share one issuer; a token is
     /// then accepted only by the tenant its claim names.
     pub tenant_claim: Option<String>,
+    /// The `sub` claim is the account id itself (UUID text) rather than a subject to derive it from. Set for the
+    /// server's own session tokens ([`crate::Sessions`]), whose subject is the account they were exchanged for.
+    pub subject_is_account: bool,
 }
 
 impl TenantConfig {
@@ -45,6 +48,7 @@ impl TenantConfig {
             leeway_secs: DEFAULT_LEEWAY_SECS,
             device_claim: None,
             tenant_claim: None,
+            subject_is_account: false,
         }
     }
 }

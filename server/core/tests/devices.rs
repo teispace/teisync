@@ -57,10 +57,10 @@ async fn devices_register_once_per_identity_and_can_be_removed() {
     assert_eq!(refused(server.register_device(tenant, account, None, b"not a cert").await), ErrorKind::Invalid);
     server.register_device(tenant, account, Some(d2), &cert(&me, d2, &k2)).await.unwrap();
 
-    // A removed device's key stops working at its next handshake and it can't come back.
+    // A removed device can't connect or register again.
     assert!(server.revoke_device(tenant, account, d1).await.unwrap());
-    let (s, _) = server.hello(tenant, account, &hello(d1)).await.unwrap();
-    assert_eq!(s.sign_key, None);
+    let r = server.hello(tenant, account, &hello(d1)).await.map(|_| ());
+    assert_eq!(refused(r), ErrorKind::Unauthorized);
     assert_eq!(
         refused(server.register_device(tenant, account, Some(d1), &cert(&me, d1, &k1)).await),
         ErrorKind::Forbidden

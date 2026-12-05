@@ -17,10 +17,11 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch,
-    KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos,
-    RecordKey, RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredKeyEvent, StoredWindow, SyncStore, plan_commit,
+    AuditEntry, AuditRecord, BackendEpoch, BatchEntry, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
+    FeedId, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, Member, MemberState,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredKeyEvent,
+    StoredWindow, SyncStore, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -34,6 +35,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0004_windows.sql"),
     include_str!("migrations/0005_keys.sql"),
     include_str!("migrations/0006_recovery.sql"),
+    include_str!("migrations/0007_audit.sql"),
+    include_str!("migrations/0008_sessions.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -101,6 +104,9 @@ impl<T> Pg<T> for Result<T, tokio_postgres::Error> {
     }
 }
 
+/// A stored refresh token: family, account, device, expiry, used.
+type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
+
 fn corrupt(what: &str) -> StoreError {
     StoreError::Corrupt(format!("bad {what}"))
 }
@@ -133,19 +139,28 @@ async fn read_space<C: GenericClient>(
     let Some(r) = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()? else {
         return Ok(None);
     };
-    Ok(Some(SpaceInfo {
+    space_from_at(&r, s, 0).map(Some)
+}
+
+/// A space from columns `at..at + 7`: kind, mode, status, parent, seq, floor, created.
+fn space_from_at(r: &Row, s: SpaceId, at: usize) -> Result<SpaceInfo, StoreError> {
+    Ok(SpaceInfo {
         id: s,
-        kind: get(&r, 0)?,
-        mode: SpaceMode::from_code(get(&r, 1)?).ok_or_else(|| corrupt("space mode"))?,
-        status: SpaceStatus::from_code(get(&r, 2)?).ok_or_else(|| corrupt("space status"))?,
-        parent: get::<Option<&[u8]>>(&r, 3)?
+        kind: get(r, at)?,
+        mode: SpaceMode::from_code(get(r, at + 1)?).ok_or_else(|| corrupt("space mode"))?,
+        status: SpaceStatus::from_code(get(r, at + 2)?).ok_or_else(|| corrupt("space status"))?,
+        parent: get::<Option<&[u8]>>(r, at + 3)?
             .map(|p| SpaceId::from_slice(p).ok_or_else(|| corrupt("parent id")))
             .transpose()?,
-        seq: get_seq(&r, 4)?,
-        floor: get_seq(&r, 5)?,
-        created_ms: get(&r, 6)?,
-    }))
+        seq: get_seq(r, at + 4)?,
+        floor: get_seq(r, at + 5)?,
+        created_ms: get(r, at + 6)?,
+    })
 }
+
+/// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
+const SPACE_TABLES: [&str; 10] =
+    ["changes", "dedupe", "device_seqs", "members", "records", "key_events", "windows", "outbox", "blobs", "spaces"];
 
 fn member_from(row: &Row) -> Result<Member, StoreError> {
     member_from_at(row, 0)
@@ -224,6 +239,10 @@ impl SyncStore for PgStore {
         tx.commit().await.pg()?;
         let _ = self.epoch.set(BackendEpoch(epoch));
         Ok(())
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.client().await?.simple_query("SELECT 1").await.pg().map(drop)
     }
 
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
@@ -508,14 +527,27 @@ impl SyncStore for PgStore {
             Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
             Some(_) => DeviceRegistration::Registered,
             None => {
-                tx.execute(
-                    "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-                    &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
-                )
-                .await
-                .pg()?;
-                DeviceRegistration::Registered
+                let n = tx
+                    .execute(
+                        "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                        &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
+                    )
+                    .await
+                    .pg()?;
+                // A concurrent registration of the same device won: compare against its row (read committed sees
+                // it now), so two keys can't both be told "registered".
+                let won = n == 1
+                    || tx
+                        .query_one(
+                            "SELECT sign_key FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                            &[&tb, &ab, &db],
+                        )
+                        .await
+                        .pg()?
+                        .get::<_, Vec<u8>>(0)
+                        == sign_key;
+                if won { DeviceRegistration::Registered } else { DeviceRegistration::KeyChanged }
             }
         };
         tx.commit().await.pg()?;
@@ -553,6 +585,96 @@ impl SyncStore for PgStore {
         .pg()?;
         tx.commit().await.pg()?;
         Ok(true)
+    }
+
+    async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        let tb = &t.as_bytes()[..];
+        client
+            .execute(
+                "DELETE FROM sessions WHERE tenant_id = $1 AND expires_ms <= $2",
+                &[&tb, &i64::try_from(now_ms).unwrap_or(i64::MAX)],
+            )
+            .await
+            .pg()?;
+        let device = s.device.map(|d| d.as_bytes().to_vec());
+        client
+            .execute(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &tb,
+                    &&s.hash[..],
+                    &&s.family[..],
+                    &&s.account.as_bytes()[..],
+                    &device,
+                    &i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .pg()?;
+        Ok(())
+    }
+
+    async fn session_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 32],
+        next: [u8; 32],
+        next_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRotation, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let tb = &t.as_bytes()[..];
+        let Some(row) = tx
+            .query_opt(
+                "SELECT family, account_id, device_id, expires_ms, used FROM sessions
+                 WHERE tenant_id = $1 AND hash = $2 FOR UPDATE",
+                &[&tb, &&old[..]],
+            )
+            .await
+            .pg()?
+        else {
+            return Ok(SessionRotation::Unknown);
+        };
+        let (family, account, device, expires, used): SessionRow =
+            (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+        if u64::try_from(expires).unwrap_or(0) <= now_ms {
+            return Ok(SessionRotation::Unknown);
+        }
+        if used {
+            tx.execute("DELETE FROM sessions WHERE tenant_id = $1 AND family = $2", &[&tb, &family]).await.pg()?;
+            tx.commit().await.pg()?;
+            return Ok(SessionRotation::Reused);
+        }
+        tx.execute("UPDATE sessions SET used = true WHERE tenant_id = $1 AND hash = $2", &[&tb, &&old[..]])
+            .await
+            .pg()?;
+        tx.execute(
+            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&tb, &&next[..], &family, &account, &device, &i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX)],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        let account = AccountId::from_slice(&account).ok_or_else(|| corrupt("account id"))?;
+        let device = device.map(|d| DeviceId::from_slice(&d).ok_or_else(|| corrupt("device id"))).transpose()?;
+        Ok(SessionRotation::Rotated { account, device })
+    }
+
+    async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM sessions WHERE tenant_id = $1 AND family =
+                   (SELECT family FROM sessions WHERE tenant_id = $1 AND hash = $2)",
+                &[&&t.as_bytes()[..], &&token[..]],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -795,6 +917,22 @@ impl SyncStore for PgStore {
         .transpose()
     }
 
+    async fn device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<StoredDevice>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        row.map(|r| {
+            let sign_key = <[u8; 32]>::try_from(get::<&[u8]>(&r, 0)?).map_err(|_| corrupt("device key"))?;
+            Ok(StoredDevice { sign_key, revoked_ms: get(&r, 1)? })
+        })
+        .transpose()
+    }
+
     async fn window_put(
         &self,
         t: TenantId,
@@ -879,6 +1017,134 @@ impl SyncStore for PgStore {
             .pg()?;
         let row = client.query_one(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
         Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT coalesce(sum(size), 0)::bigint FROM
+                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = $1 GROUP BY blob_id) f",
+            )
+            .await
+            .pg()?;
+        let row = client.query_one(&stmt, &[&&t.as_bytes()[..]]).await.pg()?;
+        Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn spaces_page(&self, t: TenantId, after: Option<SpaceId>, limit: u32) -> Result<Vec<SpaceInfo>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created FROM spaces
+                 WHERE tenant_id = $1 AND space_id > $2 ORDER BY space_id LIMIT $3",
+            )
+            .await
+            .pg()?;
+        let after: &[u8] = after.as_ref().map_or(&[], |a| &a.as_bytes()[..]);
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &after, &i64::from(limit)]).await.pg()?;
+        rows.iter().map(|r| space_from_at(r, get_id(r, 0, SpaceId::from_slice, "space id")?, 1)).collect()
+    }
+
+    async fn members_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<Member>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT account_id, role, state FROM members
+                 WHERE tenant_id = $1 AND space_id = $2 AND account_id > $3 ORDER BY account_id LIMIT $4",
+            )
+            .await
+            .pg()?;
+        let after: &[u8] = after.as_ref().map_or(&[], |a| &a.as_bytes()[..]);
+        let rows =
+            client.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &after, &i64::from(limit)]).await.pg()?;
+        rows.iter().map(member_from).collect()
+    }
+
+    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        // The row lock waits for a commit in flight; writers that come after find no space.
+        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
+        let orphans = tx
+            .query(
+                "SELECT b.blob_id FROM blobs b WHERE b.tenant_id = $1 AND b.space_id = $2 AND NOT EXISTS
+                   (SELECT 1 FROM blobs o WHERE o.tenant_id = $1 AND o.blob_id = b.blob_id AND o.space_id <> $2)",
+                &key,
+            )
+            .await
+            .pg()?
+            .iter()
+            .map(|r| <[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("blob id")))
+            .collect::<Result<Vec<_>, _>>()?;
+        for table in SPACE_TABLES {
+            tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
+        }
+        tx.commit().await.pg()?;
+        Ok(orphans)
+    }
+
+    async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "DELETE FROM records r WHERE r.tenant_id = $1 AND r.deleted AND EXISTS
+                   (SELECT 1 FROM changes c WHERE c.tenant_id = r.tenant_id AND c.space_id = r.space_id
+                      AND c.seq = r.seq AND c.hlc < $2)",
+                &[&&t.as_bytes()[..], &(before.as_u64() as i64)],
+            )
+            .await
+            .pg()
+    }
+
+    async fn audit_append(&self, e: AuditEntry) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let tenant: Option<&[u8]> = e.tenant.as_ref().map(|t| &t.as_bytes()[..]);
+        let row = client
+            .query_one(
+                "INSERT INTO admin_audit (at_ms, tenant_id, action, target, request_id, detail)
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                &[&e.at_ms, &tenant, &e.action, &e.target, &e.request_id, &e.detail],
+            )
+            .await
+            .pg()?;
+        Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn audit_page(&self, t: Option<TenantId>, after: u64, limit: u32) -> Result<Vec<AuditRecord>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT id, at_ms, tenant_id, action, target, request_id, detail FROM admin_audit
+                 WHERE id > $1 AND ($2::bytea IS NULL OR tenant_id = $2) ORDER BY id LIMIT $3",
+            )
+            .await
+            .pg()?;
+        let tenant: Option<&[u8]> = t.as_ref().map(|t| &t.as_bytes()[..]);
+        let rows = client.query(&stmt, &[&(after as i64), &tenant, &i64::from(limit)]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                let tenant = get::<Option<&[u8]>>(r, 2)?
+                    .map(|b| TenantId::from_slice(b).ok_or_else(|| corrupt("tenant id")))
+                    .transpose()?;
+                let entry = AuditEntry {
+                    at_ms: get(r, 1)?,
+                    tenant,
+                    action: get(r, 3)?,
+                    target: get(r, 4)?,
+                    request_id: get(r, 5)?,
+                    detail: get(r, 6)?,
+                };
+                Ok(AuditRecord { id: get::<i64>(r, 0)? as u64, entry })
+            })
+            .collect()
     }
 
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {

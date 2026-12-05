@@ -213,4 +213,117 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(settings.count, 16)
         client.close()
     }
+
+    func testEphemeralGrantsAndRecoveryOffline() async throws {
+        let client = try TeisyncClient(schema: schema, windowTTL: 60)
+        let space = newSpace()
+        // Never connected: no grants, no account, nobody present; a send while offline is dropped.
+        let spaces = try await client.spaces()
+        XCTAssertTrue(spaces.isEmpty)
+        let account = try await client.account()
+        XCTAssertNil(account)
+        try await client.send(space: space, channel: "location", .text("27.7,85.3"))
+        let present = try await client.presence(space: space, channel: "location")
+        XCTAssertTrue(present.isEmpty)
+        let heard = try client.ephemeral()
+
+        let code = try await client.newRecoveryCode()
+        XCTAssertEqual(code.count, 26 + 6)
+        let typed = try await client.parseRecoveryCode(code.lowercased().replacingOccurrences(of: "-", with: " "))
+        XCTAssertEqual(typed, code)
+        do {
+            _ = try await client.parseRecoveryCode("not a code")
+            XCTFail("not a code")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.saveRecovery(code: code)
+            XCTFail("saving needs an account and a server")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.recover(code: code, token: "t")
+            XCTFail("recovering needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+
+        client.close()
+        var it = heard.makeAsyncIterator()
+        do {
+            _ = try await it.next()
+            XCTFail("a closed client ends its streams")
+        } catch is CancellationError {}
+    }
+
+    func testInvitationsNeedAnAccountAndAServer() async throws {
+        let space = newSpace()
+        let plain = try TeisyncClient(schema: schema)
+        do {
+            _ = try await plain.invitations()
+            XCTFail("invitations need an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        let client = try TeisyncClient(schema: schema, accountRoot: Data(repeating: 9, count: 32))
+        let invitations = try await client.invitations()
+        XCTAssertTrue(invitations.isEmpty)
+        let card = try await client.accountCard()
+        for attempt in 0..<3 {
+            do {
+                switch attempt {
+                case 0: try await client.invite(space: space, card: card.card, role: .reader, history: false)
+                case 1: try await client.accept(space: space)
+                default: try await client.decline(space: space)
+                }
+                XCTFail("no server")
+            } catch let e as TeisyncError {
+                XCTAssertEqual(e.code, .invalid)
+            }
+        }
+        client.close()
+        plain.close()
+    }
+
+    func testOutboxAndAttachFromAPath() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let client = try TeisyncClient(
+            schema: schema, files: FilesConfig(url: "http://127.0.0.1:9", directory: dir.appendingPathComponent("files").path))
+        let space = newSpace()
+        let reply = try await client.write(
+            space: space, [.create("note", ["body": .text("waiting")])], mutation: MutationCall("note.add", version: 1))
+        let pending = try await client.pending()
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(pending.first?.changeID, reply.changeID)
+        XCTAssertEqual(pending.first?.records.first?.collection, "note")
+        XCTAssertEqual(pending.first?.records.first?.ids, reply.created)
+        XCTAssertEqual(pending.first?.mutation.name, "note.add")
+        let none = try await client.pending(space: newSpace(), limit: 5)
+        XCTAssertTrue(none.isEmpty)
+        let refused = try await client.couldntSync()
+        XCTAssertTrue(refused.isEmpty)
+        let held = try await client.quarantined()
+        XCTAssertTrue(held.isEmpty)
+
+        let file = dir.appendingPathComponent("clip.bin")
+        let clip = Data((0..<120_000).map { UInt8($0 % 249) })
+        try clip.write(to: file)
+        let value = try await client.attach(space: space, path: file.path, mediaType: "video/mp4", name: "clip.bin")
+        let back = try await client.fetch(value)
+        XCTAssertEqual(back, clip)
+        let copy = dir.appendingPathComponent("copy.bin")
+        try await client.fetch(value, to: copy.path)
+        XCTAssertEqual(try Data(contentsOf: copy), clip)
+        do {
+            _ = try await client.attach(space: space, path: dir.appendingPathComponent("nope").path, mediaType: "x/y")
+            XCTFail("no such file")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        client.close()
+    }
 }

@@ -1,0 +1,88 @@
+# Fuzz targets (cargo-fuzz, nightly): outside the workspace, so normal builds, tests and `cargo deny` don't see them.
+# Run one with `cargo +nightly fuzz run <target>` from the repository root; see README.md.
+[package]
+name = "teisync-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+prost = { version = "0.14.6", default-features = false, features = ["std", "derive"] }
+serde_json = "1.0.154"
+teisync-blobs = { path = "../crates/blobs" }
+teisync-client = { path = "../crates/client" }
+teisync-crypto = { path = "../crates/crypto" }
+teisync-foundation = { path = "../crates/foundation" }
+teisync-merge = { path = "../crates/merge" }
+teisync-proto = { path = "../crates/proto" }
+teisync-schema = { path = "../crates/schema" }
+teisync-server-core = { path = "../server/core" }
+teisync-wire = { path = "../crates/wire" }
+
+# Its own workspace: not a member of the repository's.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto"
+path = "fuzz_targets/proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blob_ref"
+path = "fuzz_targets/blob_ref.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blob_sealed"
+path = "fuzz_targets/blob_sealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema"
+path = "fuzz_targets/schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_ops"
+path = "fuzz_targets/json_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_payload"
+path = "fuzz_targets/key_payload.rs"
+test = false
+doc = false
+bench = false

@@ -553,7 +553,10 @@ pub(crate) fn flush_visible(
         return save_base(conn, space, rec);
     };
     let table = sqlite::table_name(c);
-    if rec.created.is_none() && rec.fields.is_empty() && !rec.is_deleted() {
+    // Only a record nothing has touched goes away. One holding just a stamp (a restore that arrived before its
+    // create) keeps its row: dropping it would forget the stamp, and an older delete arriving next would win here
+    // but not on devices that saw the two in the other order.
+    if *rec == Record::new(rec.coll, rec.id) {
         conn.execute(
             &format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"),
             params![space.as_bytes(), rec.id.as_bytes()],
@@ -581,7 +584,10 @@ pub(crate) fn flush_visible(
     }
     let marks = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
     conn.execute(
-        &format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})", cols.join(", ")),
+        &format!(
+            "INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})",
+            cols.iter().map(|c| sqlite::quote(c)).collect::<Vec<_>>().join(", ")
+        ),
         rusqlite::params_from_iter(vals),
     )?;
     Ok(())

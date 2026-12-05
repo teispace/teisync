@@ -98,6 +98,11 @@ impl Bus for ValkeyBus {
             .map_err(BusError::from)
     }
 
+    async fn ping(&self) -> Result<(), BusError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("PING").query_async::<String>(&mut conn).await.map(drop).map_err(BusError::from)
+    }
+
     async fn subscribe(&self, topic: &Topic) -> Result<Subscription, BusError> {
         let (sub, first) = self.hub.subscribe(topic, Some(self.upstream.clone()));
         if first {

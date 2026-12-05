@@ -4,7 +4,7 @@
 //! runs the ones that wait on the server (files, private spaces), on the runtime. [`remote`] says which is which.
 
 use prost::Message;
-use teisync::{AccountId, Client, FileMode, RecordId, SpaceId, TenantId, keys};
+use teisync::{AccountId, Client, FileMode, RecordId, Schema, SpaceId, Store, TenantId, keys};
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
 
@@ -25,11 +25,17 @@ fn sdk(e: teisync::Error) -> Fail {
 macro_rules! remote_methods {
     () => {
         Method::Fetch
+            | Method::FetchToPath
             | Method::AccountCard
             | Method::CreatePrivateSpace
             | Method::StartPrivateSpace
             | Method::AddMember
             | Method::RemoveMember
+            | Method::SaveRecovery
+            | Method::Recover
+            | Method::Invite
+            | Method::Accept
+            | Method::Decline
     };
 }
 
@@ -41,12 +47,22 @@ pub(crate) fn remote(method: u32) -> Option<Method> {
     }
 }
 
-/// Runs a method that waits on the server.
-pub(crate) async fn call_remote(client: &Client, method: Method, req: &[u8]) -> Result<Vec<u8>, Fail> {
+/// Runs a method that waits on the server. `api_url` is OpenRequest.api_url (RECOVER's default).
+#[allow(clippy::too_many_lines)] // a dispatch table: one short arm per method
+pub(crate) async fn call_remote(client: &Client, api_url: &str, method: Method, req: &[u8]) -> Result<Vec<u8>, Fail> {
     Ok(match method {
         Method::Fetch => {
             let value = convert::value(decode::<pb::FetchRequest>(req)?.value)?;
             pb::FetchReply { data: client.fetch(&value).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::FetchToPath => {
+            let r: pb::FetchToPathRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("fetch_to_path needs a path"));
+            }
+            let value = convert::value(r.value)?;
+            client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
+            pb::FetchToPathReply {}.encode_to_vec()
         }
         Method::AccountCard => {
             let r: pb::AccountCardRequest = decode(req)?;
@@ -93,13 +109,51 @@ pub(crate) async fn call_remote(client: &Client, method: Method, req: &[u8]) -> 
             .map_err(sdk)?;
             pb::RemoveMemberReply {}.encode_to_vec()
         }
+        Method::SaveRecovery => {
+            let code = recovery_code(&decode::<pb::SaveRecoveryRequest>(req)?.code)?;
+            client.save_recovery(&code).await.map_err(sdk)?;
+            pb::SaveRecoveryReply {}.encode_to_vec()
+        }
+        Method::Recover => {
+            let r: pb::RecoverRequest = decode(req)?;
+            let code = recovery_code(&r.code)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid("recover needs a url (RecoverRequest.url or OpenRequest.api_url)"));
+            }
+            let keys = teisync::recover(url, &r.token, &code).await.map_err(sdk)?;
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::Invite => {
+            let r: pb::InviteRequest = decode(req)?;
+            let (space, role) = (convert::space(&r.space)?, convert::role(r.role)?);
+            match r.who.ok_or_else(|| invalid("say who to invite: a card or an account"))? {
+                pb::invite_request::Who::Card(c) => {
+                    let card = keys::AccountCard::from_bytes(&c).map_err(|e| invalid(format!("card: {e}")))?;
+                    client.invite(space, &card, role, r.history).await
+                }
+                pb::invite_request::Who::Account(a) => {
+                    client.invite_account(space, convert::account(&a)?, role, r.history).await
+                }
+            }
+            .map_err(sdk)?;
+            pb::InviteReply {}.encode_to_vec()
+        }
+        Method::Accept => {
+            client.accept(convert::space(&decode::<pb::AcceptRequest>(req)?.space)?).await.map_err(sdk)?;
+            pb::AcceptReply {}.encode_to_vec()
+        }
+        Method::Decline => {
+            client.decline(convert::space(&decode::<pb::DeclineRequest>(req)?.space)?).await.map_err(sdk)?;
+            pb::DeclineReply {}.encode_to_vec()
+        }
         m => return Err(pb::Error::new(ErrorKind::Internal, format!("{m:?} is not a remote method"))),
     })
 }
 
 /// Runs a method that only touches the database (it may block on its lock).
 #[allow(clippy::too_many_lines)] // a dispatch table: one short arm per method
-pub(crate) fn call_local(client: &Client, method: u32, req: &[u8]) -> Result<Vec<u8>, Fail> {
+pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u8]) -> Result<Vec<u8>, Fail> {
     Ok(match Method::try_from(method as i32) {
         Ok(Method::Start) => {
             decode::<pb::StartRequest>(req)?;
@@ -168,12 +222,18 @@ pub(crate) fn call_local(client: &Client, method: u32, req: &[u8]) -> Result<Vec
         }
         Ok(Method::Attach) => {
             let r: pb::AttachRequest = decode(req)?;
-            let mode = match r.mode() {
-                pb::FileMode::Inline => FileMode::Inline,
-                pb::FileMode::Direct => FileMode::Direct,
-                pb::FileMode::Unspecified | pb::FileMode::Sealed => FileMode::Sealed,
-            };
+            let mode = file_mode(r.mode());
             let value = client.attach(convert::space(&r.space)?, &r.data, mode, &r.media_type, r.name).map_err(sdk)?;
+            pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
+        }
+        Ok(Method::AttachPath) => {
+            let r: pb::AttachPathRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("attach_path needs a path"));
+            }
+            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode()));
+            let value =
+                client.attach_path(space, std::path::Path::new(&r.path), mode, &r.media_type, r.name).map_err(sdk)?;
             pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
         }
         Ok(Method::UploadState) => {
@@ -191,11 +251,95 @@ pub(crate) fn call_local(client: &Client, method: u32, req: &[u8]) -> Result<Vec
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
         }
+        Ok(Method::Send) => {
+            let r: pb::SendRequest = decode(req)?;
+            client.send(convert::space(&r.space)?, &r.channel, convert::value(r.value)?, r.ttl_ms);
+            pb::SendReply {}.encode_to_vec()
+        }
+        Ok(Method::Presence) => {
+            let r: pb::PresenceRequest = decode(req)?;
+            let messages = client.presence(convert::space(&r.space)?, &r.channel);
+            pb::PresenceReply { messages: messages.into_iter().map(convert::ephemeral).collect() }.encode_to_vec()
+        }
+        Ok(Method::Spaces) => {
+            decode::<pb::SpacesRequest>(req)?;
+            let spaces = client.spaces().map_err(sdk)?;
+            pb::SpacesReply { spaces: spaces.into_iter().map(convert::grant).collect() }.encode_to_vec()
+        }
+        Ok(Method::Account) => {
+            decode::<pb::AccountRequest>(req)?;
+            let account = client.account().map_err(sdk)?;
+            pb::AccountReply { account: account.map(|a| a.as_bytes().to_vec()).unwrap_or_default() }.encode_to_vec()
+        }
+        Ok(Method::NewRecoveryCode) => {
+            decode::<pb::NewRecoveryCodeRequest>(req)?;
+            let code = keys::RecoveryCode::generate().map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
+            pb::RecoveryCodeReply { code: code.display() }.encode_to_vec()
+        }
+        Ok(Method::ParseRecoveryCode) => {
+            let code = recovery_code(&decode::<pb::ParseRecoveryCodeRequest>(req)?.text)?;
+            pb::RecoveryCodeReply { code: code.display() }.encode_to_vec()
+        }
+        Ok(Method::Invitations) => {
+            decode::<pb::InvitationsRequest>(req)?;
+            let invitations = client.invitations().map_err(sdk)?;
+            pb::InvitationsReply { invitations: invitations.into_iter().map(convert::invitation).collect() }
+                .encode_to_vec()
+        }
+        Ok(Method::CouldntSync) => {
+            decode::<pb::CouldntSyncRequest>(req)?;
+            let refused = client.read(Store::couldnt_sync).map_err(sdk)?;
+            let changes = refused
+                .iter()
+                .map(|(c, code, message)| pb::CouldntSync {
+                    change: Some(convert::local_change(schema, c)),
+                    code: code.clone(),
+                    message: message.clone(),
+                })
+                .collect();
+            pb::CouldntSyncReply { changes }.encode_to_vec()
+        }
+        Ok(Method::Quarantined) => {
+            decode::<pb::QuarantinedRequest>(req)?;
+            let held = client.read(Store::quarantined).map_err(sdk)?;
+            let changes = held
+                .into_iter()
+                .map(|q| pb::Quarantined {
+                    space: q.space.as_bytes().to_vec(),
+                    seq: q.seq.0,
+                    change_id: q.change_id.as_bytes().to_vec(),
+                    reason: q.reason,
+                })
+                .collect();
+            pb::QuarantinedReply { changes }.encode_to_vec()
+        }
+        Ok(Method::Pending) => {
+            let r: pb::PendingRequest = decode(req)?;
+            let limit = if r.limit == 0 { i64::MAX as usize } else { r.limit as usize };
+            let only = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };
+            let pending = client
+                .read(|s| {
+                    let spaces = match only {
+                        Some(space) => vec![space],
+                        None => s.pending_spaces()?,
+                    };
+                    let mut out = Vec::new();
+                    for space in spaces {
+                        out.extend(s.pending(space, limit)?);
+                    }
+                    Ok(out)
+                })
+                .map_err(sdk)?;
+            pb::PendingReply { changes: pending.iter().map(|c| convert::local_change(schema, c)).collect() }
+                .encode_to_vec()
+        }
         Ok(Method::DeriveId) => pb::DeriveIdReply { id: derive_id(client, decode(req)?)? }.encode_to_vec(),
         Ok(m @ (Method::Open | Method::Close)) => {
             return Err(invalid(format!("{m:?} goes through tsync_v1_open and tsync_v1_close")));
         }
-        Ok(Method::Status | Method::Changes) => return Err(invalid("a stream method needs tsync_v1_stream_open")),
+        Ok(Method::Status | Method::Changes | Method::Ephemeral) => {
+            return Err(invalid("a stream method needs tsync_v1_stream_open"));
+        }
         Ok(m @ (remote_methods!())) => {
             return Err(pb::Error::new(ErrorKind::Internal, format!("{m:?} is a remote method")));
         }
@@ -203,6 +347,20 @@ pub(crate) fn call_local(client: &Client, method: u32, req: &[u8]) -> Result<Vec
             return Err(pb::Error::new(ErrorKind::Unsupported, format!("unknown method {method}")));
         }
     })
+}
+
+/// How to store a file; unspecified is sealed.
+fn file_mode(mode: pb::FileMode) -> FileMode {
+    match mode {
+        pb::FileMode::Inline => FileMode::Inline,
+        pb::FileMode::Direct => FileMode::Direct,
+        pb::FileMode::Unspecified | pb::FileMode::Sealed => FileMode::Sealed,
+    }
+}
+
+/// A recovery code the user typed.
+fn recovery_code(text: &str) -> Result<keys::RecoveryCode, Fail> {
+    keys::RecoveryCode::parse(text).map_err(|e| invalid(format!("recovery code: {e}")))
 }
 
 /// Applies a write in one transaction.

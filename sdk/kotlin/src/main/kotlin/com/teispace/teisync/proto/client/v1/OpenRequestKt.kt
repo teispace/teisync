@@ -282,6 +282,45 @@ public object OpenRequestKt {
     public fun clearAccountRoot() {
       _builder.clearAccountRoot()
     }
+
+    /**
+     * ```
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * ```
+     *
+     * `optional uint64 window_ttl_ms = 10;`
+     */
+    public var windowTtlMs: kotlin.Long
+      @kotlin.jvm.JvmName("getWindowTtlMs")
+        get() = _builder.windowTtlMs
+      @kotlin.jvm.JvmName("setWindowTtlMs")
+        set(value) {
+        _builder.windowTtlMs = value
+      }
+    /**
+     * ```
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * ```
+     *
+     * `optional uint64 window_ttl_ms = 10;`
+     */
+    public fun clearWindowTtlMs() {
+      _builder.clearWindowTtlMs()
+    }
+    /**
+     * ```
+     * How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+     * default (7 days). Records in spaces synced in full are never evicted.
+     * ```
+     *
+     * `optional uint64 window_ttl_ms = 10;`
+     * @return Whether the windowTtlMs field is set.
+     */
+    public fun hasWindowTtlMs(): kotlin.Boolean {
+      return _builder.hasWindowTtlMs()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.OpenRequest.copy(block: `com.teispace.teisync.proto.client.v1`.OpenRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.OpenRequest =

@@ -113,15 +113,15 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen) |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
 | `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
-| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove |
+| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
-| `immutable` | `init(v)` | Set once at create; later sets refused |
+| `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
-| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one |
+| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
@@ -443,10 +443,31 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
 
 - Nodes are stateless with no sticky sessions. Each socket has a bounded queue, and when it overflows the node
   falls back to sending a `Poke`.
+- **Access changes reach open connections.** Each connection follows its account's bus topic, which carries the
+  account's key events and signals: a membership change (admin API, key events, a new space) makes the account's
+  connections on every node join or leave the space's topic at once, and removing a device closes its connections
+  and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
-  labels.
+  labels. Today: `/metrics` (OpenMetrics text) on a separate listener; `/healthz` (process) and `/readyz` (storage
+  and bus answer) on both listeners; connections, frames, requests and their latency, pushed changes by outcome,
+  bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
+  sent to clients by kind, HTTP requests by route template, and file transfers. Each connection logs inside a
+  `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when sane, echoed
+  back). Logs are text or JSON lines.
+- **Timeouts and shutdown:** a sync connection must say `Hello` within 10 s and is closed after 90 s with nothing
+  from the device; an HTTP API request has 30 s; a TCP connection with no bytes either way closes after 120 s. On
+  SIGTERM the server reports not ready, optionally waits for load balancers, stops accepting, sends every device
+  `Error { kind: retry, retry_after_ms }` (spread over 0.5 to 3 s) and WebSocket close code 1012, and waits up to
+  25 s for connections and requests to finish. All of it is configurable (`[timeouts]`, `[shutdown]`).
+- **Admin API** (`/v1/admin`, bearer token): create spaces, set members, write as the server, publish windows,
+  plus list spaces and members a page at a time, export a space as JSON lines (space, members, changes up to the
+  head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
+  table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
+  whose deleting change is older than N days and still in the log). Every change and every export goes to the
+  audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
+  what was done and where, never record values.
 
 ### 8.2 Storage trait
 
@@ -486,11 +507,22 @@ Change capture from an app's existing database (Postgres logical replication, My
 
 ### 8.3 Auth and tenancy
 
-- **Tokens:** any OIDC or JWT issuer. Keys are fetched from its JWKS and cached. Each tenant configures its issuer,
-  audience and claim mapping (`sub` → account).
+- **Tokens:** any OIDC or JWT issuer. Keys are fetched from its JWKS and cached. Each tenant configures its
+  issuers (one or more, say Apple and Google), audiences and claim mapping (`sub` → account). The same subject at
+  two issuers is two accounts.
+- **Sessions** (optional, `[sessions]`): so an app needs no auth backend, a device exchanges an issuer's ID token
+  once (`POST /v1/auth/exchange`) for a server-signed access token (EdDSA, about 15 minutes, `sub` = the account) and
+  an opaque refresh token (about 60 days). Refreshing (`/v1/auth/refresh`) rotates it; a rotated token used again
+  ends its whole family (theft detection, as in OAuth 2.0 Security BCP §4.14); `/v1/auth/logout` ends it. The server
+  stores only SHA-256 of a refresh token's random part. A session token can't be exchanged for another.
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
-- Rate limits and quotas apply per tenant, account, device and space.
+- Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
+  token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
+  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant stores.
+  A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
+  refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
+  device's other changes go on. Cluster-wide limits (a Valkey script) are later.
 
 ---
 
@@ -829,6 +861,12 @@ Frozen items are settled now. Additive ones land in the phase shown.
 |---|---|---|
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
+| 2026-12-05 | §4.2: `immutable` keeps the earliest stamp; `max`/`min` use a total order; sets remember removed adds; review picks settle by stamp | Property tests found orders that didn't converge (#11) |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
+| 2026-12-05 | §8.1: admin API lists, exports and deletes spaces, empties Trash, keeps an audit log | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.1: timeouts and graceful shutdown | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

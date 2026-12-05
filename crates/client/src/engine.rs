@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_store::{Quarantined, Store, StoreError};
 
@@ -15,6 +15,8 @@ const DEAD_AFTER_MS: u64 = 75_000;
 const BACKOFF_MIN_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
 const PUSH_BATCH: usize = 100;
+const RETRY_MIN_MS: u64 = 2_000;
+const RETRY_MAX_MS: u64 = 60_000;
 
 /// Something that happened.
 #[derive(Clone, PartialEq, Debug)]
@@ -116,6 +118,9 @@ pub struct SyncEngine {
     pulling: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
+    /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
+    /// server): when, and how many refusals in a row.
+    retry: BTreeMap<SpaceId, (u64, u32)>,
     failures: u32,
     jitter_seed: u64,
     last_heard_ms: u64,
@@ -135,6 +140,7 @@ impl SyncEngine {
             pulling: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
+            retry: BTreeMap::new(),
             failures: 0,
             jitter_seed,
             last_heard_ms: 0,
@@ -197,7 +203,7 @@ impl SyncEngine {
                 self.last_heard_ms = now_ms;
                 self.receive(store, msg, &mut out)?;
             }
-            Event::Tick => self.tick(&mut out),
+            Event::Tick => self.tick(store, &mut out)?,
             Event::LocalWrite(space) => {
                 self.spaces.insert(space);
                 if self.conn == Conn::Live {
@@ -243,6 +249,7 @@ impl SyncEngine {
     }
 
     fn reset_session(&mut self) {
+        self.retry.clear();
         self.in_flight.clear();
         self.pulling.clear();
         self.key_pulls.clear();
@@ -338,13 +345,18 @@ impl SyncEngine {
     }
 
     fn lost(&mut self, out: &mut Vec<Action>) {
+        self.lost_for(out, 0);
+    }
+
+    /// The connection is gone; reconnect after the backoff, and not before `at_least_ms`.
+    fn lost_for(&mut self, out: &mut Vec<Action>, at_least_ms: u64) {
         if matches!(self.conn, Conn::Stopped | Conn::Waiting) {
             return;
         }
         self.reset_session();
         self.failures = self.failures.saturating_add(1);
         self.conn = Conn::Waiting;
-        out.push(Action::ConnectAfter(self.backoff_ms()));
+        out.push(Action::ConnectAfter(self.backoff_ms().max(at_least_ms)));
     }
 
     /// 1 s, 2 s, 4 s … up to 60 s, each with up to 25 % jitter so many devices don't reconnect at once.
@@ -357,7 +369,18 @@ impl SyncEngine {
         base + self.jitter_seed % (base / 4 + 1)
     }
 
-    fn tick(&mut self, out: &mut Vec<Action>) {
+    fn tick(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        // Spaces whose refused change is due to go up again.
+        if self.conn == Conn::Live {
+            let due: Vec<SpaceId> =
+                self.retry.iter().filter(|(_, (at, _))| *at <= self.now_ms).map(|(s, _)| *s).collect();
+            for space in due {
+                if let Some(r) = self.retry.get_mut(&space) {
+                    r.0 = 0;
+                }
+                self.push_next(store, space, out)?;
+            }
+        }
         match self.conn {
             Conn::Waiting => {
                 // The host fires Tick at the ConnectAfter deadline.
@@ -375,6 +398,7 @@ impl SyncEngine {
             }
             Conn::Stopped | Conn::Connecting => {}
         }
+        Ok(())
     }
 
     /// Another device's ephemeral message: opened (in a private space) and handed to the host. One we can't open
@@ -401,6 +425,44 @@ impl SyncEngine {
             let expires_at_ms = self.now_ms.saturating_add(u64::from(ttl_ms));
             out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms });
         }
+    }
+
+    /// The server's answer to a push: acks, rewrites and rejections; a change refused for now waits behind a
+    /// growing pause, holding the space's later changes (FIFO).
+    fn push_result(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        results: Vec<(ChangeId, PushOutcome)>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        self.in_flight.remove(&space);
+        let mut retry_later = false;
+        for (change, outcome) in results {
+            match outcome {
+                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
+                PushOutcome::Rewritten(seq, ops) => {
+                    store.rewritten(change, seq, ops)?;
+                }
+                PushOutcome::Rejected { retryable: true, .. } => {
+                    // FIFO: later changes of this space wait behind this one, and it goes up again after a
+                    // growing pause (the server's clock catches up with ours, a busy server recovers).
+                    retry_later = true;
+                    let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
+                    let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
+                    self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
+                    break;
+                }
+                PushOutcome::Rejected { kind, message, retryable: false } => {
+                    store.reject(change, kind.code(), &message)?;
+                }
+            }
+        }
+        if !retry_later {
+            self.retry.remove(&space);
+            self.push_next(store, space, out)?;
+        }
+        Ok(())
     }
 
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
@@ -445,29 +507,7 @@ impl SyncEngine {
             Incoming::KeyEvent { space, seq, prev, payload } => {
                 self.key_event(store, space, seq, prev, &payload, out)?;
             }
-            Incoming::PushResult { space, results } => {
-                self.in_flight.remove(&space);
-                let mut retry_later = false;
-                for (change, outcome) in results {
-                    match outcome {
-                        PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
-                        PushOutcome::Rewritten(seq, ops) => {
-                            store.rewritten(change, seq, ops)?;
-                        }
-                        PushOutcome::Rejected { retryable: true, .. } => {
-                            // FIFO: later changes of this space wait behind this one.
-                            retry_later = true;
-                            break;
-                        }
-                        PushOutcome::Rejected { kind, message, retryable: false } => {
-                            store.reject(change, kind.code(), &message)?;
-                        }
-                    }
-                }
-                if !retry_later {
-                    self.push_next(store, space, out)?;
-                }
-            }
+            Incoming::PushResult { space, results } => self.push_result(store, space, results, out)?,
             Incoming::Changes { space, after, changes } => {
                 let have = store.applied_seq(space)?;
                 if after > have {
@@ -486,12 +526,12 @@ impl SyncEngine {
                     self.pull(space, have, out);
                 }
             }
-            Incoming::Error { kind, message, about: Some(about) }
+            Incoming::Error { kind, message, about: Some(about), .. }
                 if !kind.is_retryable() && !matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) =>
             {
                 self.refused(store, about, kind, &message, out)?;
             }
-            Incoming::Error { kind, .. } => {
+            Incoming::Error { kind, retry_after_ms, .. } => {
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
                     // The host must refresh the token or ask for an update; stop until told to start.
                     self.reset_session();
@@ -499,7 +539,8 @@ impl SyncEngine {
                     out.push(Action::Close);
                 } else {
                     out.push(Action::Close);
-                    self.lost(out);
+                    // A rate limit or a draining server says how long to stay away; the backoff never shortens it.
+                    self.lost_for(out, u64::from(retry_after_ms));
                 }
             }
         }
@@ -557,7 +598,8 @@ impl SyncEngine {
     }
 
     fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) {
+        let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
+        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting {
             return Ok(());
         }
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).
