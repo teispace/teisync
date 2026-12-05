@@ -18,7 +18,7 @@
 //! plus `seq` (and `pos` in the pull API) when it is delivered. Kinds: `record.changed`, `record.deleted`,
 //! `entry.changed`, `entry.deleted` (key-value collections; `key` or `key_hex`), `change.accepted` (private spaces:
 //! metadata only), `member.changed` (`member`: account, role, state), `space.created`, `space.deleted`,
-//! `device.registered`, `device.revoked`, `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
+//! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
 //! spaces, only for collections the feed lists in `values`, never for collections marked private.
 
 use std::collections::HashSet;
@@ -621,6 +621,30 @@ impl Events {
             actor: Actor::device(account, device),
             collection: None,
             extra: Map::new(),
+            values: None,
+        };
+        self.emit(&d, None, now_ms)
+    }
+
+    /// The event for an erased account (`account.erased`): the account and the subject it signed in with, so the
+    /// backend can close its own deletion.
+    pub fn account_erased(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        subject: &str,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let mut extra = Map::new();
+        extra.insert("account".into(), account.to_string().into());
+        extra.insert("subject".into(), subject.into());
+        let d = Draft {
+            kind: "account.erased",
+            tenant,
+            space: None,
+            actor: Actor::admin(),
+            collection: None,
+            extra,
             values: None,
         };
         self.emit(&d, None, now_ms)

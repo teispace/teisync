@@ -656,6 +656,22 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   whose deleting change is older than N days and still in the log). Every change and every export goes to the
   audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
   what was done and where, never record values.
+- **Account erasure** (`DELETE /v1/admin/accounts/{subject}?issuer=…[&tenant=…]`), which the app's backend calls
+  once its own deletion is final (after its grace period). The subject maps to the account the same way tokens do
+  (`subject_is_account` included); without `tenant`, every tenant that trusts the issuer. In order:
+  - every space where no one else is an active or invited member is deleted as above, with its records, log, key
+    log and files;
+  - in shared spaces the account's membership ends (removed) and what it wrote stays with the space;
+  - then, in one transaction, everything kept about the account itself goes: pinned identity, devices, card,
+    recovery envelopes, sessions, device links, file quota and the windows published for it. Files it committed
+    that shared spaces still hold no longer name it. The `account.erased` event (`account`, `subject`) is written
+    in the same transaction;
+  - its open connections close on every node.
+
+  The reply is 204 when something was erased and 404 when nothing was (already erased, or never seen), and the
+  backend treats both as done. The steps are idempotent, so a repeat after a failure picks up where it stopped. The
+  audit log names the account id, never the subject. Private spaces it shared keep their members' sealed data;
+  their remaining members rotate the epoch as after any removal (§7.3).
 
 ### 8.2 Storage trait
 
@@ -713,7 +729,9 @@ Change capture from an app's existing database (Postgres logical replication, My
     JWKS never pass), `kid` present when `require_kid`, `typ` in `token_types` (`at+jwt`, RFC 9068, so an ID token
     can't stand in for an access token); the signature with the key the `kid` names; `iss`, `aud` (one of the
     tenant's), `exp`, `nbf` and `iat` against the server's clock with `leeway_secs` (60 s); `sub` and every
-    `required_claims` entry present; the device claim, when mapped, a UUID that must match `Hello`. `sub` maps to
+    `required_claims` entry present; the device claim, when mapped, a UUID that must match `Hello`. Keys come only
+    from configuration: a header that carries or points to a key (`jwk`, `jku`, `x5c`, `x5u`) is refused, even with
+    the right key in it (RFC 8725 §3.10), and so is `crit` (no extensions are implemented, RFC 7515 §4.1.11). `sub` maps to
     the account by the frozen derivation, or is the account id itself (`subject_is_account`, allowed only for a
     tenant's sole issuer, so one issuer can't name another's accounts).
   - **JWKS cache:** per issuer, keys by `kid`. Fresh: answered from memory. Stale (past `max-age`, clamped to
@@ -803,7 +821,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   `collection`, `record` (or a kv entry's `key`), `change`, the actor's `account` and `device`, and `seq` (the
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed`, `space.created`, `space.deleted`, `device.registered`, `device.revoked`,
-  `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
   seq), since the server can't read them.
@@ -1339,4 +1357,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: `teisync-server probe` for image health checks; the image runs as nonroot and is built for amd64 and arm64; WebSocket read buffers start at 8 KiB (idle connection about 20 KiB on the server); R1 load test, 10,000 devices | Run teisync in production (#45, B2) |
 | 2026-12-05 | §2, §4.3, §7.2, §8.2, §8b, §9b: series: append collections with a `parent` and `on_delete`; packed chunks numbered per parent (`Append` fields 4–6), `DeleteSeries` (16); the series index in the sealed header's `ext[2]`; `_ts_series` and range reads on devices; `series` and `series_deleted` on the server, which drops a deleted series' changes and refuses its late chunks | Teiride stores ride tracks: a track read by ride and range, gone with its ride (#106) |
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
+| 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

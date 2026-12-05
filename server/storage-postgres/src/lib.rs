@@ -17,13 +17,13 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
-    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
-    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
-    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
-    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
-    StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
+    RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -1424,6 +1424,39 @@ impl SyncStore for PgStore {
                  WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND revoked_ms IS NULL",
                 &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &now_ms],
             )
+            .await
+            .pg()?;
+        if n > 0 {
+            insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+        }
+        tx.commit().await.pg()?;
+        Ok(n > 0)
+    }
+
+    async fn account_erase(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        window_key: String,
+        existed: bool,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
+        let mut n = u64::from(existed);
+        for table in ACCOUNT_TABLES {
+            n += tx
+                .execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND account_id = $2"), &key)
+                .await
+                .pg()?;
+        }
+        n += tx
+            .execute("DELETE FROM windows WHERE tenant_id = $1 AND key = $2", &[&&t.as_bytes()[..], &window_key])
+            .await
+            .pg()?;
+        n += tx
+            .execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
             .await
             .pg()?;
         if n > 0 {

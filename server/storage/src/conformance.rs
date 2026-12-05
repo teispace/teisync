@@ -111,6 +111,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
+    account_erase_removes_the_account(&*store).await;
     purge_trash_empties_old_tombstones(&*store).await;
     audit_log_appends_and_pages(&*store).await;
 }
@@ -1452,6 +1453,79 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
     assert_eq!(store.space(t, s).await.unwrap().unwrap().seq, Seq::ZERO);
+}
+
+/// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the
+/// files it committed, writes its event once, and leaves other accounts and the spaces' contents alone.
+pub async fn account_erase_removes_the_account<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let (a, other) = (AccountId::new_random(), AccountId::new_random());
+    let (d, id) = (DeviceId::new_random(), [7u8; 32]);
+    let feed = FeedId(format!("erase-{}", SpaceId::new_v7(1)));
+    for acc in [a, other] {
+        let id = if acc == a { id } else { [8; 32] };
+        store.device_register(t, acc, id, DeviceId::new_random(), [1; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+        assert!(store.account_card_set(t, acc, id, vec![1]).await.unwrap());
+        assert!(store.recovery_set(t, acc, id, "code", vec![1]).await.unwrap());
+        store.set_account_file_quota(t, acc, Some(1 << 20)).await.unwrap();
+    }
+    store.device_register(t, a, id, d, [2; 32], vec![2], NOW_MS, vec![]).await.unwrap();
+    let now = NOW_MS.unsigned_abs();
+    let session =
+        NewSession { hash: [1; 32], family: [1; 16], account: a, device: Some(d), expires_at_ms: now + 60_000 };
+    store.session_create(t, session, now).await.unwrap();
+    let link = DeviceLink {
+        id: [1; 16],
+        public: [1; 32],
+        commitment: [2; 32],
+        created_ms: NOW_MS,
+        expires_ms: NOW_MS + 60_000,
+        challenge: None,
+        reveal: None,
+        answer: None,
+    };
+    assert!(store.link_create(t, a, link.clone(), 1, NOW_MS).await.unwrap());
+    let owner = Member { account: other, role: 1, state: MemberState::Active };
+    let shared = new_space(SpaceMode::Readable, vec![owner]);
+    let s = shared.id;
+    store.create_space(t, shared).await.unwrap();
+    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, vec![]).await.unwrap();
+    let rec = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) };
+    store.window_put(t, "mine", "acct-a", s, &[rec], NOW_MS).await.unwrap();
+    store.window_put(t, "mine", "acct-other", s, &[rec], NOW_MS).await.unwrap();
+
+    assert!(store.account_erase(t, a, "acct-a".into(), false, vec![ev(&feed, None, 1)]).await.unwrap());
+    assert_eq!(store.account_devices(t, a).await.unwrap(), vec![]);
+    assert_eq!(store.device_key(t, a, d).await.unwrap(), None);
+    assert_eq!(store.account_card(t, a).await.unwrap(), None);
+    assert_eq!(store.account_by_identity(t, id).await.unwrap(), None);
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), None);
+    assert_eq!(store.account_file_quota(t, a).await.unwrap(), None);
+    assert_eq!(
+        store.session_rotate(t, [1; 32], [2; 32], now + 60_000, now, 0).await.unwrap(),
+        SessionRotation::Unknown
+    );
+    assert_eq!(store.window_get(t, "mine", "acct-a").await.unwrap(), None);
+    assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 0, "the file stays in the space, unnamed");
+    assert_eq!(store.blob_spaces(t, [3; 16]).await.unwrap(), vec![s]);
+    assert!(store.link_create(t, a, DeviceLink { id: [2; 16], ..link }, 1, NOW_MS).await.unwrap(), "no open link");
+    store.link_delete(t, a, [2; 16]).await.unwrap();
+    // Everyone else's is untouched.
+    assert_eq!(store.account_card(t, other).await.unwrap(), Some(vec![1]));
+    assert_eq!(store.account_file_quota(t, other).await.unwrap(), Some(1 << 20));
+    assert_eq!(store.account_devices(t, other).await.unwrap().len(), 1);
+    assert!(store.window_get(t, "mine", "acct-other").await.unwrap().is_some());
+    assert_eq!(store.members(t, s).await.unwrap(), vec![owner]);
+    // Once only: a repeat finds nothing and writes no event.
+    assert!(!store.account_erase(t, a, "acct-a".into(), false, vec![ev(&feed, None, 2)]).await.unwrap());
+    // An account the caller found elsewhere (in spaces only) gets its event though nothing here was left.
+    assert!(store.account_erase(t, other, "acct-x".into(), false, vec![]).await.unwrap());
+    assert!(store.account_erase(t, other, "acct-x".into(), true, vec![ev(&feed, None, 3)]).await.unwrap());
+    let events = pending(store, &feed).await;
+    assert_eq!(
+        events.iter().map(|e| (e.space, e.seq, e.payload[0])).collect::<Vec<_>>(),
+        vec![(SpaceId::nil(), Seq::ZERO, 1), (SpaceId::nil(), Seq::ZERO, 3)]
+    );
 }
 
 /// Emptying Trash removes tombstones whose deleting change is older than the cutoff, and nothing else.
