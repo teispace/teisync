@@ -16,6 +16,7 @@ import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
 import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
+import com.teispace.teisync.proto.client.v1.FileUsageReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
@@ -56,6 +57,7 @@ import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
+import com.teispace.teisync.proto.client.v1.fileUsageRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
@@ -82,11 +84,14 @@ import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
 import com.teispace.teisync.proto.client.v1.recoverRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
+import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
+import com.teispace.teisync.proto.client.v1.setTransferConditionsRequest
+import com.teispace.teisync.proto.client.v1.setTransferPolicyRequest
 import com.teispace.teisync.proto.client.v1.spacesRequest
 import com.teispace.teisync.proto.client.v1.startPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.startRequest
@@ -662,8 +667,9 @@ public class TeisyncClient(
 
     /**
      * Writes a file's bytes (a `blob` field's value) to [path] without holding the file in memory: downloaded chunk
-     * by chunk, each checked. [path] appears only once it is complete; a failed download leaves nothing behind. For
-     * large files; [fetch] for small ones.
+     * by chunk, each checked. [path] appears only once it is complete. A download stopped by the network keeps its
+     * partial file beside [path], and the next call for the same file and path resumes from it; bad bytes are never
+     * kept. For large files; [fetch] for small ones.
      */
     public suspend fun fetchToPath(value: Value, path: String) {
         val request = fetchToPathRequest {
@@ -671,6 +677,50 @@ public class TeisyncClient(
             this.path = path
         }
         call(Method.METHOD_FETCH_TO_PATH, request)
+    }
+
+    /**
+     * Says that [space] no longer needs a file (a `blob` field's value): call it when the record holding it is
+     * deleted, or the field gets another file, and no other record of the space refers to it. The server stops
+     * counting it for quotas at once and deletes it after its grace period unless the space commits it again. This
+     * device's copies go now; the request is sent in the background.
+     */
+    public suspend fun releaseFile(space: ByteString, value: Value) {
+        call(Method.METHOD_RELEASE_FILE, releaseFileRequest {
+            this.space = space
+            this.value = value
+        })
+    }
+
+    /**
+     * File bytes the signed-in account holds on the server and its quota, and those of [space] when given (for a
+     * storage page). Needs the network.
+     */
+    public suspend fun fileUsage(space: ByteString? = null): FileUsageReply =
+        FileUsageReply.parseFrom(call(Method.METHOD_FILE_USAGE, fileUsageRequest { this.space = space ?: ByteString.EMPTY }))
+
+    /**
+     * The device's network and power state. Call it from a `ConnectivityManager.NetworkCallback` (validated, not
+     * metered) and on `PowerManager.ACTION_POWER_SAVE_MODE_CHANGED`; background uploads follow it and the transfer
+     * policy, and nothing polls in between.
+     */
+    public suspend fun setTransferConditions(online: Boolean, metered: Boolean, lowPower: Boolean) {
+        call(Method.METHOD_SET_TRANSFER_CONDITIONS, setTransferConditionsRequest {
+            this.online = online
+            this.metered = metered
+            this.lowPower = lowPower
+        })
+    }
+
+    /**
+     * When background uploads may run: on metered networks (an app's data-saver setting) and in battery saver.
+     * Until set: metered yes, low power no. Downloads the app asks for always run.
+     */
+    public suspend fun setTransferPolicy(onMetered: Boolean, onLowPower: Boolean) {
+        call(Method.METHOD_SET_TRANSFER_POLICY, setTransferPolicyRequest {
+            this.onMetered = onMetered
+            this.onLowPower = onLowPower
+        })
     }
 
     /** Where this device's upload of a file stands, or null when it wasn't uploaded from here. */

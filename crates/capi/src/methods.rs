@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SpaceId, Store, TenantId, keys,
+    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SpaceId, Store, TenantId,
+    TransferConditions, TransferPolicy, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
@@ -51,6 +52,7 @@ macro_rules! remote_methods {
             | Method::LinkDeny
             | Method::Devices
             | Method::RevokeDevice
+            | Method::FileUsage
     };
 }
 
@@ -119,6 +121,18 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let value = convert::value(r.value)?;
             client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
             pb::FetchToPathReply {}.encode_to_vec()
+        }
+        Method::FileUsage => {
+            let r: pb::FileUsageRequest = decode(req)?;
+            let space = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };
+            let u = client.file_usage(space).await.map_err(sdk)?;
+            pb::FileUsageReply {
+                account_bytes: u.account_bytes,
+                account_quota: u.account_quota,
+                space_bytes: u.space_bytes,
+                space_quota: u.space_quota,
+            }
+            .encode_to_vec()
         }
         Method::AccountCard => {
             let r: pb::AccountCardRequest = decode(req)?;
@@ -375,6 +389,26 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let value =
                 client.attach_path(space, std::path::Path::new(&r.path), mode, &r.media_type, r.name).map_err(sdk)?;
             pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
+        }
+        Ok(Method::ReleaseFile) => {
+            let r: pb::ReleaseFileRequest = decode(req)?;
+            let (space, value) = (convert::space(&r.space)?, convert::value(r.value)?);
+            client.release_file(space, &value).map_err(sdk)?;
+            pb::ReleaseFileReply {}.encode_to_vec()
+        }
+        Ok(Method::SetTransferConditions) => {
+            let r: pb::SetTransferConditionsRequest = decode(req)?;
+            client.set_transfer_conditions(TransferConditions {
+                online: r.online,
+                metered: r.metered,
+                low_power: r.low_power,
+            });
+            pb::SetTransferConditionsReply {}.encode_to_vec()
+        }
+        Ok(Method::SetTransferPolicy) => {
+            let r: pb::SetTransferPolicyRequest = decode(req)?;
+            client.set_transfer_policy(TransferPolicy { on_metered: r.on_metered, on_low_power: r.on_low_power });
+            pb::SetTransferPolicyReply {}.encode_to_vec()
         }
         Ok(Method::UploadState) => {
             let value = convert::value(decode::<pb::UploadStateRequest>(req)?.value)?;

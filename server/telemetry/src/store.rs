@@ -7,11 +7,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
-    OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
-    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
+    KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow,
+    SyncStore,
 };
 
 use crate::metrics;
@@ -279,9 +280,62 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         s: SpaceId,
         blob: [u8; 16],
         size: u64,
+        a: AccountId,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
-        timed("blob_attach", self.0.blob_attach(t, s, blob, size, now_ms)).await
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("blob_attach", self.0.blob_attach(t, s, blob, size, a, now_ms, events)).await
+    }
+
+    async fn blob_release(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        gc_due_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("blob_release", self.0.blob_release(t, s, blob, now_ms, gc_due_ms, events)).await
+    }
+
+    async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
+        timed("blob_holders", self.0.blob_holders(t, blob)).await
+    }
+
+    async fn blob_purge(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("blob_purge", self.0.blob_purge(t, s, blob, released_before, events)).await
+    }
+
+    async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+        timed("blob_gc_schedule", self.0.blob_gc_schedule(t, blob, due_ms)).await
+    }
+
+    async fn blob_gc_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<BlobGcDue>, StoreError> {
+        timed("blob_gc_lease", self.0.blob_gc_lease(now_ms, lease_ms, limit)).await
+    }
+
+    async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
+        timed("blob_gc_done", self.0.blob_gc_done(t, blob, leased_until_ms)).await
+    }
+
+    async fn account_blob_bytes(&self, t: TenantId, a: AccountId) -> Result<u64, StoreError> {
+        timed("account_blob_bytes", self.0.account_blob_bytes(t, a)).await
+    }
+
+    async fn account_file_quota(&self, t: TenantId, a: AccountId) -> Result<Option<u64>, StoreError> {
+        timed("account_file_quota", self.0.account_file_quota(t, a)).await
+    }
+
+    async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
+        timed("set_account_file_quota", self.0.set_account_file_quota(t, a, bytes)).await
     }
 
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {

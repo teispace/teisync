@@ -4,7 +4,13 @@
 //! in `_ts_blob` and returns the value to store in a `blob` field. The record syncs at once; a worker uploads the
 //! objects through the files API (batch → presigned PUTs → commit) with backoff, and keeps going after restarts.
 //! [`Client::fetch`] returns a file's bytes: inline, from this device's staging or cache, or downloaded,
-//! checked and cached.
+//! checked and cached. [`Client::release_file`] tells the server a space no longer needs a file.
+//!
+//! **Power.** The worker never polls: it sleeps until the next queued transfer is due or something wakes it (an
+//! attach, a release, a new token, the host reporting the network). Background uploads wait while the host says
+//! the device is offline, or on a metered network or in low-power mode when the app's [`TransferPolicy`] says
+//! so; releases are a few bytes and go whenever online. Bytes stream from and to disk: a transfer holds one
+//! chunk (4 MiB) at most.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +38,61 @@ pub enum FileMode {
     Sealed,
 }
 
+/// What the host knows about the network and power, from its own monitors (iOS `NWPathMonitor` and Low Power
+/// Mode, Android `ConnectivityManager` and `PowerManager`). Until the host says otherwise: online, unmetered,
+/// normal power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferConditions {
+    /// Any network at all.
+    pub online: bool,
+    /// The network costs the user per byte (cellular, a hotspot, Data Saver).
+    pub metered: bool,
+    /// The device asks apps to save power.
+    pub low_power: bool,
+}
+
+impl Default for TransferConditions {
+    fn default() -> Self {
+        Self { online: true, metered: false, low_power: false }
+    }
+}
+
+/// When background uploads may run, as the app (or its user's data-saver setting) decides. Downloads a user asks
+/// for with [`Client::fetch`](crate::Client::fetch) always run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferPolicy {
+    /// Upload on a metered network.
+    pub on_metered: bool,
+    /// Upload in low-power mode.
+    pub on_low_power: bool,
+}
+
+impl Default for TransferPolicy {
+    fn default() -> Self {
+        Self { on_metered: true, on_low_power: false }
+    }
+}
+
+impl TransferPolicy {
+    /// Whether background uploads may run now.
+    pub const fn allows(self, c: TransferConditions) -> bool {
+        c.online && (self.on_metered || !c.metered) && (self.on_low_power || !c.low_power)
+    }
+}
+
+/// File bytes an account and a space hold on the server, and their quotas (`None`: no limit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+pub struct FileUsage {
+    /// Bytes of files the account committed that a space still holds.
+    pub account_bytes: u64,
+    /// The account's quota.
+    pub account_quota: Option<u64>,
+    /// Bytes of files the space holds, when a space was asked about.
+    pub space_bytes: Option<u64>,
+    /// The space's quota.
+    pub space_quota: Option<u64>,
+}
+
 /// Where the files API is and where files are kept on this device.
 #[derive(Clone, Debug)]
 pub struct FilesConfig {
@@ -49,8 +110,16 @@ pub(crate) struct Files {
     token: Mutex<String>,
     store: Arc<Mutex<Store>>,
     clock: Arc<dyn Clock>,
-    pub(crate) wake: Notify,
+    wake: Arc<Notify>,
     on: std::sync::atomic::AtomicBool,
+    conditions: Mutex<(TransferConditions, TransferPolicy)>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        // The worker holds only a weak reference: wake it so it sees the client is gone and ends.
+        self.wake.notify_one();
+    }
 }
 
 impl std::fmt::Debug for Files {
@@ -104,8 +173,9 @@ impl Files {
             token: Mutex::new(token.to_owned()),
             store,
             clock,
-            wake: Notify::new(),
+            wake: Arc::new(Notify::new()),
             on: std::sync::atomic::AtomicBool::new(false),
+            conditions: Mutex::new((TransferConditions::default(), TransferPolicy::default())),
         })
     }
 
@@ -117,6 +187,63 @@ impl Files {
     pub(crate) fn set_on(&self, on: bool) {
         self.on.store(on, std::sync::atomic::Ordering::Relaxed);
         self.wake.notify_one();
+    }
+
+    /// The host's latest network and power state.
+    pub(crate) fn set_conditions(&self, c: TransferConditions) {
+        self.conditions.lock().unwrap_or_else(PoisonError::into_inner).0 = c;
+        self.wake.notify_one();
+    }
+
+    /// The app's choice of when background uploads run.
+    pub(crate) fn set_policy(&self, p: TransferPolicy) {
+        self.conditions.lock().unwrap_or_else(PoisonError::into_inner).1 = p;
+        self.wake.notify_one();
+    }
+
+    /// Queues telling the server that `space` no longer needs the file; drops this device's copies of it.
+    pub(crate) fn release(&self, space: SpaceId, value: &BlobRefBytes) -> Result<(), Error> {
+        let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+        if !matches!(blob.body, Body::Direct { .. } | Body::Sealed(_) | Body::SealedCdc(_)) {
+            return Ok(()); // inline and external files have nothing stored by teisync
+        }
+        let id = *blob.blob_id.as_bytes();
+        let staged = self.store.lock().unwrap_or_else(PoisonError::into_inner).queue_release(id, space)?;
+        if let Some(dir) = staged {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(self.cached(&id));
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The file bytes the account (and `space`, when given) hold on the server, and their quotas.
+    pub(crate) async fn usage(&self, space: Option<SpaceId>) -> Result<FileUsage, Error> {
+        #[derive(Deserialize)]
+        struct Held {
+            bytes: u64,
+            quota: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct Out {
+            account: Held,
+            space: Option<Held>,
+        }
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // A space id is hex and dashes: nothing to escape.
+        let query = space.map(|s| format!("?space={s}")).unwrap_or_default();
+        let req = self.http.get(format!("{}/v1/files/usage{query}", self.url)).bearer_auth(token);
+        let net = |e: Fail| match e {
+            Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't read file usage: {why}")),
+        };
+        let r = check(req.send().await.map_err(invalid)?).await.map_err(net)?;
+        let out: Out = r.json().await.map_err(invalid)?;
+        Ok(FileUsage {
+            account_bytes: out.account.bytes,
+            account_quota: out.account.quota,
+            space_bytes: out.space.as_ref().map(|s| s.bytes),
+            space_quota: out.space.and_then(|s| s.quota),
+        })
     }
 
     fn staging(&self, blob: &[u8; 16]) -> PathBuf {
@@ -236,18 +363,61 @@ impl Files {
         Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
     }
 
-    /// The worker: uploads what is due whenever woken, and every 30 s while on.
-    pub(crate) async fn run(self: Arc<Self>) {
+    /// Starts the worker for `files` on the current runtime. It holds the files only weakly and ends when the
+    /// client drops them.
+    pub(crate) fn spawn_worker(files: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        rt.spawn(Self::run(Arc::downgrade(files), files.wake.clone()));
+    }
+
+    /// The worker: does what is due, then sleeps until the next transfer is due or something wakes it. No timer
+    /// runs while nothing waits, so an idle device isn't woken.
+    async fn run(files: std::sync::Weak<Self>, wake: Arc<Notify>) {
         loop {
-            let _ = tokio::time::timeout(Duration::from_secs(30), self.wake.notified()).await;
-            if Arc::strong_count(&self) == 1 {
-                return;
+            let next = {
+                let Some(f) = files.upgrade() else { return };
+                f.work().await
+            };
+            match next {
+                Some(wait) => {
+                    let _ = tokio::time::timeout(wait, wake.notified()).await;
+                }
+                None => wake.notified().await,
             }
-            if !self.on.load(std::sync::atomic::Ordering::Relaxed) {
-                continue;
+        }
+    }
+
+    /// Does every transfer due now that the conditions allow; returns how long until the next one, if any.
+    async fn work(&self) -> Option<Duration> {
+        if !self.on.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (conditions, policy) = *self.conditions.lock().unwrap_or_else(PoisonError::into_inner);
+        if !conditions.online {
+            return None;
+        }
+        let uploads = policy.allows(conditions);
+        loop {
+            let (releases, due) = {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let releases = store.due_releases(WORK_BATCH).unwrap_or_default();
+                let due = if uploads { store.due_uploads(WORK_BATCH).unwrap_or_default() } else { Vec::new() };
+                (releases, due)
+            };
+            if releases.is_empty() && due.is_empty() {
+                break;
             }
-            let due = self.store.lock().unwrap_or_else(PoisonError::into_inner).due_uploads(8);
-            for u in due.unwrap_or_default() {
+            for r in releases {
+                let body = serde_json::json!({ "space": r.space.to_string(), "blob": hex(&r.blob) });
+                let result = self.post("/v1/files/release", &body).await;
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = match result {
+                    // A refusal (no write access any more, say) won't change: the server collects what nobody
+                    // holds either way.
+                    Ok(_) | Err(Fail::Never(_)) => store.release_done(r.blob, r.space),
+                    Err(Fail::Retry(_)) => store.release_failed(r.blob, r.space, self.retry_at(r.attempts)),
+                };
+            }
+            for u in due {
                 let id = u.new.blob;
                 let result = self.upload(&u).await;
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -256,14 +426,18 @@ impl Files {
                         let _ = std::fs::remove_dir_all(&u.new.staged);
                         store.upload_done(id)
                     }
-                    Err(Fail::Retry(why)) => {
-                        let wait = 5_000u64.saturating_mul(1 << u.attempts.min(10)).min(3_600_000);
-                        store.upload_failed(id, &why, Some(self.clock.now_ms() + wait))
-                    }
+                    Err(Fail::Retry(why)) => store.upload_failed(id, &why, Some(self.retry_at(u.attempts))),
                     Err(Fail::Never(why)) => store.upload_failed(id, &why, None),
                 };
             }
         }
+        let next = self.store.lock().unwrap_or_else(PoisonError::into_inner).next_transfer_at(uploads).ok()??;
+        Some(Duration::from_millis(next.saturating_sub(self.clock.now_ms())))
+    }
+
+    /// When to try again after `attempts` failures: 5 s doubling to an hour.
+    fn retry_at(&self, attempts: u32) -> u64 {
+        self.clock.now_ms() + 5_000u64.saturating_mul(1 << attempts.min(10)).min(3_600_000)
     }
 
     async fn post(&self, path: &str, body: &serde_json::Value) -> Result<reqwest::Response, Fail> {
@@ -279,30 +453,41 @@ impl Files {
         check(r).await
     }
 
+    /// Uploads a file's objects and commits it. URLs are asked for a group at a time, so none expires before its
+    /// turn on a slow link; the server answers only objects it doesn't hold yet, so an upload that stopped
+    /// anywhere (a lost network, the app killed) resumes with what is missing.
     async fn upload(&self, u: &Upload) -> Result<(), Fail> {
-        let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
         let (space, blob) = (u.new.space.to_string(), hex(&u.new.blob));
-        let batch = serde_json::json!({ "operation": "upload", "space": space, "blob": blob, "objects": objects });
-        let out: BatchOut =
-            self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
-        for (o, out) in u.new.objects.iter().zip(out.objects) {
-            let Some(a) = out.action else { continue };
-            // Streamed from the staged file with its length (object stores refuse chunked uploads), so a large
-            // direct file never sits in memory.
-            let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
-                .await
-                .map_err(|e| Fail::Never(format!("staged file: {e}")))?;
-            let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-            let method = reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
-            let mut req = self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size).body(body);
-            for (k, v) in &a.headers {
-                req = req.header(k, v);
+        for group in u.new.objects.chunks(TRANSFER_BATCH) {
+            let objects = serde_json::to_value(group).map_err(|e| Fail::Never(e.to_string()))?;
+            let batch = serde_json::json!({ "operation": "upload", "space": space, "blob": blob, "objects": objects });
+            let out: BatchOut =
+                self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
+            for (o, out) in group.iter().zip(out.objects) {
+                let Some(a) = out.action else { continue };
+                // Streamed from the staged file with its length (object stores refuse chunked uploads), so a
+                // large direct file never sits in memory.
+                let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
+                    .await
+                    .map_err(|e| Fail::Never(format!("staged file: {e}")))?;
+                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+                let method =
+                    reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
+                let mut req =
+                    self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size).body(body);
+                for (k, v) in &a.headers {
+                    req = req.header(k, v);
+                }
+                check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await?;
             }
-            check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await?;
         }
+        let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
         let commit = serde_json::json!({ "space": space, "blob": blob, "size": u.new.size, "objects": objects });
-        self.post("/v1/files/commit", &commit).await?;
-        Ok(())
+        match self.post("/v1/files/commit", &commit).await {
+            // An object went missing since (collected after a long wait): the next attempt uploads it again.
+            Err(Fail::Never(why)) if why.starts_with("409") => Err(Fail::Retry(why)),
+            r => r.map(|_| ()),
+        }
     }
 
     /// Downloads objects (in order) through one batch.
@@ -331,114 +516,185 @@ impl Files {
 
     /// One presigned GET, its response checked.
     async fn get(&self, a: &Presigned) -> Result<reqwest::Response, Fail> {
-        let mut req = self.http.get(&a.url);
-        for (k, v) in &a.headers {
-            req = req.header(k, v);
-        }
-        check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await
+        self.get_from(a, 0).await
     }
 
     /// Writes a file's bytes to `dest` without holding the file in memory: chunk by chunk, each checked against
     /// its address and the whole against the file's hash. `dest` appears only once complete and checked.
+    ///
+    /// Resumable: the bytes go to a partial file beside `dest` named after the file, kept when the download
+    /// stops. The next call for the same file and `dest` keeps its whole chunks (re-hashed from disk, which costs
+    /// far less than the network) and downloads only the rest; a direct file resumes at its last byte through a
+    /// `Range` request.
     pub(crate) async fn fetch_to_path(&self, value: &BlobRefBytes, dest: &Path) -> Result<(), Error> {
-        use sha2::Digest;
-        use tokio::io::AsyncWriteExt;
         let blob = BlobRef::from_bytes(value).map_err(invalid)?;
-        let id = *blob.blob_id.as_bytes();
-        let net = |f: Fail| match f {
-            Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
-        };
         if matches!(blob.body, Body::Inline { .. }) {
             let b = teisync_blobs::open_inline(&blob).map_err(invalid)?;
             return tokio::fs::write(dest, b).await.map_err(invalid);
         }
-        let tmp = dest.with_file_name(format!(
-            ".{}.teisync-{}",
+        let part = dest.with_file_name(format!(
+            ".{}.teisync-{}.part",
             dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            hex(&rand_id())
+            blob.blob_id.to_hex()
         ));
-        let result = async {
-            let staged = self.staging(&id);
-            let cached = self.cached(&id);
-            let mut hash = sha2::Sha256::new();
-            let mut out = tokio::io::BufWriter::new(tokio::fs::File::create(&tmp).await.map_err(invalid)?);
-            let mut size = 0u64;
-            match &blob.body {
-                Body::Direct { .. } => {
-                    let o = FileObject { kind: "d".into(), name: String::new(), size: blob.size };
-                    let local = [cached, staged.join(staged_name(&o))];
-                    if let Some(p) = local.iter().find(|p| p.exists()) {
-                        let mut f = tokio::fs::File::open(p).await.map_err(invalid)?;
-                        let mut buf = vec![0; 1 << 16];
-                        loop {
-                            let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await.map_err(invalid)?;
-                            if n == 0 {
-                                break;
-                            }
-                            hash.update(&buf[..n]);
-                            size += n as u64;
-                            out.write_all(&buf[..n]).await.map_err(invalid)?;
-                        }
-                    } else {
-                        let a = self.download_urls(&blob, &[o]).await.map_err(net)?;
-                        let mut r = self.get(a.first().ok_or_else(|| invalid("no download"))?).await.map_err(net)?;
-                        while let Some(part) = r.chunk().await.map_err(invalid)? {
-                            hash.update(&part);
-                            size += part.len() as u64;
-                            if size > blob.size {
-                                return Err(invalid("the download is larger than the file"));
-                            }
-                            out.write_all(&part).await.map_err(invalid)?;
-                        }
-                    }
+        match self.download_to(&blob, &part).await {
+            Ok(()) => tokio::fs::rename(&part, dest).await.map_err(invalid),
+            Err((e, keep)) => {
+                if !keep {
+                    let _ = tokio::fs::remove_file(&part).await;
                 }
-                Body::Sealed(s) | Body::SealedCdc(s) => {
-                    let m = FileObject { kind: "m".into(), name: s.manifest_addr.to_hex(), size: 0 };
-                    let manifest = match tokio::fs::read(staged.join(staged_name(&m))).await {
-                        Ok(b) => b,
-                        Err(_) => self.download(&blob, &[m]).await.map_err(net)?.pop().unwrap_or_default(),
-                    };
-                    let opened = teisync_blobs::open_manifest(&blob, &manifest).map_err(invalid)?;
-                    let wanted: Vec<FileObject> = opened
-                        .chunks()
-                        .iter()
-                        .map(|c| FileObject { kind: "c".into(), name: c.addr.to_hex(), size: 0 })
-                        .collect();
-                    // URLs in batches, so none expires before its turn on a slow link.
-                    for (b, group) in wanted.chunks(DOWNLOAD_BATCH).enumerate() {
-                        let mut urls: Option<Vec<Presigned>> = None;
-                        for (j, o) in group.iter().enumerate() {
-                            let i = b * DOWNLOAD_BATCH + j;
-                            let bytes = if let Ok(local) = tokio::fs::read(staged.join(staged_name(o))).await {
-                                local
-                            } else {
-                                if urls.is_none() {
-                                    urls = Some(self.download_urls(&blob, group).await.map_err(net)?);
-                                }
-                                let a = urls.as_ref().and_then(|u| u.get(j)).ok_or_else(|| invalid("no download"))?;
-                                capped(self.get(a).await.map_err(net)?, MAX_OBJECT_BYTES).await.map_err(net)?
-                            };
-                            let plain = teisync_blobs::open_chunk(&blob, &opened, i as u64, &bytes).map_err(invalid)?;
-                            hash.update(&plain);
-                            size += plain.len() as u64;
-                            out.write_all(&plain).await.map_err(invalid)?;
-                        }
+                Err(e)
+            }
+        }
+    }
+
+    /// Downloads (or resumes) `blob` into `part`, checked. On failure, whether `part` holds good bytes to resume
+    /// from (a network failure) or must go (bad bytes).
+    async fn download_to(&self, blob: &BlobRef, part: &Path) -> Result<(), (Error, bool)> {
+        use sha2::Digest;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(part)
+            .await
+            .map_err(|e| bad(invalid(e)))?;
+        let have = file.metadata().await.map_err(|e| bad(invalid(e)))?.len();
+        let mut hash = sha2::Sha256::new();
+        match &blob.body {
+            Body::Direct { .. } => self.resume_direct(blob, &mut file, have, &mut hash).await?,
+            Body::Sealed(s) | Body::SealedCdc(s) => {
+                self.resume_sealed(blob, s.manifest_addr, &mut file, have, &mut hash).await?;
+            }
+            _ => return Err(bad(invalid("this file is stored outside teisync"))),
+        }
+        file.sync_all().await.map_err(kept)?;
+        let size = file.metadata().await.map_err(kept)?.len();
+        if size != blob.size || <[u8; 32]>::from(hash.finalize()) != blob.plain_hash {
+            return Err(bad(invalid("the downloaded file doesn't match its hash")));
+        }
+        Ok(())
+    }
+
+    /// A direct file: copied from this device when staged or cached, else the bytes `file` lacks (`Range` from
+    /// its length), hashing everything.
+    async fn resume_direct(
+        &self,
+        blob: &BlobRef,
+        file: &mut tokio::fs::File,
+        have: u64,
+        hash: &mut sha2::Sha256,
+    ) -> Result<(), (Error, bool)> {
+        use sha2::Digest;
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let id = *blob.blob_id.as_bytes();
+        let o = FileObject { kind: "d".into(), name: String::new(), size: blob.size };
+        let local = [self.cached(&id), self.staging(&id).join(staged_name(&o))];
+        if let Some(p) = local.iter().find(|p| p.exists()) {
+            file.set_len(0).await.map_err(|e| bad(invalid(e)))?;
+            let mut src = tokio::fs::File::open(p).await.map_err(|e| bad(invalid(e)))?;
+            copy_hashing(&mut src, file, hash, u64::MAX).await.map_err(bad)?;
+            return Ok(());
+        }
+        // Keep what is already here, if it fits the file, and ask for the rest.
+        let from = if have <= blob.size { have } else { 0 };
+        file.set_len(from).await.map_err(|e| bad(invalid(e)))?;
+        hash_prefix(file, from, hash).await.map_err(bad)?;
+        if from == blob.size && from > 0 {
+            return Ok(());
+        }
+        let a = self.download_urls(blob, &[o]).await.map_err(retry)?;
+        let a = a.first().ok_or_else(|| bad(invalid("no download")))?;
+        let mut r = self.get_from(a, from).await.map_err(retry)?;
+        let mut size = from;
+        if from > 0 && r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            // The store sent the whole object: start again.
+            size = 0;
+            *hash = sha2::Sha256::new();
+            file.set_len(0).await.map_err(|e| bad(invalid(e)))?;
+            file.seek(std::io::SeekFrom::Start(0)).await.map_err(|e| bad(invalid(e)))?;
+        }
+        let mut out = tokio::io::BufWriter::new(file);
+        while let Some(piece) = r.chunk().await.map_err(kept)? {
+            size += piece.len() as u64;
+            if size > blob.size {
+                return Err(bad(invalid("the download is larger than the file")));
+            }
+            hash.update(&piece);
+            out.write_all(&piece).await.map_err(kept)?;
+        }
+        out.flush().await.map_err(kept)
+    }
+
+    /// A sealed file: whole chunks already in `file` are kept (a torn last one is cut off) and re-hashed from disk;
+    /// the rest come from staging or the network, each opened and checked before it is written.
+    async fn resume_sealed(
+        &self,
+        blob: &BlobRef,
+        manifest_addr: Addr,
+        file: &mut tokio::fs::File,
+        have: u64,
+        hash: &mut sha2::Sha256,
+    ) -> Result<(), (Error, bool)> {
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+        let staged = self.staging(blob.blob_id.as_bytes());
+        let m = FileObject { kind: "m".into(), name: manifest_addr.to_hex(), size: 0 };
+        let manifest = match tokio::fs::read(staged.join(staged_name(&m))).await {
+            Ok(b) => b,
+            Err(_) => self.download(blob, &[m]).await.map_err(retry)?.pop().unwrap_or_default(),
+        };
+        let opened = teisync_blobs::open_manifest(blob, &manifest).map_err(|e| bad(invalid(e)))?;
+        let (mut done, mut keep) = (0usize, 0u64);
+        for c in opened.chunks() {
+            let end = keep + u64::from(c.plain_len);
+            if end > have {
+                break;
+            }
+            (done, keep) = (done + 1, end);
+        }
+        file.set_len(keep).await.map_err(|e| bad(invalid(e)))?;
+        hash_prefix(file, keep, hash).await.map_err(bad)?;
+        let wanted: Vec<FileObject> = opened.chunks()[done..]
+            .iter()
+            .map(|c| FileObject { kind: "c".into(), name: c.addr.to_hex(), size: 0 })
+            .collect();
+        let mut out = tokio::io::BufWriter::new(file);
+        for (b, group) in wanted.chunks(TRANSFER_BATCH).enumerate() {
+            let mut urls: Option<Vec<Presigned>> = None;
+            for (j, o) in group.iter().enumerate() {
+                let i = done + b * TRANSFER_BATCH + j;
+                let bytes = if let Ok(local) = tokio::fs::read(staged.join(staged_name(o))).await {
+                    local
+                } else {
+                    if urls.is_none() {
+                        urls = Some(self.download_urls(blob, group).await.map_err(retry)?);
                     }
-                }
-                _ => return Err(invalid("this file is stored outside teisync")),
+                    let a = urls.as_ref().and_then(|u| u.get(j)).ok_or_else(|| bad(invalid("no download")))?;
+                    capped(self.get(a).await.map_err(retry)?, MAX_OBJECT_BYTES).await.map_err(retry)?
+                };
+                // A chunk that fails its check is never written, so the partial file stays good.
+                let plain = teisync_blobs::open_chunk(blob, &opened, i as u64, &bytes).map_err(|e| bad(invalid(e)))?;
+                hash.update(&plain);
+                out.write_all(&plain).await.map_err(kept)?;
             }
-            out.flush().await.map_err(invalid)?;
-            out.into_inner().sync_all().await.map_err(invalid)?;
-            if size != blob.size || <[u8; 32]>::from(hash.finalize()) != blob.plain_hash {
-                return Err(invalid("the downloaded file doesn't match its hash"));
-            }
-            tokio::fs::rename(&tmp, dest).await.map_err(invalid)
+            // Each group reaches the disk, so a stop loses at most one group.
+            out.flush().await.map_err(kept)?;
         }
-        .await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        Ok(())
+    }
+
+    /// One presigned GET from byte `from` on (`Range`, when not 0), its response checked.
+    async fn get_from(&self, a: &Presigned, from: u64) -> Result<reqwest::Response, Fail> {
+        let mut req = self.http.get(&a.url);
+        for (k, v) in &a.headers {
+            req = req.header(k, v);
         }
-        result
+        if from > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={from}-"));
+        }
+        check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await
     }
 
     /// A file's bytes.
@@ -519,8 +775,11 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
     }
 }
 
-/// Chunks whose download URLs are asked for at once by [`Files::fetch_to_path`].
-const DOWNLOAD_BATCH: usize = 64;
+/// Objects whose URLs are asked for at once: 256 MiB of sealed chunks, sent well within the URLs' lifetime.
+const TRANSFER_BATCH: usize = 64;
+
+/// Queued uploads or releases the worker takes from the store at a time.
+const WORK_BATCH: usize = 8;
 
 /// The largest chunk or manifest a download reads into memory. The server stores none larger (its
 /// `MAX_CHUNK_BYTES`), so a larger answer is wrong and is refused as it arrives rather than buffered.
@@ -540,6 +799,57 @@ async fn capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, Fail> {
         out.extend_from_slice(&part);
     }
     Ok(out)
+}
+
+/// A failure that leaves the partial file unusable: it goes.
+const fn bad(e: Error) -> (Error, bool) {
+    (e, false)
+}
+
+/// A local write or read that failed on the way: what is on disk so far stays for the next attempt.
+fn kept(e: impl std::fmt::Display) -> (Error, bool) {
+    (invalid(e), true)
+}
+
+/// A network failure: the partial file stays for the next attempt.
+fn retry(f: Fail) -> (Error, bool) {
+    match f {
+        Fail::Retry(why) | Fail::Never(why) => (invalid(format!("couldn't download the file: {why}")), true),
+    }
+}
+
+/// Feeds the first `len` bytes of `file` to `hash` and leaves the file positioned at `len`, 64 KiB at a time.
+async fn hash_prefix(file: &mut tokio::fs::File, len: u64, hash: &mut sha2::Sha256) -> Result<(), Error> {
+    use tokio::io::AsyncSeekExt;
+    file.seek(std::io::SeekFrom::Start(0)).await.map_err(invalid)?;
+    let mut sink = tokio::io::sink();
+    copy_hashing(&mut tokio::io::AsyncReadExt::take(&mut *file, len), &mut sink, hash, len).await?;
+    file.seek(std::io::SeekFrom::Start(len)).await.map_err(invalid)?;
+    Ok(())
+}
+
+/// Copies up to `max` bytes from `src` to `dst`, 64 KiB at a time, hashing them on the way.
+async fn copy_hashing<R, W>(src: &mut R, dst: &mut W, hash: &mut sha2::Sha256, max: u64) -> Result<u64, Error>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use sha2::Digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 64 << 10];
+    let mut n = 0u64;
+    while n < max {
+        let want = usize::try_from(max - n).unwrap_or(buf.len()).min(buf.len());
+        let got = src.read(&mut buf[..want]).await.map_err(invalid)?;
+        if got == 0 {
+            break;
+        }
+        hash.update(&buf[..got]);
+        dst.write_all(&buf[..got]).await.map_err(invalid)?;
+        n += got as u64;
+    }
+    dst.flush().await.map_err(invalid)?;
+    Ok(n)
 }
 
 /// A reader that copies what it reads into `out`.

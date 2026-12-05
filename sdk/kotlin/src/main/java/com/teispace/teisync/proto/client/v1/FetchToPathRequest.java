@@ -8,8 +8,9 @@ package com.teispace.teisync.proto.client.v1;
 /**
  * <pre>
  * Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
- * the whole checked against the file's hash. The path appears only once it is complete; a failed download leaves
- * nothing behind. For large files; FETCH for small ones.
+ * the whole checked against the file's hash. The path appears only once it is complete. A download that stops on
+ * the network keeps its partial file beside the path, and the next FETCH_TO_PATH of the same file to the same path
+ * resumes from it; bad bytes are never kept. For large files; FETCH for small ones.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.FetchToPathRequest}
@@ -244,8 +245,9 @@ public  final class FetchToPathRequest extends
   /**
    * <pre>
    * Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
-   * the whole checked against the file's hash. The path appears only once it is complete; a failed download leaves
-   * nothing behind. For large files; FETCH for small ones.
+   * the whole checked against the file's hash. The path appears only once it is complete. A download that stops on
+   * the network keeps its partial file beside the path, and the next FETCH_TO_PATH of the same file to the same path
+   * resumes from it; bad bytes are never kept. For large files; FETCH for small ones.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.FetchToPathRequest}

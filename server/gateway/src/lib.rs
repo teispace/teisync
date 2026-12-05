@@ -38,7 +38,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub use devices::devices_router;
-pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
+pub use files::{
+    FilePolicy, Files, GcReport, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router,
+};
 pub use http::router;
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};

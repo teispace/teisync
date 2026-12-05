@@ -14,12 +14,13 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member, MemberState, NewOutboxEvent,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
+    BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error,
+    plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -38,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0011_buckets.sql"),
     include_str!("0012_events.sql"),
     include_str!("0013_device_links.sql"),
+    include_str!("0014_file_lifecycle.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -236,6 +238,18 @@ fn insert_events(
     for ev in events {
         stmt.execute(params![ev.feed.0, t.as_bytes(), s.as_bytes(), seq(ev).0 as i64, ev.at_ms, ev.payload]).db()?;
     }
+    Ok(())
+}
+
+/// Schedules a garbage-collection look at `blob` at `due_ms`; a later time already set wins.
+fn gc_schedule(conn: &Connection, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT (tenant_id, blob_id) DO UPDATE SET due_ms = max(due_ms, excluded.due_ms)",
+    )
+    .db()?
+    .execute(params![t.as_bytes(), blob, due_ms])
+    .db()?;
     Ok(())
 }
 
@@ -616,14 +630,219 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         blob: [u8; 16],
         size: u64,
+        a: AccountId,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let prior: Option<Option<i64>> = tx
+                .prepare_cached("SELECT released_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3")
+                .db()?
+                .query_row(params![t.as_bytes(), blob, s.as_bytes()], |r| r.get(0))
+                .optional()
+                .db()?;
+            let added = match prior {
+                Some(None) => false,
+                Some(Some(_)) => {
+                    tx.execute(
+                        "UPDATE blobs SET released_ms = NULL, account_id = ?4
+                         WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
+                        params![t.as_bytes(), blob, s.as_bytes(), a.as_bytes()],
+                    )
+                    .db()?;
+                    true
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![t.as_bytes(), blob, s.as_bytes(), size as i64, now_ms, a.as_bytes()],
+                    )
+                    .db()?;
+                    true
+                }
+            };
+            if added {
+                let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head)?;
+            }
+            tx.commit().db()?;
+            Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_release(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        gc_due_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
+                .execute(
+                    "UPDATE blobs SET released_ms = ?4
+                     WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3 AND released_ms IS NULL",
+                    params![t.as_bytes(), blob, s.as_bytes(), now_ms],
+                )
+                .db()?;
+            if n > 0 {
+                gc_schedule(&tx, t, blob, gc_due_ms)?;
+                let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head)?;
+            }
+            tx.commit().db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
+        call(&self.reader, move |conn| {
+            type Raw = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
+            let raw: Vec<Raw> = conn
+                .prepare_cached(
+                    "SELECT space_id, size, account_id, released_ms FROM blobs
+                     WHERE tenant_id = ?1 AND blob_id = ?2 ORDER BY space_id",
+                )
+                .db()?
+                .query_map(params![t.as_bytes(), blob], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter()
+                .map(|(s, size, a, released_ms)| {
+                    Ok(BlobHolder {
+                        space: id(&s, SpaceId::from_slice, "space id")?,
+                        size: size as u64,
+                        account: a.map(|a| id(&a, AccountId::from_slice, "account id")).transpose()?,
+                        released_ms,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn blob_purge(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
+                .execute(
+                    "DELETE FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3
+                     AND released_ms IS NOT NULL AND released_ms <= ?4",
+                    params![t.as_bytes(), blob, s.as_bytes(), released_before],
+                )
+                .db()?;
+            if n > 0 {
+                let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head)?;
+            }
+            tx.commit().db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| gc_schedule(conn, t, blob, due_ms)).await
+    }
+
+    async fn blob_gc_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<BlobGcDue>, StoreError> {
+        call(&self.writer, move |conn| {
+            let until = now_ms.saturating_add(lease_ms);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let raw: Vec<(Vec<u8>, Vec<u8>)> = tx
+                .prepare_cached("SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= ?1 ORDER BY due_ms LIMIT ?2")
+                .db()?
+                .query_map(params![now_ms, limit], |r| Ok((r.get(0)?, r.get(1)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            let mut out = Vec::with_capacity(raw.len());
+            {
+                let mut set =
+                    tx.prepare_cached("UPDATE blob_gc SET due_ms = ?3 WHERE tenant_id = ?1 AND blob_id = ?2").db()?;
+                for (tenant, blob) in raw {
+                    set.execute(params![tenant, blob, until]).db()?;
+                    out.push(BlobGcDue {
+                        tenant: id(&tenant, TenantId::from_slice, "tenant id")?,
+                        blob: blob.as_slice().try_into().map_err(|_| corrupt("blob id"))?,
+                        leased_until_ms: until,
+                    });
+                }
+            }
+            tx.commit().db()?;
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         call(&self.writer, move |conn| {
             conn.execute(
-                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT DO NOTHING",
-                params![t.as_bytes(), blob, s.as_bytes(), size as i64, now_ms],
+                "DELETE FROM blob_gc WHERE tenant_id = ?1 AND blob_id = ?2 AND due_ms <= ?3",
+                params![t.as_bytes(), blob, leased_until_ms],
             )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn account_blob_bytes(&self, t: TenantId, a: AccountId) -> Result<u64, StoreError> {
+        call(&self.reader, move |conn| {
+            let n: i64 = conn
+                .prepare_cached(
+                    "SELECT coalesce(sum(size), 0) FROM (SELECT max(size) AS size FROM blobs
+                       WHERE tenant_id = ?1 AND account_id = ?2 AND released_ms IS NULL GROUP BY blob_id)",
+                )
+                .db()?
+                .query_row(params![t.as_bytes(), a.as_bytes()], |r| r.get(0))
+                .db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn account_file_quota(&self, t: TenantId, a: AccountId) -> Result<Option<u64>, StoreError> {
+        call(&self.reader, move |conn| {
+            let n: Option<i64> = conn
+                .prepare_cached("SELECT file_bytes FROM account_quotas WHERE tenant_id = ?1 AND account_id = ?2")
+                .db()?
+                .query_row(params![t.as_bytes(), a.as_bytes()], |r| r.get(0))
+                .optional()
+                .db()?;
+            Ok(n.map(|n| n as u64))
+        })
+        .await
+    }
+
+    async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            match bytes {
+                Some(n) => conn.execute(
+                    "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (tenant_id, account_id) DO UPDATE SET file_bytes = excluded.file_bytes",
+                    params![t.as_bytes(), a.as_bytes(), i64::try_from(n).unwrap_or(i64::MAX)],
+                ),
+                None => conn.execute(
+                    "DELETE FROM account_quotas WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                ),
+            }
             .db()?;
             Ok(())
         })
@@ -1356,7 +1575,8 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| {
             let n: i64 = conn
                 .query_row(
-                    "SELECT coalesce(sum(size), 0) FROM blobs WHERE tenant_id = ?1 AND space_id = ?2",
+                    "SELECT coalesce(sum(size), 0) FROM blobs
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND released_ms IS NULL",
                     params![t.as_bytes(), s.as_bytes()],
                     |r| r.get(0),
                 )
@@ -1372,7 +1592,7 @@ impl SyncStore for SqliteStore {
             let n: i64 = conn
                 .query_row(
                     "SELECT coalesce(sum(size), 0) FROM
-                       (SELECT max(size) AS size FROM blobs WHERE tenant_id = ?1 GROUP BY blob_id)",
+                       (SELECT max(size) AS size FROM blobs WHERE tenant_id = ?1 AND released_ms IS NULL GROUP BY blob_id)",
                     params![t.as_bytes()],
                     |r| r.get(0),
                 )

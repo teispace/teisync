@@ -98,6 +98,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     status_blocks_writes(&*store).await;
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
+    blob_lifecycle(&*store).await;
     devices_register_and_revoke(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
@@ -464,10 +465,11 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     store.create_space(t, other).await.unwrap();
     let blob = [7u8; 16];
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), vec![]);
-    store.blob_attach(t, s, blob, 100, NOW_MS).await.unwrap();
-    store.blob_attach(t, s, blob, 100, NOW_MS).await.unwrap();
-    store.blob_attach(t, s2, blob, 100, NOW_MS).await.unwrap();
-    store.blob_attach(t, s, [8u8; 16], 5, NOW_MS).await.unwrap();
+    let a = AccountId::new_random();
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap(), "already held");
+    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, vec![]).await.unwrap());
     let mut want = vec![s, s2];
     want.sort_unstable();
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
@@ -477,6 +479,83 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     assert_eq!(store.tenant_blob_bytes(t).await.unwrap(), 105);
     assert_eq!(store.tenant_blob_bytes(TenantId::new_random()).await.unwrap(), 0);
     assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
+    assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 105);
+}
+
+/// Files are released, collected after their grace period, counted per account, and report events only when
+/// something changed.
+pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Private, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let f = feed("files");
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (blob, solo) = ([0x31u8; 16], [0x32u8; 16]);
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, vec![]).await.unwrap());
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3], "only attaches that added a hold report");
+    let holders = store.blob_holders(t, blob).await.unwrap();
+    assert_eq!(holders.len(), 2);
+    assert!(holders.iter().all(|h| h.size == 100 && h.released_ms.is_none()));
+    assert_eq!(holders.iter().find(|h| h.space == s).unwrap().account, Some(a), "the first commit pays");
+    assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 107);
+    assert_eq!(store.account_blob_bytes(t, b).await.unwrap(), 100);
+
+    // Releasing stops the counting at once; the file stays readable; a second release does nothing.
+    let due = NOW_MS + 1_000;
+    assert!(store.blob_release(t, s, blob, NOW_MS, due, vec![ev(&f, None, 4)]).await.unwrap());
+    assert!(!store.blob_release(t, s, blob, NOW_MS, due, vec![ev(&f, None, 5)]).await.unwrap());
+    assert!(!store.blob_release(t, s, [0x33; 16], NOW_MS, due, vec![ev(&f, None, 6)]).await.unwrap());
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3, 4]);
+    assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 7);
+    assert_eq!(store.tenant_blob_bytes(t).await.unwrap(), 107, "still held by the other space");
+    assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 7);
+    assert_eq!(store.blob_spaces(t, blob).await.unwrap().len(), 2, "readable until purged");
+
+    // Taking it back counts it again, for the new committer.
+    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![]).await.unwrap());
+    assert_eq!(store.account_blob_bytes(t, b).await.unwrap(), 100, "one file, counted once");
+    assert!(store.blob_release(t, s, blob, NOW_MS + 10, due, vec![]).await.unwrap());
+    assert!(store.blob_release(t, s2, blob, NOW_MS + 20, due, vec![]).await.unwrap());
+    assert_eq!(store.tenant_blob_bytes(t).await.unwrap(), 7);
+
+    // Purging respects the cutoff.
+    assert!(!store.blob_purge(t, s, blob, NOW_MS + 5, vec![ev(&f, None, 7)]).await.unwrap(), "too recent");
+    assert!(!store.blob_purge(t, s, solo, NOW_MS + 50, vec![]).await.unwrap(), "held, never purged");
+    assert!(store.blob_purge(t, s, blob, NOW_MS + 15, vec![ev(&f, None, 8)]).await.unwrap());
+    assert_eq!(store.blob_spaces(t, blob).await.unwrap(), vec![s2]);
+    assert!(store.blob_purge(t, s2, blob, NOW_MS + 20, vec![]).await.unwrap());
+    assert_eq!(store.blob_holders(t, blob).await.unwrap(), vec![]);
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3, 4, 8]);
+
+    // The schedule: a later time wins, leases are taken once, and done keeps a schedule moved meanwhile.
+    let none: Vec<[u8; 16]> = Vec::new();
+    let mine = |due: &[crate::BlobGcDue]| due.iter().filter(|d| d.tenant == t).map(|d| d.blob).collect::<Vec<_>>();
+    store.blob_gc_schedule(t, solo, due - 500).await.unwrap();
+    assert_eq!(mine(&store.blob_gc_lease(due - 1, 60_000, 1000).await.unwrap()), vec![solo], "due before blob");
+    let leased = store.blob_gc_lease(due, 60_000, 1000).await.unwrap();
+    assert_eq!(mine(&leased), vec![blob], "solo is leased until later");
+    assert!(leased.iter().all(|d| d.leased_until_ms == due + 60_000));
+    assert_eq!(mine(&store.blob_gc_lease(due, 60_000, 1000).await.unwrap()), none);
+    store.blob_gc_done(t, blob, due + 60_000).await.unwrap();
+    store.blob_gc_schedule(t, solo, due + 500_000).await.unwrap();
+    store.blob_gc_done(t, solo, due - 1 + 60_000).await.unwrap();
+    assert_eq!(mine(&store.blob_gc_lease(due + 400_000, 1, 1000).await.unwrap()), none, "blob done, solo moved");
+    assert_eq!(mine(&store.blob_gc_lease(due + 500_000, 1, 1000).await.unwrap()), vec![solo]);
+    store.blob_gc_done(t, solo, due + 500_001).await.unwrap();
+    assert_eq!(mine(&store.blob_gc_lease(i64::MAX - 1, 1, 1000).await.unwrap()), none);
+
+    // Per-account quotas are set and cleared.
+    assert_eq!(store.account_file_quota(t, a).await.unwrap(), None);
+    store.set_account_file_quota(t, a, Some(5 << 30)).await.unwrap();
+    store.set_account_file_quota(t, a, Some(200 << 30)).await.unwrap();
+    assert_eq!(store.account_file_quota(t, a).await.unwrap(), Some(200 << 30));
+    assert_eq!(store.account_file_quota(TenantId::new_random(), a).await.unwrap(), None);
+    store.set_account_file_quota(t, a, None).await.unwrap();
+    assert_eq!(store.account_file_quota(t, a).await.unwrap(), None);
 }
 
 /// Device keys: the identity is pinned at the first device, keys don't change, revoked devices stay out.
@@ -1258,9 +1337,9 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
         commit(store, t, space, batch).await.unwrap();
     }
     let (shared, own) = ([1u8; 16], [2u8; 16]);
-    store.blob_attach(t, s, shared, 10, NOW_MS).await.unwrap();
-    store.blob_attach(t, k, shared, 10, NOW_MS).await.unwrap();
-    store.blob_attach(t, s, own, 20, NOW_MS).await.unwrap();
+    for (space, blob, size) in [(s, shared, 10), (k, shared, 10), (s, own, 20)] {
+        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, vec![]).await.unwrap();
+    }
     store.window_put(t, "feed", "", s, &[rec], NOW_MS).await.unwrap();
     let batch =
         KeyBatch { events: vec![key_event(KeyEventKind::Device, None, None, owner.account, 1)], ..KeyBatch::default() };

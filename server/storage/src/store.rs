@@ -11,11 +11,11 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
-    OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode,
-    SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
+    KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -138,17 +138,103 @@ pub trait SyncStore: Send + Sync + 'static {
         state: MemberState,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send;
 
-    /// Records that `space` holds the file `blob` of `size` bytes. Idempotent; a file may be in several spaces.
+    /// Records that `space` holds the file `blob` of `size` bytes, committed by `account` (whose quota pays). A
+    /// space that had released it holds it again. Returns `true` when the space didn't hold it, and only then
+    /// writes `events` to the outbox (with the space's head), in the same transaction. A file may be in several
+    /// spaces.
+    #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
         tenant: TenantId,
         space: SpaceId,
         blob: [u8; 16],
         size: u64,
+        account: AccountId,
         now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Marks that `space` no longer needs `blob`: it stops counting for quotas, stays readable until garbage
+    /// collection purges it, and the file is scheduled for collection at `gc_due_ms` (a later time already set
+    /// wins). Returns `true` when the space held it, and only then writes `events`.
+    fn blob_release(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        gc_due_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Every space's hold on `blob`, held or released, in space order.
+    fn blob_holders(
+        &self,
+        tenant: TenantId,
+        blob: [u8; 16],
+    ) -> impl Future<Output = Result<Vec<BlobHolder>, StoreError>> + Send;
+
+    /// Forgets `space`'s hold on `blob` if it was released at or before `released_before`; returns whether it
+    /// did, and only then writes `events`.
+    fn blob_purge(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        blob: [u8; 16],
+        released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Schedules a garbage-collection look at `blob` at `due_ms`; a later time already set wins.
+    fn blob_gc_schedule(
+        &self,
+        tenant: TenantId,
+        blob: [u8; 16],
+        due_ms: i64,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// The spaces holding the file `blob` (members of any of them may read it).
+    /// Leases up to `limit` files due for collection at `now_ms`, oldest first: each is due again at
+    /// `now_ms + lease_ms`, so a node that stops halfway leaves it for another to retry.
+    fn blob_gc_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<BlobGcDue>, StoreError>> + Send;
+
+    /// Ends a lease from [`Self::blob_gc_lease`]: forgets the file's schedule unless it was moved past
+    /// `leased_until_ms` meanwhile (a new release or upload).
+    fn blob_gc_done(
+        &self,
+        tenant: TenantId,
+        blob: [u8; 16],
+        leased_until_ms: i64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The bytes of files `account` committed that some space still holds, each file once (for quotas).
+    fn account_blob_bytes(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// The account's own file quota in bytes, when one is set (the plan the app's backend sold it).
+    fn account_file_quota(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
+
+    /// Sets the account's own file quota; `None` falls back to the server's default.
+    fn set_account_file_quota(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        bytes: Option<u64>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The spaces holding the file `blob`, released ones too until they are purged (members of any of them may
+    /// read it).
     fn blob_spaces(
         &self,
         tenant: TenantId,
@@ -399,14 +485,15 @@ pub trait SyncStore: Send + Sync + 'static {
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
-    /// The bytes of files a space holds (for quotas).
+    /// The bytes of files a space holds, released ones left out (for quotas).
     fn space_blob_bytes(
         &self,
         tenant: TenantId,
         space: SpaceId,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
-    /// The bytes of files a tenant holds, each file counted once however many spaces it is in (for quotas).
+    /// The bytes of files a tenant holds, each file counted once however many spaces hold it, released holds left
+    /// out (for quotas).
     fn tenant_blob_bytes(&self, tenant: TenantId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// A page of a tenant's spaces in id order, after `after` (`None`: from the start).

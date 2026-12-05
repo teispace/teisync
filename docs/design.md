@@ -710,7 +710,8 @@ Change capture from an app's existing database (Postgres logical replication, My
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
   token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
-  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant stores.
+  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
+  sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
   device's other changes go on. Cluster-wide limits (a Valkey script) are later.
@@ -736,7 +737,8 @@ buffers.
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
 | A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
-| File bytes through the `fs` store | the size the URL was signed for | `413`; uploads stream to a temporary file and downloads stream from disk 64 KiB at a time, so no file is held in memory | per URL |
+| File bytes through the `fs` store | the size the URL was signed for | `413`; uploads stream to a temporary file (a chunk or manifest must hash to its address, else `400`) and downloads stream from disk 64 KiB at a time, from a `Range` when asked, so no file is held in memory | per URL |
+| Files one garbage-collection round looks at | 100, leased for 10 minutes | The next round takes the rest at once; a node that stops leaves its lease to lapse and another retries | fixed |
 | Objects per file request | 1000 | `400` | fixed |
 | Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
 
@@ -771,8 +773,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
   `collection`, `record` (or a kv entry's `key`), `change`, the actor's `account` and `device`, and `seq` (the
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
-  `change.accepted`, `member.changed`, `space.created`, `space.deleted`, `device.registered`, `device.revoked`.
-  Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  `change.accepted`, `member.changed`, `space.created`, `space.deleted`, `device.registered`, `device.revoked`,
+  `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
   seq), since the server can't read them.
@@ -787,8 +789,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   until it drains (`"block"`: nothing missed, devices wait). Delivered events are kept for a retention period, then
   purged; dead ones longer. Deleting a space deletes its pending events with it (deletion is total) and writes
   `space.deleted`.
-- **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, key appends and
-  commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
+- **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, `blob_attach`,
+  `blob_release`, `blob_purge`, key appends and commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
   `outbox_requeue`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
   `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
 - **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
@@ -873,6 +875,7 @@ export class TeisyncEvents {
   | `_ts_applied` | ids of changes already applied |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_blob` | file transfer state |
+  | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
 
 - **Reads:**
@@ -913,12 +916,43 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   fetch the file after `blob.committed`.
 - **Upload flow:** negotiate a batch (Git LFS style), get presigned URLs, upload, commit. Bytes never pass through
   sync nodes.
-- **Background transfers:** the core keeps the state in `_ts_blob`, and the host moves the bytes (iOS URLSession
-  background sessions, Android WorkManager, browser `fetch`). Uploads resume. Wi-Fi-only is an option per collection.
+- **Background transfers:** the core keeps the state in `_ts_blob` (uploads) and `_ts_blob_release` (releases to
+  send). One worker per client sleeps until the next due retry or until it is woken (a new file, a release,
+  changed conditions); it never polls, and it holds the client only weakly, so it ends with it. Upload URLs are
+  asked for in groups of 64 files, and a pass moves at most 8 files before it yields.
+- **Power and network.** The host reports `TransferConditions` (online, metered, low power) from its own signals
+  (iOS `NWPathMonitor` and Low Power Mode, Android `ConnectivityManager` and battery saver); the app sets a
+  `TransferPolicy` (uploads on metered networks: yes by default; in low power: no by default). Uploads that the
+  conditions don't allow wait without waking the device; releases are tiny and always go. Downloads happen when
+  the app asks. Hosts that move bytes themselves (URLSession background sessions, WorkManager) can do so later
+  without changing this state.
+- **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
+  buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
+  Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
 - **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
   local decrypting source.
-- **Quotas** count stored bytes. **Garbage collection:** devices send explicit releases, a grace period passes
-  (history window plus trash), and object storage lifecycle rules abort stale multipart uploads.
+- **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
+  account that committed a file pays; the app's backend sets an account its own quota from its plan). A released
+  file stops counting at once. Past a quota, an upload or commit gets `507` with kind `quota`; files already stored
+  stay. `GET /v1/files/usage` tells a device its account's and a space's bytes and quotas.
+- **Garbage collection.** The server can't read a sealed record, so it can't see which files a space still needs:
+  devices say so. `POST /v1/files/release` marks a space's hold released (`file.released`); committing it again
+  takes it back. A schedule (`blob_gc`: tenant, blob, due) drives the rest, leased by any node (`SKIP LOCKED`
+  where the database has it):
+  - an upload request schedules its file at now + `upload_expiry_hours` (24), so objects never committed go;
+  - a release schedules it at now + `release_grace_days` (30: time to undo, and for devices still showing it);
+  - when due, holds released longer ago than the grace are forgotten (`file.removed`), and once no space holds the
+    file its objects are deleted by prefix (`{tenant}/b/{blob}`). A hold still in its grace re-schedules the file.
+  - Deleting a space deletes its files no other space holds at once; a failure is left to the schedule.
+  - The one race: a commit whose upload request is older than the expiry may find its objects gone (`409`), and
+    the device uploads them again; a device always asks for upload URLs right before it commits.
+- **Integrity.** A chunk or manifest is stored at the SHA-256 of its bytes: the `fs` store refuses bytes that don't
+  match their address, devices check every chunk against its address and the whole file against `plain_hash`,
+  and a sealed chunk's STREAM tags fail on any change, truncation or reordering.
+- **Resumable both ways.** Sealed files upload chunk by chunk (4 MiB); an upload request answers only the chunks
+  not yet stored, so a retry after any failure or restart sends only what is missing. Downloads use `Range` from
+  the last whole chunk (direct files from the last byte) kept on disk: `fetch_to_path` keeps a partial file
+  beside the destination, re-checks its whole chunks and renames it into place only when `plain_hash` matches.
 - **Storage:** a `BlobStore` trait, with S3-compatible stores (AWS, R2, MinIO, GCS through interop) and the
   filesystem built in. Object keys are prefixed per space: `{tenant}/{space}/c|m|b|v/…`.
 
@@ -1208,5 +1242,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
 | 2026-12-05 | §7.4: link from a trusted device: commitment, six-digit code, ARK sealed to the new device and signed by the AIK; `/v1/links`; at most three open, five minutes, audited | Recovery from a trusted device (#45) |
 | 2026-12-05 | §8.3: external access tokens: pinned algorithms, required `kid`, `typ`, required claims, account-as-subject for a sole issuer; JWKS served stale while refreshing in the background, fail closed past a bound, 64 keys at most | Trust an app's own identity service in production (#45) |
+| 2026-12-05 | §9, §8.3, §8.5: file lifecycle: releases, a grace period and garbage collection; quotas per space and per account (set by the backend); `file.*` events; `fs` checks chunk addresses and serves ranges | Teiride backs up private photos and papers end to end encrypted (#8, #45 T6) |
+| 2026-12-05 | §9, §11: device side of files: releases queued and sent, resumable downloads, transfer conditions and policy from the host and app, a worker that sleeps instead of polling; `ReleaseFile` (57), `FileUsage` (58), `SetTransferConditions` (59), `SetTransferPolicy` (60) | Phones back up files without wasting battery, CPU or data (#8, #45 T6) |
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

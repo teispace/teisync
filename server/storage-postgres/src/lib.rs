@@ -17,12 +17,13 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BucketId, BucketPage, BucketRead, BucketRow,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member, MemberState, NewOutboxEvent,
-    NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
+    BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration,
+    FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats,
+    outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -43,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_buckets.sql"),
     include_str!("migrations/0012_events.sql"),
     include_str!("migrations/0013_device_links.sql"),
+    include_str!("migrations/0014_file_lifecycle.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -186,6 +188,19 @@ async fn insert_events<C: GenericClient>(
         .await
         .pg()?;
     c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &feeds, &seqs, &at, &payloads]).await.pg()?;
+    Ok(())
+}
+
+/// Schedules a garbage-collection look at `blob` at `due_ms`; a later time already set wins.
+async fn gc_schedule<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, blob_id) DO UPDATE SET due_ms = greatest(blob_gc.due_ms, excluded.due_ms)",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &due_ms]).await.pg()?;
     Ok(())
 }
 
@@ -643,20 +658,196 @@ impl SyncStore for PgStore {
         s: SpaceId,
         blob: [u8; 16],
         size: u64,
+        a: AccountId,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let stmt = client
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        // Inserted, or a released hold taken again: one row back. Already held: none.
+        let stmt = tx
             .prepare_cached(
-                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms) VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT DO NOTHING",
+                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (tenant_id, blob_id, space_id) DO UPDATE
+                   SET released_ms = NULL, account_id = excluded.account_id
+                   WHERE blobs.released_ms IS NOT NULL
+                 RETURNING 1",
             )
             .await
             .pg()?;
-        client
-            .execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &&s.as_bytes()[..], &(size as i64), &now_ms])
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let added = !tx
+            .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..]])
+            .await
+            .pg()?
+            .is_empty();
+        if added {
+            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.pg()?;
+        Ok(added)
+    }
+
+    async fn blob_release(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        gc_due_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let stmt = tx
+            .prepare_cached(
+                "UPDATE blobs SET released_ms = $4
+                 WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3 AND released_ms IS NULL",
+            )
             .await
             .pg()?;
+        let released = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &now_ms]).await.pg()? > 0;
+        if released {
+            gc_schedule(&tx, t, blob, gc_due_ms).await?;
+            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.pg()?;
+        Ok(released)
+    }
+
+    async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT space_id, size, account_id, released_ms FROM blobs
+                 WHERE tenant_id = $1 AND blob_id = $2 ORDER BY space_id",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok(BlobHolder {
+                    space: get_id(r, 0, SpaceId::from_slice, "space id")?,
+                    size: get::<i64>(r, 1)? as u64,
+                    account: get::<Option<&[u8]>>(r, 2)?
+                        .map(|a| AccountId::from_slice(a).ok_or_else(|| corrupt("account id")))
+                        .transpose()?,
+                    released_ms: get(r, 3)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn blob_purge(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let stmt = tx
+            .prepare_cached(
+                "DELETE FROM blobs WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3
+                 AND released_ms IS NOT NULL AND released_ms <= $4",
+            )
+            .await
+            .pg()?;
+        let purged = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &released_before]).await.pg()? > 0;
+        if purged {
+            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.pg()?;
+        Ok(purged)
+    }
+
+    async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
+        gc_schedule(&self.client().await?, t, blob, due_ms).await
+    }
+
+    async fn blob_gc_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<BlobGcDue>, StoreError> {
+        let until = now_ms.saturating_add(lease_ms);
+        let client = self.client().await?;
+        // SKIP LOCKED: nodes sweeping at once take different files.
+        let stmt = client
+            .prepare_cached(
+                "UPDATE blob_gc g SET due_ms = $2 FROM
+                   (SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
+                    FOR UPDATE SKIP LOCKED) d
+                 WHERE g.tenant_id = d.tenant_id AND g.blob_id = d.blob_id
+                 RETURNING g.tenant_id, g.blob_id",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&now_ms, &until, &i64::from(limit)]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok(BlobGcDue {
+                    tenant: get_id(r, 0, TenantId::from_slice, "tenant id")?,
+                    blob: get::<&[u8]>(r, 1)?.try_into().map_err(|_| corrupt("blob id"))?,
+                    leased_until_ms: until,
+                })
+            })
+            .collect()
+    }
+
+    async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached("DELETE FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2 AND due_ms <= $3")
+            .await
+            .pg()?;
+        client.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
+        Ok(())
+    }
+
+    async fn account_blob_bytes(&self, t: TenantId, a: AccountId) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT coalesce(sum(size), 0)::bigint FROM (SELECT max(size) AS size FROM blobs
+                   WHERE tenant_id = $1 AND account_id = $2 AND released_ms IS NULL GROUP BY blob_id) f",
+            )
+            .await
+            .pg()?;
+        let row = client.query_one(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..]]).await.pg()?;
+        Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn account_file_quota(&self, t: TenantId, a: AccountId) -> Result<Option<u64>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached("SELECT file_bytes FROM account_quotas WHERE tenant_id = $1 AND account_id = $2")
+            .await
+            .pg()?;
+        let row = client.query_opt(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..]]).await.pg()?;
+        row.map(|r| get::<i64>(&r, 0).map(|n| n as u64)).transpose()
+    }
+
+    async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+        let sql = if bytes.is_some() {
+            "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, account_id) DO UPDATE SET file_bytes = excluded.file_bytes"
+        } else {
+            "DELETE FROM account_quotas WHERE tenant_id = $1 AND account_id = $2"
+        };
+        let stmt = client.prepare_cached(sql).await.pg()?;
+        if let Some(n) = bytes {
+            client.execute(&stmt, &[&tb, &ab, &i64::try_from(n).unwrap_or(i64::MAX)]).await.pg()?;
+        } else {
+            client.execute(&stmt, &[&tb, &ab]).await.pg()?;
+        }
         Ok(())
     }
 
@@ -1370,7 +1561,10 @@ impl SyncStore for PgStore {
     async fn space_blob_bytes(&self, t: TenantId, s: SpaceId) -> Result<u64, StoreError> {
         let client = self.client().await?;
         let stmt = client
-            .prepare_cached("SELECT coalesce(sum(size), 0)::bigint FROM blobs WHERE tenant_id = $1 AND space_id = $2")
+            .prepare_cached(
+                "SELECT coalesce(sum(size), 0)::bigint FROM blobs
+                 WHERE tenant_id = $1 AND space_id = $2 AND released_ms IS NULL",
+            )
             .await
             .pg()?;
         let row = client.query_one(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
@@ -1382,7 +1576,7 @@ impl SyncStore for PgStore {
         let stmt = client
             .prepare_cached(
                 "SELECT coalesce(sum(size), 0)::bigint FROM
-                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = $1 GROUP BY blob_id) f",
+                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = $1 AND released_ms IS NULL GROUP BY blob_id) f",
             )
             .await
             .pg()?;
