@@ -1,5 +1,5 @@
-//! Limits from `[limits]`: a push rate per connection, an HTTP rate per account, the change size and the spaces an
-//! account may create. Refusals carry the `quota` kind and how long to wait.
+//! Limits from `[limits]`: a push rate per connection, an HTTP rate per account, the change size, the JSON body
+//! size and the spaces an account may create. Refusals carry the `quota` kind and how long to wait.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -20,6 +20,7 @@ fields = { body = { tag = 1, type = "text" } }
 const LIMITS: &str = r"
 [limits]
 max_change_bytes = 2048
+max_body_bytes = 8192
 max_spaces_per_account = 1
 [limits.push]
 connection = { per_sec = 1, burst = 1 }
@@ -66,6 +67,12 @@ async fn limits_refuse_with_a_kind_and_a_wait() {
     assert_eq!(status, 201, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let space: SpaceId = v["id"].as_str().unwrap().parse().unwrap();
+
+    // A JSON body over max_body_bytes is refused before it is read whole.
+    let ops = format!(r#"[{{"op":"create","collection":"note","fields":{{"body":"{}"}}}}]"#, "x".repeat(10_000));
+    let huge = format!(r#"{{"tenant":"{TENANT}","ops":{ops}}}"#);
+    let (status, body) = http(&addr, "POST", &format!("/v1/admin/spaces/{space}/changes"), ADMIN, &huge).await;
+    assert_eq!(status, 413, "{body}");
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let client =
         Client::open(Config::new(schema).token(token(&users[2])), WsTransport::new(format!("ws://{addr}/v1/sync")))

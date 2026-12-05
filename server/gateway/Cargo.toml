@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 axum = { workspace = true, features = ["ws", "http1", "tokio", "json", "matched-path"] }
+futures-util = { workspace = true, features = ["sink"] }
 serde.workspace = true
 serde_json.workspace = true
 teisync-blobs.workspace = true
@@ -30,7 +31,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 sha2.workspace = true
 jsonwebtoken.workspace = true
 teisync.workspace = true

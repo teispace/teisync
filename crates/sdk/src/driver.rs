@@ -13,10 +13,13 @@ use tokio::time::Instant;
 
 use crate::Cmd;
 use crate::ephemeral::{Ephemeral, Presence, decode};
+use crate::mailbox::{Mailbox, Waiting};
 use crate::transport::{Link, Transport};
 
 /// How long a connect may take before it counts as offline.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a frame may wait for the connection to take it before the connection counts as gone.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Driver {
     store: Arc<Mutex<Store>>,
@@ -71,19 +74,15 @@ impl Driver {
         }
     }
 
-    pub(crate) async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
+    pub(crate) async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>, mailbox: Arc<Mailbox>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let ev = tokio::select! {
                 c = cmds.recv() => match c {
                     None => break,
-                    Some(Cmd::Ephemeral { space, channel, payload, ttl_ms }) => {
-                        Event::Ephemeral { space, channel, payload, ttl_ms }
-                    }
                     Some(Cmd::Start) => Event::Start,
                     Some(Cmd::Stop) => Event::Stop,
-                    Some(Cmd::Wrote(space)) => Event::LocalWrite(space),
                     Some(Cmd::Subscribed(id)) => Event::Subscribed(id),
                     Some(Cmd::Unsubscribed(id)) => Event::Unsubscribed(id),
                     Some(Cmd::KeysChanged) => Event::KeysChanged,
@@ -94,6 +93,16 @@ impl Driver {
                     Some(Ok(None)) => continue,
                     Some(Err(_)) | None => { self.drop_link(); Event::Disconnected }
                 },
+                () = mailbox.ready() => {
+                    let (wrote, ephemeral) = mailbox.take();
+                    for space in wrote {
+                        self.step(Event::LocalWrite(space)).await;
+                    }
+                    for Waiting { space, channel, payload, ttl_ms } in ephemeral {
+                        self.step(Event::Ephemeral { space, channel, payload, ttl_ms }).await;
+                    }
+                    continue;
+                }
                 // The engine decides when to connect (it knows the server's wait); its deadline is a tick.
                 () = wait_until(self.connect_at) => { self.connect_at = None; Event::Tick }
                 _ = tick.tick() => Event::Tick,
@@ -140,8 +149,15 @@ impl Driver {
                         self.connect_at = None;
                     }
                     Action::Send(msg) => {
+                        // A connection that takes no frame for this long is as good as gone: drop it, and the
+                        // engine reconnects, rather than waiting on it while the app's requests pile up.
                         let sent = match (self.codec.encode(msg), &self.link) {
-                            (Ok(frame), Some(link)) => link.tx.send(encode_frame(&frame)).await.is_ok(),
+                            (Ok(frame), Some(link)) => {
+                                matches!(
+                                    tokio::time::timeout(SEND_TIMEOUT, link.tx.send(encode_frame(&frame))).await,
+                                    Ok(Ok(()))
+                                )
+                            }
                             _ => false,
                         };
                         if !sent && self.link.is_some() {
@@ -157,7 +173,7 @@ impl Driver {
                     }
                     Action::Ephemeral { space, channel, device, account, payload, expires_at_ms } => {
                         let e = Ephemeral { space, channel, device, account, value: decode(&payload), expires_at_ms };
-                        self.presence.note(&e);
+                        self.presence.note(&e, now);
                         let _ = self.ephemeral.send(e);
                     }
                     _ => {}

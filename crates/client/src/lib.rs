@@ -20,7 +20,7 @@ mod keys;
 mod msg;
 mod seal;
 
-pub use engine::{Action, Event, SyncEngine, SyncStatus};
+pub use engine::{Action, Event, PUSH_BATCH, PUSH_BATCH_BYTES, SyncEngine, SyncStatus};
 pub use keys::{Invitation, KeysError, StoreKeyring};
 pub use msg::{About, Incoming, Outgoing, PushOutcome};
 pub use seal::{Envelope, Keyring, MemoryKeyring, NoKeys, SealError, open, seal};

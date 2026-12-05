@@ -38,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_audit.sql"),
     include_str!("migrations/0008_sessions.sql"),
     include_str!("migrations/0009_sessions_device.sql"),
+    include_str!("migrations/0010_space_bytes.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -138,10 +139,10 @@ async fn read_space<C: GenericClient>(
     for_update: bool,
 ) -> Result<Option<SpaceInfo>, StoreError> {
     let sql = if for_update {
-        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces
+        "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces
          WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE"
     } else {
-        "SELECT kind, mode, status, parent, seq, floor, created FROM spaces WHERE tenant_id = $1 AND space_id = $2"
+        "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces WHERE tenant_id = $1 AND space_id = $2"
     };
     let stmt = c.prepare_cached(sql).await.pg()?;
     let Some(r) = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()? else {
@@ -150,7 +151,7 @@ async fn read_space<C: GenericClient>(
     space_from_at(&r, s, 0).map(Some)
 }
 
-/// A space from columns `at..at + 7`: kind, mode, status, parent, seq, floor, created.
+/// A space from columns `at..at + 8`: kind, mode, status, parent, seq, floor, created, bytes.
 fn space_from_at(r: &Row, s: SpaceId, at: usize) -> Result<SpaceInfo, StoreError> {
     Ok(SpaceInfo {
         id: s,
@@ -163,6 +164,7 @@ fn space_from_at(r: &Row, s: SpaceId, at: usize) -> Result<SpaceInfo, StoreError
         seq: get_seq(r, at + 4)?,
         floor: get_seq(r, at + 5)?,
         created_ms: get(r, at + 6)?,
+        bytes: u64::try_from(get::<i64>(r, at + 7)?).map_err(|_| corrupt("space bytes"))?,
     })
 }
 
@@ -443,6 +445,31 @@ impl SyncStore for PgStore {
             .as_ref()
             .map(member_from)
             .transpose()
+    }
+
+    async fn account_space_count(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        mode: SpaceMode,
+        role: u16,
+    ) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT COUNT(*) FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3 AND m.role = $4 AND s.mode = $5",
+            )
+            .await
+            .pg()?;
+        let row = client
+            .query_one(
+                &stmt,
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &MemberState::Active.code(), &i32::from(role), &mode.code()],
+            )
+            .await
+            .pg()?;
+        Ok(get::<i64>(&row, 0)? as u64)
     }
 
     async fn account_spaces_in(
@@ -1099,7 +1126,7 @@ impl SyncStore for PgStore {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT space_id, kind, mode, status, parent, seq, floor, created FROM spaces
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes FROM spaces
                  WHERE tenant_id = $1 AND space_id > $2 ORDER BY space_id LIMIT $3",
             )
             .await
@@ -1262,10 +1289,24 @@ impl SyncStore for PgStore {
             return Ok(0);
         }
         let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64)];
+        let freed: i64 = tx
+            .query_one(
+                "SELECT COALESCE(SUM(octet_length(body)), 0)::bigint FROM changes
+                 WHERE tenant_id = $1 AND space_id = $2 AND seq < $3",
+                &key,
+            )
+            .await
+            .pg()?
+            .get(0);
         let n =
             tx.execute("DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
         tx.execute("DELETE FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
-        tx.execute("UPDATE spaces SET floor = $3 WHERE tenant_id = $1 AND space_id = $2", &key).await.pg()?;
+        tx.execute(
+            "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
+            &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
+        )
+        .await
+        .pg()?;
         tx.commit().await.pg()?;
         Ok(n)
     }
@@ -1365,10 +1406,14 @@ impl PgWrite {
 
         // The head moves first, under the row lock this write already holds.
         let stmt = c
-            .prepare_cached("UPDATE spaces SET seq = seq + $3 WHERE tenant_id = $1 AND space_id = $2 RETURNING seq")
+            .prepare_cached(
+                "UPDATE spaces SET seq = seq + $3, bytes = bytes + $4 WHERE tenant_id = $1 AND space_id = $2
+                 RETURNING seq",
+            )
             .await
             .pg()?;
-        let new_head = get_seq(&c.query_one(&stmt, &[&tb, &sb, &(plan.accepted as i64)]).await.pg()?, 0)?;
+        let added = batch.change_bytes() as i64;
+        let new_head = get_seq(&c.query_one(&stmt, &[&tb, &sb, &(plan.accepted as i64), &added]).await.pg()?, 0)?;
         if new_head != plan.head {
             return Err(StoreError::backend(ErrorKind::Internal, "space head moved under the write lock"));
         }

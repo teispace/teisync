@@ -31,6 +31,12 @@
 //!
 //! Writes commit locally at once and wait in the outbox; a background task (on the caller's Tokio runtime)
 //! keeps one connection to the server, pushes the outbox, pulls other devices' changes and reconnects with backoff.
+//!
+//! **Memory stays bounded** whatever the app or the network does. Writes waiting for the task coalesce per space,
+//! and ephemeral messages per channel (the newest wins); the outbox goes up in pushes of at most 100 changes and
+//! 1 MiB; a frame that waits more than 30 s for the connection drops it (the engine reconnects); frames larger than
+//! the protocol's 16 MiB are refused; [`Client::changes`] and [`Client::ephemeral`] keep at most
+//! [`EVENT_BUFFER`] events for a receiver that doesn't read (it then sees `Lagged`), and none without receivers.
 
 mod driver;
 mod ephemeral;
@@ -38,6 +44,7 @@ mod ephemeral;
 mod files;
 #[cfg(feature = "http")]
 mod http;
+mod mailbox;
 #[cfg(feature = "private")]
 mod private;
 mod transport;
@@ -60,6 +67,10 @@ pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Window,
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
 pub use transport::WsTransport;
+
+/// Events [`Client::changes`] and [`Client::ephemeral`] keep for each receiver that hasn't read them. A receiver
+/// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
+pub const EVENT_BUFFER: usize = 256;
 pub use transport::{BoxFuture, Link, Transport};
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
@@ -107,6 +118,8 @@ pub enum Error {
         status: u16,
         /// The server's reason.
         message: String,
+        /// The kind the server named (a `403` may be `quota`, say), when it named one.
+        kind: Option<ErrorKind>,
     },
     /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
     #[error("{0}")]
@@ -123,6 +136,7 @@ impl Error {
             Self::Keys(KeysError::OtherAccount) => ErrorKind::Forbidden,
             Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
             Self::Network(_) => ErrorKind::Retry,
+            Self::Server { kind: Some(kind), .. } => *kind,
             Self::Server { status, .. } => match status {
                 401 => ErrorKind::Unauthorized,
                 403 => ErrorKind::Forbidden,
@@ -242,18 +256,12 @@ impl Config {
     }
 }
 
-/// Commands for the background task.
+/// Commands for the background task: rare ones, at the app's pace. Writes and ephemeral messages, which can come
+/// much faster, go through the coalescing [`mailbox::Mailbox`].
 #[derive(Debug)]
 pub(crate) enum Cmd {
-    Ephemeral {
-        space: SpaceId,
-        channel: String,
-        payload: Vec<u8>,
-        ttl_ms: u32,
-    },
     Start,
     Stop,
-    Wrote(SpaceId),
     Token(String),
     Subscribed(u64),
     Unsubscribed(u64),
@@ -301,6 +309,7 @@ impl teisync_client::Keyring for Ring {
 pub struct Client {
     store: Arc<Mutex<Store>>,
     cmds: mpsc::UnboundedSender<Cmd>,
+    mailbox: Arc<mailbox::Mailbox>,
     status: watch::Receiver<SyncStatus>,
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
@@ -324,7 +333,7 @@ impl Client {
             None => Store::open_in_memory(config.schema.clone(), config.clock.clone())?,
         };
         store.set_window_ttl(u64::try_from(config.window_ttl.as_millis()).unwrap_or(u64::MAX));
-        let (changes, _) = broadcast::channel(256);
+        let (changes, _) = broadcast::channel(EVENT_BUFFER);
         let tx = changes.clone();
         store.on_change(move |tags| {
             let _ = tx.send(tags.clone());
@@ -342,7 +351,7 @@ impl Client {
         if let Some(r) = &ring {
             engine = engine.with_keyring(Arc::new(Ring { inner: r.clone(), changed: keys_changed.clone() }));
         }
-        let (eph_tx, _) = broadcast::channel(256);
+        let (eph_tx, _) = broadcast::channel(EVENT_BUFFER);
         let presence = ephemeral::Presence::default();
         let d = driver::Driver::new(
             store.clone(),
@@ -380,10 +389,12 @@ impl Client {
             }
             None => None,
         };
-        rt.spawn(d.run(rx));
+        let mailbox = Arc::new(mailbox::Mailbox::default());
+        rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
             store,
             cmds,
+            mailbox,
             status,
             changes,
             ephemeral: eph_tx,
@@ -448,7 +459,7 @@ impl Client {
     ) -> Result<(R, Option<ChangeId>), Error> {
         let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).write(space, f)?;
         if out.1.is_some() {
-            let _ = self.cmds.send(Cmd::Wrote(space));
+            self.mailbox.wrote(space);
         }
         Ok(out)
     }
@@ -500,20 +511,22 @@ impl Client {
     }
 
     /// What changed, after every local write and every applied batch from the server (re-run queries that use
-    /// these collections).
+    /// these collections). A receiver more than [`EVENT_BUFFER`] behind gets `Lagged`: re-run every query then.
     pub fn changes(&self) -> broadcast::Receiver<ChangeTags> {
         self.changes.subscribe()
     }
 
     /// Sends an ephemeral message on a channel the schema declares (presence, typing, live location) to the
     /// space's connected members. Never stored, sealed in private spaces, dropped when offline (it would be stale).
-    /// `ttl_ms` 0 uses the channel's own. The server enforces the channel's size and rate.
+    /// `ttl_ms` 0 uses the channel's own. The server enforces the channel's size and rate. A message still waiting
+    /// to go (a slow connection) is replaced by the next one on the same channel.
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
         let payload = ephemeral::encode(value);
-        let _ = self.cmds.send(Cmd::Ephemeral { space, channel: channel.to_owned(), payload, ttl_ms });
+        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms });
     }
 
-    /// Other devices' ephemeral messages as they arrive (a `None` value: that device left).
+    /// Other devices' ephemeral messages as they arrive (a `None` value: that device left). A receiver more than
+    /// [`EVENT_BUFFER`] behind gets `Lagged` and misses the oldest; [`Client::presence`] still has the latest.
     pub fn ephemeral(&self) -> broadcast::Receiver<Ephemeral> {
         self.ephemeral.subscribe()
     }

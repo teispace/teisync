@@ -470,3 +470,40 @@ async fn tampered_or_misplaced_envelopes_are_refused() {
     assert_eq!(w.devs[1].store.applied_seq(space).unwrap(), next);
     assert_eq!(w.devs[1].engine.status(), SyncStatus::Live);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_past_the_limit_takes_what_fits_and_the_rest_comes_again() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let config = teisync_server_core::Config { max_push_changes: 3, ..teisync_server_core::Config::default() };
+    w.server = Server::new(w.server.store().clone(), Some(schema), Arc::new(Wall(w.clock.clone()))).with_config(config);
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+
+    // Five changes in one push: three go in, two are refused for now, in order.
+    for i in 0..5 {
+        w.devs[0].store.write(space, |x| x.create("note", [("body", i.to_string().into())])).unwrap();
+    }
+    let session = w.devs[0].session.clone().unwrap();
+    let changes: Vec<Envelope> = w.devs[0].store.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect();
+    let p = w.server.push(&session, space, changes.clone()).await.unwrap();
+    assert_eq!(p.head, Seq(3));
+    let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+    let ids: Vec<_> = changes.iter().map(Envelope::change_id).collect();
+    assert_eq!(results.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ids);
+    assert!(results[..3].iter().all(|(_, o)| matches!(o, PushOutcome::Accepted(_))), "{results:?}");
+    assert!(
+        results[3..]
+            .iter()
+            .all(|(_, o)| matches!(o, PushOutcome::Rejected { kind: ErrorKind::Quota, retryable: true, .. })),
+        "{results:?}"
+    );
+
+    // The device's own engine gets the same answer: the server took part of the batch, so the rest goes up again
+    // at once, without a pause.
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(5));
+}

@@ -60,6 +60,9 @@ pub struct Config {
     pub pull_rows: u32,
     /// Bytes per pull page (at least one change is always sent).
     pub pull_bytes: u32,
+    /// The most changes one push may carry. The rest are answered as refused for now (retryable), so the device
+    /// sends them again in its next push; one transaction never grows past this.
+    pub max_push_changes: usize,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
@@ -86,6 +89,7 @@ impl Default for Config {
         Self {
             pull_rows: 500,
             pull_bytes: 1 << 20,
+            max_push_changes: 1000,
             inline_publish_bytes: 4096,
             require_device_keys: true,
             personal_space: None,
@@ -436,8 +440,34 @@ impl<S: SyncStore> Server<S> {
         Ok(out)
     }
 
-    /// Accepts what it can of one device's changes to one space (§4.5).
-    pub async fn push(&self, session: &Session, space: SpaceId, changes: Vec<Envelope>) -> Result<Pushed, CoreError> {
+    /// Accepts what it can of one device's changes to one space (§4.5). Changes past
+    /// [`Config::max_push_changes`] are not looked at: they are answered as refused for now (retryable,
+    /// `quota`), and the device sends them again.
+    pub async fn push(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        mut changes: Vec<Envelope>,
+    ) -> Result<Pushed, CoreError> {
+        let over = changes.split_off(changes.len().min(self.config.max_push_changes.max(1)));
+        let mut pushed = self.push_within(session, space, changes).await?;
+        if !over.is_empty()
+            && let Incoming::PushResult { results, .. } = &mut pushed.reply
+        {
+            let why = format!("at most {} changes per push; send the rest again", self.config.max_push_changes);
+            results.extend(over.iter().map(|e| {
+                (e.change_id(), PushOutcome::Rejected { kind: ErrorKind::Quota, message: why.clone(), retryable: true })
+            }));
+        }
+        Ok(pushed)
+    }
+
+    async fn push_within(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        changes: Vec<Envelope>,
+    ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
         let fresh;
         let session = if session.sign_key.is_none() && changes.iter().any(|e| matches!(e, Envelope::Sealed(_))) {
@@ -471,7 +501,7 @@ impl<S: SyncStore> Server<S> {
             })
             .collect();
 
-        let mut batch = self.batch(&changes, &mut verdicts)?;
+        let mut batch = self.batch(&info, &changes, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
@@ -663,19 +693,43 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
-    /// becomes a refusal (`too_large`).
-    fn batch(&self, changes: &[Envelope], verdicts: &mut [Verdict]) -> Result<CommitBatch, CoreError> {
+    /// becomes a refusal (`too_large`). In a private space with a size quota, the first change that doesn't fit and
+    /// everything after it wait (`quota`, retried): nothing is lost, and the device's order holds.
+    fn batch(
+        &self,
+        info: &SpaceInfo,
+        changes: &[Envelope],
+        verdicts: &mut [Verdict],
+    ) -> Result<CommitBatch, CoreError> {
         let mut batch = CommitBatch::default();
         // The store's own cap is the ceiling: past it the whole commit would fail.
         let max = self.config.limits.max_change_bytes.min(self.store.caps().max_value_bytes);
+        let room = self.config.limits.max_private_space_bytes.filter(|_| info.mode == SpaceMode::Private);
+        let mut used = info.bytes;
+        let mut full: Option<String> = None;
         for (e, v) in changes.iter().zip(verdicts.iter_mut()) {
+            if let Some(why) = &full {
+                if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
+                    *v = Verdict::Later(ErrorKind::Quota, why.clone());
+                }
+                continue;
+            }
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
+                let size = body.len() as u64;
                 if body.len() > max {
                     // Refused for good, like any other rule: the device keeps its other changes going.
                     let why = format!("a {}-byte change; the limit is {max} (put large values in files)", body.len());
                     *v = Verdict::Refuse(ErrorKind::TooLarge, why);
+                } else if let Some(room) = room
+                    && used.saturating_add(size) > room
+                {
+                    let why = format!("the space is full: it stores {used} of {room} bytes");
+                    *v = Verdict::Later(ErrorKind::Quota, why.clone());
+                    full = Some(why);
+                    continue;
                 } else {
+                    used = used.saturating_add(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
                         change_id: e.change_id(),
                         device_id: e.device(),
@@ -783,7 +837,11 @@ pub struct Have {
 impl Have {
     /// From a subscription's fields. A filter this server can't read counts as none (everything is sent).
     pub fn new(exact: impl IntoIterator<Item = u64>, filter: &[u8]) -> Self {
-        Self { exact: exact.into_iter().collect(), filter: teisync_foundation::Bloom::from_bytes(filter) }
+        // A window lists at most MAX_WINDOW records; fingerprints past that can't match.
+        Self {
+            exact: exact.into_iter().take(MAX_WINDOW).collect(),
+            filter: teisync_foundation::Bloom::from_bytes(filter),
+        }
     }
 
     /// Exactly these fingerprints.

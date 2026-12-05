@@ -1,18 +1,20 @@
 //! The HTTP side: the WebSocket route and the probes.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use futures_util::{SinkExt as _, StreamExt as _};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_storage::SyncStore;
 use tokio::sync::mpsc;
 
-use crate::{Gateway, SEND_QUEUE};
+use crate::{Gateway, outbound};
 
 /// The routes: `GET /v1/sync` (WebSocket, subprotocol `teisync.v1`), `GET /healthz` and `GET /readyz`.
 pub fn router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> Router {
@@ -28,36 +30,60 @@ async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
     ws.protocols(["teisync.v1"]).max_message_size(max).max_frame_size(max).on_upgrade(move |socket| pump(gw, socket))
 }
 
-/// Moves frames between the socket and the connection task.
-async fn pump<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>, mut socket: WebSocket) {
-    let (in_tx, in_rx) = mpsc::channel(SEND_QUEUE);
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
+/// Moves frames between the socket and the connection task: reading and writing run side by side, so a device
+/// that is slow to read never stops the server from reading it, and the other way round. A write that takes longer
+/// than [`Bounds::slow_send`](crate::Bounds::slow_send) ends the connection as too slow.
+async fn pump<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>, socket: WebSocket) {
+    let bounds = gw.bounds;
+    let (in_tx, in_rx) = mpsc::channel(bounds.receive_frames.max(1));
+    let (out_tx, mut out_rx) = outbound(&bounds);
     let conn = tokio::spawn({
         let gw = gw.clone();
         async move { gw.serve(in_rx, out_tx).await }
     });
-    loop {
-        tokio::select! {
-            out = out_rx.recv() => {
-                let Some(bytes) = out else { break };
-                if socket.send(Message::Binary(bytes.into())).await.is_err() {
-                    break;
-                }
-            }
-            msg = socket.recv() => match msg {
-                Some(Ok(Message::Binary(b))) => {
+    let (mut sink, mut stream) = socket.split();
+    let read = async {
+        while let Some(Ok(msg)) = stream.next().await {
+            match msg {
+                // Waits while the connection is busy: the device then waits on TCP, not on our memory.
+                Message::Binary(b) => {
                     if in_tx.send(b.to_vec()).await.is_err() {
                         break;
                     }
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
+                Message::Close(_) => break,
+                _ => {}
+            }
         }
+    };
+    let write = async {
+        // Ends when the connection is done and its last frames are out, or at once when it was too slow.
+        while let Some(bytes) = out_rx.recv().await {
+            match tokio::time::timeout(bounds.slow_send, sink.send(Message::Binary(bytes.into()))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    out_rx.set_slow();
+                    break;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        () = write => {}
     }
     drop(in_tx);
     conn.abort();
-    // 1012 "service restart" tells the device this node is going away, not that the device did wrong.
-    let close = gw.drain.is_draining().then(|| CloseFrame { code: close_code::RESTART, reason: "restarting".into() });
-    let _ = socket.send(Message::Close(close)).await;
+    let close = if gw.drain.is_draining() {
+        // 1012 "service restart" tells the device this node is going away, not that the device did wrong.
+        Some(CloseFrame { code: close_code::RESTART, reason: "restarting".into() })
+    } else if out_rx.is_slow() {
+        // 1013 "try again later": the device should reconnect and catch up by pulling.
+        Some(CloseFrame { code: close_code::AGAIN, reason: "too slow to read".into() })
+    } else {
+        None
+    };
+    // A device that doesn't read won't take the close frame either.
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(close))).await;
 }

@@ -181,7 +181,7 @@ impl Keys {
                     .get("box")
                     .and_then(|c| c.as_str())
                     .and_then(unhex)
-                    .ok_or_else(|| Error::Server { status: 502, message: "the server sent no box".into() })?;
+                    .ok_or_else(|| Error::Server { status: 502, message: "the server sent no box".into(), kind: None })?;
                 Ok(Some(AccountBox::from_bytes(&bytes).map_err(keys_err)?))
             }
             Err(Error::Server { status: 404, .. }) => Ok(None),
@@ -436,11 +436,11 @@ impl Keys {
     pub(crate) async fn card_of(&self, account: AccountId) -> Result<AccountCard, Error> {
         let url = format!("{}/v1/accounts/{account}/card", self.url);
         let out = json(self.http.get(url).bearer_auth(self.token()).send().await).await?;
-        let bytes = out
-            .get("card")
-            .and_then(|c| c.as_str())
-            .and_then(unhex)
-            .ok_or_else(|| Error::Server { status: 502, message: "the server sent no card".into() })?;
+        let bytes = out.get("card").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| Error::Server {
+            status: 502,
+            message: "the server sent no card".into(),
+            kind: None,
+        })?;
         AccountCard::from_bytes(&bytes).map_err(keys_err)
     }
 }
@@ -461,10 +461,10 @@ pub(crate) async fn recover(
     let http = crate::http::client()?;
     let url = format!("{}/v1/recovery/{RECOVERY_CODE}", url.trim_end_matches('/'));
     let out = json(http.get(url).bearer_auth(token).send().await).await?;
-    let bytes = out
-        .get("envelope")
-        .and_then(|c| c.as_str())
-        .and_then(unhex)
-        .ok_or_else(|| Error::Server { status: 502, message: "the server sent no envelope".into() })?;
+    let bytes = out.get("envelope").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| Error::Server {
+        status: 502,
+        message: "the server sent no envelope".into(),
+        kind: None,
+    })?;
     Envelope::from_bytes(&bytes).and_then(|e| e.open(code)).map_err(keys_err)
 }

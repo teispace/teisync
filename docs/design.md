@@ -483,8 +483,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
  └─ blobstore      BlobStore trait: S3-compatible, filesystem
 ```
 
-- Nodes are stateless with no sticky sessions. Each socket has a bounded queue, and when it overflows the node
-  falls back to sending a `Poke`.
+- Nodes are stateless with no sticky sessions. Each socket has a queue bounded in frames and bytes; a device that
+  leaves it full is closed as too slow and catches up by pulling when it reconnects (§8.4). A connection that falls
+  behind on the bus gets a `Poke` instead of the events it lost.
 - **Access changes reach open connections.** Each connection follows its account's bus topic, which carries the
   account's key events and signals: a membership change (admin API, key events, a new space) makes the account's
   connections on every node join or leave the space's topic at once, and removing a device closes its connections
@@ -571,6 +572,44 @@ Change capture from an app's existing database (Postgres logical replication, My
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
   device's other changes go on. Cluster-wide limits (a Valkey script) are later.
+
+### 8.4 Bounds and back-pressure
+
+Nothing a device or a peer does grows a node's memory without limit. Every queue and buffer has a bound, and what
+happens at the bound is explicit: the sender waits (back-pressure), the work is paged, the request is refused with
+an existing error kind, or the connection closes with a reason and a metric. Streams and pages are preferred to
+buffers.
+
+| Where | Default | At the bound | Setting |
+|---|---|---|---|
+| A connection's outbound queue | 256 frames and 8 MiB | The connection waits up to 15 s for room; then it closes with WebSocket 1013 and `teisync_connections_closed_total{reason="slow"}`. The device reconnects and pulls | `[connection] send_queue_frames`, `send_queue_bytes`, `slow_send_secs` |
+| One socket write | 15 s | Same as above (a device whose TCP window stays shut) | `[connection] slow_send_secs` |
+| A connection's inbound queue | 8 frames | The server stops reading the socket: the device waits on TCP | `[connection] receive_queue_frames` |
+| Live subscriptions (windows) per connection | 128 | `StreamError { kind: quota }` for the new one; the others go on | `[connection] max_subscriptions` |
+| Fingerprints a `Subscribe` may name (`have`) | 1000 (a window's size) | The rest are ignored: those records are sent again | fixed |
+| Bus fan-out per topic and node (memory and Valkey) | 1024 events | A subscriber that far behind gets `Lagged` and pokes its device, which pulls from storage; the publisher never waits | `[bus] capacity` |
+| A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
+| Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
+| A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
+| A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
+| A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
+| File bytes through the `fs` store | the size the URL was signed for | `413`; uploads stream to a temporary file and downloads stream from disk 64 KiB at a time, so no file is held in memory | per URL |
+| Objects per file request | 1000 | `400` | fixed |
+| Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
+
+On the device (the engine and the Rust SDK; the bindings sit on top of them):
+
+| Where | Default | At the bound |
+|---|---|---|
+| One push from the outbox | 100 changes and 1 MiB of stored bodies | The rest wait for the next push; a single larger change goes alone. The batch stays well under the server's frame limit |
+| Writes waiting for the background task | one flag per space | Coalesced: "this space has something to push" |
+| Ephemeral messages waiting for the background task | the newest per space and channel, 64 channels | A newer message replaces the waiting one; past 64 channels a message is dropped (it would arrive stale anyway) |
+| A frame waiting for the connection | 30 s | The connection counts as gone; the engine reconnects with backoff |
+| An inbound frame (`WsTransport`) | 16 MiB (the protocol's limit) | Refused as it arrives; the connection drops |
+| `Client::changes()` and `Client::ephemeral()` | 256 events per receiver | A receiver further behind gets `Lagged` and goes on from the oldest kept; with no receivers nothing is kept |
+| Presence | the latest unexpired message per device, space and channel | Expired messages are dropped as new ones arrive |
+| A file chunk or manifest being downloaded | 8 MiB | Refused (no stored object is larger); direct files stream to disk and stop past their size |
 
 ---
 
@@ -914,6 +953,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: admin API lists, exports and deletes spaces, empties Trash, keeps an audit log | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: timeouts and graceful shutdown | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed; device outbox batches bounded in bytes, app messages coalesced, stalled sends dropped | Bound memory everywhere (#45, T1) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §7.3: revoking a device moves the account to a random box key (`AccountBox`, `SetBox`) and starts a new epoch in its spaces; members may rotate after their own `SetBox` | A revoked device holds the ARK, so the ABK can't leave it out (#45, T5) |

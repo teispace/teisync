@@ -54,10 +54,12 @@ type Key = (SpaceId, String);
 pub(crate) struct Presence(Arc<Mutex<HashMap<Key, HashMap<DeviceId, Ephemeral>>>>);
 
 impl Presence {
-    /// Records `e` (a "left" removes the device).
-    pub(crate) fn note(&self, e: &Ephemeral) {
+    /// Records `e` (a "left" removes the device) and forgets the channel's expired messages, so a channel nobody
+    /// reads holds at most one message per device that is still present.
+    pub(crate) fn note(&self, e: &Ephemeral, now_ms: u64) {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let devices = map.entry((e.space, e.channel.clone())).or_default();
+        devices.retain(|_, old| old.expires_at_ms > now_ms);
         if e.value.is_some() {
             devices.insert(e.device, e.clone());
         } else {
@@ -83,6 +85,8 @@ impl Presence {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -102,14 +106,22 @@ mod tests {
             value,
             expires_at_ms,
         };
-        p.note(&at(a, Some(v.clone()), 100));
-        p.note(&at(b, Some(v.clone()), 200));
+        p.note(&at(a, Some(v.clone()), 100), 0);
+        p.note(&at(b, Some(v.clone()), 200), 0);
         assert_eq!(p.get(space, "location", 50).len(), 2);
         assert_eq!(p.get(space, "location", 150).iter().map(|e| e.device).collect::<Vec<_>>(), vec![b], "a expired");
-        p.note(&at(b, None, 150));
+        p.note(&at(b, None, 150), 0);
         assert!(p.get(space, "location", 150).is_empty(), "b left");
-        p.note(&at(a, Some(v), 900));
+        p.note(&at(a, Some(v.clone()), 900), 0);
         p.clear();
+
         assert!(p.get(space, "typing", 0).is_empty() && p.get(space, "location", 0).is_empty());
+        // A channel nobody reads keeps only messages that haven't expired: devices that came and went are dropped
+        // as new messages arrive.
+        for i in 0..1000 {
+            p.note(&at(DeviceId::new_random(), Some(v.clone()), 1000 + i), 1000 + i);
+        }
+        let held = p.0.lock().unwrap().values().map(HashMap::len).sum::<usize>();
+        assert_eq!(held, 1, "only the last device's message is still current");
     }
 }
