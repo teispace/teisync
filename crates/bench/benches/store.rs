@@ -34,8 +34,23 @@ fn writes(c: &mut Criterion) {
     g.bench_function("set one field (file)", |b| {
         b.iter(|| s.write(space, |w| w.set("note", id, "title", "Edited")).unwrap());
     });
-    g.bench_function("counter add (file)", |b| {
-        b.iter(|| s.write(space, |w| w.add("note", id, "stars", 1)).unwrap());
+    // A counter keeps one entry per change (so a re-applied change counts once), and every write re-encodes the
+    // record: the cost grows with the adds a record has seen. Each record here takes 1,000 adds, then a new one
+    // starts (untimed), so this is the average over records holding 0 to 999 earlier adds.
+    g.bench_function("counter add, record with 0-999 earlier adds (file)", |b| {
+        b.iter_custom(|iters| {
+            let mut spent = std::time::Duration::ZERO;
+            let mut rec = id;
+            for i in 0..iters {
+                if i % 1000 == 0 {
+                    rec = s.write(space, |w| w.create("note", [("title", "Counted".into())])).unwrap().0;
+                }
+                let t = std::time::Instant::now();
+                s.write(space, |w| w.add("note", rec, "stars", 1)).unwrap();
+                spent += t.elapsed();
+            }
+            spent
+        });
     });
     drop(s);
 
