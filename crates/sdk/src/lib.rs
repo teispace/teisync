@@ -624,6 +624,21 @@ impl Client {
         self.files()?.attach(space, bytes, mode, media_type, name)
     }
 
+    /// Attaches the file at `path` like [`Client::attach`], without reading it into memory: it is sealed and
+    /// staged chunk by chunk, so a large video costs one chunk of memory. The upload resumes after a restart and
+    /// skips chunks the server already holds.
+    #[cfg(feature = "files")]
+    pub fn attach_path(
+        &self,
+        space: SpaceId,
+        path: &std::path::Path,
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach_path(space, path, mode, media_type, name)
+    }
+
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
     #[cfg(feature = "files")]
     pub async fn fetch(&self, value: &Value) -> Result<Vec<u8>, Error> {
