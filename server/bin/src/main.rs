@@ -90,7 +90,9 @@ async fn serve<S: SyncStore, B: Bus>(
     let issuers: HashMap<_, _> = tenants.iter().map(|t| (t.tenant, t.issuer.clone())).collect();
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
-    let server = Arc::new(Server::new(store.clone(), schema, clock.clone()));
+    let personal_space = config.personal_space.as_ref().map(config::PersonalSpace::core).transpose()?;
+    let core = teisync_server_core::Config { personal_space, ..teisync_server_core::Config::default() };
+    let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
     let gw = Arc::new(Gateway { server, auth: auth.clone(), bus: Arc::new(bus), clock: clock.clone() });
     let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone()));
     match &config.files {

@@ -51,6 +51,10 @@ tenant (an app or organisation using one server)
   **[frozen]**.
 - **Space:** everything that must agree lives at space level: members and roles, the mode, the key epoch, the server
   sequence, the history window and quotas. A personal space is a space with one member, so there's no special case.
+  Its id is derived, `SpaceId::personal(tenant, account)` = the first 16 bytes of
+  `SHA-256("teisync/v1/personal" ‖ tenant ‖ account)` **[frozen]**, so a new install writes into it before it ever
+  connects; a server with `personal_space` set creates it at the account's first handshake. Devices derive the
+  account id the way the server does (`AccountId::derived(tenant, issuer, subject)`, **[frozen]**).
   Records can move between spaces (a bike sold to a new owner); this is an engine operation (§4.6).
 - **Space mode [frozen per space]:**
 

@@ -2828,7 +2828,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "teisync-foundation",
  "thiserror",
  "tokio",

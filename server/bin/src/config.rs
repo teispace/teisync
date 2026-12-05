@@ -35,6 +35,8 @@ pub(crate) struct Config {
     pub admin: Admin,
     /// File storage; absent turns the files API off.
     pub files: Option<Files>,
+    /// Personal spaces; absent means accounts get none and the backend creates every space.
+    pub personal_space: Option<PersonalSpace>,
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
 }
@@ -62,6 +64,38 @@ fn default_pool() -> usize {
 pub(crate) struct Bus {
     /// `redis://…` for Valkey; absent for a single node. `TEISYNC_BUS_URL` overrides it.
     pub url: Option<String>,
+}
+
+/// Every account gets its personal space at its first handshake.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersonalSpace {
+    /// The space kind, `personal` by default.
+    #[serde(default = "default_personal_kind")]
+    pub kind: String,
+    /// `readable` (default) or `private`.
+    #[serde(default = "default_personal_mode")]
+    pub mode: String,
+}
+
+fn default_personal_kind() -> String {
+    "personal".into()
+}
+
+fn default_personal_mode() -> String {
+    "readable".into()
+}
+
+impl PersonalSpace {
+    /// The core's setting, or why the mode is wrong.
+    pub(crate) fn core(&self) -> Result<teisync_server_core::PersonalSpace, String> {
+        let mode = match self.mode.as_str() {
+            "readable" => teisync_storage::SpaceMode::Readable,
+            "private" => teisync_storage::SpaceMode::Private,
+            m => return Err(format!("personal_space.mode must be readable or private, not {m:?}")),
+        };
+        Ok(teisync_server_core::PersonalSpace { kind: self.kind.clone(), mode })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

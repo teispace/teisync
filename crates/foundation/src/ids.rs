@@ -96,21 +96,46 @@ id16!(
     v7
 );
 
+/// The first 16 bytes of SHA-256 over `parts`, in order.
+fn derive16(parts: &[&[u8]]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
 impl RecordId {
     /// The id of the one record for `key` in a collection of a space (settings rows, one metric per ride, one-to-one
     /// chats): the first 16 bytes of `SHA-256("teisync/v1/rid" ‖ space ‖ collection ‖ key)`. Every device derives
     /// the same id, so concurrent creates merge into one record. Design §14.1.
     pub fn derived(space: SpaceId, coll: CollectionId, key: &[u8]) -> Self {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(b"teisync/v1/rid");
-        h.update(space.as_bytes());
-        h.update(coll.0.to_be_bytes());
-        h.update(key);
-        let d = h.finalize();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&d[..16]);
-        Self(out)
+        Self(derive16(&[b"teisync/v1/rid", space.as_bytes(), &coll.0.to_be_bytes(), key]))
+    }
+}
+
+impl AccountId {
+    /// The account for `subject` at `issuer` in `tenant`: the first 16 bytes of
+    /// `SHA-256("teisync/v1/account" ‖ tenant ‖ issuer ‖ 0x00 ‖ subject)`. Servers and devices derive the same id.
+    ///
+    /// **Frozen.** Stored data is keyed by this id; changing it would orphan every account.
+    pub fn derived(tenant: TenantId, issuer: &str, subject: &str) -> Self {
+        Self(derive16(&[b"teisync/v1/account", tenant.as_bytes(), issuer.as_bytes(), &[0], subject.as_bytes()]))
+    }
+}
+
+impl SpaceId {
+    /// The account's personal space: the first 16 bytes of `SHA-256("teisync/v1/personal" ‖ tenant ‖ account)`.
+    /// A device can write into it before it ever connects; a server with personal spaces turned on creates it at the
+    /// account's first handshake.
+    ///
+    /// **Frozen**, like [`AccountId::derived`].
+    pub fn personal(tenant: TenantId, account: AccountId) -> Self {
+        Self(derive16(&[b"teisync/v1/personal", tenant.as_bytes(), account.as_bytes()]))
     }
 }
 id16!(
@@ -168,4 +193,16 @@ mod tests {
         assert_ne!(RecordId::derived(s, CollectionId(1), b"k"), RecordId::derived(s, CollectionId(2), b"k"));
         assert_eq!(format!("{:?}", SpaceId::nil()), "SpaceId(00000000-0000-0000-0000-000000000000)");
     }
+
+    #[test]
+    fn derived_account_and_personal_space_are_frozen() {
+        // Golden vectors: if these change, every stored account and personal space changes. Don't.
+        let t = TenantId::from_bytes([7; 16]);
+        let a = AccountId::derived(t, "https://issuer.example", "user-1");
+        assert_eq!(a.to_string(), "112755ff-a20d-02e9-6b73-3d5c1908d2bb");
+        assert_eq!(SpaceId::personal(t, a).to_string(), PERSONAL);
+        assert_ne!(SpaceId::personal(TenantId::from_bytes([8; 16]), a), SpaceId::personal(t, a));
+    }
+
+    const PERSONAL: &str = "cf85faa9-4198-5136-f97f-5e99290a7e5b";
 }

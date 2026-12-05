@@ -14,6 +14,12 @@ max_connections = 16
 # Valkey/Redis pub/sub between server nodes. Leave out for a single node.
 url = "redis://valkey:6379"
 
+# Every account gets a personal space at its first handshake (SpaceId::personal on devices). Leave out when the
+# backend creates every space.
+# [personal_space]
+# kind = "personal"
+# mode = "readable"   # or "private"
+
 [admin]
 # Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
 # token = "..."

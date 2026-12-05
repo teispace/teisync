@@ -41,12 +41,12 @@ use teisync_foundation::{
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
 use teisync_storage::{
-    BatchEntry, CommitBatch, KnownOutcome, Limit, MemberState, NewChange, RecordKey, Rejection, SpaceInfo, SpaceMode,
-    SpaceWrite, StoreError, SyncStore,
+    BatchEntry, CommitBatch, KnownOutcome, Limit, Member, MemberState, NewChange, NewSpace, RecordKey, Rejection,
+    SpaceInfo, SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 
-/// Limits and sizes.
-#[derive(Clone, Copy, Debug)]
+/// Limits, sizes and per-account defaults.
+#[derive(Clone, Debug)]
 pub struct Config {
     /// Changes per pull page.
     pub pull_rows: u32,
@@ -57,11 +57,29 @@ pub struct Config {
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
     /// local development).
     pub require_device_keys: bool,
+    /// When set, every account gets its personal space ([`SpaceId::personal`]) at its first handshake, with the
+    /// account as its admin.
+    pub personal_space: Option<PersonalSpace>,
+}
+
+/// The kind and mode of the personal spaces a server creates.
+#[derive(Clone, Debug)]
+pub struct PersonalSpace {
+    /// The app-defined kind (`personal`).
+    pub kind: String,
+    /// Readable or private; server mode makes no sense for a personal space.
+    pub mode: SpaceMode,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { pull_rows: 500, pull_bytes: 1 << 20, inline_publish_bytes: 4096, require_device_keys: true }
+        Self {
+            pull_rows: 500,
+            pull_bytes: 1 << 20,
+            inline_publish_bytes: 4096,
+            require_device_keys: true,
+            personal_space: None,
+        }
     }
 }
 
@@ -179,8 +197,26 @@ impl<S: SyncStore> Server<S> {
                 "the server's schema is older than the app's".into(),
             ));
         }
-        let spaces: Vec<SpaceId> =
+        let mut spaces: Vec<SpaceId> =
             self.store.account_spaces(tenant, account).await?.into_iter().map(|(s, _)| s).collect();
+        if let Some(p) = &self.config.personal_space {
+            let id = SpaceId::personal(tenant, account);
+            if !spaces.contains(&id) {
+                let ns = NewSpace {
+                    id,
+                    kind: p.kind.clone(),
+                    mode: p.mode,
+                    parent: None,
+                    created_ms: i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX),
+                    members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
+                };
+                match self.store.create_space(tenant, ns).await {
+                    // Another device of the account made it first.
+                    Ok(()) | Err(StoreError::SpaceExists) => spaces.push(id),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let sign_key = self.store.device_key(tenant, account, *device).await?.map(SignPublic);
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), spaces: spaces.clone() }];
