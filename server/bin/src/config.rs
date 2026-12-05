@@ -47,6 +47,8 @@ pub(crate) struct Config {
     #[serde(default)]
     pub timeouts: Timeouts,
     #[serde(default)]
+    pub connection: Connection,
+    #[serde(default)]
     pub shutdown: Shutdown,
     /// Server-issued sessions (`/v1/auth/*`); absent turns them off.
     pub sessions: Option<SessionsConfig>,
@@ -121,11 +123,88 @@ fn default_pool() -> usize {
     16
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Bus {
     /// `redis://…` for Valkey; absent for a single node. `TEISYNC_BUS_URL` overrides it.
     pub url: Option<String>,
+    /// Events each topic holds on this node for its slowest local subscriber; one further behind loses them and
+    /// re-reads from storage.
+    #[serde(default = "default_bus_capacity")]
+    pub capacity: usize,
+}
+
+impl Default for Bus {
+    fn default() -> Self {
+        Self { url: None, capacity: default_bus_capacity() }
+    }
+}
+
+const fn default_bus_capacity() -> usize {
+    teisync_bus::DEFAULT_CAPACITY
+}
+
+/// What one sync connection may hold in memory (`teisync_gateway::Bounds`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Connection {
+    /// Frames waiting to go to a device.
+    pub send_queue_frames: usize,
+    /// Bytes waiting to go to a device.
+    pub send_queue_bytes: usize,
+    /// A device that leaves the queue full, or a socket write pending, this long is closed as too slow.
+    pub slow_send_secs: u64,
+    /// Frames read from a device and waiting to be answered.
+    pub receive_queue_frames: usize,
+    /// Live subscriptions (windows) per connection.
+    pub max_subscriptions: usize,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        let d = teisync_gateway::Bounds::default();
+        Self {
+            send_queue_frames: d.send_frames,
+            send_queue_bytes: d.send_bytes,
+            slow_send_secs: d.slow_send.as_secs(),
+            receive_queue_frames: d.receive_frames,
+            max_subscriptions: d.max_subscriptions,
+        }
+    }
+}
+
+impl Connection {
+    /// The gateway's bounds, or why they can't work. `max_frame` is the largest frame a device may send.
+    pub(crate) fn core(&self, max_frame: usize) -> Result<teisync_gateway::Bounds, ConfigError> {
+        if !(16..=65_536).contains(&self.send_queue_frames) {
+            return Err(ConfigError::Invalid("connection.send_queue_frames: 16 to 65536".into()));
+        }
+        if !(64 << 10..=1 << 30).contains(&self.send_queue_bytes) {
+            return Err(ConfigError::Invalid("connection.send_queue_bytes: 65536 to 1073741824".into()));
+        }
+        if !(1..=300).contains(&self.slow_send_secs) {
+            return Err(ConfigError::Invalid("connection.slow_send_secs: 1 to 300".into()));
+        }
+        if !(1..=1024).contains(&self.receive_queue_frames) {
+            return Err(ConfigError::Invalid("connection.receive_queue_frames: 1 to 1024".into()));
+        }
+        // Inbound memory per connection is at most this many of the largest frames.
+        if self.receive_queue_frames.saturating_mul(max_frame) > 1 << 30 {
+            return Err(ConfigError::Invalid(
+                "connection.receive_queue_frames times limits.max_frame_bytes must stay within 1 GiB".into(),
+            ));
+        }
+        if !(1..=10_000).contains(&self.max_subscriptions) {
+            return Err(ConfigError::Invalid("connection.max_subscriptions: 1 to 10000".into()));
+        }
+        Ok(teisync_gateway::Bounds {
+            send_frames: self.send_queue_frames,
+            send_bytes: self.send_queue_bytes,
+            slow_send: Duration::from_secs(self.slow_send_secs),
+            receive_frames: self.receive_queue_frames,
+            max_subscriptions: self.max_subscriptions,
+        })
+    }
 }
 
 /// Every account gets its personal space at its first handshake.
@@ -441,7 +520,11 @@ impl Config {
         if tracing_subscriber::EnvFilter::try_new(&c.log.level).is_err() {
             return Err(ConfigError::Invalid(format!("log.level {:?} is not a valid filter", c.log.level)));
         }
-        c.limits.core()?;
+        let limits = c.limits.core()?;
+        c.connection.core(limits.max_frame_bytes)?;
+        if !(16..=1 << 20).contains(&c.bus.capacity) {
+            return Err(ConfigError::Invalid("bus.capacity: 16 to 1048576".into()));
+        }
         c.timeouts.check()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
@@ -500,5 +583,42 @@ impl Tenant {
             t.leeway_secs = l;
         }
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn the_example_configuration_parses_with_its_bounds() {
+        let c: Config = toml::from_str(include_str!("../../../deploy/teisync.example.toml")).unwrap();
+        let limits = c.limits.core().unwrap();
+        assert_eq!(c.connection.core(limits.max_frame_bytes).unwrap(), teisync_gateway::Bounds::default());
+        assert_eq!(c.bus.capacity, teisync_bus::DEFAULT_CAPACITY);
+    }
+
+    #[test]
+    fn connection_bounds_are_checked() {
+        let ok = Connection::default();
+        assert!(ok.core(8 << 20).is_ok());
+        let bad = [
+            Connection { send_queue_frames: 1, ..Connection::default() },
+            Connection { send_queue_bytes: 1024, ..Connection::default() },
+            Connection { slow_send_secs: 0, ..Connection::default() },
+            Connection { receive_queue_frames: 0, ..Connection::default() },
+            Connection { max_subscriptions: 0, ..Connection::default() },
+        ];
+        for c in bad {
+            assert!(c.core(8 << 20).is_err(), "{c:?}");
+        }
+        // 256 frames of 16 MiB could hold 4 GiB of one device's frames.
+        let deep = Connection { receive_queue_frames: 256, ..Connection::default() };
+        assert!(deep.core(16 << 20).is_err());
+        let set: Connection = toml::from_str("send_queue_bytes = 1048576\nslow_send_secs = 5").unwrap();
+        let b = set.core(8 << 20).unwrap();
+        assert_eq!((b.send_bytes, b.slow_send), (1 << 20, Duration::from_secs(5)));
     }
 }

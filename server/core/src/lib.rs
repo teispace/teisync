@@ -783,7 +783,11 @@ pub struct Have {
 impl Have {
     /// From a subscription's fields. A filter this server can't read counts as none (everything is sent).
     pub fn new(exact: impl IntoIterator<Item = u64>, filter: &[u8]) -> Self {
-        Self { exact: exact.into_iter().collect(), filter: teisync_foundation::Bloom::from_bytes(filter) }
+        // A window lists at most MAX_WINDOW records; fingerprints past that can't match.
+        Self {
+            exact: exact.into_iter().take(MAX_WINDOW).collect(),
+            filter: teisync_foundation::Bloom::from_bytes(filter),
+        }
     }
 
     /// Exactly these fingerprints.
