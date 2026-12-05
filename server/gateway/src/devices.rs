@@ -7,7 +7,8 @@
 //!   "created_ms", "revoked_ms"}]}`. The account checks each certificate itself (they are signed by its
 //!   identity); a device that revokes another hands the account's new box key to the active ones.
 //! - `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone): its key stops working,
-//!   its open connections close, and it can't connect again (204, or 404 when it wasn't active).
+//!   its server-issued sessions end (refresh tokens bound to it stop working), its open connections close, and it
+//!   can't connect again (204, or 404 when there was neither an active registration nor a session to end).
 
 use std::sync::Arc;
 

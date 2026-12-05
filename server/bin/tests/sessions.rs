@@ -77,20 +77,30 @@ refresh_ttl_secs = 86400
     assert_ne!(s2["refresh_token"], r1);
     assert!(signed_in(&addr, s2["access_token"].as_str().unwrap()).await);
 
-    // Reusing the spent one means someone has a copy: the whole sign-in ends, the new token too.
-    assert_eq!(post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r1 })).await.0, 401);
+    // The device lost that answer and sends the spent token again at once: the very same pair, nothing new.
+    let (status, _, again) = post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r1 })).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!((&again["refresh_token"], &again["access_token"]), (&s2["refresh_token"], &s2["access_token"]));
+
+    // The new token works and moves on.
     let r2 = s2["refresh_token"].clone();
-    assert_eq!(post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r2 })).await.0, 401);
+    let (status, _, s3) = post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r2 })).await;
+    assert_eq!(status, 200, "{s3}");
+
+    // Reusing a token whose successor was used means someone has a copy: the whole sign-in ends, the newest too.
+    assert_eq!(post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r1 })).await.0, 401);
+    let r3 = s3["refresh_token"].clone();
+    assert_eq!(post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r3 })).await.0, 401);
 
     // The tenant's second issuer works too; sign-out ends that sign-in.
-    let (status, _, s3) =
+    let (status, _, s4) =
         post(&addr, "/v1/auth/exchange", &serde_json::json!({ "id_token": other_token(&subject("ben")) })).await;
-    assert_eq!(status, 200, "{s3}");
-    assert!(signed_in(&addr, s3["access_token"].as_str().unwrap()).await);
-    let r3 = s3["refresh_token"].clone();
-    assert_eq!(post(&addr, "/v1/auth/logout", &serde_json::json!({ "refresh_token": r3 })).await.0, 204);
-    assert_eq!(post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r3 })).await.0, 401);
-    assert_eq!(post(&addr, "/v1/auth/logout", &serde_json::json!({ "refresh_token": r3 })).await.0, 204, "again");
+    assert_eq!(status, 200, "{s4}");
+    assert!(signed_in(&addr, s4["access_token"].as_str().unwrap()).await);
+    let r4 = s4["refresh_token"].clone();
+    assert_eq!(post(&addr, "/v1/auth/logout", &serde_json::json!({ "refresh_token": r4 })).await.0, 204);
+    assert_eq!(post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": r4 })).await.0, 401);
+    assert_eq!(post(&addr, "/v1/auth/logout", &serde_json::json!({ "refresh_token": r4 })).await.0, 204, "again");
 
     // Refused: a session for a session, a forged ID token, a bad device, garbage refresh tokens.
     let (status, _, _) = post(&addr, "/v1/auth/exchange", &serde_json::json!({ "id_token": access })).await;

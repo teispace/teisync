@@ -414,8 +414,8 @@ signed.
   its device keys, and every ciphertext the server holds. Data sealed under an epoch started by the revocation is
   safe from it: that epoch's key is wrapped only to other accounts' box keys and to this account's new box key,
   whose seed is sealed only to devices it isn't. The server sees seeds and keys only sealed. Limits: (a) it holds
-  the AIK, so it must also lose its sign-in (session revocation at the server and the identity provider): one that
-  can still sign in as the account can register a new device certificate, which the next grant would include, or
+  the AIK, so it must also lose its sign-in: removing the device ends its server sessions (§8.3), and the identity
+  provider must stop it too. One that can still sign in as the account can register a new device certificate, which the next grant would include, or
   publish a box key of its own; only a new ARK ("lock everything") removes the AIK, and that is later work. (b)
   Writes a remaining device seals before the rotation reaches it use the old epoch. (c) The server can withhold a
   grant or a rotation (availability, not secrecy), and a server colluding with the revoked device can replay its
@@ -557,6 +557,12 @@ Change capture from an app's existing database (Postgres logical replication, My
   an opaque refresh token (about 60 days). Refreshing (`/v1/auth/refresh`) rotates it; a rotated token used again
   ends its whole family (theft detection, as in OAuth 2.0 Security BCP §4.14); `/v1/auth/logout` ends it. The server
   stores only SHA-256 of a refresh token's random part. A session token can't be exchanged for another.
+  - **Grace window:** a rotated token's successor is an HMAC of it under a key derived from the session key, so a
+    device that lost the answer and sends the old token again within 30 s, while the successor is unused, gets the
+    same pair back. Later, or after the successor was used, reuse ends the family as above.
+  - **Removing a device** (`DELETE /v1/devices/{id}`) ends every session bound to it and closes its connections;
+    a removed registered device can't refresh or sign in bound to its id again. A member removed from a space leaves
+    its live topic at once on every open connection, and the presence it shared there clears.
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
@@ -911,5 +917,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §7.3: revoking a device moves the account to a random box key (`AccountBox`, `SetBox`) and starts a new epoch in its spaces; members may rotate after their own `SetBox` | A revoked device holds the ARK, so the ABK can't leave it out (#45, T5) |
+| 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
