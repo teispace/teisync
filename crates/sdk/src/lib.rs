@@ -133,6 +133,7 @@ pub struct Config {
     clock: Arc<dyn Clock>,
     account: Option<Arc<keys::AccountKeys>>,
     server: Option<String>,
+    window_ttl: std::time::Duration,
     #[cfg(feature = "files")]
     files: Option<FilesConfig>,
 }
@@ -154,9 +155,18 @@ impl Config {
             clock: Arc::new(SystemClock),
             account: None,
             server: None,
+            window_ttl: std::time::Duration::from_millis(teisync_store::WINDOW_TTL_MS),
             #[cfg(feature = "files")]
             files: None,
         }
+    }
+
+    /// How long a record from a window (a feed post, say) stays on the device after no window lists it, so it still
+    /// reads offline once the feed moves on. Default 7 days; records in spaces synced in full are never evicted.
+    #[must_use]
+    pub fn window_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.window_ttl = ttl;
+        self
     }
 
     /// The signed-in account's keys, for private spaces. The host keeps the account root key in the platform's
@@ -298,6 +308,7 @@ impl Client {
             Some(p) => Store::open(p, config.schema.clone(), config.clock.clone())?,
             None => Store::open_in_memory(config.schema.clone(), config.clock.clone())?,
         };
+        store.set_window_ttl(u64::try_from(config.window_ttl.as_millis()).unwrap_or(u64::MAX));
         let (changes, _) = broadcast::channel(256);
         let tx = changes.clone();
         store.on_change(move |tags| {
