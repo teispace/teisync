@@ -13,6 +13,13 @@ pub fn fingerprint(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// The wrapping sum of fingerprints **[frozen]**: a window's checksum (design §6.4). Order doesn't matter, so both
+/// sides can compute it from sets.
+#[must_use]
+pub fn fingerprint_sum(fps: impl IntoIterator<Item = u64>) -> u64 {
+    fps.into_iter().fold(0, u64::wrapping_add)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

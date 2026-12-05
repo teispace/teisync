@@ -298,3 +298,37 @@ fn a_server_asking_to_wait_is_obeyed() {
     let acts = idle.handle(&mut d.store, 9_000, Event::Connected).unwrap();
     assert_eq!(acts, [Action::Close]);
 }
+
+/// A window whose checksum the device can't match (its filter let the server skip a record it doesn't hold) is
+/// asked for once more with exact fingerprints; a second mismatch is taken as is, so it can't loop.
+#[test]
+fn a_window_checksum_mismatch_asks_again_exactly_once() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 5)];
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    let d = &mut devs[0];
+    let id = d.store.subscribe("feed", &BTreeMap::new()).unwrap();
+    let space = SpaceId::new_v7(1);
+    let rec = teisync_foundation::RecordId::new_v7(1);
+    let window = |checksum| Incoming::Window {
+        id,
+        space,
+        list_version: 1,
+        ids: vec![(teisync_foundation::CollectionId(1), rec)],
+        records: vec![],
+        checksum,
+    };
+    let resubscribes = |acts: &[Action]| {
+        acts.iter()
+            .filter(|a| matches!(a, Action::Send(Outgoing::Subscribe { have_filter, .. }) if have_filter.is_empty()))
+            .count()
+    };
+    let acts = d.engine.handle(&mut d.store, 1_001, Event::Received(window(42))).unwrap();
+    assert_eq!(resubscribes(&acts), 1, "asked again with exact fingerprints: {acts:?}");
+    let acts = d.engine.handle(&mut d.store, 1_002, Event::Received(window(42))).unwrap();
+    assert_eq!(resubscribes(&acts), 0, "not twice");
+    // A matching (or absent) checksum asks nothing.
+    let acts = d.engine.handle(&mut d.store, 1_003, Event::Received(window(0))).unwrap();
+    assert_eq!(resubscribes(&acts), 0);
+}

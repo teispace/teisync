@@ -49,11 +49,26 @@ pub struct Subscription {
     /// Its parameters.
     pub params: BTreeMap<String, Value>,
     /// Fingerprints of the window records this device holds, so the server sends only what changed.
-    pub have: Vec<u64>,
+    pub held: Vec<u64>,
 }
 
-/// At most this many fingerprints go with a subscription (8 bytes each).
-const MAX_HAVE: usize = 2_000;
+impl Subscription {
+    /// What to tell the server it holds, as `(have, have_filter)`: exact fingerprints for a short list, else a
+    /// Bloom filter (about 10 bits a record instead of 64). `exact` forces the list, after a window's checksum
+    /// showed the filter was wrong.
+    pub fn have(&self, exact: bool) -> (Vec<u64>, Vec<u8>) {
+        if exact || self.held.len() <= EXACT_UP_TO {
+            (self.held.clone(), Vec::new())
+        } else {
+            (Vec::new(), teisync_foundation::Bloom::of(&self.held).to_bytes())
+        }
+    }
+}
+
+/// At most this many fingerprints are kept per subscription (a window lists at most 1,000 records).
+const MAX_HELD: usize = 2_000;
+/// Lists up to this long go as exact fingerprints; longer ones as a Bloom filter.
+const EXACT_UP_TO: usize = 16;
 
 type Ids = Vec<(u32, [u8; 16])>;
 
@@ -158,15 +173,15 @@ impl Store {
             self.conn.prepare_cached("SELECT state FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
         let mut out = Vec::with_capacity(raw.len());
         for (id, stream, params, space, ids) in raw {
-            let mut have = Vec::new();
+            let mut held = Vec::new();
             if let (Some(space), Some(ids)) = (space, ids) {
-                for (coll, rec) in dec::<Ids>(&ids)?.into_iter().take(MAX_HAVE) {
+                for (coll, rec) in dec::<Ids>(&ids)?.into_iter().take(MAX_HELD) {
                     let state: Option<Vec<u8>> =
                         base.query_row(params![space, coll, rec.as_slice()], |r| r.get(0)).optional()?;
-                    have.extend(state.map(|b| teisync_foundation::fingerprint(&b)));
+                    held.extend(state.map(|b| teisync_foundation::fingerprint(&b)));
                 }
             }
-            out.push(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)?, have });
+            out.push(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)?, held });
         }
         Ok(out)
     }
@@ -223,6 +238,29 @@ impl Store {
         let mut tags = tags;
         tags.merge(evicted);
         Ok(tags)
+    }
+
+    /// The checksum of a subscription's window as this device holds it: the sum of the fingerprints of the listed
+    /// records' confirmed states ([`teisync_foundation::fingerprint_sum`]). Equal to the server's when the device
+    /// holds every listed record in the server's version.
+    pub fn window_checksum(&self, id: u64) -> Result<u64, StoreError> {
+        type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
+        let raw: Option<Raw> = self
+            .conn
+            .row("SELECT space, ids FROM _ts_sub WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((Some(space), Some(ids))) = raw else { return Ok(0) };
+        let mut base =
+            self.conn.prepare_cached("SELECT state FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
+        let mut fps = Vec::new();
+        for (coll, rec) in dec::<Ids>(&ids)? {
+            let state: Option<Vec<u8>> =
+                base.query_row(params![space, coll, rec.as_slice()], |r| r.get(0)).optional()?;
+            fps.extend(state.map(|b| teisync_foundation::fingerprint(&b)));
+        }
+        Ok(teisync_foundation::fingerprint_sum(fps))
     }
 
     /// The server refused a subscription.
