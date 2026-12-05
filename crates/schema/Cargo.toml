@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 thiserror.workspace = true

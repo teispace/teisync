@@ -233,6 +233,18 @@ impl Store {
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
         let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
+        if self.syncs_by_rules(space)? {
+            // In a space that syncs by rules, what this device wrote stays while a subscription selects it (or a
+            // window lists it); otherwise until the next stream status, or the window TTL if none comes.
+            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+            let mut st = self.conn.prepare_cached(
+                "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+            )?;
+            for (coll, rec) in cs.ops.iter().filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+                st.execute(params![space.as_bytes(), coll.0, rec.as_bytes(), now])?;
+            }
+        }
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 
@@ -271,9 +283,25 @@ impl Store {
 
     /// Up to `limit` pending change sets of `space`, oldest first (upload is FIFO per space).
     pub fn pending(&self, space: SpaceId, limit: usize) -> Result<Vec<ChangeSet>, StoreError> {
+        self.pending_within(space, limit, usize::MAX)
+    }
+
+    /// The oldest pending change sets of `space`: at most `limit` of them, and no more than `max_bytes` of stored
+    /// bodies in all, except that the first always comes (so one large change still goes, alone). Rows past the
+    /// budget are never read.
+    pub fn pending_within(&self, space: SpaceId, limit: usize, max_bytes: usize) -> Result<Vec<ChangeSet>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n LIMIT ?2")?;
-        let rows = st.query_map(params![space.as_bytes(), limit as i64], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|b| dec(&b?)).collect()
+        let mut rows = st.query(params![space.as_bytes(), limit as i64])?;
+        let (mut out, mut bytes) = (Vec::new(), 0usize);
+        while let Some(row) = rows.next()? {
+            let body: Vec<u8> = row.get(0)?;
+            bytes = bytes.saturating_add(body.len());
+            if !out.is_empty() && bytes > max_bytes {
+                break;
+            }
+            out.push(dec(&body)?);
+        }
+        Ok(out)
     }
 
     /// Spaces with pending changes.

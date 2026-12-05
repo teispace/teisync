@@ -1,4 +1,5 @@
-//! The device store: local writes (one per transaction and batched), reads, and applying remote changes.
+//! The device store: local writes (one per transaction and batched), reads, the outbox, and applying remote
+//! changes.
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 
 use std::hint::black_box;
@@ -97,6 +98,28 @@ fn reads(c: &mut Criterion) {
     g.finish();
 }
 
+fn outbox(c: &mut Criterion) {
+    let space = SpaceId::new_v7(1);
+    let mut s = Store::open_in_memory(schema(), Arc::new(Wall)).unwrap();
+    let body = prose(200, 3);
+    for i in 0..1000 {
+        s.write(space, |w| {
+            w.create("note", [("title", Value::Text(format!("Note {i}"))), ("body", body.clone().into())])
+        })
+        .unwrap();
+    }
+    let mut g = c.benchmark_group("store/outbox");
+    g.throughput(Throughput::Elements(100));
+    // What the engine reads for one push: 100 changes, within the 1 MiB budget.
+    g.bench_function("next push: 100 of 1k waiting, byte budget", |b| {
+        b.iter(|| black_box(s.pending_within(space, 100, 1 << 20).unwrap()));
+    });
+    g.bench_function("next push: 100 of 1k waiting, no budget", |b| {
+        b.iter(|| black_box(s.pending(space, 100).unwrap()));
+    });
+    g.finish();
+}
+
 fn remote(c: &mut Criterion) {
     let space = SpaceId::new_v7(1);
     let mut g = c.benchmark_group("store/apply_remote");
@@ -133,5 +156,5 @@ fn remote(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, writes, reads, remote);
+criterion_group!(benches, writes, reads, outbox, remote);
 criterion_main!(benches);

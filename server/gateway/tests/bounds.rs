@@ -216,6 +216,7 @@ async fn live_subscriptions_per_connection_are_capped() {
         params: BTreeMap::new(),
         have: Vec::new(),
         have_filter: Vec::new(),
+        positions: Vec::new(),
     };
     let mut answers = Vec::new();
     for id in 1..=3 {

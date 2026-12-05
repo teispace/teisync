@@ -1,4 +1,4 @@
-//! Events for the app's backend (design §8.4): what happened in teisync, written to a durable outbox in the same
+//! Events for the app's backend (design §8.5): what happened in teisync, written to a durable outbox in the same
 //! transaction as the write it reports, so an event is never lost and never sent for a write that rolled back.
 //!
 //! A *feed* is one consumer: a webhook endpoint the server posts to, or a backend that pulls. Each feed is

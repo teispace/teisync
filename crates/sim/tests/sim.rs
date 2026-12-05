@@ -35,6 +35,8 @@ fn seeds_converge_without_losing_writes() {
                             let mut t = totals.lock().unwrap();
                             t.writes += r.writes;
                             t.private_writes += r.private_writes;
+                            t.board_writes += r.board_writes;
+                            t.board_held += r.board_held;
                             t.logged += r.logged;
                             t.frames += r.frames;
                             t.cuts += r.cuts;
@@ -51,10 +53,12 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} to a space synced by rules; {} tasks held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
+        t.board_writes,
+        t.board_held,
         t.logged,
         t.frames,
         t.cuts,

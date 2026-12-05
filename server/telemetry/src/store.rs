@@ -7,11 +7,11 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::{
-    AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
-    FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewOutboxEvent, NewSession,
-    NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow,
-    SyncStore,
+    AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
+    CommitOutcome, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member,
+    MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow,
+    ScannedRecord, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -129,6 +129,41 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         limit: u32,
     ) -> Result<SnapshotPage, StoreError> {
         timed("snapshot_page", self.0.snapshot_page(t, s, coll, after, limit)).await
+    }
+
+    async fn bucket_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        b: BucketId,
+        read: BucketRead,
+    ) -> Result<BucketPage, StoreError> {
+        timed("bucket_page", self.0.bucket_page(t, s, b, read)).await
+    }
+
+    async fn bucket_index(&self, t: TenantId, s: SpaceId, rows: &[(BucketUpsert, Seq)]) -> Result<(), StoreError> {
+        timed("bucket_index", self.0.bucket_index(t, s, rows)).await
+    }
+
+    async fn records_scan(
+        &self,
+        coll: CollectionId,
+        after: Option<(TenantId, SpaceId, RecordId)>,
+        limit: u32,
+    ) -> Result<Vec<ScannedRecord>, StoreError> {
+        timed("records_scan", self.0.records_scan(coll, after, limit)).await
+    }
+
+    async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
+        timed("rules_built", self.0.rules_built()).await
+    }
+
+    async fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        timed("rule_built", self.0.rule_built(rule, now_ms)).await
+    }
+
+    async fn rules_retire(&self, keep: &[[u8; 16]]) -> Result<u64, StoreError> {
+        timed("rules_retire", self.0.rules_retire(keep)).await
     }
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {

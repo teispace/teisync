@@ -1,4 +1,4 @@
-//! The event worker (design §8.4): posts each webhook feed's events to its URL, signed, retrying with backoff until
+//! The event worker (design §8.5): posts each webhook feed's events to its URL, signed, retrying with backoff until
 //! they are taken or run out of attempts; keeps the feeds and their backlogs fresh in the core, so a full feed
 //! drops or blocks; deletes old delivered events and dead letters; and reports each feed's backlog as metrics and
 //! warnings.

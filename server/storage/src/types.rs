@@ -6,7 +6,7 @@ use std::time::Duration;
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
-pub use teisync_foundation::{SpaceMode, SpaceStatus};
+pub use teisync_foundation::{BucketId, BucketPos, SpaceMode, SpaceStatus};
 
 /// What a backend can hold in one call. The engine splits batches to fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +246,74 @@ pub struct RecordRow {
     pub body: Vec<u8>,
 }
 
+/// A record's membership of one bucket of a sync rule (design §6.3), written with a commit. The store stamps it
+/// with the commit's head, so a device reading the bucket from an older position gets it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BucketUpsert {
+    /// The bucket.
+    pub bucket: BucketId,
+    /// The rule (stream definition) the bucket belongs to.
+    pub rule: [u8; 16],
+    /// The record.
+    pub key: RecordKey,
+    /// Whether the record is in the bucket now (`false`: it left, and devices holding it drop it).
+    pub present: bool,
+    /// The value of the rule's `since` field, for time windows.
+    pub sort: Option<i64>,
+}
+
+/// One row of a bucket, as read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BucketRow {
+    /// The record.
+    pub key: RecordKey,
+    /// The commit that last put it in or took it out.
+    pub seq: Seq,
+    /// Whether it is in the bucket.
+    pub present: bool,
+    /// The rule's `since` field value.
+    pub sort: Option<i64>,
+    /// The record's materialised state, when it is in the bucket.
+    pub body: Option<Vec<u8>>,
+}
+
+/// What to read of a bucket.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BucketRead {
+    /// Rows after this position.
+    pub after: BucketPos,
+    /// Only rows in the bucket (a device starting from nothing has nothing to drop).
+    pub present_only: bool,
+    /// Only rows whose `since` value is at least this (with `present_only`).
+    pub min_sort: Option<i64>,
+    /// Page size.
+    pub limit: Limit,
+}
+
+/// A page of a bucket.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BucketPage {
+    /// Rows in `(seq, coll, rec)` order.
+    pub rows: Vec<BucketRow>,
+    /// The space's head, read before the rows: once nothing more follows, the device is complete up to here.
+    pub head: Seq,
+    /// The space's floor: removals below it were pruned, so a device positioned below it starts over.
+    pub floor: Seq,
+    /// Whether more rows follow the last one.
+    pub more: bool,
+}
+
+/// A materialised record found by a scan across tenants (rebuilding a new rule's buckets).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScannedRecord {
+    /// Its tenant.
+    pub tenant: TenantId,
+    /// Its space.
+    pub space: SpaceId,
+    /// The record.
+    pub row: RecordRow,
+}
+
 /// A named outbox feed: one consumer of events (a webhook endpoint, or a backend that pulls). Each feed has its own
 /// copy of every event it takes, with its own delivery state.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -403,6 +471,8 @@ pub struct CommitBatch {
     pub members: Vec<Member>,
     /// Outbox events, written in the same transaction.
     pub outbox: Vec<NewOutboxEvent>,
+    /// Sync rule bucket rows (design §6.3), stamped with the commit's head.
+    pub buckets: Vec<BucketUpsert>,
 }
 
 impl CommitBatch {

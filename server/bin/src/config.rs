@@ -54,7 +54,7 @@ pub(crate) struct Config {
     pub shutdown: Shutdown,
     /// Server-issued sessions (`/v1/auth/*`); absent turns them off.
     pub sessions: Option<SessionsConfig>,
-    /// Events for the app's backend: webhooks and pull feeds (design §8.4).
+    /// Events for the app's backend: webhooks and pull feeds (design §8.5).
     #[serde(default)]
     pub events: EventsConfig,
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
@@ -110,7 +110,7 @@ impl SessionsConfig {
     }
 }
 
-/// Events for the app's backend (design §8.4). Feeds listed here are written to storage at start; the admin API
+/// Events for the app's backend (design §8.5). Feeds listed here are written to storage at start; the admin API
 /// may add more.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]

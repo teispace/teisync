@@ -129,8 +129,10 @@ fn every_message_survives_the_wire() {
         params: [("key".to_owned(), teisync_foundation::Value::from("post"))].into(),
         have: vec![1, 2],
         have_filter: teisync_foundation::Bloom::of(&[7, 8, 9]).to_bytes(),
+        positions: vec![],
     };
     assert_eq!(to_server(&mut c, &mut s, sub.clone()), ClientFrame::Msg(sub));
+
     let window = Incoming::Window {
         id: 3,
         space,
@@ -148,6 +150,56 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" } }
 "#;
+
+#[test]
+fn sync_rule_messages_survive_the_wire() {
+    // Sync-rule streams: positions up, bucket pages and the stream status down.
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let space = SpaceId::new_v7(1);
+    let bucket = teisync_foundation::BucketId([0x5a; 16]);
+    let inside = teisync_foundation::BucketPos::inside(Seq(4), CollectionId(1), RecordId::new_v7(2)).based(Seq(3));
+    let sub = Outgoing::Subscribe {
+        id: 4,
+        stream: "my_open_tasks".into(),
+        params: [("team".to_owned(), teisync_foundation::Value::from("blue"))].into(),
+        have: vec![],
+        have_filter: vec![],
+        positions: vec![(space, bucket, inside), (SpaceId::new_v7(2), bucket, teisync_foundation::BucketPos::START)],
+    };
+    assert_eq!(to_server(&mut c, &mut s, sub.clone()), ClientFrame::Msg(sub));
+    for m in [
+        Incoming::Rows {
+            id: 4,
+            space,
+            bucket,
+            after: inside,
+            upto: teisync_foundation::BucketPos::at(Seq(9)),
+            records: vec![teisync_merge::Record::new(CollectionId(1), RecordId::new_v7(3))],
+            removed: vec![(CollectionId(1), RecordId::new_v7(4))],
+            reset: false,
+            more: true,
+        },
+        Incoming::Rows {
+            id: 4,
+            space,
+            bucket,
+            after: teisync_foundation::BucketPos::START,
+            upto: teisync_foundation::BucketPos::at(Seq(1)),
+            records: vec![],
+            removed: vec![],
+            reset: true,
+            more: false,
+        },
+        Incoming::StreamStatus {
+            id: 4,
+            buckets: vec![(space, bucket)],
+            since: Some((teisync_foundation::FieldTag(3), 90 * 86_400_000)),
+        },
+        Incoming::StreamStatus { id: 5, buckets: vec![], since: None },
+    ] {
+        assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
+    }
+}
 
 /// A keyring that holds `space`'s epoch 1 key and the writer's public key.
 fn keyring(space: SpaceId, writer: DeviceId) -> MemoryKeyring {
