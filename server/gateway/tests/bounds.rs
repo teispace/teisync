@@ -133,6 +133,9 @@ fn noise(bytes: usize) -> String {
     s
 }
 
+/// Pull requests the slow device sends, each answered with a page of about half a MiB.
+const PULLS: usize = 80;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_that_does_not_read_is_closed_as_slow() {
     let slow_send = Duration::from_millis(300);
@@ -158,34 +161,31 @@ async fn a_device_that_does_not_read_is_closed_as_slow() {
         "the writer's notes reached the server"
     );
 
-    // A device asks for the whole space again and again, and never reads the answers: about 40 MB of pages.
+    // A device asks for the whole space again and again, and never reads the answers: some 40 MB of pages, more
+    // than any socket buffers.
     let (mut ws, mut codec) = raw(&f).await;
-    for _ in 0..20 {
+    for _ in 0..PULLS {
         send(&mut ws, &mut codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
     }
-    tokio::time::sleep(slow_send * 4).await;
-
-    // The server gave up on it: what it reads now ends long before the 20 answers, with the 1013 close or a
-    // dropped socket.
-    let mut pages = 0;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
-            Some(Ok(Message::Binary(b))) => {
-                if let Some(Incoming::Changes { .. }) = codec.decode(decode_frame(&b).unwrap()).unwrap() {
-                    pages += 1;
-                }
-            }
-            Some(Ok(Message::Close(Some(c)))) => {
-                assert_eq!(u16::from(c.code), 1013, "try again later");
-                break;
-            }
-            Some(Ok(Message::Close(None)) | Err(_)) | None => break,
-            Some(Ok(_)) => {}
+    let slow = || teisync_telemetry::metrics().encode().contains("teisync_connections_closed_total{reason=\"slow\"}");
+    for _ in 0..500 {
+        if slow() {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(pages < 20, "the server kept queueing for a device that doesn't read ({pages} pages)");
-    let text = teisync_telemetry::metrics().encode();
-    assert!(text.contains("teisync_connections_closed_total{reason=\"slow\"}"), "{text}");
+    assert!(slow(), "the server never gave up on a device that doesn't read");
+
+    // And dropped its socket (the 1013 close frame can't reach a device that doesn't read): writing to it fails.
+    let mut dropped = false;
+    for _ in 0..50 {
+        if ws.send(Message::Ping(vec![1].into())).await.is_err() {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(dropped, "the slow device's socket is still open");
 
     // A device that reads keeps working.
     let (mut ws, mut codec) = raw(&f).await;
