@@ -50,6 +50,9 @@ struct State {
     epochs: BTreeMap<(SpaceId, u32), EpochKey>,
     logs: BTreeMap<SpaceId, Log>,
     devices: BTreeMap<(SpaceId, DeviceId), SignPublic>,
+    /// Spaces whose posted key events this device hasn't applied yet (a removal's new epoch): no sealing until
+    /// the cursor reaches the seq.
+    holds: BTreeMap<SpaceId, Seq>,
 }
 
 /// A keyring stored in the device database.
@@ -247,6 +250,16 @@ impl StoreKeyring {
         Ok(out)
     }
 
+    /// Seals nothing in `space` until this device has applied its key events up to `upto`. A device that posts a
+    /// removal and can't apply it at once (another event came first) would otherwise seal its next writes with
+    /// the old epoch, which the removed member can still open.
+    pub fn hold(&self, space: SpaceId, upto: Seq) {
+        self.write(|s| {
+            let h = s.holds.entry(space).or_insert(upto);
+            *h = (*h).max(upto);
+        });
+    }
+
     /// The members of a space, by identity.
     pub fn members(&self, space: SpaceId) -> Vec<(SignPublic, Member)> {
         self.log(space).map(|l| l.members().collect()).unwrap_or_default()
@@ -305,7 +318,14 @@ impl Keyring for StoreKeyring {
     }
 
     fn current(&self, space: SpaceId) -> Option<EpochKey> {
-        self.read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())).flatten()
+        self.read(|s| {
+            let cursor = s.cursors.get(&space).copied().unwrap_or(Seq::ZERO);
+            if s.holds.get(&space).is_some_and(|&upto| cursor < upto) {
+                return None;
+            }
+            s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())
+        })
+        .flatten()
     }
 
     fn epoch(&self, space: SpaceId, epoch: u32) -> Option<EpochKey> {
@@ -350,10 +370,15 @@ impl Keyring for StoreKeyring {
             None => {}
         }
         store.keyring_update(space, &u)?;
-        let changed = applied.is_some();
+        let mut changed = applied.is_some();
         self.write(|s| {
             let c = s.cursors.entry(space).or_default();
             *c = (*c).max(seq);
+            // A hold lifted: writes waiting on it can be sealed now, even if this event wasn't for this device.
+            if s.holds.get(&space).is_some_and(|&upto| *c >= upto) {
+                s.holds.remove(&space);
+                changed = true;
+            }
             match applied {
                 Some(Applied::Member(_, _, log)) => {
                     s.private.insert(space);
@@ -426,6 +451,9 @@ mod tests {
 
         let remove = alice.remove_events(space, bob_keys.identity_public()).unwrap();
         let before = seq;
+        // Posted but not applied yet (another event came first): nothing is sealed with the old epoch meanwhile.
+        alice.hold(space, Seq(seq + remove.len() as u64));
+        assert!(alice.current(space).is_none(), "held until the removal is applied");
         seq = feed(&alice, &mut sa, space, &remove, seq);
         feed(&bob, &mut sb, space, &remove, before);
         assert_eq!(alice.current(space).unwrap().epoch, 1);
