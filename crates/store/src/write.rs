@@ -242,10 +242,14 @@ impl<'a> Writer<'a> {
 
     /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say), numbered
     /// one past the series' last chunk on this device. Returns the chunk's number. A write that adds a chunk adds
-    /// nothing else (other series or ops): batch a series' points into chunks of a few hundred, one write each.
+    /// nothing else (other series or ops): batch a series' points into chunks of a few hundred, one write each. A
+    /// deleted series takes no more chunks.
     pub fn append_series(&mut self, coll: &str, parent: RecordId, points: &Points) -> Result<u64, StoreError> {
         let c = crate::series::series_collection(self.schema, coll)?;
         let key = SeriesKey { coll: c.id, parent };
+        if crate::series::is_deleted(self.conn, self.space, key)? {
+            return Err(StoreError::Invalid(format!("the series of {parent} in `{coll}` was deleted")));
+        }
         let seq = crate::series::next_seq(self.conn, self.space, key)?;
         let rec = RecordId::new_v7(self.stamp.hlc.ms());
         let series = Some(SeriesChunk { parent, seq, points: points.encode() });

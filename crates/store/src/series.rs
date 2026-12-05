@@ -5,7 +5,9 @@
 //! `_meta` and no typed table. Its row holds the packed points as they travel, plus the first and last key
 //! (column 0), so a range read decodes only the chunks it overlaps. Our own chunk is visible from its write;
 //! a refused one is removed; a series delete removes every chunk of the series at once, ours still pending too
-//! (the server refuses those after the delete, see design §9b).
+//! (the server refuses those after the delete, see design §9b). The device remembers deleted series in
+//! `_ts_series_deleted`, so a chunk the server ordered before a delete, but that arrives after this device deleted
+//! the series, stays out too.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{Points, RecordId, SeriesKey, SpaceId};
@@ -71,7 +73,7 @@ pub(crate) fn series_collection<'a>(
 
 /// Applies a series op (a chunk or a delete) to the device's series table; other ops are left alone. Returns
 /// whether `op` was a series op. A chunk this device can't read (damaged points, or a collection this schema
-/// doesn't know as a series) is skipped, as every device skips it.
+/// doesn't know as a series) is skipped, as every device skips it; so is a chunk of a deleted series.
 pub(crate) fn apply(
     conn: &Connection,
     schema: &teisync_schema::Schema,
@@ -80,7 +82,7 @@ pub(crate) fn apply(
     tags: &mut ChangeTags,
 ) -> Result<bool, StoreError> {
     if let Some((key, chunk)) = op.series_chunk() {
-        if is_series(schema, key) && put(conn, space, key, op.record(), chunk)? {
+        if is_series(schema, key) && !is_deleted(conn, space, key)? && put(conn, space, key, op.record(), chunk)? {
             tags.record(space, key.coll, key.parent);
         }
         return Ok(true);
@@ -126,17 +128,36 @@ fn put(
     Ok(n > 0)
 }
 
-/// Deletes every chunk of a series; returns how many.
+/// Deletes every chunk of a series and remembers the series as deleted; returns how many chunks went.
 fn delete(conn: &Connection, space: SpaceId, key: SeriesKey) -> Result<usize, StoreError> {
-    Ok(conn.exec(
-        "DELETE FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3",
-        params![space.as_bytes(), key.coll.0, key.parent.as_bytes()],
-    )?)
+    let k = params![space.as_bytes(), key.coll.0, key.parent.as_bytes()];
+    conn.exec("INSERT OR IGNORE INTO _ts_series_deleted (space, coll, parent) VALUES (?1, ?2, ?3)", k)?;
+    Ok(conn.exec("DELETE FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3", k)?)
 }
 
-/// Removes the chunks `ops` wrote (a change the server refused, or ops a rewrite replaced).
+/// Whether the series was deleted (here, or by a change this device applied).
+pub(crate) fn is_deleted(conn: &Connection, space: SpaceId, key: SeriesKey) -> Result<bool, StoreError> {
+    Ok(conn
+        .row(
+            "SELECT 1 FROM _ts_series_deleted WHERE space = ?1 AND coll = ?2 AND parent = ?3",
+            params![space.as_bytes(), key.coll.0, key.parent.as_bytes()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Removes the chunks `ops` wrote (a change the server refused, or ops a rewrite replaced). A refused series delete
+/// stops hiding the series' chunks from elsewhere (the ones this device had are gone).
 pub(crate) fn unwrite(conn: &Connection, space: SpaceId, ops: &[Op], tags: &mut ChangeTags) -> Result<(), StoreError> {
     for op in ops {
+        if let Op::DeleteSeries { coll, parent } = op {
+            conn.exec(
+                "DELETE FROM _ts_series_deleted WHERE space = ?1 AND coll = ?2 AND parent = ?3",
+                params![space.as_bytes(), coll.0, parent.as_bytes()],
+            )?;
+            continue;
+        }
         let (Some((key, chunk)), Some(id)) = (op.series_chunk(), op.record()) else { continue };
         let n = conn.exec(
             "DELETE FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3 AND seq = ?4 AND id = ?5",

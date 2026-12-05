@@ -202,3 +202,26 @@ fn damaged_points_from_elsewhere_are_skipped() {
     b.apply_remote(space, &log).unwrap();
     assert_eq!(keys(&b, space, ride, SeriesRange::default()), Vec::<i64>::new());
 }
+
+#[test]
+fn a_chunk_ordered_before_a_delete_stays_out_once_deleted_here() {
+    let space = SpaceId::new_v7(1);
+    let (mut a, mut b) = (device(), device());
+    let mut log = Vec::new();
+    let ride = new_ride(&mut a, space);
+    a.write(space, |w| w.append_series("track", ride, &points(0, 10))).unwrap();
+    sync(&mut a, &mut b, space, &mut log);
+    // a writes another chunk; b deletes the series before it sees it. The server orders a's chunk first.
+    a.write(space, |w| w.append_series("track", ride, &points(10, 10))).unwrap();
+    b.write(space, |w| w.delete_series("track", ride)).unwrap();
+    sync(&mut a, &mut b, space, &mut log);
+    assert_eq!(keys(&b, space, ride, SeriesRange::default()), Vec::<i64>::new());
+    // A deleted series takes no more chunks here.
+    assert!(matches!(b.write(space, |w| w.append_series("track", ride, &points(20, 1))), Err(StoreError::Invalid(_))));
+    // If the server refuses the delete, chunks from elsewhere show again.
+    let pending = b.pending(space, 10).unwrap();
+    b.reject(pending[0].change_id, "forbidden", "not allowed").unwrap();
+    a.write(space, |w| w.append_series("track", ride, &points(30, 5))).unwrap();
+    sync(&mut a, &mut b, space, &mut log);
+    assert_eq!(keys(&b, space, ride, SeriesRange::default()).len(), 5);
+}

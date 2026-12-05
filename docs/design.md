@@ -893,6 +893,7 @@ export class TeisyncEvents {
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
+  | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
 
 - **Reads:**
   - A typed query plan from the schema: filters, order, limit, joins on `ref`.
@@ -1016,8 +1017,9 @@ on_delete = "cascade"       # cascade (default): deleting the ride deletes its t
   page on from the last key plus one. Only overlapping chunks are unpacked (`_ts_series` keeps each chunk's first
   and last key).
 - **Delete.** `delete_series(coll, parent)` deletes a series for good, and deleting a parent deletes the series of
-  its `cascade` children in the same change; restoring the parent doesn't bring them back. Devices drop the chunks
-  at once (pending ones too). The server drops every change it indexed for the series from its log, so they stop
+  its `cascade` children in the same change; restoring the parent doesn't bring them back, and a deleted series
+  takes no more chunks. Devices drop the chunks at once (pending ones too) and remember the delete, so a chunk the
+  server ordered before it but that arrives afterwards stays out. The server drops every change it indexed for the series from its log, so they stop
   counting toward quotas and new devices never download them, remembers the series as deleted, and refuses later
   chunks of it as `not_found` (also within one push: a chunk after the delete). The refused device removes the
   chunk. A change that deletes series always fits the space quota, since it frees space.

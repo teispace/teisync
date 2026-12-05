@@ -52,6 +52,9 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_series (space BLOB NOT NULL, coll INTEGER NOT NULL, parent BLOB NOT NULL, \
      seq INTEGER NOT NULL, id BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, points BLOB NOT NULL, \
      PRIMARY KEY (space, coll, parent, seq, id)) WITHOUT ROWID",
+    // Series deleted on this device or by another: a chunk ordered before the delete but applied after it stays out.
+    "CREATE TABLE IF NOT EXISTS _ts_series_deleted (space BLOB NOT NULL, coll INTEGER NOT NULL, parent BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, parent)) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",
