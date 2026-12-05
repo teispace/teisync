@@ -839,6 +839,53 @@ mod tests {
         assert_eq!((c.sync.pull_rows, c.sync.pull_bytes, c.sync.max_push_changes), (500, 1 << 20, 1000));
         assert_eq!((d.pull_rows, d.pull_bytes, d.max_push_changes), (500, 1 << 20, 1000));
         assert_eq!(c.limits.body_bytes().unwrap(), DEFAULT_BODY_BYTES);
+        assert!(c.events.check().is_ok());
+        assert_eq!(c.events.feeds.len(), 0);
+    }
+
+    #[test]
+    fn event_feeds_are_checked() {
+        let ok = r#"
+            poll_ms = 100
+            [[feeds]]
+            name = "backend"
+            url = "https://api.example.com/hooks"
+            secret = "sixteen-bytes-or-more"
+            kinds = ["record.*"]
+            values = ["task"]
+            on_full = "block"
+            [[feeds]]
+            name = "pulled"
+            kind = "pull"
+        "#;
+        let c: EventsConfig = toml::from_str(ok).unwrap();
+        assert!(c.check().is_ok());
+        let spec = c.feeds[0].spec().unwrap();
+        assert_eq!(
+            (spec.origin, spec.on_full, spec.kind),
+            (
+                teisync_server_core::events::Origin::Config,
+                teisync_server_core::OnFull::Block,
+                teisync_server_core::FeedKind::Webhook
+            )
+        );
+        assert_eq!(c.feeds[1].spec().unwrap().kind, teisync_server_core::FeedKind::Pull);
+        for bad in [
+            "poll_ms = 1",
+            "batch = 0",
+            "max_attempts = 0",
+            "[[feeds]]\nname = \"nourl\"\nsecret = \"sixteen-bytes-or-more\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"ftp://x\"\nsecret = \"sixteen-bytes-or-more\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"short\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"sixteen-bytes-or-more\"\nsecret_env = \"A\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret_env = \"TEISYNC_SURELY_UNSET_FOR_TESTS\"",
+            "[[feeds]]\nname = \"p\"\nkind = \"pull\"\n[[feeds]]\nname = \"p\"\nkind = \"pull\"",
+            "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nurl = \"https://x\"",
+        ] {
+            let c: EventsConfig = toml::from_str(bad).unwrap();
+            assert!(c.check().is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<EventsConfig>("[[feeds]]\nname = \"x\"\nkind = \"pull\"\nnope = 1").is_err());
     }
 
     #[test]
