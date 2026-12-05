@@ -1,238 +1,780 @@
 # teisync design
 
-Status: draft. This is the working design; the protocol and APIs will change before 1.0.
+Status: **v2, the build contract** (2026-12-05). It merges the draft (v1) with the research in
+[docs/research](research/):
+[sync engines](research/sync-engines.md), [security](research/security.md), [files](research/files.md),
+[storage, server and platforms](research/storage-server-platforms.md) and [SDKs](research/sdks.md).
+Where this file and a research note disagree, this file wins. Sections marked **[frozen]** are expensive to
+change once data exists: change them only with a new version number and a migration plan.
 
-teisync is a local-first sync engine in Rust with optional end-to-end encryption. Its first two users are
-Teiride (a riders' app: garages, rides, papers, medical ID, family safety, messages) and Tithipatra (a calendar app
-with families and organisations). Both shape the requirements in §8; nothing app-specific lives in the engine.
+teisync is a local-first sync engine in Rust with optional end-to-end encryption. Any app can adopt it, as with
+PowerSync. Its first users are Teiride (a riders' app: garages, rides and GPS tracks, papers, family safety and live
+location, messages, a social feed) and Tithipatra (a calendar for families and organisations). Nothing
+app-specific lives in the engine.
 
+**How we build it:** phases B1–B7 are coded back to back with quick "it works" tests. Then phase H hardens it
+(simulation, property tests, fuzzing, benchmarks, audit) while internal alpha users try it. Their data can be wiped
+until 1.0. Only the **[frozen]** decisions get full care up front.
 
-## 1. What it promises
+---
+
+## 1. Promises (targets for 1.0; checked in phase H)
 
 | Promise | Measure |
 |---|---|
-| **Never loses an accepted write** | Zero lost changes in deterministic simulation (seeds per PR, 100k nightly) and in production audits |
-| **Local first** | Every read local; a write applied locally in < 5 ms p95; the app works offline for any length of time |
-| **Live** | A change on one online device visible on another in < 1 s p95 |
-| **Private when asked** | Any space, collection or field can be end-to-end encrypted; the server then stores and orders ciphertext only |
-| **Cheap** | An idle device makes no requests except a heartbeat on an open socket; a quiet day moves no data; zstd with trained dictionaries |
-| **Small and fast** | Client library under 4 MB compressed per platform; cold open of a 100 MB database under 150 ms; 10k-row bootstrap page applied in under 100 ms on a mid-range Android |
-| **Battery-kind** | Pushes batched and coalesced; background work only on OS schedulers and push; no polling |
-| **Compatible** | The current protocol and the two before it; old clients never erase fields they don't know |
-| **Provable** | Convergence and no-loss checked by simulation and property tests; merge rules commutative, associative, idempotent |
-| **Configurable** | Everything below in §3 is configuration, not a fork |
-| **Everywhere** | iPhone, iPad, Mac, Android, Windows, Linux and the browser from one core; watches through their phone (§8) |
-| **For both apps** | Teiride's and Tithipatra's schemas and simulations run in teisync's CI (§8) |
+| Never loses an accepted write | Zero lost changes in deterministic simulation and production audits |
+| Local first | Every read local; a local write applied in < 5 ms p95; works offline for any length of time |
+| Live | A change on one online device visible on another in < 1 s p95 |
+| Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
+| Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
+| Small and fast | Client library under 4 MB compressed per platform; 100 MB database opens in < 150 ms |
+| Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
+| Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
+| Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
+| Pluggable | Server storage on Postgres (first), MySQL, SQLite, or an ordered key-value store; blobs on any S3-compatible store or disk; any OIDC/JWT issuer |
 
-## 2. Shape
+---
+
+## 2. Concepts
 
 ```
-teisync/                           (public repository, Apache-2.0 OR MIT)
-├─ crates/
-│  ├─ foundation     ids (UUIDv7), HLC, errors, time, bytes
-│  ├─ schema         collections declared once (a Rust macro and a TOML/JSON form): fields, merge kinds,
-│  │                 privacy, load strategy, write rules, indexes; generates SQLite and Postgres SQL,
-│  │                 wire types, Swift/Kotlin/TypeScript types, docs
-│  ├─ mutations      generic and named mutations; deterministic; same code on device and server
-│  ├─ store          SQLite: encrypted at rest (SQLCipher-compatible), migrations, pending queue, change
-│  │                 tags, live queries with incremental re-evaluation
-│  ├─ crypto         device keys, space keys, MLS groups (OpenMLS), sealing, signing, rotation, recovery
-│  │                 envelopes, consent grants; RustCrypto primitives; no home-made crypto
-│  ├─ blobs          chunked, content-addressed, encrypted files; resumable up and down; per-space dedupe
-│  ├─ proto          Protocol Buffers frames; buf lint and breaking checks
-│  ├─ client         push, pull, rebase, cursors, bootstrap, subscriptions, presence, backoff, scheduling
-│  ├─ packs          signed one-way data packs (Ed25519, TUF-style): fetch, verify, install, roll back
-│  ├─ transport      WebSocket and HTTP; later LAN (mDNS) and Bluetooth peer sync behind the same trait
-│  ├─ ffi            UniFFI bindings: Swift (XCFramework), Kotlin (AAR)
-│  └─ wasm           browser build: OPFS SQLite, leader tab, WebCrypto keys
-├─ server/           the sync service: stateless nodes (api, gateway, worker), Postgres, Valkey, object storage
-├─ sim/              deterministic simulation of devices and server (turmoil, proptest)
-├─ examples/         a notes app on iOS, Android and web; a self-host compose file
-└─ docs/             protocol spec, security model, threat model, configuration reference, guides
+tenant (an app or organisation using one server)
+└─ account (a person; from the app's auth)
+   ├─ device (an install: keys, device_id)
+   └─ member of ─► space (unit of sharing, order, keys, authority, quota)
+                     └─ collection (declared in the schema: table-like or key-value)
+                          └─ record (id, header, fields)  /  entry (key → value)
+                               └─ field (numeric tag, merge kind, value)
 ```
 
-## 3. Configuration: everything an app can choose
+- **Tenant:** one server hosts many apps or organisations. `tenant_id` leads every server key from day one
+  **[frozen]**.
+- **Space:** everything that must agree lives at space level: members and roles, the mode, the key epoch, the server
+  sequence, the history window and quotas. A personal space is a space with one member, so there's no special case.
+  Records can move between spaces (a bike sold to a new owner); this is an engine operation (§4.6).
+- **Space mode [frozen per space]:**
 
-| Level | Setting | Options |
-|---|---|---|
-| **Space** | Mode | `private` (E2EE; server sees ciphertext) or `readable` (server validates and can act on values) |
-| | Members and roles | Owner, admin, writer, reader, custom roles with per-collection rights |
-| | Group keys | Single-member symmetric key; MLS for several members |
-| | History window, trash | e.g. 90 days and 30 days |
-| | Quotas | Records, bytes, blobs, devices |
-| **Collection** | Privacy | Inherit the space, or force `private` inside a readable space (a private note in a club) |
-| | Load | `instant`, `lazy`, `on_demand`, `pinned` (always on every device, e.g. medical ID) |
-| | Write rule | Who may create, update, delete; server-run in readable spaces, device-checked and signed in private ones |
-| | Retention | Keep forever, or expire after N days |
-| **Field** | Merge kind | `lww` (per-field last writer wins by HLC), `max`, `min`, `counter`, `set`, `intent` (ordered ops), `order` (fractional index), `ref`, `immutable`, `text` (Loro), `append` |
-| | Exposure in private spaces | Hidden (default) or **exposed metadata** the app names on purpose (a coarse date bucket for server-side filtering); every exposed field is listed in the space's privacy manifest |
-| | Limits | Length, range, required |
-| **Server** | Storage | Postgres (production); SQLite (single-node self-host and tests) |
-| | Blobs | S3-compatible (R2, MinIO, AWS), or the filesystem |
-| | Auth | Any OIDC or JWT issuer with JWKS; DPoP-bound tokens |
-| | Push | APNs, FCM, web push, or a webhook; encrypted payloads for private spaces |
-| | Hooks | Server-side mutations and outbox events for readable spaces; none can read private data |
-| **Client** | Transports | WebSocket first, HTTP fallback, LAN and Bluetooth later |
-| | Scheduling | Sync on foreground, push, OS background tasks; Wi-Fi-only for blobs; data saver |
-| | Recovery methods allowed | See recovery-and-access; the app picks which to offer and which are required |
-| | Telemetry | Hooks for metrics and tracing; never field values |
-
-The same schema file declares all of it, so a reviewer sees in one place what each app syncs, what the server can
-read, and why.
-
-## 4. How a write works
-
-As in Tithipatra's design (mutations applied locally at once, pushed in order, the server assigns a gap-free sequence
-per space, devices rebase pending mutations on what the server accepted), with two additions for private spaces:
-
-1. **Sealed changes.** The device encrypts each change with the space's current epoch key and signs it with its
-   device key. The server checks the signature, the device's membership and role, the size and the quota, assigns
-   the sequence number and stores the ciphertext. It can't re-run the mutation; other devices validate when they
-   apply, and refuse (and report) anything invalid.
-2. **Snapshots by clients.** After the history window, a member device compacts the log into an encrypted snapshot
-   (the server can't). Fingerprints cover change ids and ciphertext hashes, so the server can still detect and
-   repair divergence without reading.
-
-## 5. The data layer in the apps
-
-**Decision: the Rust core owns the synced database; the apps read and write through it.**
-
-| Option | Read speed | Write and sync correctness | Encryption at rest | Effort | Verdict |
-|---|---|---|---|---|---|
-| A. Keep GRDB and Room, Rust does sync and crypto only | Fastest native reads | Two writers on one schema: every write path must also log mutations; easy to get wrong | Both stacks need SQLCipher | Low now, high forever | No |
-| **B. Rust owns the database; apps use a generated typed API with live queries** | Fast (one FFI call per query result; rows decoded in Rust, passed as compact structs) | One writer, one schema, one set of rules on every platform | One implementation | Medium, once | **Yes** |
-| C. Rust owns writes; apps read the same file with GRDB and Room read-only | Fastest | Good | Both read stacks need the key | Medium | Fallback if B misses its read budget |
-
-Why B: correctness of sync depends on every write going through mutations; one owner makes that structural rather
-than a convention. matrix-rust-sdk (Element X) proves this shape in production on iOS and Android.
-
-**Budgets that decide it** (spike S0, on a 2019 mid-range Android and an iPhone 12):
-- a query returning 500 rows reaches Swift or Kotlin in < 8 ms p95;
-- a live query re-emits after a single-row change in < 4 ms;
-- scrolling a 10k-ride list at 120 Hz drops no frames (the list pages through the API).
-
-If B misses a budget for a specific screen, that screen reads through option C for that query only.
-
-**Moving Teiride over:** table by table behind a feature flag; a one-time import writes every existing row through
-`space.import@1`, keeping `uid` and `updated_at`; GRDB and Room are removed when the last table moves.
-
-## 6. Security
-
-- Threat model published with the code: a curious or compromised server, a stolen device, a malicious member,
-  network attackers, supply-chain attacks.
-- Audited libraries only (RustCrypto, OpenMLS, vodozemac where useful); constant-time code; zeroised secrets.
-- Fuzzing of every decoder (cargo-fuzz), mutation testing of merge and rebase (cargo-mutants), sanitizers in CI.
-- `cargo-deny` for licences and advisories; reproducible builds of the client libraries; signed releases.
-- A security policy and disclosure address from the first public commit; an external audit before 1.0 and before
-  Teiride launches sync.
-
-## 7. Open source
-
-- **Licence:** Apache-2.0 OR MIT (the Rust ecosystem's norm; patent grant from Apache; easy to adopt).
-- **Repository:** `teispace/teisync` on GitHub. Public from the first usable milestone (S1), with design docs public
-  earlier.
-- **Governance:** maintained by Teispace; contributions under the DCO; semantic versioning; the protocol versioned
-  separately from the libraries.
-- **What stays private:** nothing in teisync. Teiride's schema, server configuration and keys live in Teiride's
-  repositories.
-
-## 8. One engine, two apps
-
-| Need | Teiride | Tithipatra | How teisync covers both |
+| Mode | Who can read values | Who merges | Use |
 |---|---|---|---|
-| Platforms | iPhone, Android, Apple Watch, Wear OS; web later | iPhone, iPad, Mac, Android, Windows, Linux (Tauri), web | One Rust core for every target: Apple (iOS, simulator, macOS), Android (4 ABIs), Windows and Linux (x86_64, aarch64), `wasm32`. Watches run no engine: the phone relays a small, signed snapshot (WatchConnectivity, Wear Data Layer). A standalone Wear OS mode can link the Android library later |
-| Privacy | Private (E2EE) by default | Readable, with per-role field visibility (for example birth details) | Space mode per space; in readable spaces, field visibility per role, checked by the server on every write and delivery |
-| Data shape | High-volume appends (ride points, OBD logs, messages), big blobs (paper photos, tracks), live location | Small records; the whole space on every device | Merge kinds `append` and `lww`; load strategies; blobs; ephemeral channels |
-| Spaces | Personal, family, club, ride group, chat, business (shop, workshop), and a **bike** space that moves to a buyer | Person, family, organisation (a practice) | Generic spaces with roles; **space transfer** and **move records between spaces** are engine features, not app code |
-| Host core | teiride-core | `tithipatra-core`: its own megazord, `#[api]` macro, `Watch` and `Subscription` streams, runtime ports | teisync ships as plain Rust crates with no UniFFI types of its own; the host core's facade exports what its app needs (§11) |
-| Server | Backend modules in any language | Rust sync service on Postgres | The teisync server is its own Rust service; the rest of a backend talks to it through outbox events, webhooks and server mutations |
-| Accounts | Required | Guests allowed | A local-only space plus `space.import@1`; an app that has no guests simply never creates one |
-| Reference data | Vehicles, tax, prices, guides | Calendar packs | `packs` crate: one signed-pack format |
-| Scale | Millions of riders, live location | 5M accounts, 1.9M sockets | Shard by space; stateless nodes; the same protocol from one node to many regions |
+| `private` | Members' devices only (E2EE) | Every device, deterministically | Rides, tracks, papers, medical ID, messages |
+| `readable` | Server and permitted members (field visibility per role) | Server materialises; devices merge the same way | Shared data the server must check or act on (family calendar, club rosters, uniqueness, quotas) |
+| `server` | Server, and whoever a stream allows | Server only; devices send intents | Social feed, posts, comments, likes, shop orders, catalogues |
 
-**Rules that keep it general:**
-- Nothing app-specific in teisync. A need becomes configuration or an extension trait, and goes in only when it
-  makes sense for any app.
-- **Both apps' schemas are test fixtures in teisync's CI** (Teiride's and Tithipatra's `model`), with their
-  simulations. A change that breaks either app fails the build.
-- Tithipatra's sync design is the starting contract. Where teisync differs (E2EE, blobs,
-  transfer), the difference is additive, so Tithipatra can adopt S1 without changing its own design.
+- **Collection kinds:**
+  - `table`: records with typed fields, indexes and queries. Stored as real SQLite tables on devices.
+  - `kv`: a key-value map (`key: string|bytes → value`) with last-writer-wins per key, optional TTL, no schema per
+    value. Used for settings, flags, preferences, small caches and app state. A kv collection syncs, encrypts and
+    streams like any table.
+  - `append`: high-volume append-only items (GPS points, sensor samples, messages), stored as immutable chunk
+    records (up to 1,000 items each), not one record per item.
 
-## 9. Robustness: every hard case
+---
+
+## 3. Identifiers and clock **[frozen]**
+
+| Thing | Format |
+|---|---|
+| `TenantId`, `SpaceId`, `AccountId`, `RecordId` | 16 bytes. Space and record ids are UUIDv7, made on the device and globally unique, so records can move between spaces and dedupe needs no coordination. `AccountId` is assigned by the server from the auth subject |
+| `DeviceId` | 16 bytes, random (UUIDv4) |
+| `ChangeId` | 16 bytes, random (UUIDv4). It is the idempotency key, and random so private headers don't leak creation time |
+| `CollectionId`, `FieldTag` | `u32`, declared in the schema. Never reused or renumbered; a field is retired, never recycled |
+| `Hlc` | `u64`: 48-bit Unix milliseconds and a 16-bit logical counter. A stamp is `(hlc, device_id)`, and the device id breaks ties |
+| `Seq` | `u64` per space, gap-free and commit-ordered, assigned by the server. It is the delivery order: the cursor, acknowledgement, checksum basis and compaction floor. It **never** decides a field value |
+| `Cursor` | Opaque bytes `{version, backend_epoch, seq}` per space or bucket. Devices store it without interpreting it |
+| `DeviceSeq` | `u64` per (space, device): 1, 2, 3… The server rejects gaps and answers duplicates from its dedupe record |
+
+**Clock drift:** the server returns its time on every response. Devices keep an offset. A change stamped more than
+5 minutes ahead of the server is refused with `clock_ahead`, and the device re-stamps it. So one bad clock can't win
+every edit forever.
+
+**Why HLC and not "last arrival wins"** (as Jazz 2.0 and Triplit do): our users stay offline for days. With arrival
+order, a phone that edited a field last Tuesday would overwrite this morning's edit from another phone the moment it
+reconnects. An order-independent merge also keeps peer sync (LAN, Bluetooth) possible without a server.
+
+---
+
+## 4. Data and merge **[frozen]**
+
+### 4.1 Values
+
+`Value` = `null | bool | i64 | f64 | text | bytes | uuid | list<Value> | map<text, Value> | blob_ref`. The canonical
+encoding is protobuf `ValueMsg` (§7). Records on the wire and in storage are **field maps keyed by `FieldTag`**, so
+renames are free. Unknown tags from newer clients are stored and passed through untouched.
+
+### 4.2 Merge kinds
+
+Every field op is deterministic, commutative, associative and idempotent. So devices converge whatever order they
+apply changes in, which is what lets a server that can't read the data still order it.
+
+| Kind | Op | Rule |
+|---|---|---|
+| `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen) |
+| `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
+| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove |
+| `map` | `put(k, v)`, `del(k)` | LWW per key |
+| `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
+| `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
+| `immutable` | `init(v)` | Set once at create; later sets refused |
+| `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
+| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one |
+| kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
+
+**Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
+delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
+instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5).
+
+**Money, stock, points and uniqueness** are not merge kinds. They live in `readable` or `server` spaces as named
+mutations that the server re-runs.
+
+### 4.3 Change set **[frozen]**
+
+One local transaction produces one **change set**. It is the unit of acceptance, encryption and signature.
+
+```
+ChangeSet {
+  change_id   ChangeId
+  space_id    SpaceId
+  device_id   DeviceId
+  device_seq  DeviceSeq
+  base_seq    Seq                 // the space seq the device had applied when writing ("maybe conflicting" hints)
+  hlc         Hlc                 // one stamp for every op in the set
+  schema      u32                 // writer's schema version
+  mutation    Option<{name, version, args}>   // named intent; the server re-runs it in readable/server spaces
+  ops         [Op]                // the deterministic effect; the truth for merging
+}
+Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAdd{rec, tag, e}
+   | SetRemove{rec, tag, e, observed} | Put{rec, tag, k, v} | Del{rec, tag, k} | Append{coll, chunk}
+   | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
+   | KvPut{coll, key, v, expires_at} | KvDel{coll, key}
+```
+
+- **Ops are the truth** for merging: they replay without app code. The named mutation carries the intent:
+  - `readable` and `server` spaces: the server may re-run it and replace the ops with its own (`rewritten`).
+  - `private` spaces: it travels inside the ciphertext for audit and member-side validation, and the ops stand.
+- **Mutations are deterministic:** no wall clock (they get the HLC), no randomness (ids come in the arguments), no
+  I/O. Names are versioned (`ride.finish@2`), and the server keeps upcasters for old versions.
+
+### 4.4 Device-side writes and the outbox **[frozen: durability]**
+
+1. A write runs as one SQLite transaction. It applies the ops to the record tables, stamps the fields, appends the
+   change set to the outbox, and emits change tags for live queries.
+2. **Nothing is pending in memory.** No server event ever drops the outbox. A change the server permanently refuses
+   moves to a visible "Couldn't sync" list with the reason.
+3. **Local state = confirmed base + pending overlay.** When remote changes arrive, they are applied to the base, and
+   pending ops for the touched records are re-applied. Ops commute, so no app code runs. Exception: a mutation marked
+   `rerun_on_rebase` (one that reads state to decide) is re-run on the new base.
+4. **Upload is FIFO per space,** and spaces upload independently, so one blocked space never blocks the others.
+   Consecutive pending updates to the same record are squashed before upload.
+5. An overlay entry is dropped only after the base has applied the seq the server assigned, so the UI never
+   flickers back to an old value.
+
+### 4.5 Server-side acceptance (per space, one transaction)
+
+1. Lock the space and read its head seq. Concurrent pushes to the same space join one group commit.
+2. For each change set, in order:
+   - dedupe by `change_id` and `device_seq`;
+   - check the signature (private spaces), membership, role and write rule, size, quota and rate;
+   - readable and server spaces only: validate values and re-run the named mutation;
+   - assign `seq = head + 1`;
+   - write the change row, the materialised records (readable and server spaces), the dedupe row and outbox events.
+3. Commit, then publish on the bus: the change itself when under 4 KB, otherwise a `Poke`.
+
+### 4.6 Moving records between spaces
+
+`Move` writes a tombstone with `moved_to` in the source space, and a create with `moved_from` in the target. In
+private spaces the device re-encrypts the record under the target space's key. Blobs are shared, not re-uploaded
+(§9). This powers "sell a bike with its history" and "move a private note into a family space".
+
+---
+
+## 5. Schema
+
+Collections are declared once, in Rust (`collection!` macro) or as a TOML/JSON file loaded at run time. The runtime
+form lets one engine binary serve any app. The schema produces:
+
+- the device tables and indexes (SQLite);
+- the server tables, for readable and server spaces (Postgres, MySQL and SQLite DDL);
+- the wire field maps;
+- typed APIs for the SDKs (§11);
+- the privacy manifest: every field a private space exposes to the server is listed.
+
+```toml
+[collections.ride]
+id = 12
+kind = "table"
+load = "instant"            # instant | lazy | on_demand | pinned
+privacy = "inherit"         # inherit | private (forced private inside a readable space)
+write = "members"           # who may create/update/delete; server-run in readable, device-run in private
+retention_days = 0          # 0 = forever
+[collections.ride.fields]
+title    = { tag = 1, type = "text", merge = "lww", max = 200 }
+distance = { tag = 2, type = "f64",  merge = "lww" }
+odometer = { tag = 3, type = "i64",  merge = "max" }
+tags     = { tag = 4, type = "set<text>", merge = "set" }
+bike     = { tag = 5, type = "ref<bike>", merge = "ref" }
+started  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
+track    = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
+[collections.ride.indexes]
+by_bike = ["bike", "started"]
+
+[collections.prefs]
+id = 13
+kind = "kv"
+```
+
+Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
+type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
+range, so the server tells a too-old client to update rather than letting it corrupt data.
+
+---
+
+## 6. Sync protocol
+
+### 6.1 Transport and encoding **[frozen: versioning and field numbers]**
+
+- One bidirectional session over **WebSocket**, with an **HTTP** fallback carrying the same frames (`POST /v1/push`,
+  `GET /v1/pull`, `GET /v1/bootstrap`) for background tasks and restrictive networks.
+- **Protocol Buffers** (`prost`), checked with `buf lint` and `buf breaking`. Every frame is wrapped in a
+  `Frame { kind, body }`. Frames are compressed with zstd, using trained dictionaries per message type, versioned
+  by id. Compression happens before encryption.
+- The handshake carries `proto_version` and `min_proto`. The server branches per version at the boundary and
+  supports the current version plus the two before it. The minimum is never raised without an update gate.
+
+### 6.2 Messages (v1)
+
+| Direction | Message | Purpose |
+|---|---|---|
+| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors |
+| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles |
+| C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL |
+| S→C | `StreamStatus` | resolved spaces and buckets per stream, or an error |
+| C→S | `Push` | change sets, ordered per space |
+| S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
+| S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
+| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, `has_more` |
+| S→C | `Checkpoint` | seq and checksum per space or bucket; `complete` or `partial{priority}` |
+| S→C | `Window` | feed: `list_version`, ordered ids, existence filter |
+| C→S | `Fetch` | on-demand records, older pages |
+| both | `KeyEvent` | membership and key epochs (opaque to the server in private spaces) |
+| both | `Ephemeral` | presence, typing, live location; sealed in private spaces; never stored |
+| S→C | `Poke` | "space S has reached seq N" (also the silent-push payload) |
+| both | `Ping` / `Pong` | keepalive (30 s; dropped at 75 s), token expiry countdown |
+| C→S | `Refresh` | new token on the open socket |
+| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, … |
+| both | `Blob*` | negotiate, presign, commit (§9) |
+
+### 6.3 Streams (partial sync)
+
+- A **stream** is a named, parameterised subscription declared on the server, after PowerSync's Sync Streams. It
+  names which spaces and collections it yields and, in readable and server spaces, a filter.
+- **Auto-subscribed:** the `instant` and `pinned` collections of the account's spaces. **Explicit:** `lazy` and
+  `on_demand` collections, feeds, one post's comments.
+- In **private** spaces the server can only select by space, collection, record id and exposed metadata.
+- Streams in readable and server spaces resolve to **shared buckets**, so many subscribers read one log. There is a
+  cursor per bucket, so overlapping streams never download twice.
+- Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
+  leaves.
+
+### 6.4 Server-owned data, for offline social features
+
+- Posts, comments and profiles live in `server` spaces and are cached on devices with the eviction class `cache`.
+  The feed therefore reads offline, with "loaded 2 h ago", a small offline banner and pull to refresh.
+- A ranked feed is delivered as a `Window`: ordered ids, a `list_version`, and the records not already cached. Cached
+  records are validated with an existence filter instead of being downloaded again.
+- **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
+  optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
+  double-count, because writes are idempotent by `change_id`.
+- **The app's backend** writes through teisync's server API as a "server device" with its own key, and receives
+  intents through webhooks or an outbox feed. It can be written in any language (§11.3).
+
+### 6.5 Bootstrap, checkpoints, compaction
+
+- **Bootstrap = snapshot + tail:** snapshot pages at seq S, hot data first by priority, then the log from S. Pages are
+  immutable, so they can be cached by a CDN for server spaces.
+- **Checkpoints:** the UI shows remote data only at checkpoint boundaries, never half a space. A device's own writes
+  show at once.
+- **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
+  blind server still detects divergence.
+- **`backend_epoch`:** a random id created with the server database. If it changes (a restore from backup), devices
+  re-push everything the server lost.
+- **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
+  older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
+  deletes.
+- **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
+  device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
+
+---
+
+## 7. Security **[frozen: envelope, key ids, key hierarchy]**
+
+### 7.1 Key hierarchy
+
+```
+Account Root Key ARK: 32 random bytes per account; never derived from a password
+├─ HKDF → AIK  Ed25519  account identity: certifies devices and recovery records
+├─ HKDF → ABK  X25519   account box: HPKE recipient for invites and epoch keys
+└─ HKDF → AVK  32 B     wraps the account's key-ring backup
+Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient),
+   sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key for the local database
+Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
+   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "wrap" | "prev")
+File: random 32 B file key per blob, carried inside the encrypted change
+```
+
+- Every ciphertext names its key: `key_id = (space_id, epoch)`, or `kid` (16 bytes of the public key's SHA-256).
+- Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>`.
+- Secrets are zeroised and never cross the FFI as bytes, except to the host's `KeyStore` port.
+
+### 7.2 Sealed change (private spaces)
+
+```
+SealedChange
+  header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq,
+         collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
+         exposed (opt-in metadata), size_class
+  nonce 24 B
+  ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
+  sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
+```
+
+The server verifies the signature and membership without any key, then stores and orders the ciphertext. Record ids,
+values and mutation names stay inside the ciphertext. Readable spaces use the same envelope without encryption, still
+signed.
+
+### 7.3 Membership and rotation
+
+- Membership is a **signed, ordered sub-log** in the space. The server enforces it but can't author it.
+- Phase 1 wraps epoch keys to each member account's ABK with HPKE (RFC 9180). Removing a member creates a new epoch.
+  Old data is not re-encrypted.
+- A backward key chain gives new members history, if the space's policy allows.
+- A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
+  migration**: only how keys reach devices changes.
+
+### 7.4 Recovery
+
+Every method is an envelope around the ARK, signed by the AIK. Apps choose which to offer:
+
+- recovery code (128 bits or more);
+- passkey PRF (never the only method);
+- link from a trusted device (QR code plus a short check code);
+- security key;
+- trusted contacts (optional Shamir sharing);
+- escrow (optional plug-in);
+- emergency access after a waiting period the owner can veto.
+
+### 7.5 At rest and in transit
+
+- **Device database:** SQLite3 Multiple Ciphers (sqlite3mc) in SQLCipher-v4-compatible mode, with a raw 32-byte key
+  from the KeyStore port **[frozen: cipher, page_size 4096, incremental auto_vacuum]**. B1 starts on plain bundled
+  SQLite behind the `cipher` feature, which B4 turns on.
+- **Transport:** TLS 1.3 only. Tokens are sent in `Hello`, never in URLs. DPoP binding is optional.
+- **Server:** private spaces are ciphertext. Readable spaces rely on the database's own encryption at rest.
+
+---
+
+## 8. Server
+
+### 8.1 Shape
+
+```
+teisync-server (one binary; roles: api, gateway, worker; any mix per node)
+ ├─ server-core    push / pull / bootstrap / streams logic, generic over SyncStore + Bus + BlobStore (no HTTP types)
+ ├─ server-http    axum routes, WebSocket gateway, auth middleware, admin API, health, metrics
+ ├─ auth           JWT/JWKS (any OIDC issuer), static keys for development, optional DPoP; tenant config
+ ├─ storage        SyncStore trait + conformance suite;
+ │                 backends: postgres (first), mysql, sqlite (self-host, tests), kv (any ordered transactional KV)
+ ├─ bus            Bus trait: memory (single node), valkey (default cluster), nats
+ └─ blobstore      BlobStore trait: S3-compatible, filesystem
+```
+
+- Nodes are stateless with no sticky sessions. Each socket has a bounded queue, and when it overflows the node
+  falls back to sending a `Poke`.
+- Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
+  configuration.
+- **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
+  labels.
+
+### 8.2 Storage trait
+
+The trait is narrow and batch-oriented, with no SQL assumptions. One space write is: lock, read head and dedupe, then
+one commit that assigns `head+1..=head+n` **[frozen: trait surface for third-party adapters]**.
+
+```rust
+pub trait SyncStore: Send + Sync + 'static {
+    type Write<'a>: SpaceWrite + Send + 'a where Self: 'a;
+    fn caps(&self) -> &StoreCaps;
+    async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<Self::Write<'_>, StoreError>;
+    async fn changes_after(&self, t: TenantId, s: SpaceId, after: Seq, limit: Limit) -> Result<ChangePage, StoreError>;
+    async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError>;
+    async fn snapshot_page(&self, t: TenantId, s: SpaceId, page: PageToken) -> Result<SnapshotPage, StoreError>;
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError>;
+    async fn outbox_claim(&self, feed: FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError>;
+    async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
+    async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
+}
+pub trait SpaceWrite {
+    fn head(&self) -> Seq;
+    async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<StoredResult>, StoreError>;
+    async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError>;
+    async fn commit(self, batch: CommitBatch) -> Result<CommitOutcome, StoreError>;
+}
+```
+
+| Backend | Head seq | Notes |
+|---|---|---|
+| Postgres (`tokio-postgres` + deadpool) | `UPDATE spaces SET seq = seq + n … RETURNING` (the row lock orders commits) | Monthly range partitions on `changes`; first-class |
+| MySQL (`sqlx`) | `UPDATE … SET seq = LAST_INSERT_ID(seq + n)` under READ COMMITTED | Same tables |
+| SQLite (`rusqlite`) | single writer | Small self-hosts, tests, the simulator |
+| **Ordered KV** (`OrderedKv` trait) | `seq` key read and written inside the transaction | One generic adapter maps tables to key ranges (`tenant/space/changes/seq` …). FoundationDB and TiKV for scale; fjall or RocksDB embedded. Needs serialisable transactions and range scans. Redis/Valkey and DynamoDB only with their limits documented |
+
+Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
+`source-*` connectors that turn row events into server mutations.
+
+### 8.3 Auth and tenancy
+
+- **Tokens:** any OIDC or JWT issuer. Keys are fetched from its JWKS and cached. Each tenant configures its issuer,
+  audience and claim mapping (`sub` → account).
+- **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
+  API.
+- Rate limits and quotas apply per tenant, account, device and space.
+
+---
+
+## 8b. Device engine
+
+- **Store:** `rusqlite` on one writer thread plus a reader pool. WAL mode; `synchronous=NORMAL` in WAL (FULL for the
+  outbox file, if it's split later).
+- **Tables:** each `table` collection gets a real SQLite table with typed columns and the declared indexes. Each row
+  has a `_meta` blob holding its stamps, a `_unknown` blob of fields from newer schemas, and the header columns
+  (`_space`, `_deleted`, `_created_hlc`). kv collections share one `kv` table keyed by `(space, coll, key)`.
+- **Engine tables:**
+
+  | Table | Holds |
+  |---|---|
+  | `_ts_outbox` | change sets waiting for upload |
+  | `_ts_cursor` | sync position per space |
+  | `_ts_applied` | ids of changes already applied |
+  | `_ts_couldnt_sync` | changes the server refused, with the reason |
+  | `_ts_blob` | file transfer state |
+  | `_ts_keys` | sealed key material |
+
+- **Reads:**
+  - A typed query plan from the schema: filters, order, limit, joins on `ref`.
+  - Read-only SQL on a reader connection, for apps that need it. Raw SQL can never write.
+  - Results cross the FFI as one compact row buffer per call.
+- **Live queries:** each write emits change tags `(space, collection, record ids)`. A watched query re-runs when its
+  tags match, throttled to one run per frame, and emits a diff by key. Simple single-record watches take a fast path.
+- **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
+  foreground) and returns actions, so the simulator and every platform drive the same code.
+- **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite
+  on desktop; `fetch`/`WebSocket` in browsers), `KeyStore`, `Clock`, `Spawn`, `Files`, `Log`, `PushToken`.
+- **Extensions** (widgets, watch, notification service): they never write the main database. They read a small
+  snapshot the core writes to the app group. The notification extension decrypts pushes with `teisync-push`, a tiny
+  crate that fits within the extension's memory limit.
+
+---
+
+## 9. Files
+
+A field of type `blob` holds a `BlobRef` **[frozen]**:
+
+```
+BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thumbhash?, dims/duration?,
+          variants: map<name, BlobRef>,
+          sealed modes: file_key 32 B, manifest_addr 32 B, chunking;  direct mode: url_hint? }
+```
+
+| Upload mode (per field) | What it is | Use |
+|---|---|---|
+| `inline` | Bytes inside the record, 16 KiB or less | Icons, tiny images |
+| `direct` | Server-readable upload to object storage through presigned PUT or multipart. Server hooks can process it (transcode, thumbnails, moderation) and write variants back. CDN with signed URLs | Reels, videos, public photos, avatars |
+| `sealed` (default in private spaces) | E2EE. Fixed 4 MiB chunks, each stored at `SHA-256(ciphertext)` and encrypted as XChaCha20-Poly1305 STREAM in 64 KiB segments with a per-chunk key from the file key. An encrypted manifest lists the chunks | Papers, private photos, tracks |
+| `sealed_cdc` | Like `sealed`, with FastCDC content-defined chunks keyed per space, deduplicated within the space | Large files edited in place |
+| `external` | A URL the app manages; teisync only syncs the reference | Existing media pipelines |
+
+- **Records sync before their bytes.** Other devices see the record, its ThumbHash and an "uploading" state, then
+  fetch the file after `blob.committed`.
+- **Upload flow:** negotiate a batch (Git LFS style), get presigned URLs, upload, commit. Bytes never pass through
+  sync nodes.
+- **Background transfers:** the core keeps the state in `_ts_blob`, and the host moves the bytes (iOS URLSession
+  background sessions, Android WorkManager, browser `fetch`). Uploads resume. Wi-Fi-only is an option per collection.
+- **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
+  local decrypting source.
+- **Quotas** count stored bytes. **Garbage collection:** devices send explicit releases, a grace period passes
+  (history window plus trash), and object storage lifecycle rules abort stale multipart uploads.
+- **Storage:** a `BlobStore` trait, with S3-compatible stores (AWS, R2, MinIO, GCS through interop) and the
+  filesystem built in. Object keys are prefixed per space: `{tenant}/{space}/c|m|b|v/…`.
+
+---
+
+## 10. Crates and repository layout
+
+```
+teisync/
+├─ crates/
+│  ├─ foundation      ids, Hlc, Seq, Cursor, Value, errors (stable ErrorKind), bytes
+│  ├─ schema          schema model, TOML/JSON loader, collection! macro, DDL and type generation
+│  ├─ merge           merge kinds, ops, ChangeSet, canonical encoding (pure, no I/O)
+│  ├─ proto           .proto files, prost types, Frame codec, zstd dictionaries
+│  ├─ crypto          keys, sealed changes, HPKE wraps, membership log, recovery envelopes (feature `e2ee`)
+│  ├─ store           device store: SQLite tables, outbox, base and overlay, rebase, live queries, kv
+│  ├─ sqlite-sys      sqlite3mc build (feature `cipher`)
+│  ├─ client          sync state machine, scheduler, streams, ports
+│  ├─ blobs           BlobRef, chunk and manifest format, transfer state machine
+│  ├─ push            tiny push-payload decrypter for notification extensions
+│  ├─ sdk             the public Rust API every binding wraps (Database, Space, Collection, Query, Watch, Sync)
+│  ├─ capi            the tsync_* C ABI: local RPC over client.v1 protos, streams, host-port callbacks
+│  ├─ codegen         typed records, queries and mutations per language from the app schema
+│  └─ wasm            wasm-bindgen facade, worker and leader-tab glue
+├─ server/
+│  ├─ server          binary: config, roles, backend selection
+│  ├─ server-core     acceptance, delivery, streams, bootstrap, compaction (no HTTP)
+│  ├─ server-http     axum, WebSocket, admin and backend API
+│  ├─ auth            JWT/JWKS/OIDC/DPoP, tenants
+│  ├─ storage         SyncStore trait + conformance suite
+│  ├─ storage-postgres, storage-mysql, storage-sqlite, storage-kv
+│  ├─ bus             Bus trait: memory, valkey, nats
+│  └─ blobstore       BlobStore trait: s3, fs
+├─ bindings/          swift, kotlin, js (wasm + node), react-native, flutter, python, dotnet, go, c (§11)
+├─ sim/               deterministic simulation (phase H)
+├─ xtask/             build and package: xcframework, aar, wasm, npm, wheels, size budgets, proto checks
+├─ examples/          notes app (iOS, Android, web), docker compose for a local server
+└─ docs/              this design, protocol, security model, configuration reference, guides
+```
+
+**Code rules:**
+- **Features are additive.** `cipher`, `e2ee` and `text` add code but never change the wire format or the database
+  layout.
+- **No panics across boundaries.** No `unwrap`, `expect` or `panic` outside tests; no `unsafe` outside `capi`, `napi` and
+  `sqlite-sys`.
+- **Errors:** `thiserror` per crate. Public enums are `#[non_exhaustive]` and have a `kind()` that returns a stable
+  `ErrorKind` (`Retry`, `Conflict`, `NotFound`, `Unauthorized`, `Quota`, `Invalid`, `Corrupt`, `Io`, `Internal`),
+  which the wire and every SDK map to codes.
+- **Server traits** use native `async fn` with `Send` spelled out. **Device code** is synchronous on its own threads,
+  with an async facade on top.
+- **Docs:** every public item has a doc comment; every crate has a README stating its purpose and boundaries.
+
+---
+
+## 11. SDKs and bindings
+
+Details, alternatives and sources: [research/sdks.md](research/sdks.md).
+
+### 11.1 One boundary: a local RPC over a tiny C ABI **[frozen: boundary style, method ids, error codes, stream semantics, RowBuffer layout]**
+
+- **The C ABI (`teisync-capi`):** about a dozen `tsync_*` functions — open, close, call, stream open, stream credit,
+  cancel, set host ports, free. They carry protobuf `teisync.client.v1` requests and replies.
+- **Async calls** complete through a callback. **Streams** (live queries, sync status) deliver one callback per item,
+  with credit-based backpressure. **Host ports** (Transport, KeyStore, Clock, Files, Log, PushToken) are one
+  reverse callback with protobuf messages.
+- **Query results** cross as one `RowBuffer` per result: a columnar, length-prefixed layout that is decoded lazily.
+- **The ABI never grows with the API.** Only the protos do, checked with `buf breaking`.
+- **Why not UniFFI everywhere:** every third-party UniFFI generator must match one uniffi-rs version, and they lag
+  (Dart and Go 0.31, .NET 0.32, Swift and Kotlin 0.33). Minor releases break every few months, which would lock
+  teisync to each host app's UniFFI version. 1Password and PowerSync both scale with a narrow, data-shaped boundary.
+  UniFFI stays the fallback if phase S0 measurements favour it.
+- **ABI rules from teistro-sdk:**
+  - `catch_unwind` on every entry;
+  - the library frees what it allocates;
+  - enums carry an `_UNKNOWN` member;
+  - versioned symbols;
+  - every function is thread-safe.
+- **Host cores:** teiride-core and tithipatra-core link `teisync-capi` and export the `tsync_*` symbols from their
+  single library. The language SDK finds them there, so no second copy of SQLite or tokio ships.
+
+### 11.2 Typed code from two sources
+
+1. The client API protos give request and reply types through the standard generators: swift-protobuf, Wire
+   (Kotlin), protobuf-es, protobuf for Dart and Python, and Google.Protobuf for .NET.
+2. The app's schema (§5) gives typed records, queries and mutations through `teisync-codegen`, for Swift,
+   Kotlin, TypeScript, Dart, Python and C#.
+
+Hand-written code per language is only the runtime (async, streams, finalizers and cancellation), about 100–600
+lines each.
+
+### 11.3 Client SDKs, in priority order
+
+| Platform | Engine binding | Package |
+|---|---|---|
+| Rust | crates directly | crates.io |
+| Swift (iOS, iPadOS, macOS, watchOS through the phone) | C header directly | `teisync-swift` repo, SwiftPM with an XCFramework binary target (no CocoaPods) |
+| Kotlin (Android, JVM) | small JNI shim | Maven Central (AAR with 16 KB-aligned pages, JAR with classifiers) |
+| Web | wasm-bindgen engine in a Worker (SQLite on OPFS, leader tab); `postMessage` carries the same bytes | npm `@teisync/client` |
+| Node, Bun, Deno | napi-rs | npm with per-platform `optionalDependencies` |
+| React Native | JSI module | npm (same TypeScript SDK) |
+| Flutter / Dart | `dart:ffi` with build hooks | pub.dev |
+| Python | ctypes over the C ABI | PyPI platform wheels |
+| .NET | P/Invoke | NuGet |
+| Go | cgo (on demand) | Go module |
+| C / C++ | `teisync.h` | release bundles |
+
+- **One TypeScript SDK** (`@teisync/client`, protobuf-es) serves web, Node and React Native. Only the engine
+  underneath differs.
+- **Native feel per language:**
+
+  | Concept | Swift | Kotlin | TypeScript | Dart | Python | C# |
+  |---|---|---|---|---|---|---|
+  | Calls | `async` | `suspend` | `Promise` | `Future` | `asyncio` | `Task` |
+  | Live data | `AsyncSequence` | `Flow` | `AsyncIterable` | `Stream` | async iterator | `IAsyncEnumerable` |
+
+  Errors map to one stable kind enum plus append-only codes (`ErrorKind`, §10).
+- **Versioning:** one version for every package, released together with trusted publishing and attestations.
+
+### 11.4 Server and backend SDKs
+
+- **Admin and backend API:** `teisync.admin.v1` protobuf, served over Connect on axum, with gRPC and JSON as well.
+  It covers tenants, spaces, members, devices and quotas, and lets backends write as server devices.
+- **Clients:** generated by buf for TypeScript, Go, Python, Kotlin/Java, Swift and Dart. OpenAPI 3.1 from the same
+  protos covers .NET, PHP and Ruby.
+- **Events** reach the backend through an outbox stream or Standard Webhooks (signed, retried, idempotent).
+
+### 11.5 Consistency and order of work
+
+- **Conformance:** YAML scenarios run against a local server through every SDK. This is the parity gate, as in
+  teistro-sdk. README examples run as tests.
+- **S0 (with B3):**
+  - Write the `client.v1` protos and ABI rules.
+  - Build one slice both ways (local RPC and UniFFI 0.33) for Swift and Kotlin, and measure it against the §1
+    budgets.
+  - Measure the thinned size of swift-protobuf.
+  - Reserve the package names.
+- **S1 (B3 and B7):** Rust, Swift, Kotlin, web and Node.
+- **1.0:** React Native, Flutter and Python.
+- **Later:** .NET, Kotlin Multiplatform, Go and C packaging.
+
+---
+
+## 12. Robustness: the hard cases
 
 | Case | What teisync does |
 |---|---|
-| Offline for months | Pending mutations kept on disk, never dropped; on reconnect they rebase. If the device's cursor is older than the history window, it bootstraps from a snapshot and re-pushes its pending mutations (they are intents, so they re-validate) |
-| App killed mid-write, battery dies | The data change and its pending mutation commit in one SQLite transaction; nothing is half-written |
-| Retry sends a push twice | Mutation ids are idempotent; the server answers the second with the first result |
-| Device clock wrong (years ahead or behind) | HLC with a drift bound: the server returns its time with every response, devices correct their offset, and an HLC more than 5 minutes ahead of the server's is refused and re-stamped, so one bad clock can't "win" every edit forever |
-| Two devices edit the same field | Per-field merge kinds: `lww` by HLC; `max` for odometers; `counter`, `set`; `intent` for ordered edits. Fields the app marks **review** keep both values and show a "choose one" prompt |
-| Edit and delete at the same time | Delete wins with a tombstone; the record sits in Trash (30 days) and can be restored. An app can choose "edit restores" per collection |
-| Unique values (one plate number per bike) | Readable spaces: the server refuses. Private spaces: can't be enforced offline, so duplicates are detected on merge and offered to merge or keep |
-| Money, points, stock | Never merged on devices: server-authoritative readable spaces with named mutations; the device shows "pending" until accepted |
-| Removed from a space while offline | The server refuses pending writes into it; the device keeps them in "Couldn't sync" with the reason, and offers to copy them to the rider's own space |
-| A new app version adds fields or mutations | Unknown fields are stored and passed through, never erased; mutations are versioned (`@2`) with upcasters; the server accepts the current and two previous protocol versions |
-| Old app meets new data it can't show | It keeps the data intact and shows "Update Teiride to see this" where needed |
-| Server restored from a backup | Devices ahead of the server detect it (existence check) and repair; their pending and acknowledged changes re-push |
-| Compromised or buggy server | Private spaces: it can't read or forge changes (signatures, AEAD). Gaps or withheld changes are caught by per-device hash chains and member-to-member fingerprints, and reported |
-| Malicious or buggy member device | Signed changes; every device re-validates write rules on apply; invalid changes are refused and reported; a member can be removed and keys rotated |
-| Device storage full | Writes fail cleanly with a clear error; lazy caches and downloaded blobs are evicted first; the database never corrupts |
-| Local database corrupted | Integrity check on open; the pending journal is kept in a separate small file; the database rebuilds from the server and re-applies the journal |
-| Large account (10 years of rides) | Hot set first (seconds), the rest lazily; resumable pages; server- or member-built snapshots |
-| Reinstall or new phone | Recovery (recovery-and-access), then bootstrap. Device keys are "this device only", so a restored phone backup becomes a new device rather than a clone |
-| Sign-out with unsynced changes | Tithipatra's flow: wait until saved, or discard listed changes, or cancel |
-| Several accounts on one device | One database file and key set per account; nothing shared |
-| iOS background limits, Android Doze | Correctness never depends on background time; sync runs on open, on push (silent push within budget), and on OS schedulers |
-| Extensions: widgets, notification extension, Live Activities, CarPlay, Android Auto, watch | They never open the main database for writing. They read a small snapshot the core writes to the App Group (Android: a read-only provider); the notification extension decrypts with keys shared through a keychain access group, within its memory limit (S0 spike) |
-| Big blobs on mobile data | Wi-Fi-only option per collection, resumable chunks, background transfer sessions, a data-saver mode |
-| A bad release writes wrong data | Kill switch per mutation on the server (kept pending on devices); readable spaces repaired by server mutations; private spaces by a corrective mutation in a fixed app version |
-| Floods and oversized writes | Per-device and per-space quotas and rate limits; size limits on both sides |
-| Debugging without reading | Metrics and traces carry ids, mutation names and sizes, never field values; a sync inspector for support (with the rider's approval for content) |
+| Offline for months | Outbox on disk, never dropped; rebase on reconnect. A cursor below the history window re-bootstraps and re-pushes |
+| App killed mid-write | The data change and its outbox entry commit in one transaction |
+| Push sent twice | `change_id` and `device_seq` dedupe; the second push gets the first result |
+| Device clock wrong | HLC drift bound with the server's time; `clock_ahead` makes the device re-stamp |
+| Two devices edit one field | Per-field merge kinds; `review` keeps both values for the user to choose |
+| Edit and delete at once | Delete wins by default (Trash, 30 days); `edit_restores` per collection |
+| Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
+| Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
+| New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
+| Server restored from backup | `backend_epoch` changes; devices re-push what the server lost |
+| Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
+| Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
+| Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
+| Local database corrupted | Integrity check on open; rebuild from the server; outbox re-applied |
+| Large account (years of rides) | Hot data first, the rest lazily; resumable snapshot pages; append chunks |
+| Several accounts on one device | One database and key set per account |
+| iOS and Android background limits | Correctness never depends on background time; sync on open, push and OS schedulers |
+| Floods and oversized writes | Rate limits and quotas per tenant, account, device and space; size limits on both sides |
 
-## 10. What already exists, and what we take
+---
 
-| Project | What we learn or reuse | Why it isn't the answer alone |
+## 13. Build phases
+
+Each phase is coded fast, gets a quick test, and merges.
+
+| Phase | Issue | Deliverable | Quick test |
+|---|---|---|---|
+| B1 | #4 | `foundation`, `schema`, `merge`, `store` (tables, kv, outbox, base and overlay, live queries), `client` state machine | Two in-process devices converge through a fake server |
+| B2 | #5 | `proto`, `server-core`, `server-http`, `auth`, `storage` with Postgres and SQLite, `bus` (memory, valkey), docker compose | Two devices sync through a real server on Postgres, offline then online |
+| B3 | #6 | `sdk`, `capi`, client.v1 protos, S0 binding spike; Swift and Kotlin packages; Teiride integration behind a flag | Teiride on the simulator syncs a garage between two installs |
+| B4 | #7 | `crypto`, `cipher`; private spaces, membership, rotation, recovery code, device link | A private space syncs; the server holds only ciphertext; member removal rotates the key |
+| B5 | #8 | `blobs`, `blobstore`; inline, direct, sealed and sealed_cdc modes; background hooks | A 50 MB sealed file round-trips over an interrupted link |
+| B6 | #9 | server spaces, streams, windows, intents; ephemeral channels; presence | An offline feed reads from cache; a like queued offline lands once |
+| B7 | #10 | MySQL and ordered-KV storage; wasm and TypeScript; React Native, Flutter, Node, Python; examples; docs | Conformance suite passes on every backend; the example app syncs web and mobile |
+| H | #11 | Simulation, property tests, fuzzing, benchmarks, tuning, threat model, audit | Battle-tested before the public launch |
+
+## 14. Decisions from the research round (v2.1)
+
+Sources:
+- [fit-teiride-tithipatra.md](research/fit-teiride-tithipatra.md) (G-numbers)
+- [rules-realtime-ops.md](research/rules-realtime-ops.md)
+- [sdks.md](research/sdks.md)
+
+Frozen items are settled now. Additive ones land in the phase shown.
+
+### 14.1 Frozen now
+
+| # | Decision |
+|---|---|
+| G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per ride, one-to-one chat spaces) |
+| G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
+| G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, plate uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A bike space under a family space opens for every family member |
+| G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
+| G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
+| Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
+| Streams | **Streams are TOML declarations with CEL filters,** compiled into shared buckets. A filter that can't become buckets is a compile error. Compiled plans are versioned |
+| SDK | **The client boundary is a local RPC over a tiny C ABI** (§11) |
+
+### 14.2 Additive, by phase
+
+- **B1 (device engine):**
+  - local-only collections, fields and spaces that never sync;
+  - guest data in a local space, imported on sign-in;
+  - sign-out with flush or discard;
+  - history and undo built from the change log.
+- **B2 (server):**
+  - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
+  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22).
+  - The outbox feed, with webhooks as one consumer.
+  - Three tiers of server mutations (G11):
+    - generic schema ops;
+    - shared Rust compiled to WASM (wasmtime) and run on both sides;
+    - async intents that answer `queued` and are finished by the app's backend.
+  - A kill switch per mutation.
+  - An `Evict` frame, plus visibility classes split into buckets for per-reader visibility (G7).
+- **B4 (E2EE):**
+  - share links with the key in the URL fragment;
+  - invite links that carry a key, so joining needs no member online;
+  - server-side field encryption with a key service for readable spaces' sensitive fields.
+- **B5 (files):** append chunks that compact into one sealed file (GPS tracks).
+- **B6 (social, realtime, push):**
+  - **Channels** declared in the schema with rate and size limits.
+  - A last-value cache (memory or Valkey), so a map shows everyone at once.
+  - **Watcher count** sent to the sharer: 5 s updates when watched, minutes when not.
+  - Sealed, signed payloads.
+  - An HTTP path for backgrounded phones.
+  - **SOS is a stored record,** never ephemeral.
+  - **`notify` worker:**
+    - APNs (`apns-h2`), FCM HTTP v1 and Web Push (`web-push-native`), which also covers UnifiedPush;
+    - sealed fan-out, decrypted by the notification extension;
+    - declared plaintext fields for Live Activities (opt-in, coarse);
+    - dead-man alerts the server fires when a phone stops reporting;
+    - delivery and acknowledgement receipts.
+  - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
+  - **Search:**
+    - devices: SQLite FTS5 inside the encrypted database;
+    - server: Postgres full-text search by default, with tantivy for self-hosts and Meilisearch as an option.
+- **B7 and H:**
+  - **Operations:**
+    - a separate admin listener;
+    - a sync inspector that never shows private values;
+    - a deletion ledger outside the main database, re-applied after a restore;
+    - device export of private data;
+    - `governor` rate limits plus a Valkey script for cluster-wide limits.
+  - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.
+  - **Later P2P:** iroh, with `device_seq` and `prev_hash` kept mandatory.
+- **Teiride integration (B3):** the migration plan in the fit check §6, table by table behind flags.
+  - **First:** widget snapshots, iCloud backup off for moved tables, and pre-sign-in data in a local space.
+  - **Per table:** ids rewritten, rows stamped from `updated_at`, papers re-sealed from PaperVault.
+  - **Checks:** count, checksum and parity before reads switch.
+  - **Cleanup:** old tables dropped two releases later.
+
+### 14.3 Owner decisions this round needs
+
+- **Apple entitlements** for critical SOS alerts and notification filtering (muted chats). The owner applies.
+- **Licences:** PowerSync's service repo now carries Apache-2.0, and Sygnal is AGPL-3.0. Check each package before reusing any code; teisync stays Apache-2.0 OR MIT with no AGPL.
+- **The hub's `04-architecture/pulled-data.md`:** it serves the Loop feed through the backend API, while §6.4 uses server spaces. Server spaces win, and the hub doc is to be updated.
+
+---
+
+## Changelog
+
+| Date | Change | Why |
 |---|---|---|
-| Tithipatra's sync design (ours) | The base: mutations, HLC, gap-free order, rebase, simulation | Readable only; no blobs or E2EE yet |
-| matrix-rust-sdk (Element X) | Proof that a Rust core owning the database, with E2EE, ships on iOS and Android through UniFFI | A chat protocol, not a general record store |
-| Replicache, Zero (Rocicorp) | Mutations with client rebase and server authority | Server reads everything; JavaScript first |
-| PowerSync, ElectricSQL | Partial replication from Postgres to SQLite, sync rules | Server reads everything; no E2EE |
-| Automerge, Loro | CRDT documents; Loro for rich text (`text` kind) | Heavy for relational records; history size |
-| Keyhive and Beelay (Ink & Switch) | E2EE with capabilities; sync membership before data | Pre-alpha (last activity February 2026) |
-| Evolu | E2EE with a mnemonic, SQLite on the device | TypeScript only, small scale |
-| Realm Device Sync | Its end of life (2025) is the lesson: don't depend on a vendor's sync | Gone |
-| Firestore | Resume tokens and existence filters for large or public sets | Closed, readable |
-| Signal, WhatsApp, Apple | Key vaults, recovery contacts, group keys | Not reusable as code beyond libsignal's licence (AGPL), so we use OpenMLS and RustCrypto |
-
-Conclusion: nothing combines E2EE, relational records, every platform, self-hosting and a Rust core. We build
-teisync, reusing permissively licensed crates (OpenMLS, RustCrypto, rusqlite, Loro, turmoil, prost) and the ideas
-above.
-
-## 11. How an app embeds it
-
-- **As crates in the host core.** Each app has one native library (a "megazord"): UniFFI can't share Rust's runtime
-  between two separate libraries, and two libraries double size and memory. teisync crates are dependencies of
-  `teiride-core` and `tithipatra-core`; `teisync-ffi` exists only for apps without a core and for the examples.
-- **Ports, not platforms.** teisync asks the host for `Clock`, `Spawn`, `KeyStore`, `Transport`, `Files`, `Log`
-  and `PushToken`, matching Tithipatra's runtime ports, with ready adapters for tokio and the browser.
-- **Streams the hosts already use:** a `Watch<T>` (latest value) and a `Subscription<T>` (every event, with
-  `Lagged`), as in Tithipatra's view streams.
-- **Names:** Swift puts every exported type of a megazord in one module, so teisync types the host re-exports carry
-  a `Sync` prefix where they would clash.
-- **Versions:** semantic versioning; hosts pin a version; the wire protocol has its own version (§1, Compatible).
-
-## 12. Plan
-
-| Stage | Deliverable | Exit test |
-|---|---|---|
-| **S0 Spikes** (2–3 weeks) | UniFFI in both apps with the read budgets of §5; OpenMLS on phones (binary size, speed); SQLCipher-compatible store; passkey PRF stability on iOS and Android; Secure Enclave and StrongBox keys; the notification extension decrypting within its memory limit; the snapshot for widgets and the watch; both apps' schemas as fixtures | Budgets met or fallback chosen |
-| **S1 Core** | `foundation`, `schema`, `mutations`, `store`, `proto`, `client`, `server` (readable mode), `sim` | Convergence in simulation, including every case in §9; a notes example syncing iPhone, Android and web; Tithipatra's model passes its simulation on teisync |
-| **S2 Private** | `crypto`: device keys, private spaces, sealed changes, signatures, snapshots | Simulation with key rotation and member removal; external design review |
-| **S3 Blobs and packs** | `blobs`, `packs` | Resumable encrypted upload of a 50 MB file over a flaky link; pack rollback |
-| **S4 Groups and realtime** | MLS spaces, presence, ephemeral channels (live location) | Family of 6 devices in simulation; 100k sockets per gateway in load tests |
-| **S5 Recovery and access** | Every method in recovery-and-access | Each method tested end to end, including lockout and abuse cases |
-| **S6 1.0** | Audit, docs, versioned protocol | External audit closed |
-
-Teiride adopts each stage as it lands (cloud-sync §13). Tithipatra adopts S1 (readable mode) whenever its own sync
-phase begins.
-
+| 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
+| 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
+| 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
