@@ -9,6 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use teisync_foundation::SpaceId;
 
+use crate::sql::Cached;
 use crate::{Store, StoreError};
 
 /// One object of a file, as the files API names it.
@@ -80,7 +81,7 @@ impl Store {
     pub fn queue_upload(&mut self, u: &NewUpload) -> Result<(), StoreError> {
         let objects = serde_json::to_string(&u.objects).map_err(|e| StoreError::Invalid(e.to_string()))?;
         let now = self.now_ms();
-        self.conn.execute(
+        self.conn.exec(
             "INSERT OR REPLACE INTO _ts_blob (blob, space, size, objects, staged, state, attempts, next_at_ms, error, \
              created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL, ?7)",
             params![
@@ -131,18 +132,18 @@ impl Store {
 
     /// The upload is stored and committed.
     pub fn upload_done(&mut self, blob: [u8; 16]) -> Result<(), StoreError> {
-        self.conn.execute("UPDATE _ts_blob SET state = ?2, error = NULL WHERE blob = ?1", params![&blob[..], DONE])?;
+        self.conn.exec("UPDATE _ts_blob SET state = ?2, error = NULL WHERE blob = ?1", params![&blob[..], DONE])?;
         Ok(())
     }
 
     /// The upload failed; it is tried again at `retry_at_ms`, or never when `retry_at_ms` is `None`.
     pub fn upload_failed(&mut self, blob: [u8; 16], error: &str, retry_at_ms: Option<u64>) -> Result<(), StoreError> {
         match retry_at_ms {
-            Some(at) => self.conn.execute(
+            Some(at) => self.conn.exec(
                 "UPDATE _ts_blob SET attempts = attempts + 1, next_at_ms = ?2, error = ?3 WHERE blob = ?1",
                 params![&blob[..], i64::try_from(at).unwrap_or(i64::MAX), error],
             )?,
-            None => self.conn.execute(
+            None => self.conn.exec(
                 "UPDATE _ts_blob SET state = ?2, error = ?3 WHERE blob = ?1",
                 params![&blob[..], FAILED, error],
             )?,
@@ -154,7 +155,7 @@ impl Store {
     pub fn upload_state(&self, blob: [u8; 16]) -> Result<Option<UploadState>, StoreError> {
         let row = self
             .conn
-            .query_row("SELECT state, attempts, error FROM _ts_blob WHERE blob = ?1", params![&blob[..]], |r| {
+            .row("SELECT state, attempts, error FROM _ts_blob WHERE blob = ?1", params![&blob[..]], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, Option<String>>(2)?))
             })
             .optional()?;

@@ -10,6 +10,7 @@ use teisync_merge::{ChangeSet, KvEntry, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
+use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
 use crate::{StoreError, engine};
@@ -65,6 +66,7 @@ impl Store {
     }
 
     fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
+        conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
         engine::prepare(&conn, &schema)?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
@@ -129,8 +131,8 @@ impl Store {
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
-        tx.execute("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
-        let (device_seq, applied): (i64, i64) = tx.query_row(
+        tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
+        let (device_seq, applied): (i64, i64) = tx.row(
             "UPDATE _ts_space SET device_seq = device_seq + 1 WHERE space = ?1 RETURNING device_seq, applied_seq",
             [space.as_bytes()],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -147,7 +149,7 @@ impl Store {
             ops: std::mem::take(&mut ops),
         };
         cs.squash_adds();
-        tx.execute(
+        tx.exec(
             "INSERT INTO _ts_outbox (change_id, space, body) VALUES (?1, ?2, ?3)",
             params![change.as_bytes(), space.as_bytes(), enc(&cs)?],
         )?;
@@ -213,10 +215,10 @@ impl Store {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance)?);
-            tx.execute("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
+            tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
         for q in quarantine {
-            tx.execute(
+            tx.exec(
                 "INSERT OR REPLACE INTO _ts_quarantine (change_id, space, seq, reason, body) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![q.change_id.as_bytes(), space.as_bytes(), q.seq.0 as i64, q.reason, q.body],
             )?;
@@ -238,8 +240,8 @@ impl Store {
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
         let Some((space, cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
-        tx.execute("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
-        tx.execute(
+        tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        tx.exec(
             "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
         )?;
@@ -253,7 +255,7 @@ impl Store {
     pub fn rewritten(&mut self, change: ChangeId, seq: Seq, ops: Vec<Op>) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
         let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
-        tx.execute("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
         let mut touched = std::mem::replace(&mut cs.ops, ops);
         let stamp = Stamp::new(cs.hlc, cs.device_id);
         for op in &cs.ops {
@@ -296,7 +298,7 @@ impl Store {
     pub fn applied_seq(&self, space: SpaceId) -> Result<Seq, StoreError> {
         let v: Option<i64> = self
             .conn
-            .query_row("SELECT applied_seq FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .row("SELECT applied_seq FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
             .optional()?;
         Ok(Seq(v.unwrap_or(0) as u64))
     }
@@ -305,14 +307,14 @@ impl Store {
     pub fn cursor(&self, space: SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self
             .conn
-            .query_row("SELECT cursor FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .row("SELECT cursor FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
             .optional()?
             .flatten())
     }
 
     /// Stores the cursor of `space`.
     pub fn set_cursor(&mut self, space: SpaceId, cursor: &[u8]) -> Result<(), StoreError> {
-        self.conn.execute(
+        self.conn.exec(
             "INSERT INTO _ts_space (space, cursor) VALUES (?1, ?2) ON CONFLICT(space) DO UPDATE SET cursor = ?2",
             params![space.as_bytes(), cursor],
         )?;
@@ -325,18 +327,17 @@ fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
 }
 
 pub(crate) fn meta(conn: &Connection, k: &str) -> Result<Option<Vec<u8>>, StoreError> {
-    Ok(conn.query_row("SELECT v FROM _ts_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
+    Ok(conn.row("SELECT v FROM _ts_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
 }
 
 pub(crate) fn set_meta(conn: &Connection, k: &str, v: &[u8]) -> Result<(), StoreError> {
-    conn.execute("INSERT OR REPLACE INTO _ts_meta (k, v) VALUES (?1, ?2)", params![k, v])?;
+    conn.exec("INSERT OR REPLACE INTO _ts_meta (k, v) VALUES (?1, ?2)", params![k, v])?;
     Ok(())
 }
 
 fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
-    let body: Option<Vec<u8>> = conn
-        .query_row("SELECT body FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0))
-        .optional()?;
+    let body: Option<Vec<u8>> =
+        conn.row("SELECT body FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
 }
 
@@ -347,7 +348,7 @@ fn mark_applied(
     seq: Seq,
     advance: bool,
 ) -> Result<(), StoreError> {
-    conn.execute(
+    conn.exec(
         "INSERT OR IGNORE INTO _ts_applied (change_id, space, seq) VALUES (?1, ?2, ?3)",
         params![change.as_bytes(), space.as_bytes(), seq.0 as i64],
     )?;
@@ -358,7 +359,7 @@ fn mark_applied(
 }
 
 fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result<(), StoreError> {
-    conn.execute(
+    conn.exec(
         "INSERT INTO _ts_space (space, applied_seq) VALUES (?1, ?2) \
          ON CONFLICT(space) DO UPDATE SET applied_seq = max(applied_seq, ?2)",
         params![space.as_bytes(), seq.0 as i64],
@@ -376,7 +377,7 @@ fn apply_one(
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let seen: bool = conn
-        .query_row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(true))
+        .row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(true))
         .optional()?
         .unwrap_or(false);
     if seen {
@@ -385,7 +386,7 @@ fn apply_one(
         }
         return Ok(tags);
     }
-    let own = conn.execute("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     for op in &cs.ops {
         apply_base(conn, schema, space, op, stamp, cs.change_id)?;
@@ -473,7 +474,7 @@ fn kv_merge(
     base: bool,
 ) -> Result<(), StoreError> {
     let (entry, base_entry): (Option<Vec<u8>>, Option<Vec<u8>>) = conn
-        .query_row(
+        .row(
             "SELECT entry, base FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
             params![space.as_bytes(), coll.0, key],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -490,7 +491,7 @@ fn kv_merge(
     // A base write with no visible entry yet makes it visible too (it's the first we've heard of the key).
     let visible = visible.or_else(|| confirmed.clone());
     let Some(v) = visible else { return Ok(()) };
-    conn.execute(
+    conn.exec(
         "INSERT OR REPLACE INTO _ts_kv (space, coll, key, entry, base) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![space.as_bytes(), coll.0, key, enc(&v)?, confirmed.map(|c| enc(&c)).transpose()?],
     )?;
@@ -504,7 +505,7 @@ pub(crate) fn load_base(
     id: RecordId,
 ) -> Result<Option<Record>, StoreError> {
     let b: Option<Vec<u8>> = conn
-        .query_row(
+        .row(
             "SELECT state FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
             params![space.as_bytes(), coll.0, id.as_bytes()],
             |r| r.get(0),
@@ -514,7 +515,7 @@ pub(crate) fn load_base(
 }
 
 pub(crate) fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
-    conn.execute(
+    conn.exec(
         "INSERT OR REPLACE INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4)",
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?],
     )?;
@@ -533,7 +534,7 @@ pub(crate) fn load_visible(
         return load_base(conn, space, coll, id);
     };
     let b: Option<Option<Vec<u8>>> = conn
-        .query_row(
+        .row(
             &format!("SELECT _meta FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)),
             params![space.as_bytes(), id.as_bytes()],
             |r| r.get(0),
@@ -554,7 +555,7 @@ pub(crate) fn flush_visible(
     };
     let table = sqlite::table_name(c);
     if rec.created.is_none() && rec.fields.is_empty() && !rec.is_deleted() {
-        conn.execute(
+        conn.exec(
             &format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"),
             params![space.as_bytes(), rec.id.as_bytes()],
         )?;
@@ -580,7 +581,7 @@ pub(crate) fn flush_visible(
         }
     }
     let marks = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-    conn.execute(
+    conn.exec(
         &format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})", cols.join(", ")),
         rusqlite::params_from_iter(vals),
     )?;
@@ -637,7 +638,7 @@ fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Re
     let mut tags = rebuild_records(conn, schema, space, &pending, recs)?;
     for (coll, key) in keys {
         let base: Option<Option<Vec<u8>>> = conn
-            .query_row(
+            .row(
                 "SELECT base FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
                 params![space.as_bytes(), coll.0, key],
                 |r| r.get(0),
@@ -659,11 +660,11 @@ fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Re
             }
         }
         match entry {
-            Some(e) => conn.execute(
+            Some(e) => conn.exec(
                 "UPDATE _ts_kv SET entry = ?4 WHERE space = ?1 AND coll = ?2 AND key = ?3",
                 params![space.as_bytes(), coll.0, key, enc(&e)?],
             )?,
-            None => conn.execute(
+            None => conn.exec(
                 "DELETE FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
                 params![space.as_bytes(), coll.0, key],
             )?,
