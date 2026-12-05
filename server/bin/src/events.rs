@@ -400,7 +400,18 @@ impl<S: SyncStore> Worker<S> {
                 let text: String = text.chars().take(300).collect();
                 Err(Failure { error: format!("HTTP {status}: {text}"), retry_after })
             }
-            Err(e) => Err(fail(e.without_url().to_string())),
+            Err(e) => {
+                // The cause chain names what went wrong (refused, timed out, a TLS failure); never the URL.
+                let e = e.without_url();
+                let mut why = e.to_string();
+                let mut cause = std::error::Error::source(&e);
+                while let Some(c) = cause {
+                    why.push_str(": ");
+                    why.push_str(&c.to_string());
+                    cause = c.source();
+                }
+                Err(fail(why))
+            }
         };
         metrics().event_delivery(&feed.id.0, events.len(), result.is_ok(), started.elapsed());
         result
