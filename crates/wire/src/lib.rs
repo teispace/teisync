@@ -1,0 +1,315 @@
+//! Maps the client's plain messages ([`teisync_client::Outgoing`], [`teisync_client::Incoming`]) to and from
+//! `teisync.sync.v1` frames.
+//!
+//! - [`ClientCodec`] encodes what a device sends and decodes what it receives. It remembers each push's request
+//!   id to find its space again, and the server database id (`backend_epoch`) to build cursors.
+//! - [`ServerCodec`] is the mirror image for the server.
+//!
+//! A space's log is the scope `{space_id, bucket: ""}`. `Pull` travels as a `Fetch` with no record keys and the
+//! cursor as page token. Change sets travel as plain envelopes here; sealing for private spaces wraps them in
+//! the crypto layer.
+
+use std::collections::BTreeMap;
+
+use teisync_client::{Incoming, Outgoing, PushOutcome};
+use teisync_foundation::{ChangeId, Cursor, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_merge::{ChangeSet, Op};
+use teisync_proto::pb::{self, frame::Body};
+use teisync_proto::{PROTO_VERSION, ProtoError};
+
+pub use teisync_proto::{decode_frame, encode_frame};
+
+fn id16(b: &[u8], field: &'static str) -> Result<[u8; 16], ProtoError> {
+    <[u8; 16]>::try_from(b).map_err(|_| ProtoError::IdLength { field, len: b.len() })
+}
+
+fn space_of(scope: Option<&pb::Scope>) -> Result<SpaceId, ProtoError> {
+    let s = scope.ok_or(ProtoError::Missing("scope"))?;
+    Ok(SpaceId::from_bytes(id16(&s.space_id, "scope.space_id")?))
+}
+
+fn scope(space: SpaceId) -> pb::Scope {
+    pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }
+}
+
+fn envelope(cs: ChangeSet) -> Result<pb::ChangeEnvelope, ProtoError> {
+    Ok(pb::ChangeEnvelope { body: Some(pb::change_envelope::Body::Plain(cs.try_into()?)) })
+}
+
+fn unenvelope(e: Option<pb::ChangeEnvelope>) -> Result<ChangeSet, ProtoError> {
+    match e.and_then(|e| e.body) {
+        Some(pb::change_envelope::Body::Plain(m)) => m.try_into(),
+        Some(pb::change_envelope::Body::Sealed(_)) => {
+            Err(ProtoError::Missing("plain change (sealed needs the crypto layer)"))
+        }
+        None => Err(ProtoError::Missing("change")),
+    }
+}
+
+fn frame(body: Body) -> pb::Frame {
+    pb::Frame { body: Some(body) }
+}
+
+fn cursor_seq(bytes: &[u8]) -> Seq {
+    Cursor::decode(bytes).map_or(Seq::ZERO, |c| c.seq)
+}
+
+fn outcome_to_pb(change: ChangeId, o: PushOutcome) -> Result<pb::PushOutcome, ProtoError> {
+    use pb::push_outcome::{Accepted, Duplicate, Outcome, Rejected, Rewritten};
+    let outcome = match o {
+        PushOutcome::Accepted(s) => Outcome::Accepted(Accepted { seq: s.0 }),
+        PushOutcome::Duplicate(s) => Outcome::Duplicate(Duplicate { seq: s.0 }),
+        PushOutcome::Rewritten(s, ops) => Outcome::Rewritten(Rewritten {
+            seq: s.0,
+            ops: ops.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
+        }),
+        PushOutcome::Rejected { kind, message, retryable } => {
+            Outcome::Rejected(Rejected { code: pb::ErrorCode::from(kind) as i32, retryable, message })
+        }
+    };
+    Ok(pb::PushOutcome { change_id: change.as_bytes().to_vec(), outcome: Some(outcome) })
+}
+
+fn outcome_from_pb(o: pb::PushOutcome) -> Result<(ChangeId, PushOutcome), ProtoError> {
+    use pb::push_outcome::Outcome;
+    let change = ChangeId::from_bytes(id16(&o.change_id, "push_outcome.change_id")?);
+    let out = match o.outcome.ok_or(ProtoError::Missing("push_outcome.outcome"))? {
+        Outcome::Accepted(a) => PushOutcome::Accepted(Seq(a.seq)),
+        Outcome::Duplicate(d) => PushOutcome::Duplicate(Seq(d.seq)),
+        Outcome::Rewritten(r) => {
+            PushOutcome::Rewritten(Seq(r.seq), r.ops.into_iter().map(Op::try_from).collect::<Result<_, _>>()?)
+        }
+        Outcome::Rejected(r) => {
+            PushOutcome::Rejected { kind: error_kind(r.code), message: r.message, retryable: r.retryable }
+        }
+    };
+    Ok((change, out))
+}
+
+fn error_kind(code: i32) -> ErrorKind {
+    pb::ErrorCode::try_from(code).ok().and_then(|c| ErrorKind::try_from(c).ok()).unwrap_or(ErrorKind::Internal)
+}
+
+/// The device side.
+#[derive(Debug, Default)]
+pub struct ClientCodec {
+    /// The auth token sent in `Hello`.
+    pub auth_token: String,
+    /// This client's build, such as `teiride-ios/2.3.1`.
+    pub client_build: String,
+    backend_epoch: [u8; 16],
+    next_request: u64,
+    pushes: BTreeMap<u64, SpaceId>,
+}
+
+impl ClientCodec {
+    /// A codec that signs in with `auth_token`.
+    pub fn new(auth_token: impl Into<String>, client_build: impl Into<String>) -> Self {
+        Self { auth_token: auth_token.into(), client_build: client_build.into(), ..Self::default() }
+    }
+
+    /// The server database id learned from the last `Welcome` (zeros before the first).
+    pub fn backend_epoch(&self) -> [u8; 16] {
+        self.backend_epoch
+    }
+
+    fn cursor(&self, seq: Seq) -> Vec<u8> {
+        Cursor::new(self.backend_epoch, seq).encode()
+    }
+
+    /// The frame for a message the client sends.
+    pub fn encode(&mut self, msg: Outgoing) -> Result<pb::Frame, ProtoError> {
+        Ok(frame(match msg {
+            Outgoing::Hello { device, schema, cursors } => Body::Hello(pb::Hello {
+                proto_version: PROTO_VERSION,
+                min_proto: PROTO_VERSION,
+                client_build: self.client_build.clone(),
+                device_id: device.as_bytes().to_vec(),
+                auth_token: self.auth_token.clone(),
+                backend_epoch: self.backend_epoch.to_vec(),
+                positions: cursors
+                    .into_iter()
+                    .map(|(s, q)| pb::Position { scope: Some(scope(s)), cursor: self.cursor(q) })
+                    .collect(),
+                schema_min: schema,
+                schema_max: schema,
+            }),
+            Outgoing::Push { space, changes } => {
+                self.next_request += 1;
+                self.pushes.insert(self.next_request, space);
+                Body::Push(pb::Push {
+                    request_id: self.next_request,
+                    changes: changes.into_iter().map(envelope).collect::<Result<_, _>>()?,
+                })
+            }
+            Outgoing::Pull { space, after } => {
+                self.next_request += 1;
+                Body::Fetch(pb::Fetch {
+                    request_id: self.next_request,
+                    scope: Some(scope(space)),
+                    records: Vec::new(),
+                    page_token: self.cursor(after),
+                    limit: 0,
+                })
+            }
+            Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
+            _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
+        }))
+    }
+
+    /// The message in a frame the client received; `None` for frames this client doesn't handle yet.
+    pub fn decode(&mut self, f: pb::Frame) -> Result<Option<Incoming>, ProtoError> {
+        Ok(Some(match f.body.ok_or(ProtoError::Missing("frame.body"))? {
+            Body::Welcome(w) => {
+                if !w.backend_epoch.is_empty() {
+                    self.backend_epoch = id16(&w.backend_epoch, "welcome.backend_epoch")?;
+                }
+                Incoming::Welcome {
+                    server_ms: w.server_time_ms,
+                    spaces: w
+                        .spaces
+                        .iter()
+                        .map(|g| id16(&g.space_id, "space_grant.space_id").map(SpaceId::from_bytes))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            Body::PushResult(r) => {
+                let space = self.pushes.remove(&r.request_id).ok_or(ProtoError::Missing("push for this result"))?;
+                Incoming::PushResult {
+                    space,
+                    results: r.outcomes.into_iter().map(outcome_from_pb).collect::<Result<_, _>>()?,
+                }
+            }
+            Body::Changes(c) => Incoming::Changes {
+                space: space_of(c.scope.as_ref())?,
+                after: Seq(c.from_seq.saturating_sub(1)),
+                changes: c
+                    .changes
+                    .into_iter()
+                    .map(|s| Ok((Seq(s.seq), unenvelope(s.change)?)))
+                    .collect::<Result<_, ProtoError>>()?,
+            },
+            Body::Poke(p) => Incoming::Poke { space: space_of(p.scope.as_ref())?, seq: Seq(p.seq) },
+            Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
+            Body::Error(e) => Incoming::Error { kind: error_kind(e.code), message: e.message },
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// What the server reads from a client's frame.
+#[derive(Clone, PartialEq, Debug)]
+pub enum ClientFrame {
+    /// A client message, with the auth token for `Hello`.
+    Msg(Outgoing),
+    /// `Hello`'s token (sent with the message above, for the server to authenticate first).
+    Hello {
+        /// The message.
+        msg: Outgoing,
+        /// The bearer token.
+        auth_token: String,
+        /// The server database id the client last saw.
+        backend_epoch: [u8; 16],
+    },
+}
+
+/// The server side.
+#[derive(Debug, Default)]
+pub struct ServerCodec {
+    push_requests: BTreeMap<SpaceId, u64>,
+}
+
+impl ServerCodec {
+    /// A codec for one connection.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The message in a client's frame; `None` for frames this server doesn't handle yet.
+    pub fn decode(&mut self, f: pb::Frame) -> Result<Option<ClientFrame>, ProtoError> {
+        Ok(Some(match f.body.ok_or(ProtoError::Missing("frame.body"))? {
+            Body::Hello(h) => {
+                let cursors = h
+                    .positions
+                    .iter()
+                    .map(|p| Ok((space_of(p.scope.as_ref())?, cursor_seq(&p.cursor))))
+                    .collect::<Result<_, ProtoError>>()?;
+                let backend_epoch =
+                    if h.backend_epoch.is_empty() { [0; 16] } else { id16(&h.backend_epoch, "hello.backend_epoch")? };
+                ClientFrame::Hello {
+                    msg: Outgoing::Hello {
+                        device: DeviceId::from_bytes(id16(&h.device_id, "hello.device_id")?),
+                        schema: h.schema_max,
+                        cursors,
+                    },
+                    auth_token: h.auth_token,
+                    backend_epoch,
+                }
+            }
+            Body::Push(p) => {
+                let changes: Vec<ChangeSet> =
+                    p.changes.into_iter().map(|e| unenvelope(Some(e))).collect::<Result<_, _>>()?;
+                let space = changes.first().map(|c| c.space_id).ok_or(ProtoError::Missing("push.changes"))?;
+                if changes.iter().any(|c| c.space_id != space) {
+                    return Err(ProtoError::Missing("one space per push"));
+                }
+                self.push_requests.insert(space, p.request_id);
+                ClientFrame::Msg(Outgoing::Push { space, changes })
+            }
+            Body::Fetch(f) if f.records.is_empty() => ClientFrame::Msg(Outgoing::Pull {
+                space: space_of(f.scope.as_ref())?,
+                after: cursor_seq(&f.page_token),
+            }),
+            Body::Ping(_) => ClientFrame::Msg(Outgoing::Ping),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The frame for a message the server sends. `backend_epoch` and `server_ms` stamp handshakes and pongs.
+    pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
+        Ok(frame(match msg {
+            Incoming::Welcome { server_ms, spaces } => Body::Welcome(pb::Welcome {
+                proto_version: PROTO_VERSION,
+                server_time_ms: server_ms,
+                backend_epoch: backend_epoch.to_vec(),
+                limits: None,
+                spaces: spaces
+                    .into_iter()
+                    .map(|s| pb::SpaceGrant { space_id: s.as_bytes().to_vec(), ..pb::SpaceGrant::default() })
+                    .collect(),
+                account_id: Vec::new(),
+                token_expires_in_secs: 0,
+            }),
+            Incoming::PushResult { space, results } => Body::PushResult(pb::PushResult {
+                request_id: self.push_requests.remove(&space).unwrap_or(0),
+                outcomes: results.into_iter().map(|(c, o)| outcome_to_pb(c, o)).collect::<Result<_, _>>()?,
+                server_time_ms: 0,
+            }),
+            Incoming::Changes { space, after, changes } => {
+                let to = changes.last().map_or(after, |(s, _)| *s);
+                Body::Changes(pb::Changes {
+                    scope: Some(scope(space)),
+                    from_seq: after.0 + 1,
+                    to_seq: to.0,
+                    changes: changes
+                        .into_iter()
+                        .map(|(s, cs)| Ok(pb::SequencedChange { seq: s.0, change: Some(envelope(cs)?) }))
+                        .collect::<Result<_, ProtoError>>()?,
+                    cursor: Cursor::new(backend_epoch, to).encode(),
+                })
+            }
+            Incoming::Poke { space, seq } => Body::Poke(pb::Poke { scope: Some(scope(space)), seq: seq.0 }),
+            Incoming::Pong { server_ms } => {
+                Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })
+            }
+            Incoming::Error { kind, message } => Body::Error(pb::Error {
+                code: pb::ErrorCode::from(kind) as i32,
+                message,
+                retryable: kind.is_retryable(),
+                request_id: 0,
+                retry_after_ms: 0,
+            }),
+            _ => return Err(ProtoError::Missing("a message protocol v1 can carry")),
+        }))
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "teisync-wire"
+description = "Maps teisync's client messages to and from protocol frames, for clients and servers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+teisync-client.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-proto.workspace = true
+
+[lints]
+workspace = true

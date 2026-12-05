@@ -13,8 +13,10 @@ repository = "https://github.com/teispace/teisync"
 
 [workspace.dependencies]
 # Internal crates are added as their first dependent lands (cargo warns about unused ones).
+teisync-client = { path = "crates/client", version = "0.1.0" }
 teisync-foundation = { path = "crates/foundation", version = "0.1.0" }
 teisync-merge = { path = "crates/merge", version = "0.1.0" }
+teisync-proto = { path = "crates/proto", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
 teisync-store = { path = "crates/store", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
