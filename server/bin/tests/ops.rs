@@ -24,8 +24,13 @@ async fn get(addr: &str, path: &str) -> (u16, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)] // one story: probes, a sync, metrics, logs
 async fn probes_metrics_request_ids_and_json_logs() {
-    let opts =
-        Options { extra: "[log]\nformat = \"json\"\n", rust_log: "warn,teisync_gateway=debug", logs: true, env: &[] };
+    let opts = Options {
+        extra: "[log]\nformat = \"json\"\n",
+        rust_log: "warn,teisync_gateway=debug",
+        logs: true,
+        env: &[],
+        pool: None,
+    };
     let server = common::start_with(SCHEMA, &opts).await;
     let (addr, metrics) = (server.addr.clone(), server.metrics.clone());
 
@@ -104,4 +109,17 @@ async fn probes_metrics_request_ids_and_json_logs() {
     assert!(open["span"]["id"].is_u64(), "{open}");
     assert!(lines.iter().any(|v| v["fields"]["message"] == "connection closed" && v["fields"]["reason"] == "client"));
     assert!(!logs.contains(&user_token), "tokens are never logged");
+}
+
+/// `teisync-server probe`, the image's health check: 0 when the server answers ready, 1 when nothing listens.
+#[tokio::test]
+async fn the_probe_subcommand_reports_readiness() {
+    let server = common::start(SCHEMA).await;
+    let probe = |addr: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server")).args(["probe", addr]).status().unwrap()
+    };
+    assert!(probe(&server.metrics).success());
+    assert!(probe(&server.addr).success(), "the main listener answers /readyz too");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    assert!(!probe(&closed).success());
 }
