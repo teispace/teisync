@@ -105,6 +105,8 @@ pub enum Error {
         status: u16,
         /// The server's reason.
         message: String,
+        /// The kind the server named (a `403` may be `quota`, say), when it named one.
+        kind: Option<ErrorKind>,
     },
     /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
     #[error("{0}")]
@@ -121,6 +123,7 @@ impl Error {
             Self::Keys(KeysError::OtherAccount) => ErrorKind::Forbidden,
             Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
             Self::Network(_) => ErrorKind::Retry,
+            Self::Server { kind: Some(kind), .. } => *kind,
             Self::Server { status, .. } => match status {
                 401 => ErrorKind::Unauthorized,
                 403 => ErrorKind::Forbidden,

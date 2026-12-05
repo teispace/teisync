@@ -22,7 +22,8 @@ use teisync_foundation::{
 use crate::{
     AuditEntry, BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit,
     Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState,
-    RecordKey, RecordUpsert, Rejection, SessionRotation, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    RecordKey, RecordUpsert, Rejection, SessionRotation, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -127,6 +128,7 @@ pub async fn spaces_are_created_once<S: SyncStore>(store: &S) {
     assert_eq!(info.seq, Seq(0));
     assert_eq!(info.floor, Seq(1));
     assert_eq!(info.created_ms, NOW_MS);
+    assert_eq!(info.bytes, 0);
 
     let again = store.create_space(t, ns).await.unwrap_err();
     assert!(matches!(again, StoreError::SpaceExists), "{again:?}");
@@ -314,7 +316,10 @@ pub async fn changes_after_pages<S: SyncStore>(store: &S) {
 pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let changes = fill(store, t, s, 10, 8).await;
+    let bytes = |info: Option<SpaceInfo>| info.unwrap().bytes;
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 80, "a commit counts its change bodies");
     assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 5);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 40, "a prune takes them off");
     assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 0);
     assert_eq!(store.prune(t, s, Seq(3)).await.unwrap(), 0);
     let head = store.space_head(t, s).await.unwrap();
@@ -340,6 +345,8 @@ pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     assert_eq!(store.space_head(t, s).await.unwrap().floor, Seq(11));
     let p = store.changes_after(t, s, Seq(10), Limit::rows(10)).await.unwrap();
     assert_eq!(p.changes, vec![]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 0);
+    assert_eq!(store.spaces_page(t, None, 10).await.unwrap()[0].bytes, 0);
 }
 
 /// Members from creation and from commits.
@@ -376,6 +383,20 @@ pub async fn membership<S: SyncStore>(store: &S) {
     assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), want);
     assert_eq!(store.account_spaces(t, guest).await.unwrap(), vec![]);
     assert_eq!(store.account_spaces(TenantId::new_random(), owner.account).await.unwrap(), vec![]);
+
+    // Counted by mode and role, active memberships only.
+    let count = |a, mode, role| store.account_space_count(t, a, mode, role);
+    assert_eq!(count(owner.account, SpaceMode::Private, 2).await.unwrap(), 1);
+    assert_eq!(count(owner.account, SpaceMode::Readable, 2).await.unwrap(), 1);
+    assert_eq!(count(owner.account, SpaceMode::Private, 1).await.unwrap(), 0);
+    assert_eq!(count(guest, SpaceMode::Private, 40_000).await.unwrap(), 0, "a removed member isn't counted");
+    let held = new_space(SpaceMode::Private, vec![promoted]);
+    store.create_space(t, held).await.unwrap();
+    assert_eq!(count(owner.account, SpaceMode::Private, 2).await.unwrap(), 2);
+    assert_eq!(
+        store.account_space_count(TenantId::new_random(), owner.account, SpaceMode::Private, 2).await.unwrap(),
+        0
+    );
 }
 
 /// Files are attached to spaces, idempotently, per tenant.

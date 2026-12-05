@@ -10,7 +10,8 @@ use teisync_storage::{
     AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
     FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewOutboxEvent, NewSession,
     NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow,
+    SyncStore,
 };
 
 use crate::metrics;
@@ -136,6 +137,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn account_space_count(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        mode: SpaceMode,
+        role: u16,
+    ) -> Result<u64, StoreError> {
+        timed("account_space_count", self.0.account_space_count(t, a, mode, role)).await
     }
 
     async fn account_spaces_in(

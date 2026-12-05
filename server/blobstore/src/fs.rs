@@ -14,7 +14,7 @@ use axum::routing::get;
 use futures_util::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{BlobStore, BlobStoreError, Presigned, check_key, now_ms};
 
@@ -168,12 +168,32 @@ async fn download(State(st): State<Arc<FsBlobStore>>, Path(key): Path<String>, Q
     if !st.verify("GET", &key, &q) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match tokio::fs::read(st.path(&key)).await {
-        Ok(bytes) => bytes.into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    let file = match tokio::fs::File::open(st.path(&key)).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Ok(len) = file.metadata().await.map(|m| m.len()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Streamed a piece at a time: an object of any size costs one piece of memory, and a slow reader holds no more.
+    let pieces = futures_util::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let mut buf = vec![0u8; DOWNLOAD_PIECE];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(buf), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    ([(axum::http::header::CONTENT_LENGTH, len)], Body::from_stream(pieces)).into_response()
 }
+
+/// How much of an object a download reads at a time.
+const DOWNLOAD_PIECE: usize = 64 << 10;
 
 async fn upload(
     State(st): State<Arc<FsBlobStore>>,

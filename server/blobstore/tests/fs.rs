@@ -83,3 +83,31 @@ async fn delete_prefix_removes_whole_segments() {
     assert!(store.delete_prefix("../x").await.is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_objects_stream_back_whole_with_their_length() {
+    let dir = std::env::temp_dir().join(format!("teisync-fs-{}", uuid::Uuid::new_v4()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let store = Arc::new(FsBlobStore::new(&dir, format!("http://{addr}"), [3; 32]));
+    let http_task = tokio::spawn(axum::serve(listener, fs_routes(store.clone())).into_future());
+    let key = "00ff/b/0011/c/beef";
+    // Many download pieces, the last one short.
+    let bytes: Vec<u8> = (0..1_000_003u32).map(|i| (i % 251) as u8).collect();
+    let put = store.presign_put(key, bytes.len() as u64, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(http(&addr, "PUT", &put.url, &bytes).await.0, 200);
+
+    let get = store.presign_get(key, Duration::from_secs(60)).await.unwrap();
+    let path = get.url.split_once(&addr).unwrap().1.to_owned();
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&out[..at]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains(&format!("content-length: {}", bytes.len())), "sent with its length, not chunked: {head}");
+    assert!(out[at..] == bytes[..], "the same bytes back");
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}

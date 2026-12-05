@@ -14,7 +14,7 @@ use crate::types::{
     AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
     FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewOutboxEvent, NewSession,
     NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
+    SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -118,6 +118,16 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
         self.account_spaces_in(tenant, account, MemberState::Active)
     }
+
+    /// How many spaces of `mode` an account is an active member of with `role` (for quotas: the private spaces it
+    /// administers).
+    fn account_space_count(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        mode: SpaceMode,
+        role: u16,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// The spaces where an account's membership is in `state` (for example its open invitations).
     fn account_spaces_in(
