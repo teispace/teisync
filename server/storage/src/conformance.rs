@@ -322,7 +322,13 @@ pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     let changes = fill(store, t, s, 10, 8).await;
     let bytes = |info: Option<SpaceInfo>| info.unwrap().bytes;
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 80, "a commit counts its change bodies");
+    // Change i is stamped (NOW_MS, i): the first stamped at or after (NOW_MS, 4) is seq 4.
+    let since = |c: u16| store.first_seq_since(t, s, Hlc::new(NOW_MS as u64, c));
+    assert_eq!(since(4).await.unwrap(), Seq(4));
+    assert_eq!(since(0).await.unwrap(), Seq(1));
+    assert_eq!(since(11).await.unwrap(), Seq(11), "nothing that new: the head's next");
     assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 5);
+    assert_eq!(since(4).await.unwrap(), Seq(6), "only kept changes count");
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 40, "a prune takes them off");
     assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 0);
     assert_eq!(store.prune(t, s, Seq(3)).await.unwrap(), 0);

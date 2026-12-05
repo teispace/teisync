@@ -61,6 +61,11 @@ pub struct Metrics {
     events_dead_lettered: Family<FeedL, Counter>,
     events_dropped: Family<FeedL, Counter>,
     event_delivery_seconds: Timings<FeedL>,
+    snapshot_pages: Counter,
+    snapshot_records: Counter,
+    retention_pruned: Counter,
+    retention_passes: Family<L1, Counter>,
+    retention_pass_seconds: Histogram,
 }
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
@@ -115,6 +120,11 @@ impl Metrics {
             events_dead_lettered: Family::default(),
             events_dropped: Family::default(),
             event_delivery_seconds: Family::new_with_constructor(latency),
+            snapshot_pages: Counter::default(),
+            snapshot_records: Counter::default(),
+            retention_pruned: Counter::default(),
+            retention_passes: Family::default(),
+            retention_pass_seconds: Histogram::new(exponential_buckets(0.01, 2.0, 16)),
         };
         let r = &mut registry;
         r.register("connections_open", "Open sync connections", m.connections_open.clone());
@@ -159,6 +169,24 @@ impl Metrics {
             Unit::Seconds,
             m.event_delivery_seconds.clone(),
         );
+        r.register(
+            "snapshot_pages",
+            "Bootstrap snapshot pages sent to devices behind the floor",
+            m.snapshot_pages.clone(),
+        );
+        r.register("snapshot_records", "Records sent in bootstrap snapshot pages", m.snapshot_records.clone());
+        r.register(
+            "retention_pruned_changes",
+            "Changes dropped from logs past the history window",
+            m.retention_pruned.clone(),
+        );
+        r.register("retention_passes", "Retention passes, by outcome", m.retention_passes.clone());
+        r.register_with_unit(
+            "retention_pass",
+            "How long a retention pass took",
+            Unit::Seconds,
+            m.retention_pass_seconds.clone(),
+        );
         Self { registry, ..m }
     }
 
@@ -168,6 +196,19 @@ impl Metrics {
         // Writing to a String can't fail.
         let _ = encode(&mut out, &self.registry);
         out
+    }
+
+    /// One bootstrap snapshot page with `records` records went to a device.
+    pub fn snapshot_page(&self, records: usize) {
+        self.snapshot_pages.inc();
+        self.snapshot_records.inc_by(records as u64);
+    }
+
+    /// A retention pass ended: how many changes it dropped, and whether every space was handled.
+    pub fn retention_pass(&self, pruned: u64, ok: bool, took: Duration) {
+        self.retention_pruned.inc_by(pruned);
+        self.retention_passes.get_or_create(&[("outcome", outcome(ok))]).inc();
+        self.retention_pass_seconds.observe(took.as_secs_f64());
     }
 
     /// A connection completed its handshake.

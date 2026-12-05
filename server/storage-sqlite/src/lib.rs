@@ -2113,6 +2113,24 @@ impl SyncStore for SqliteStore {
         Ok(teisync_storage::feed_stats(rows.into_iter().map(|(f, st, n, oldest)| (f, st, n as u64, oldest))))
     }
 
+    async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let seq: Option<i64> = tx
+                .query_row(
+                    "SELECT seq FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq >= ?3 AND hlc >= ?4 \
+                     ORDER BY seq LIMIT 1",
+                    params![t.as_bytes(), s.as_bytes(), info.floor.0 as i64, stamp.as_u64() as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            Ok(seq.map_or(info.seq.next(), |v| Seq(v as u64)))
+        })
+        .await
+    }
+
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;

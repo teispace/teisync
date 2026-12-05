@@ -40,6 +40,12 @@ const ENGINE_DDL: &[&str] = &[
     // Per space: the device's last device_seq, the cursor, and the highest server seq applied.
     "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \
      cursor BLOB, applied_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
+    // A bootstrap snapshot in progress (design §6.5): its seq and where the next page starts; and the records its
+    // pages named, so the last page can drop what the device holds that the server no longer has.
+    "CREATE TABLE IF NOT EXISTS _ts_boot (space BLOB PRIMARY KEY NOT NULL, upto INTEGER NOT NULL, pos BLOB NOT NULL) \
+     WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_boot_seen (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     // Change sets waiting for upload, FIFO per space.
     "CREATE TABLE IF NOT EXISTS _ts_outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, change_id BLOB UNIQUE NOT NULL, \
      space BLOB NOT NULL, body BLOB NOT NULL)",

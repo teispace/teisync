@@ -126,6 +126,15 @@ listen = "0.0.0.0:9464"
 # max_pending = 100000
 # on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
 
+[retention]
+# How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the
+# space's records instead of the log, page by page, keeping and pushing what it wrote offline. Applies to readable
+# and server spaces under a schema without key-value collections; private spaces keep their whole log for now.
+# Run on every node; passes are idempotent. history_days = 0 keeps every log whole.
+# history_days = 90
+# interval_secs = 3600            # how often a pass runs
+# max_changes_per_space = 10000   # per space and pass, so no pass holds a long transaction
+
 [admin]
 # Bearer token for /v1/admin (spaces, members, export, delete, Trash, account erasure, audit log); at least 32
 # characters.
