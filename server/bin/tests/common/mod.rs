@@ -89,13 +89,14 @@ secret = "{FILES_SECRET}"
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    for _ in 0..100 {
+    // Up to 30 s: a cold start under a full parallel `cargo test` can take well over the usual few hundred ms.
+    for _ in 0..600 {
         if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-            break;
+            return Running { addr, dir, child };
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Running { addr, dir, child }
+    panic!("teisync-server didn't listen on {addr} within 30 s");
 }
 
 /// Polls `f` for up to 5 s.
