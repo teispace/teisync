@@ -28,7 +28,7 @@ mod json;
 mod keys;
 mod materialise;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
@@ -262,8 +262,9 @@ impl<S: SyncStore> Server<S> {
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
-            Outgoing::Subscribe { id, stream, params } => {
-                Ok((vec![self.subscribe(session, id, &stream, &params).await?], None))
+            Outgoing::Subscribe { id, stream, params, have } => {
+                let have: HashSet<u64> = have.into_iter().collect();
+                Ok((vec![self.subscribe(session, id, &stream, &params, &have).await?.0], None))
             }
             // Windows aren't live yet, so there is nothing to stop.
             Outgoing::Unsubscribe { .. } => Ok((vec![], None)),
@@ -342,13 +343,16 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Answers a subscription with its window: the `key` parameter's window, else the account's, else everyone's.
+    /// Records whose fingerprint is in `have` are named but not sent (the device holds that exact version). Also
+    /// returns the fingerprints of every listed record: what the device holds once it takes the window.
     pub async fn subscribe(
         &self,
         session: &Session,
         id: u64,
         stream: &str,
         params: &BTreeMap<String, Value>,
-    ) -> Result<Incoming, CoreError> {
+        have: &HashSet<u64>,
+    ) -> Result<(Incoming, Vec<u64>), CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
             keys.push(k.clone());
@@ -363,15 +367,23 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let Some(w) = found else {
-            return Ok(Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") });
+            let missing =
+                Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
+            return Ok((missing, Vec::new()));
         };
         let rows = self.store.records(session.tenant, w.space, &w.ids).await?;
         let mut records = Vec::with_capacity(rows.len());
+        let mut listed = Vec::with_capacity(rows.len());
         for row in rows.into_iter().flatten() {
-            records.push(postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?);
+            let fp = teisync_foundation::fingerprint(&row.body);
+            listed.push(fp);
+            // The device holds this exact version already: the window only names it.
+            if !have.contains(&fp) {
+                records.push(postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?);
+            }
         }
         let ids = w.ids.iter().map(|k| (k.coll, k.rec)).collect();
-        Ok(Incoming::Window { id, space: w.space, list_version: w.version, ids, records })
+        Ok((Incoming::Window { id, space: w.space, list_version: w.version, ids, records }, listed))
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
