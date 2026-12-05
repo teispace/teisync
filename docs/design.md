@@ -113,15 +113,15 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen) |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
 | `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
-| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove |
+| `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
-| `immutable` | `init(v)` | Set once at create; later sets refused |
+| `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
-| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one |
+| `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
@@ -793,6 +793,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 |---|---|---|
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
+| 2026-12-05 | §4.2: `immutable` keeps the earliest stamp; `max`/`min` use a total order; sets remember removed adds; review picks settle by stamp | Property tests found orders that didn't converge (#11) |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
