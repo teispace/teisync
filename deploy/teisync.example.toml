@@ -42,7 +42,10 @@ listen = "0.0.0.0:9464"
 # max_spaces_per_account = 10000    # spaces an account may be in when it creates one
 # max_private_spaces_per_account = 1000   # private spaces an account may administer when it creates one (no default limit)
 # max_private_space_bytes = 1073741824     # change bytes a private space stores; a push past it waits (quota)
-# max_tenant_file_bytes = 107374182400
+# max_tenant_file_bytes = 107374182400   # file bytes a tenant stores (each file once)
+# max_space_file_bytes = 10737418240     # file bytes one space holds
+# max_account_file_bytes = 5368709120    # file bytes an account commits, unless the backend set its own
+#                                        # (PUT /v1/admin/accounts/{account}/quota)
 # max_body_bytes = 4194304         # largest JSON request body (413 above); file bytes have their own limit
 # [limits.push]
 # connection = { per_sec = 20, burst = 100 }
@@ -127,6 +130,14 @@ public_url = "https://sync.example.com"
 # Or an S3-compatible bucket (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT):
 # store = "s3"
 # bucket = "teisync-files"
+
+[file_policy]
+# Every value has a safe default. Devices release a file when no record needs it any more; it stops counting for
+# quotas at once and its bytes go after the grace period (time to undo, and for devices that still show it).
+# url_ttl_secs = 900             # how long presigned URLs work (60 to 86400)
+# release_grace_days = 30        # from a file's release to its deletion (0 to 365)
+# upload_expiry_hours = 24       # bytes uploaded and never committed go after this (1 to 720)
+# gc_interval_secs = 300         # how often each node looks for files to delete (10 to 86400)
 
 # Who may sign tokens for a tenant (design §8.3). This first entry is a first-party identity service that issues
 # short access tokens and publishes its keys as a JWKS: the hardened shape, every rule pinned.

@@ -1,10 +1,19 @@
 //! The files API (design §9): devices ask for presigned URLs, move the bytes themselves, then commit.
 //!
-//! `POST /v1/files/batch` and `POST /v1/files/commit`, with the same bearer token as sync.
+//! `POST /v1/files/batch`, `/commit` and `/release`, and `GET /v1/files/usage`, with the same bearer token as sync.
 //! - **Upload** needs write access to the space; objects already stored get no URL (chunks are content-addressed,
-//!   so a retry or a duplicate costs nothing).
-//! - **Commit** checks every object is stored, then records that the space holds the file.
+//!   so a retry or a resumed upload sends only what is missing). It schedules the file for collection after
+//!   [`FilePolicy::upload_expiry`], so bytes nobody commits don't stay.
+//! - **Commit** checks the quotas and that every object is stored, then records that the space holds the file
+//!   (`file.added`).
+//! - **Release** says a space no longer needs the file (`file.released`): it stops counting for quotas at once,
+//!   stays readable through [`FilePolicy::release_grace`], and then goes (`file.removed`; the objects are deleted
+//!   when no space holds it). Committing it again before then takes it back.
 //! - **Download** needs membership of any space that holds the file.
+//! - **Usage** tells a device how many file bytes its account and a space hold, and their quotas.
+//!
+//! Quotas (`[limits]`): bytes per tenant (each file once), per space, and per account (the account that committed
+//! the file pays; the app's backend may set an account its own quota). Released files don't count.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,16 +25,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use teisync_auth::{Authenticator, Principal};
-use teisync_blobs::{Addr, BlobId, ObjectKind, object_key};
+use teisync_blobs::{Addr, BlobId, ObjectKind, blob_prefix, object_key};
 use teisync_blobstore::{BlobStore, Presigned};
 use teisync_foundation::{Clock, ErrorKind, SpaceId};
-use teisync_server_core::{Limiter, ROLE_ADMIN, ROLE_WRITER};
-use teisync_storage::{MemberState, SyncStore};
+use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WRITER, SpaceRef};
+use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, StoreError, SyncStore};
 use teisync_telemetry::metrics;
 
 use crate::rest::{fail, fail_kind, principal, unhex};
 
-/// How long presigned URLs work.
+/// How long presigned URLs work, by default.
 pub const URL_TTL: Duration = Duration::from_secs(15 * 60);
 /// The largest chunk or manifest object (a 4 MiB chunk plus encryption overhead, with room).
 pub const MAX_CHUNK_BYTES: u64 = 8 << 20;
@@ -33,6 +42,46 @@ pub const MAX_CHUNK_BYTES: u64 = 8 << 20;
 pub const MAX_DIRECT_BYTES: u64 = 5 << 30;
 /// Objects per request.
 pub const MAX_OBJECTS: usize = 1000;
+
+/// How files live and go (`[file_policy]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilePolicy {
+    /// How long presigned URLs work.
+    pub url_ttl: Duration,
+    /// From a release to the deletion: time to undo, and for devices that still show the file.
+    pub release_grace: Duration,
+    /// How long uploaded objects may wait for their commit before they go.
+    pub upload_expiry: Duration,
+    /// Files one garbage-collection round looks at, at most.
+    pub gc_batch: u32,
+    /// How long a node holds a file it collects; another node retries it after that.
+    pub gc_lease: Duration,
+}
+
+impl Default for FilePolicy {
+    fn default() -> Self {
+        Self {
+            url_ttl: URL_TTL,
+            release_grace: Duration::from_secs(30 * 86_400),
+            upload_expiry: Duration::from_secs(86_400),
+            gc_batch: 100,
+            gc_lease: Duration::from_secs(600),
+        }
+    }
+}
+
+/// What a garbage-collection round did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Files looked at.
+    pub looked: u64,
+    /// Released holds forgotten after their grace period.
+    pub purged: u64,
+    /// Files whose objects were deleted (no space held them).
+    pub deleted: u64,
+    /// Files left for a later round after an error.
+    pub failed: u64,
+}
 
 /// The files API's parts.
 pub struct Files<S, A, BS> {
@@ -46,6 +95,10 @@ pub struct Files<S, A, BS> {
     pub clock: Arc<dyn Clock>,
     /// Rate limits and quotas (the sync server's: [`teisync_server_core::Server::limiter`]).
     pub limiter: Arc<Limiter>,
+    /// Events for the app's backend (the sync server's: [`teisync_server_core::Server::events`]).
+    pub events: Arc<Events>,
+    /// URL lifetimes and garbage collection.
+    pub policy: FilePolicy,
 }
 
 impl<S, A, BS> std::fmt::Debug for Files<S, A, BS> {
@@ -91,6 +144,20 @@ struct CommitIn {
     objects: Vec<ObjectIn>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseIn {
+    space: String,
+    blob: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageIn {
+    /// A space to report too (hex or uuid, as elsewhere).
+    space: Option<String>,
+}
+
 #[derive(Serialize)]
 struct ObjectOut {
     key: String,
@@ -98,12 +165,27 @@ struct ObjectOut {
     action: Option<Presigned>,
 }
 
-/// The routes: `POST /v1/files/batch` and `POST /v1/files/commit`.
+/// The routes: `POST /v1/files/batch`, `/commit` and `/release`, and `GET /v1/files/usage`.
 pub fn files_router<S: SyncStore, A: Authenticator, BS: BlobStore>(files: Arc<Files<S, A, BS>>) -> axum::Router {
     axum::Router::new()
         .route("/v1/files/batch", post(batch::<S, A, BS>))
         .route("/v1/files/commit", post(commit::<S, A, BS>))
+        .route("/v1/files/release", post(release::<S, A, BS>))
+        .route("/v1/files/usage", axum::routing::get(usage::<S, A, BS>))
         .with_state(files)
+}
+
+fn unavailable(_: StoreError) -> Response {
+    fail(StatusCode::SERVICE_UNAVAILABLE, "try again")
+}
+
+fn over_quota(what: &str) -> Response {
+    metrics().error(ErrorKind::Quota);
+    fail_kind(StatusCode::INSUFFICIENT_STORAGE, ErrorKind::Quota, &format!("the {what} files quota is used up"))
+}
+
+fn ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// The object's key, and whether its size is allowed.
@@ -135,21 +217,65 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
     }
 
-    /// Whether the tenant may store `bytes` more for `blob` (`Limits::max_tenant_file_bytes`; `507` with kind
-    /// `quota` when not). A file the tenant already holds costs nothing more. The check is not atomic with the
-    /// commit, so concurrent uploads may overshoot the quota by what they carry.
-    async fn within_quota(&self, p: &Principal, blob: BlobId, bytes: u64) -> Result<(), Response> {
-        let Some(max) = self.limiter.limits().max_tenant_file_bytes else { return Ok(()) };
-        let unavailable = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
-        if !self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?.is_empty() {
+    /// The account's file quota: its own, set by the app's backend, or the server's default.
+    async fn account_quota(&self, p: &Principal) -> Result<Option<u64>, Response> {
+        let own = self.store.account_file_quota(p.tenant, p.account).await.map_err(unavailable)?;
+        Ok(own.or(self.limiter.limits().max_account_file_bytes))
+    }
+
+    /// Whether `space` may take `bytes` more for `blob` (`507` with kind `quota` when not): the tenant's, the
+    /// space's and the account's file quotas, each skipped when the file already counts there. Released holds
+    /// don't count. The check is not atomic with the commit, so concurrent uploads may overshoot a quota by what
+    /// they carry.
+    async fn within_quota(&self, p: &Principal, space: SpaceId, blob: BlobId, bytes: u64) -> Result<(), Response> {
+        let l = self.limiter.limits();
+        let account_max = self.account_quota(p).await?;
+        if l.max_tenant_file_bytes.is_none() && l.max_space_file_bytes.is_none() && account_max.is_none() {
             return Ok(());
         }
-        let held = self.store.tenant_blob_bytes(p.tenant).await.map_err(unavailable)?;
-        if held.saturating_add(bytes) > max {
-            metrics().error(ErrorKind::Quota);
-            return Err(fail_kind(StatusCode::INSUFFICIENT_STORAGE, ErrorKind::Quota, "the files quota is used up"));
+        let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?;
+        let live: Vec<&BlobHolder> = holders.iter().filter(|h| h.released_ms.is_none()).collect();
+        let fits = |held: u64, max: u64| held.saturating_add(bytes) <= max;
+        if let Some(max) = l.max_tenant_file_bytes
+            && live.is_empty()
+            && !fits(self.store.tenant_blob_bytes(p.tenant).await.map_err(unavailable)?, max)
+        {
+            return Err(over_quota("tenant's"));
+        }
+        if let Some(max) = l.max_space_file_bytes
+            && !live.iter().any(|h| h.space == space)
+            && !fits(self.store.space_blob_bytes(p.tenant, space).await.map_err(unavailable)?, max)
+        {
+            return Err(over_quota("space's"));
+        }
+        if let Some(max) = account_max
+            && !live.iter().any(|h| h.account == Some(p.account))
+            && !fits(self.store.account_blob_bytes(p.tenant, p.account).await.map_err(unavailable)?, max)
+        {
+            return Err(over_quota("account's"));
         }
         Ok(())
+    }
+
+    /// Events about `blob` in `space`, when some feed is registered (reading the space only then).
+    async fn file_events(
+        &self,
+        kind: FileEvent,
+        tenant: teisync_foundation::TenantId,
+        space: SpaceId,
+        actor: Actor,
+        blob: &[u8; 16],
+        size: u64,
+    ) -> Result<Vec<NewOutboxEvent>, Response> {
+        if self.events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(info) = self.store.space(tenant, space).await.map_err(unavailable)? else {
+            return Ok(Vec::new());
+        };
+        self.events
+            .file(kind, tenant, &SpaceRef::from(&info), actor, blob, size, self.clock.now_ms())
+            .map_err(|e| fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), &e.to_string()))
     }
 
     async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
@@ -205,17 +331,25 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         "download" => false,
         _ => return fail(StatusCode::BAD_REQUEST, "operation must be upload or download"),
     };
-    let allowed = if upload { f.can_write(&p, &body.space).await.map(|_| ()) } else { f.can_read(&p, blob).await };
-    if let Err(r) = allowed {
-        return r;
-    }
     if upload {
+        let space = match f.can_write(&p, &body.space).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
         // Refused before any bytes move; the commit checks again.
         let bytes = body.objects.iter().fold(0u64, |n, o| n.saturating_add(o.size));
-        if let Err(r) = f.within_quota(&p, blob, bytes).await {
+        if let Err(r) = f.within_quota(&p, space, blob, bytes).await {
             return r;
         }
+        // Objects stored now and never committed go after the expiry; a commit in time keeps them.
+        let due = (f.clock.now_ms() as i64).saturating_add(ms(f.policy.upload_expiry));
+        if let Err(e) = f.store.blob_gc_schedule(p.tenant, *blob.as_bytes(), due).await {
+            return unavailable(e);
+        }
+    } else if let Err(r) = f.can_read(&p, blob).await {
+        return r;
     }
+    let ttl = f.policy.url_ttl;
     let mut out = Vec::with_capacity(body.objects.len());
     for o in &body.objects {
         let (key, size_ok) = match key_of(&p, blob, o) {
@@ -228,11 +362,11 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             }
             match f.blobs.head(&key).await {
                 Ok(Some(_)) => None,
-                Ok(None) => f.blobs.presign_put(&key, o.size, URL_TTL).await.ok(),
+                Ok(None) => f.blobs.presign_put(&key, o.size, ttl).await.ok(),
                 Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
             }
         } else {
-            f.blobs.presign_get(&key, URL_TTL).await.ok()
+            f.blobs.presign_get(&key, ttl).await.ok()
         };
         if action.is_none() && !upload {
             return fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
@@ -240,6 +374,11 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         out.push(ObjectOut { key, action });
     }
     Json(serde_json::json!({ "objects": out })).into_response()
+}
+
+/// The device's request as an event's actor.
+const fn actor(p: &Principal) -> Actor {
+    Actor { source: "device", account: Some(p.account), device: p.device }
 }
 
 async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(
@@ -276,7 +415,7 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
         return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
     }
-    if let Err(r) = f.within_quota(&p, blob, body.size).await {
+    if let Err(r) = f.within_quota(&p, space, blob, body.size).await {
         return r;
     }
     for o in &body.objects {
@@ -290,9 +429,191 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
         }
     }
+    let id = *blob.as_bytes();
+    let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
     let now = f.clock.now_ms() as i64;
-    match f.store.blob_attach(p.tenant, space, *blob.as_bytes(), body.size, now).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+    match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, events).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => unavailable(e),
     }
+}
+
+async fn release<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    State(f): State<Arc<Files<S, A, BS>>>,
+    headers: HeaderMap,
+    Json(body): Json<ReleaseIn>,
+) -> Response {
+    let r = release_inner(&f, &headers, body).await;
+    metrics().file_request("release", r.status().is_success());
+    r
+}
+
+/// Idempotent: releasing a file the space doesn't hold (or already released) answers the same.
+async fn release_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    f: &Files<S, A, BS>,
+    headers: &HeaderMap,
+    body: ReleaseIn,
+) -> Response {
+    let p = match principal(&*f.auth, &*f.clock, &f.limiter, headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let space = match f.can_write(&p, &body.space).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(id) = unhex::<16>(&body.blob) else {
+        return fail(StatusCode::BAD_REQUEST, "bad blob");
+    };
+    let held = match f.store.blob_holders(p.tenant, id).await {
+        Ok(h) => h.into_iter().find(|h| h.space == space && h.released_ms.is_none()),
+        Err(e) => return unavailable(e),
+    };
+    let Some(held) = held else { return StatusCode::NO_CONTENT.into_response() };
+    let events = match f.file_events(FileEvent::Released, p.tenant, space, actor(&p), &id, held.size).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let now = f.clock.now_ms() as i64;
+    let due = now.saturating_add(ms(f.policy.release_grace));
+    match f.store.blob_release(p.tenant, space, id, now, due, events).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => unavailable(e),
+    }
+}
+
+async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    State(f): State<Arc<Files<S, A, BS>>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<UsageIn>,
+) -> Response {
+    let p = match principal(&*f.auth, &*f.clock, &f.limiter, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let quota = match f.account_quota(&p).await {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let bytes = match f.store.account_blob_bytes(p.tenant, p.account).await {
+        Ok(b) => b,
+        Err(e) => return unavailable(e),
+    };
+    let mut out = serde_json::json!({ "account": { "bytes": bytes, "quota": quota } });
+    if let Some(space) = q.space {
+        let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space") };
+        match f.store.membership(p.tenant, space, p.account).await {
+            Ok(Some(m)) if m.state == MemberState::Active => {}
+            Ok(_) => return fail(StatusCode::NOT_FOUND, "no such space"),
+            Err(e) => return unavailable(e),
+        }
+        match f.store.space_blob_bytes(p.tenant, space).await {
+            Ok(b) => {
+                out["space"] = serde_json::json!({ "bytes": b, "quota": f.limiter.limits().max_space_file_bytes });
+            }
+            Err(e) => return unavailable(e),
+        }
+    }
+    Json(out).into_response()
+}
+
+impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
+    /// One garbage-collection round: leases up to [`FilePolicy::gc_batch`] files that are due, forgets holds
+    /// released longer than the grace period ago (`file.removed`), and deletes the objects of files no space
+    /// holds any more. A file that fails stays leased and is retried after [`FilePolicy::gc_lease`]; deleting
+    /// objects is idempotent, so two nodes doing the same file do no harm.
+    pub async fn collect_garbage(&self) -> Result<GcReport, StoreError> {
+        let now = self.clock.now_ms() as i64;
+        let due = self.store.blob_gc_lease(now, ms(self.policy.gc_lease), self.policy.gc_batch).await?;
+        let mut report = GcReport { looked: due.len() as u64, ..GcReport::default() };
+        for d in due {
+            match self.collect_one(d, now).await {
+                Ok((purged, deleted)) => {
+                    report.purged += purged;
+                    report.deleted += u64::from(deleted);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "a file wasn't collected; it is retried later");
+                    report.failed += 1;
+                }
+            }
+        }
+        metrics().file_gc("purged", report.purged);
+        metrics().file_gc("deleted", report.deleted);
+        metrics().file_gc("failed", report.failed);
+        Ok(report)
+    }
+
+    /// Collects one leased file: how many holds it forgot, and whether the objects went.
+    async fn collect_one(&self, d: BlobGcDue, now: i64) -> Result<(u64, bool), String> {
+        let grace = ms(self.policy.release_grace);
+        let cutoff = now.saturating_sub(grace);
+        let holders = self.store.blob_holders(d.tenant, d.blob).await.map_err(|e| e.to_string())?;
+        let (mut purged, mut left, mut next) = (0u64, 0usize, None::<i64>);
+        for h in holders {
+            match h.released_ms {
+                Some(at) if at <= cutoff => {
+                    let events = self
+                        .file_events(FileEvent::Removed, d.tenant, h.space, Actor::system(), &d.blob, h.size)
+                        .await
+                        .map_err(|_| "events unavailable".to_owned())?;
+                    if self
+                        .store
+                        .blob_purge(d.tenant, h.space, d.blob, cutoff, events)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        purged += 1;
+                    } else {
+                        left += 1;
+                    }
+                }
+                Some(at) => {
+                    left += 1;
+                    let due = at.saturating_add(grace);
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+                None => left += 1,
+            }
+        }
+        if left == 0 {
+            let prefix = blob_prefix(d.tenant, BlobId::from_bytes(d.blob));
+            self.blobs.delete_prefix(&prefix).await.map_err(|e| e.to_string())?;
+        }
+        match next {
+            // Some holds are still within their grace period: look again when the first one ends.
+            Some(due) if left > 0 => self.store.blob_gc_schedule(d.tenant, d.blob, due).await,
+            _ => self.store.blob_gc_done(d.tenant, d.blob, d.leased_until_ms).await,
+        }
+        .map_err(|e| e.to_string())?;
+        Ok((purged, left == 0))
+    }
+
+    /// Runs garbage collection every `every` (spread by up to a tenth, so nodes don't line up) until the
+    /// returned future is dropped. A full round goes on at once with the next batch.
+    pub async fn run_gc(self: Arc<Self>, every: Duration) {
+        loop {
+            let spread = every.as_millis() as u64 / 10;
+            let jitter = if spread == 0 { 0 } else { u64::from(rand_u32()) % spread };
+            tokio::time::sleep(every + Duration::from_millis(jitter)).await;
+            loop {
+                match self.collect_garbage().await {
+                    Ok(r) if r.looked >= u64::from(self.policy.gc_batch) => {}
+                    Ok(_) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "file garbage collection");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rand_u32() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::time::Instant::now()) as u32
 }

@@ -8,13 +8,13 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::{BlobStore, BlobStoreError, Presigned, check_key, now_ms};
 
@@ -164,11 +164,16 @@ pub fn fs_routes(store: Arc<FsBlobStore>) -> Router {
     Router::new().route(&format!("{ROUTE}/{{*key}}"), get(download).put(upload)).with_state(store)
 }
 
-async fn download(State(st): State<Arc<FsBlobStore>>, Path(key): Path<String>, Query(q): Query<Sig>) -> Response {
+async fn download(
+    State(st): State<Arc<FsBlobStore>>,
+    Path(key): Path<String>,
+    Query(q): Query<Sig>,
+    headers: HeaderMap,
+) -> Response {
     if !st.verify("GET", &key, &q) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let file = match tokio::fs::File::open(st.path(&key)).await {
+    let mut file = match tokio::fs::File::open(st.path(&key)).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -176,20 +181,60 @@ async fn download(State(st): State<Arc<FsBlobStore>>, Path(key): Path<String>, Q
     let Ok(len) = file.metadata().await.map(|m| m.len()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    // A resumed download asks for the rest (`Range: bytes=N-` or `N-M`), as from object stores.
+    let range = match headers.get(header::RANGE).map(|v| range(v.to_str().unwrap_or(""), len)) {
+        None => None,
+        Some(Some(r)) => Some(r),
+        Some(None) => {
+            return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{len}"))])
+                .into_response();
+        }
+    };
+    let (start, end) = range.unwrap_or((0, len));
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     // Streamed a piece at a time: an object of any size costs one piece of memory, and a slow reader holds no more.
-    let pieces = futures_util::stream::unfold(Some(file), |file| async move {
-        let mut file = file?;
-        let mut buf = vec![0u8; DOWNLOAD_PIECE];
+    let pieces = futures_util::stream::unfold((file, end - start), |(mut file, left)| async move {
+        if left == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; DOWNLOAD_PIECE.min(usize::try_from(left).unwrap_or(DOWNLOAD_PIECE))];
         match file.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok(buf), Some(file)))
+                Some((Ok(buf), (file, left - n as u64)))
             }
-            Err(e) => Some((Err(e), None)),
+            Err(e) => Some((Err(e), (file, 0))),
         }
     });
-    ([(axum::http::header::CONTENT_LENGTH, len)], Body::from_stream(pieces)).into_response()
+    let body = Body::from_stream(pieces);
+    let mut res = ([(header::CONTENT_LENGTH, end - start)], body).into_response();
+    res.headers_mut().insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+    if range.is_some() {
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) = header::HeaderValue::from_str(&format!("bytes {start}-{}/{len}", end - 1)) {
+            res.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
+    res
+}
+
+/// One byte range of an object of `len` bytes as `[start, end)`, from `bytes=N-`, `bytes=N-M` or `bytes=-N`;
+/// `None` when it isn't one the object can satisfy (several ranges aren't supported).
+fn range(value: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (a, b) = spec.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        (len.saturating_sub(n), len)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = if b.is_empty() { len } else { b.parse::<u64>().ok()?.saturating_add(1).min(len) };
+        (start, end)
+    };
+    (start < end).then_some((start, end))
 }
 
 /// How much of an object a download reads at a time.
@@ -210,8 +255,20 @@ async fn upload(
     }
 }
 
-/// Streams the body to a temporary file, then renames it into place, so readers never see half an object.
+/// The address a content-addressed key names: the SHA-256 of a chunk (`…/c/{hex}`) or manifest (`…/m/{hex}`).
+fn address(key: &str) -> Option<[u8; 32]> {
+    let mut seg = key.rsplit('/');
+    let (name, kind) = (seg.next()?, seg.next()?);
+    if !matches!(kind, "c" | "m") {
+        return None;
+    }
+    unhex(name)?.try_into().ok()
+}
+
+/// Streams the body to a temporary file, then renames it into place, so readers never see half an object. A chunk
+/// or manifest must hash to its address, so a device can't store bytes another would fail to open.
 async fn save(st: &FsBlobStore, key: &str, max: u64, body: Body) -> Result<(), StatusCode> {
+    use sha2::Digest;
     let dest = st.path(key);
     let dir = dest.parent().ok_or(StatusCode::BAD_REQUEST)?;
     tokio::fs::create_dir_all(dir).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -219,6 +276,8 @@ async fn save(st: &FsBlobStore, key: &str, max: u64, body: Body) -> Result<(), S
     let mut file = tokio::fs::File::create(&tmp).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut stream = body.into_data_stream();
     let mut written = 0u64;
+    let want = address(key);
+    let mut hash = want.map(|_| Sha256::new());
     let result = async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -226,7 +285,15 @@ async fn save(st: &FsBlobStore, key: &str, max: u64, body: Body) -> Result<(), S
             if written > max {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
+            if let Some(h) = &mut hash {
+                h.update(&chunk);
+            }
             file.write_all(&chunk).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        if let (Some(h), Some(want)) = (hash, want)
+            && <[u8; 32]>::from(h.finalize()) != want
+        {
+            return Err(StatusCode::BAD_REQUEST);
         }
         file.sync_all().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         tokio::fs::rename(&tmp, &dest).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)

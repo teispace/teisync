@@ -18,7 +18,7 @@
 //! plus `seq` (and `pos` in the pull API) when it is delivered. Kinds: `record.changed`, `record.deleted`,
 //! `entry.changed`, `entry.deleted` (key-value collections; `key` or `key_hex`), `change.accepted` (private spaces:
 //! metadata only), `member.changed` (`member`: account, role, state), `space.created`, `space.deleted`,
-//! `device.registered`, `device.revoked`. `fields` is the record as of the commit, only in readable and server
+//! `device.registered`, `device.revoked`, `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
 //! spaces, only for collections the feed lists in `values`, never for collections marked private.
 
 use std::collections::HashSet;
@@ -249,6 +249,11 @@ impl Actor {
     /// The server writing as `device` (its server device).
     pub const fn server(device: DeviceId) -> Self {
         Self { source: "server", account: None, device: Some(device) }
+    }
+
+    /// The server's own housekeeping (garbage collection).
+    pub const fn system() -> Self {
+        Self { source: "system", account: None, device: None }
     }
 }
 
@@ -576,6 +581,30 @@ impl Events {
         self.emit(&d, None, now_ms)
     }
 
+    /// The event about a file in a space: `file.added` (committed), `file.released` (no record needs it; it no
+    /// longer counts for quotas) or `file.removed` (its hold is gone after the grace period). It carries the file's
+    /// id (`blob`) and size, never its name or type.
+    #[allow(clippy::too_many_arguments)]
+    pub fn file(
+        &self,
+        kind: FileEvent,
+        tenant: TenantId,
+        space: &SpaceRef,
+        actor: Actor,
+        blob: &[u8; 16],
+        size: u64,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut extra = Map::new();
+        extra.insert("blob".into(), hex(blob).into());
+        extra.insert("size".into(), size.into());
+        let d = Draft { kind: kind.name(), tenant, space: Some(space), actor, collection: None, extra, values: None };
+        self.emit(&d, None, now_ms)
+    }
+
     /// The event for a device registered (`device.registered`) or removed (`device.revoked`).
     pub fn device(
         &self,
@@ -595,6 +624,29 @@ impl Events {
             values: None,
         };
         self.emit(&d, None, now_ms)
+    }
+}
+
+/// What happened to a file in a space.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum FileEvent {
+    /// Committed to the space.
+    Added,
+    /// Released by the space.
+    Released,
+    /// Purged after its grace period.
+    Removed,
+}
+
+impl FileEvent {
+    /// The event kind.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Added => "file.added",
+            Self::Released => "file.released",
+            Self::Removed => "file.removed",
+        }
     }
 }
 

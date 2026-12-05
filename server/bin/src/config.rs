@@ -36,6 +36,9 @@ pub(crate) struct Config {
     pub admin: Admin,
     /// File storage; absent turns the files API off.
     pub files: Option<Files>,
+    /// How files live and go: URL lifetimes and garbage collection.
+    #[serde(default)]
+    pub file_policy: FilePolicyConfig,
     /// Personal spaces; absent means accounts get none and the backend creates every space.
     pub personal_space: Option<PersonalSpace>,
     #[serde(default)]
@@ -473,6 +476,8 @@ pub(crate) struct Limits {
     pub max_private_spaces_per_account: Option<usize>,
     pub max_private_space_bytes: Option<u64>,
     pub max_tenant_file_bytes: Option<u64>,
+    pub max_space_file_bytes: Option<u64>,
+    pub max_account_file_bytes: Option<u64>,
     /// The largest HTTP request body the API reads (JSON); file bytes have their own limit.
     pub max_body_bytes: Option<usize>,
 }
@@ -563,6 +568,8 @@ impl Limits {
         }
         l.max_private_space_bytes = self.max_private_space_bytes;
         l.max_tenant_file_bytes = self.max_tenant_file_bytes;
+        l.max_space_file_bytes = self.max_space_file_bytes;
+        l.max_account_file_bytes = self.max_account_file_bytes;
         Ok(l)
     }
 }
@@ -617,6 +624,49 @@ impl Timeouts {
             request: Duration::from_secs(self.request_secs),
             connection_idle: Duration::from_secs(self.connection_idle_secs),
         }
+    }
+}
+
+/// How files live and go (design §9).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct FilePolicyConfig {
+    /// How long presigned URLs work.
+    pub url_ttl_secs: u64,
+    /// From a file's release to its deletion.
+    pub release_grace_days: u64,
+    /// How long uploaded objects may wait for their commit.
+    pub upload_expiry_hours: u64,
+    /// How often each node looks for files to delete.
+    pub gc_interval_secs: u64,
+}
+
+impl Default for FilePolicyConfig {
+    fn default() -> Self {
+        Self { url_ttl_secs: 900, release_grace_days: 30, upload_expiry_hours: 24, gc_interval_secs: 300 }
+    }
+}
+
+impl FilePolicyConfig {
+    /// The policy and the collection interval, checked.
+    pub(crate) fn core(&self) -> Result<(teisync_gateway::FilePolicy, Duration), ConfigError> {
+        let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(ConfigError::Invalid(msg.into())) };
+        check((60..=86_400).contains(&self.url_ttl_secs), "file_policy.url_ttl_secs: 60 to 86400")?;
+        check(self.release_grace_days <= 365, "file_policy.release_grace_days: 0 to 365")?;
+        check((1..=720).contains(&self.upload_expiry_hours), "file_policy.upload_expiry_hours: 1 to 720")?;
+        check((10..=86_400).contains(&self.gc_interval_secs), "file_policy.gc_interval_secs: 10 to 86400")?;
+        // A commit must come after its URLs work, or its objects could go first.
+        check(
+            self.upload_expiry_hours * 3600 > self.url_ttl_secs,
+            "file_policy.upload_expiry_hours must outlast url_ttl_secs",
+        )?;
+        let policy = teisync_gateway::FilePolicy {
+            url_ttl: Duration::from_secs(self.url_ttl_secs),
+            release_grace: Duration::from_secs(self.release_grace_days * 86_400),
+            upload_expiry: Duration::from_secs(self.upload_expiry_hours * 3600),
+            ..teisync_gateway::FilePolicy::default()
+        };
+        Ok((policy, Duration::from_secs(self.gc_interval_secs)))
     }
 }
 

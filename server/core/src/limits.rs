@@ -115,6 +115,11 @@ pub struct Limits {
     pub max_private_space_bytes: Option<u64>,
     /// The most file bytes a tenant may store (`None`: no limit).
     pub max_tenant_file_bytes: Option<u64>,
+    /// The most file bytes one space may hold (`None`: no limit).
+    pub max_space_file_bytes: Option<u64>,
+    /// The most file bytes an account may commit, unless the app's backend set the account its own quota
+    /// (`None`: no limit).
+    pub max_account_file_bytes: Option<u64>,
 }
 
 impl Default for Limits {
@@ -131,6 +136,8 @@ impl Default for Limits {
             max_private_spaces_per_account: None,
             max_private_space_bytes: None,
             max_tenant_file_bytes: None,
+            max_space_file_bytes: None,
+            max_account_file_bytes: None,
         }
     }
 }
