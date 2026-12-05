@@ -235,6 +235,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("space_blob_bytes", self.0.space_blob_bytes(t, s)).await
     }
 
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        timed("tenant_blob_bytes", self.0.tenant_blob_bytes(t)).await
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         timed("members", self.0.members(t, s)).await
     }

@@ -368,6 +368,7 @@ impl ClientCodec {
                     Some(a @ About::Ephemeral(_)) => Some(a),
                     _ => self.requests.remove(&e.request_id),
                 },
+                retry_after_ms: e.retry_after_ms,
             },
             Body::StreamStatus(st) => match st.error {
                 Some(e) => {
@@ -525,12 +526,12 @@ impl ServerCodec {
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })
             }
-            Incoming::Error { kind, message, about } => Body::Error(pb::Error {
+            Incoming::Error { kind, message, about, retry_after_ms } => Body::Error(pb::Error {
                 code: pb::ErrorCode::from(kind) as i32,
                 message,
                 retryable: kind.is_retryable(),
                 request_id: about.and_then(|a| self.requests.remove(&a)).unwrap_or(0),
-                retry_after_ms: 0,
+                retry_after_ms,
             }),
             Incoming::StreamError { id, kind, message } => Body::StreamStatus(pb::StreamStatus {
                 subscription_id: id,

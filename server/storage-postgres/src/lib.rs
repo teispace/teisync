@@ -864,6 +864,19 @@ impl SyncStore for PgStore {
         Ok(get::<i64>(&row, 0)? as u64)
     }
 
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT coalesce(sum(size), 0)::bigint FROM
+                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = $1 GROUP BY blob_id) f",
+            )
+            .await
+            .pg()?;
+        let row = client.query_one(&stmt, &[&&t.as_bytes()[..]]).await.pg()?;
+        Ok(get::<i64>(&row, 0)? as u64)
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         let client = self.client().await?;
         let stmt = client

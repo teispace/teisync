@@ -18,12 +18,12 @@ use serde::{Deserialize, Serialize};
 use teisync_auth::{Authenticator, Principal};
 use teisync_blobs::{Addr, BlobId, ObjectKind, object_key};
 use teisync_blobstore::{BlobStore, Presigned};
-use teisync_foundation::{Clock, SpaceId};
-use teisync_server_core::{ROLE_ADMIN, ROLE_WRITER};
+use teisync_foundation::{Clock, ErrorKind, SpaceId};
+use teisync_server_core::{Limiter, ROLE_ADMIN, ROLE_WRITER};
 use teisync_storage::{MemberState, SyncStore};
 use teisync_telemetry::metrics;
 
-use crate::rest::{fail, principal, unhex};
+use crate::rest::{fail, fail_kind, principal, unhex};
 
 /// How long presigned URLs work.
 pub const URL_TTL: Duration = Duration::from_secs(15 * 60);
@@ -44,6 +44,8 @@ pub struct Files<S, A, BS> {
     pub blobs: Arc<BS>,
     /// The wall clock.
     pub clock: Arc<dyn Clock>,
+    /// Rate limits and quotas (the sync server's: [`teisync_server_core::Server::limiter`]).
+    pub limiter: Arc<Limiter>,
 }
 
 impl<S, A, BS> std::fmt::Debug for Files<S, A, BS> {
@@ -133,6 +135,23 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
     }
 
+    /// Whether the tenant may store `bytes` more for `blob` (`Limits::max_tenant_file_bytes`; `507` with kind
+    /// `quota` when not). A file the tenant already holds costs nothing more. The check is not atomic with the
+    /// commit, so concurrent uploads may overshoot the quota by what they carry.
+    async fn within_quota(&self, p: &Principal, blob: BlobId, bytes: u64) -> Result<(), Response> {
+        let Some(max) = self.limiter.limits().max_tenant_file_bytes else { return Ok(()) };
+        let unavailable = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
+        if !self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?.is_empty() {
+            return Ok(());
+        }
+        let held = self.store.tenant_blob_bytes(p.tenant).await.map_err(unavailable)?;
+        if held.saturating_add(bytes) > max {
+            metrics().error(ErrorKind::Quota);
+            return Err(fail_kind(StatusCode::INSUFFICIENT_STORAGE, ErrorKind::Quota, "the files quota is used up"));
+        }
+        Ok(())
+    }
+
     async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
         let busy = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
         let holders = self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
@@ -171,7 +190,7 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: BatchIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, headers).await {
+    let p = match principal(&*f.auth, &*f.clock, &f.limiter, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -189,6 +208,13 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     let allowed = if upload { f.can_write(&p, &body.space).await.map(|_| ()) } else { f.can_read(&p, blob).await };
     if let Err(r) = allowed {
         return r;
+    }
+    if upload {
+        // Refused before any bytes move; the commit checks again.
+        let bytes = body.objects.iter().fold(0u64, |n, o| n.saturating_add(o.size));
+        if let Err(r) = f.within_quota(&p, blob, bytes).await {
+            return r;
+        }
     }
     let mut out = Vec::with_capacity(body.objects.len());
     for o in &body.objects {
@@ -236,7 +262,7 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: CommitIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, headers).await {
+    let p = match principal(&*f.auth, &*f.clock, &f.limiter, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -249,6 +275,9 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     };
     if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
         return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
+    }
+    if let Err(r) = f.within_quota(&p, blob, body.size).await {
+        return r;
     }
     for o in &body.objects {
         let key = match key_of(&p, blob, o) {

@@ -111,20 +111,33 @@ async fn serve<S: SyncStore, B: Bus>(
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
     let personal_space = config.personal_space.as_ref().map(config::PersonalSpace::core).transpose()?;
-    let core = teisync_server_core::Config { personal_space, ..teisync_server_core::Config::default() };
+    let limits = config.limits.core()?;
+    let core = teisync_server_core::Config { personal_space, limits, ..teisync_server_core::Config::default() };
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
     let gw = Arc::new(Gateway { server, auth: auth.clone(), bus: Arc::new(bus), clock: clock.clone() });
     let mut app = teisync_gateway::router(gw.clone()).merge(devices_router(gw.clone())).merge(keys_router(gw.clone()));
     match &config.files {
         Some(config::Files::Fs { dir, public_url, secret }) => {
             let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
-            let files = Files { store: store.clone(), auth: auth.clone(), blobs: fs.clone(), clock: clock.clone() };
+            let files = Files {
+                store: store.clone(),
+                auth: auth.clone(),
+                blobs: fs.clone(),
+                clock: clock.clone(),
+                limiter: gw.server.limiter().clone(),
+            };
             app = app.merge(files_router(Arc::new(files))).merge(fs_routes(fs));
             info!(dir = %dir.display(), "files on the local disk");
         }
         Some(config::Files::S3 { bucket }) => {
             let s3 = Arc::new(S3BlobStore::from_env(bucket)?);
-            let files = Files { store: store.clone(), auth: auth.clone(), blobs: s3, clock: clock.clone() };
+            let files = Files {
+                store: store.clone(),
+                auth: auth.clone(),
+                blobs: s3,
+                clock: clock.clone(),
+                limiter: gw.server.limiter().clone(),
+            };
             app = app.merge(files_router(Arc::new(files)));
             info!(bucket, "files in S3");
         }

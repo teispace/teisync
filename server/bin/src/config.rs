@@ -41,6 +41,8 @@ pub(crate) struct Config {
     pub log: Log,
     #[serde(default)]
     pub metrics: Metrics,
+    #[serde(default)]
+    pub limits: Limits,
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
 }
@@ -130,6 +132,86 @@ pub(crate) enum LogFormat {
     #[default]
     Text,
     Json,
+}
+
+/// Rate limits and quotas; anything left out keeps its default (`teisync_server_core::Limits::default`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Limits {
+    pub push: Option<ScopeRates>,
+    pub pull: Option<ScopeRates>,
+    pub subscribe: Option<ScopeRates>,
+    pub http: Option<ScopeRates>,
+    pub max_frame_bytes: Option<usize>,
+    pub max_change_bytes: Option<usize>,
+    pub max_spaces_per_account: Option<usize>,
+    pub max_tenant_file_bytes: Option<u64>,
+}
+
+/// One operation's rates; a scope left out keeps its default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopeRates {
+    pub connection: Option<Rate>,
+    pub account: Option<Rate>,
+    pub tenant: Option<Rate>,
+}
+
+/// `{ per_sec = 20, burst = 100 }`; `per_sec = 0` turns the limit off.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rate {
+    pub per_sec: u32,
+    pub burst: u32,
+}
+
+/// The largest frame the wire format decodes.
+const FRAME_CEILING: usize = teisync_proto::MAX_FRAME_BYTES;
+
+impl Limits {
+    /// The limits the server enforces.
+    pub(crate) fn core(&self) -> Result<teisync_server_core::Limits, ConfigError> {
+        let mut l = teisync_server_core::Limits::default();
+        for (name, rates, into) in [
+            ("push", &self.push, &mut l.push),
+            ("pull", &self.pull, &mut l.pull),
+            ("subscribe", &self.subscribe, &mut l.subscribe),
+            ("http", &self.http, &mut l.http),
+        ] {
+            let Some(r) = rates else { continue };
+            for (scope, rate, into) in [
+                ("connection", r.connection, &mut into.connection),
+                ("account", r.account, &mut into.account),
+                ("tenant", r.tenant, &mut into.tenant),
+            ] {
+                let Some(rate) = rate else { continue };
+                if rate.per_sec > 0 && rate.burst == 0 {
+                    return Err(ConfigError::Invalid(format!("limits.{name}.{scope}: burst must be at least 1")));
+                }
+                *into = teisync_server_core::Rate::new(rate.per_sec, rate.burst);
+            }
+        }
+        if let Some(n) = self.max_frame_bytes {
+            if !(64 << 10..=FRAME_CEILING).contains(&n) {
+                return Err(ConfigError::Invalid(format!("limits.max_frame_bytes: 65536 to {FRAME_CEILING}")));
+            }
+            l.max_frame_bytes = n;
+        }
+        if let Some(n) = self.max_change_bytes {
+            l.max_change_bytes = n;
+        }
+        if !(1 << 10..l.max_frame_bytes).contains(&l.max_change_bytes) {
+            return Err(ConfigError::Invalid("limits.max_change_bytes: at least 1024, below max_frame_bytes".into()));
+        }
+        if let Some(n) = self.max_spaces_per_account {
+            if n == 0 {
+                return Err(ConfigError::Invalid("limits.max_spaces_per_account must be at least 1".into()));
+            }
+            l.max_spaces_per_account = n;
+        }
+        l.max_tenant_file_bytes = self.max_tenant_file_bytes;
+        Ok(l)
+    }
 }
 
 /// The metrics listener: `/metrics`, `/healthz` and `/readyz` on their own address, away from the public API.
@@ -224,6 +306,7 @@ impl Config {
         if tracing_subscriber::EnvFilter::try_new(&c.log.level).is_err() {
             return Err(ConfigError::Invalid(format!("log.level {:?} is not a valid filter", c.log.level)));
         }
+        c.limits.core()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }

@@ -97,6 +97,12 @@ impl<S: SyncStore> Server<S> {
         if kind.is_empty() || kind.len() > 64 {
             return Err(invalid("a space kind is 1 to 64 bytes"));
         }
+        let max = self.config.limits.max_spaces_per_account;
+        let mine = self.store.account_spaces(tenant, account).await?;
+        // A retry of a create that went through is not a new space.
+        if mine.len() >= max && !mine.iter().any(|(s, _)| *s == space) {
+            return Err(refused(ErrorKind::Quota, format!("an account is in at most {max} spaces")));
+        }
         let ns = NewSpace {
             id: space,
             kind: kind.to_owned(),

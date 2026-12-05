@@ -44,6 +44,7 @@ pub struct Metrics {
     storage_seconds: Timings<L1>,
     storage_errors: Family<L2, Counter>,
     errors: Family<L1, Counter>,
+    limited: Family<L2, Counter>,
     http_requests: Family<Http, Counter>,
     http_seconds: Timings<Route>,
     files: Family<L2, Counter>,
@@ -88,6 +89,7 @@ impl Metrics {
             storage_seconds: Family::new_with_constructor(latency),
             storage_errors: Family::default(),
             errors: Family::default(),
+            limited: Family::default(),
             http_requests: Family::default(),
             http_seconds: Family::new_with_constructor(latency),
             files: Family::default(),
@@ -108,6 +110,7 @@ impl Metrics {
         r.register_with_unit("storage", "Storage call latency, by operation", Unit::Seconds, m.storage_seconds.clone());
         r.register("storage_errors", "Storage calls that failed, by operation and kind", m.storage_errors.clone());
         r.register("errors", "Errors and refusals sent to clients, by kind", m.errors.clone());
+        r.register("limited", "Requests refused by a rate limit, by operation and scope", m.limited.clone());
         r.register("http_requests", "HTTP requests, by route, method and status", m.http_requests.clone());
         r.register_with_unit("http_request", "HTTP request latency, by route", Unit::Seconds, m.http_seconds.clone());
         r.register("file_requests", "File API requests, by operation and outcome", m.files.clone());
@@ -175,6 +178,12 @@ impl Metrics {
     /// An error or refusal of this kind went to a client.
     pub fn error(&self, kind: ErrorKind) {
         self.errors.get_or_create(&[("kind", kind.code())]).inc();
+    }
+
+    /// A rate limit refused an `op` request (`push`, `pull`, `subscribe`, `http`) in `scope` (`connection`,
+    /// `account`, `tenant`).
+    pub fn limited(&self, op: &'static str, scope: &'static str) {
+        self.limited.get_or_create(&[("op", op), ("scope", scope)]).inc();
     }
 
     /// An HTTP request finished. `route` is the matched route template (`/v1/devices/{device}`), never a path.

@@ -226,5 +226,8 @@ pub enum Incoming {
         message: String,
         /// The request it answers; `None` for the connection as a whole.
         about: Option<About>,
+        /// How long to wait before trying again, in milliseconds (0: the client's own backoff). Set on rate
+        /// limits and when the server is shutting down.
+        retry_after_ms: u32,
     },
 }

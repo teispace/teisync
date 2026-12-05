@@ -384,6 +384,10 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     want.sort_unstable();
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
     assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 105);
+    assert_eq!(store.space_blob_bytes(t, s2).await.unwrap(), 100);
+    // A file in two spaces counts once for the tenant.
+    assert_eq!(store.tenant_blob_bytes(t).await.unwrap(), 105);
+    assert_eq!(store.tenant_blob_bytes(TenantId::new_random()).await.unwrap(), 0);
     assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
 }
 

@@ -885,6 +885,21 @@ impl SyncStore for MyStore {
         Ok(n.unwrap_or(0) as u64)
     }
 
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        // A file in several spaces counts once.
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT CAST(coalesce(sum(size), 0) AS SIGNED) FROM
+                   (SELECT max(size) AS size FROM blobs WHERE tenant_id = ? GROUP BY blob_id) f",
+                (b(t.as_bytes()),),
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(n.unwrap_or(0) as u64)
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         let mut c = self.conn().await?;
         let rows: Vec<Row> = c

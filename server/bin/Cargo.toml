@@ -21,6 +21,7 @@ teisync-blobstore = { workspace = true, features = ["s3"] }
 teisync-bus = { workspace = true, features = ["valkey"] }
 teisync-foundation.workspace = true
 teisync-gateway.workspace = true
+teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true

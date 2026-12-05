@@ -25,7 +25,7 @@ use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, hex, principal, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, principal, unhex_vec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +53,7 @@ fn keys_refusal(e: &CoreError) -> Response {
     match e {
         CoreError::Refused(ErrorKind::Conflict, why) => fail(StatusCode::CONFLICT, why),
         CoreError::Refused(ErrorKind::TooLarge, why) => fail(StatusCode::PAYLOAD_TOO_LARGE, why),
+        CoreError::Refused(ErrorKind::Quota, why) => fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, why),
         CoreError::Store(StoreError::SpaceNotFound) => fail(StatusCode::NOT_FOUND, "no such space"),
         e => refusal(e),
     }
@@ -63,7 +64,7 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<SpaceIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -86,7 +87,7 @@ async fn post_keys<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<KeysIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -112,7 +113,7 @@ async fn card<S: SyncStore, A: Authenticator, B: Bus>(
     Path(account): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, &headers).await {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

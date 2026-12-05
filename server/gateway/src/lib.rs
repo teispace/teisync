@@ -29,7 +29,7 @@ use std::time::Duration;
 use bytes::Bytes;
 pub use devices::devices_router;
 pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
-pub use http::{MAX_FRAME_BYTES, router};
+pub use http::router;
 pub use keys::keys_router;
 pub use ops::{READY_TIMEOUT, REQUEST_ID, observe, ops_router};
 use std::collections::{BTreeMap, HashMap};
@@ -38,7 +38,7 @@ use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
-use teisync_server_core::{KeyPosted, Pushed, Server, Session};
+use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, Server, Session};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -128,6 +128,8 @@ struct Conn {
     tx: mpsc::Sender<Vec<u8>>,
     opened: bool,
     reason: &'static str,
+    /// This connection's rate-limit buckets.
+    buckets: ConnBuckets,
 }
 
 impl Conn {
@@ -149,13 +151,25 @@ impl Conn {
     }
 
     async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
-        self.error_about(kind, message, None).await;
+        self.reply_error(kind, message, None, 0).await;
     }
 
     /// An error about one request (`None`: the connection as a whole); the connection stays open.
     async fn error_about(&mut self, kind: ErrorKind, message: impl Into<String>, about: Option<About>) {
+        self.reply_error(kind, message, about, 0).await;
+    }
+
+    /// An error that also asks the device to wait `retry_after_ms` before trying again.
+    async fn reply_error(
+        &mut self,
+        kind: ErrorKind,
+        message: impl Into<String>,
+        about: Option<About>,
+        retry_after_ms: u64,
+    ) {
         metrics().error(kind);
-        self.send(vec![Incoming::Error { kind, message: message.into(), about }]).await;
+        let retry_after_ms = u32::try_from(retry_after_ms).unwrap_or(u32::MAX);
+        self.send(vec![Incoming::Error { kind, message: message.into(), about, retry_after_ms }]).await;
     }
 
     /// Sends a last error and ends the connection for `reason`; always `false`.
@@ -176,6 +190,16 @@ impl Drop for Conn {
 }
 
 /// The metric name of a client message.
+/// The rate limit a message counts against, if any.
+const fn limited_op(msg: &Outgoing) -> Option<Limited> {
+    match msg {
+        Outgoing::Push { .. } => Some(Limited::Push),
+        Outgoing::Pull { .. } | Outgoing::PullKeys { .. } => Some(Limited::Pull),
+        Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
+        _ => None,
+    }
+}
+
 fn op_name(msg: &Outgoing) -> &'static str {
     match msg {
         Outgoing::Push { .. } => "push",
@@ -223,7 +247,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     #[allow(clippy::too_many_lines)] // the connection's life, in order
     async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
-        let mut conn = Conn { codec: ServerCodec::new(), epoch: epoch.0, tx, opened: false, reason: "client" };
+        let mut conn = Conn {
+            codec: ServerCodec::new(),
+            epoch: epoch.0,
+            tx,
+            opened: false,
+            reason: "client",
+            buckets: ConnBuckets::default(),
+        };
 
         // 1. Hello.
         let first = match tokio::time::timeout(HELLO_TIMEOUT, rx.recv()).await {
@@ -423,6 +454,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(None) => return true,
             Err(()) => return conn.close("protocol", ErrorKind::Invalid, "unreadable frame").await,
         };
+        if let Some(l) = limited_op(&msg)
+            && let Err(r) =
+                self.server.limiter().check(l, Some(&mut conn.buckets), session.tenant, Some(session.account))
+        {
+            // The request is dropped, not queued; the device sends it again after the wait.
+            metrics().limited(l.name(), r.scope);
+            conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
+            return true;
+        }
         let op = op_name(&msg);
         let start = Instant::now();
         if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {

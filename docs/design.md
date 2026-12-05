@@ -489,7 +489,12 @@ Change capture from an app's existing database (Postgres logical replication, My
   audience and claim mapping (`sub` → account).
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
-- Rate limits and quotas apply per tenant, account, device and space.
+- Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
+  token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
+  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant stores.
+  A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
+  refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
+  device's other changes go on. Cluster-wide limits (a Valkey script) are later.
 
 ---
 
@@ -830,6 +835,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
+| 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

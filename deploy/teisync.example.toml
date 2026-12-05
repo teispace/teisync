@@ -32,6 +32,21 @@ level = "info"
 # listener too.
 listen = "0.0.0.0:9464"
 
+[limits]
+# Every value has a safe default; set only what you change. Rates are token buckets held per node:
+# { per_sec, burst }, per_sec = 0 turns one off. Refusals tell the device how long to wait.
+# max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
+# max_change_bytes = 1048576        # larger changes are refused for good (too_large)
+# max_spaces_per_account = 10000    # spaces an account may be in when it creates one
+# max_tenant_file_bytes = 107374182400
+# [limits.push]
+# connection = { per_sec = 20, burst = 100 }
+# account = { per_sec = 50, burst = 200 }
+# tenant = { per_sec = 2000, burst = 5000 }
+# [limits.pull]       # pulls and key pulls: 50/200, 100/400, 5000/10000
+# [limits.subscribe]  # 10/50, 20/100, 1000/2000
+# [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
+
 [admin]
 # Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
 # token = "..."

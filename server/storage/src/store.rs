@@ -249,6 +249,9 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// The bytes of files a tenant holds, each file counted once however many spaces it is in (for quotas).
+    fn tenant_blob_bytes(&self, tenant: TenantId) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Every member of a space, by account id.
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;

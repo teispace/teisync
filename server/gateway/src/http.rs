@@ -14,9 +14,6 @@ use tokio::sync::mpsc;
 
 use crate::{Gateway, SEND_QUEUE};
 
-/// The largest frame a device may send (the server's push limit plus framing).
-pub const MAX_FRAME_BYTES: usize = 8 << 20;
-
 /// The routes: `GET /v1/sync` (WebSocket, subprotocol `teisync.v1`), `GET /healthz` and `GET /readyz`.
 pub fn router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> Router {
     Router::new().route("/v1/sync", get(upgrade::<S, A, B>)).with_state(gw.clone()).merge(crate::ops::probes(gw))
@@ -26,7 +23,9 @@ async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.protocols(["teisync.v1"]).max_message_size(MAX_FRAME_BYTES).on_upgrade(move |socket| pump(gw, socket))
+    // Larger frames close the connection (`Limits::max_frame_bytes`).
+    let max = gw.server.limiter().limits().max_frame_bytes;
+    ws.protocols(["teisync.v1"]).max_message_size(max).max_frame_size(max).on_upgrade(move |socket| pump(gw, socket))
 }
 
 /// Moves frames between the socket and the connection task.

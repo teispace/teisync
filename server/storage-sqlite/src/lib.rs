@@ -824,6 +824,22 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
+        call(&self.reader, move |conn| {
+            // The primary key orders a tenant's rows by blob, so each file's rows are adjacent.
+            let n: i64 = conn
+                .query_row(
+                    "SELECT coalesce(sum(size), 0) FROM
+                       (SELECT max(size) AS size FROM blobs WHERE tenant_id = ?1 GROUP BY blob_id)",
+                    params![t.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn

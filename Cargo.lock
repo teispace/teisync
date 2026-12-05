@@ -3234,6 +3234,7 @@ dependencies = [
  "teisync-crypto",
  "teisync-foundation",
  "teisync-gateway",
+ "teisync-proto",
  "teisync-schema",
  "teisync-server-core",
  "teisync-storage",
