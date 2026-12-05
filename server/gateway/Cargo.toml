@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-axum = { workspace = true, features = ["ws", "http1", "tokio"] }
+axum = { workspace = true, features = ["ws", "http1", "tokio", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+teisync-blobs.workspace = true
+teisync-blobstore.workspace = true
 bytes.workspace = true
 teisync-auth.workspace = true
 teisync-bus.workspace = true
@@ -21,8 +25,8 @@ teisync-wire.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net"] }
 
 [dev-dependencies]
+sha2.workspace = true
 jsonwebtoken.workspace = true
-serde_json.workspace = true
 teisync.workspace = true
 teisync-schema.workspace = true
 teisync-storage-sqlite.workspace = true

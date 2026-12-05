@@ -1,0 +1,31 @@
+[package]
+name = "teisync-blobstore"
+description = "teisync file storage: presigned uploads and downloads on S3-compatible stores or the local filesystem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+## S3-compatible object stores (AWS, R2, MinIO) through object_store.
+s3 = ["dep:object_store", "object_store/aws"]
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "tokio", "query"] }
+futures-util.workspace = true
+hmac.workspace = true
+object_store = { workspace = true, optional = true }
+serde.workspace = true
+sha2.workspace = true
+teisync-foundation.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

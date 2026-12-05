@@ -33,6 +33,8 @@ pub(crate) struct Config {
     pub bus: Bus,
     #[serde(default)]
     pub admin: Admin,
+    /// File storage; absent turns the files API off.
+    pub files: Option<Files>,
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
 }
@@ -67,6 +69,35 @@ pub(crate) struct Bus {
 pub(crate) struct Admin {
     /// The bearer token for `/v1/admin`. `TEISYNC_ADMIN_TOKEN` overrides it; no token disables the admin API.
     pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "store", rename_all = "lowercase")]
+pub(crate) enum Files {
+    /// A directory served by this server. `secret` (64 hex; `TEISYNC_FILES_SECRET` overrides) signs its URLs.
+    Fs {
+        dir: PathBuf,
+        public_url: String,
+        #[serde(default)]
+        secret: String,
+    },
+    /// An S3-compatible bucket; credentials, region and endpoint come from `AWS_*` variables.
+    S3 { bucket: String },
+}
+
+impl Files {
+    pub(crate) fn fs_secret(secret: &str) -> Result<[u8; 32], ConfigError> {
+        let s = std::env::var("TEISYNC_FILES_SECRET").unwrap_or_else(|_| secret.to_owned());
+        let bad = || ConfigError::Invalid("files.secret must be 64 hex characters".into());
+        if s.len() != 64 {
+            return Err(bad());
+        }
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2).ok_or_else(bad)?, 16).map_err(|_| bad())?;
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Deserialize)]
