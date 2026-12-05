@@ -79,6 +79,7 @@ async fn fill<S: SyncStore>(store: &S, t: TenantId, s: SpaceId, n: u64, size: us
 
 /// Runs every check except [`backend_epoch_is_stable`].
 pub async fn run_all<S: SyncStore>(store: Arc<S>) {
+    store.ping().await.unwrap();
     spaces_are_created_once(&*store).await;
     commits_assign_gap_free_seqs(&*store).await;
     concurrent_writers_commit_in_order(store.clone()).await;

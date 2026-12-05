@@ -440,7 +440,12 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
-  labels.
+  labels. Today: `/metrics` (OpenMetrics text) on a separate listener; `/healthz` (process) and `/readyz` (storage
+  and bus answer) on both listeners; connections, frames, requests and their latency, pushed changes by outcome,
+  bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
+  sent to clients by kind, HTTP requests by route template, and file transfers. Each connection logs inside a
+  `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when sane, echoed
+  back). Logs are text or JSON lines.
 
 ### 8.2 Storage trait
 
@@ -825,5 +830,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
+| 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

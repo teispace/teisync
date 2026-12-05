@@ -225,6 +225,10 @@ impl SyncStore for PgStore {
         Ok(())
     }
 
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.client().await?.simple_query("SELECT 1").await.pg().map(drop)
+    }
+
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
         if let Some(e) = self.epoch.get() {
             return Ok(*e);

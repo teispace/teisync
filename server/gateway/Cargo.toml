@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-axum = { workspace = true, features = ["ws", "http1", "tokio", "json"] }
+axum = { workspace = true, features = ["ws", "http1", "tokio", "json", "matched-path"] }
 serde.workspace = true
 serde_json.workspace = true
 teisync-blobs.workspace = true
@@ -21,8 +21,11 @@ teisync-foundation.workspace = true
 teisync-proto.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
+teisync-telemetry.workspace = true
 teisync-wire.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net"] }
+tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
@@ -31,7 +34,6 @@ teisync.workspace = true
 teisync-schema.workspace = true
 teisync-storage-sqlite.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-uuid.workspace = true
 
 [lints]
 workspace = true

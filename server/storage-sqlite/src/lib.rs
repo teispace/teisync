@@ -208,6 +208,10 @@ impl SyncStore for SqliteStore {
         Ok(())
     }
 
+    async fn ping(&self) -> Result<(), StoreError> {
+        call(&self.reader, |conn| conn.query_row("SELECT 1", [], |_| Ok(())).db()).await
+    }
+
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
         if let Some(e) = self.epoch.get() {
             return Ok(*e);

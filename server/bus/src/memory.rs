@@ -50,4 +50,8 @@ impl Bus for MemoryBus {
     fn subscribe(&self, topic: &Topic) -> impl Future<Output = Result<Subscription, BusError>> + Send {
         ready(Ok(self.hub.subscribe(topic, None).0))
     }
+
+    fn ping(&self) -> impl Future<Output = Result<(), BusError>> + Send {
+        ready(Ok(()))
+    }
 }

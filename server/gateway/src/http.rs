@@ -1,4 +1,4 @@
-//! The HTTP side: the WebSocket route and a health check.
+//! The HTTP side: the WebSocket route and the probes.
 
 use std::sync::Arc;
 
@@ -17,9 +17,9 @@ use crate::{Gateway, SEND_QUEUE};
 /// The largest frame a device may send (the server's push limit plus framing).
 pub const MAX_FRAME_BYTES: usize = 8 << 20;
 
-/// The routes: `GET /v1/sync` (WebSocket, subprotocol `teisync.v1`) and `GET /healthz`.
+/// The routes: `GET /v1/sync` (WebSocket, subprotocol `teisync.v1`), `GET /healthz` and `GET /readyz`.
 pub fn router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> Router {
-    Router::new().route("/v1/sync", get(upgrade::<S, A, B>)).route("/healthz", get(|| async { "ok" })).with_state(gw)
+    Router::new().route("/v1/sync", get(upgrade::<S, A, B>)).with_state(gw.clone()).merge(crate::ops::probes(gw))
 }
 
 async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(

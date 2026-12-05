@@ -28,6 +28,9 @@ pub trait SyncStore: Send + Sync + 'static {
     /// from several nodes at once.
     fn migrate(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Checks the database answers (readiness probes). Cheap: one round trip, no locks.
+    fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// The database's epoch (made by the first `migrate`, then stable).
     fn backend_epoch(&self) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
 

@@ -37,6 +37,10 @@ pub(crate) struct Config {
     pub files: Option<Files>,
     /// Personal spaces; absent means accounts get none and the backend creates every space.
     pub personal_space: Option<PersonalSpace>,
+    #[serde(default)]
+    pub log: Log,
+    #[serde(default)]
+    pub metrics: Metrics,
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
 }
@@ -96,6 +100,44 @@ impl PersonalSpace {
         };
         Ok(teisync_server_core::PersonalSpace { kind: self.kind.clone(), mode })
     }
+}
+
+/// Logs on standard error.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Log {
+    /// `text` (default) or `json` (one object per line, with the span's fields: `conn.id`, `http.request_id`).
+    #[serde(default)]
+    pub format: LogFormat,
+    /// A `tracing` filter such as `info` or `info,teisync_gateway=debug`. `RUST_LOG` overrides it.
+    #[serde(default = "default_level")]
+    pub level: String,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self { format: LogFormat::Text, level: default_level() }
+    }
+}
+
+fn default_level() -> String {
+    "info".into()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// The metrics listener: `/metrics`, `/healthz` and `/readyz` on their own address, away from the public API.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Metrics {
+    /// Such as `127.0.0.1:9464`; absent turns the listener off. `TEISYNC_METRICS_LISTEN` overrides it.
+    pub listen: Option<SocketAddr>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,6 +216,16 @@ impl Config {
         }
         if let Ok(t) = std::env::var("TEISYNC_ADMIN_TOKEN") {
             c.admin.token = Some(t);
+        }
+        if let Ok(a) = std::env::var("TEISYNC_METRICS_LISTEN") {
+            let a = a.parse().map_err(|_| ConfigError::Invalid("TEISYNC_METRICS_LISTEN is not an address".into()))?;
+            c.metrics.listen = Some(a);
+        }
+        if tracing_subscriber::EnvFilter::try_new(&c.log.level).is_err() {
+            return Err(ConfigError::Invalid(format!("log.level {:?} is not a valid filter", c.log.level)));
+        }
+        if c.metrics.listen.is_some_and(|m| m == c.listen) {
+            return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }
         if c.storage.url.is_empty() {
             return Err(ConfigError::Invalid("storage.url (or TEISYNC_DATABASE_URL) is required".into()));

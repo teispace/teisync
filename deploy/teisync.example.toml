@@ -1,5 +1,5 @@
 # teisync-server configuration. Secrets can come from the environment instead:
-# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN.
+# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN, TEISYNC_METRICS_LISTEN.
 
 listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
@@ -19,6 +19,18 @@ url = "redis://valkey:6379"
 # [personal_space]
 # kind = "personal"
 # mode = "readable"   # or "private"
+
+[log]
+# "text" (default) or "json": one object per line, with the span's fields (conn.id, http.request_id).
+format = "json"
+# A tracing filter; RUST_LOG overrides it.
+level = "info"
+
+[metrics]
+# /metrics (Prometheus, OpenMetrics text), /healthz and /readyz on their own address, away from the public API.
+# TEISYNC_METRICS_LISTEN overrides it; leave out to turn the listener off. /healthz and /readyz are on the main
+# listener too.
+listen = "0.0.0.0:9464"
 
 [admin]
 # Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.

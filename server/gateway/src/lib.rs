@@ -19,6 +19,7 @@ mod ephemeral;
 mod files;
 mod http;
 mod keys;
+mod ops;
 mod rest;
 mod signal;
 
@@ -30,17 +31,21 @@ pub use devices::devices_router;
 pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
 pub use http::{MAX_FRAME_BYTES, router};
 pub use keys::keys_router;
+pub use ops::{READY_TIMEOUT, REQUEST_ID, observe, ops_router};
 use std::collections::{BTreeMap, HashMap};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::{About, Incoming, Outgoing};
+use teisync_client::{About, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
 use teisync_server_core::{KeyPosted, Pushed, Server, Session};
 use teisync_storage::{Member, MemberState, SyncStore};
+use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::Instrument;
 
 /// How long a new connection may take to send `Hello`.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -115,11 +120,14 @@ impl Drop for Live {
     }
 }
 
-/// One connection's state.
+/// One connection's state. Once the handshake is done it counts as open in the metrics until dropped, closed
+/// for `reason`.
 struct Conn {
     codec: ServerCodec,
     epoch: [u8; 16],
     tx: mpsc::Sender<Vec<u8>>,
+    opened: bool,
+    reason: &'static str,
 }
 
 impl Conn {
@@ -127,48 +135,126 @@ impl Conn {
     async fn send(&mut self, msgs: Vec<Incoming>) -> bool {
         for m in msgs {
             let Ok(frame) = self.codec.encode(m, self.epoch) else { continue };
-            if self.tx.send(encode_frame(&frame)).await.is_err() {
+            if !self.raw(encode_frame(&frame)).await {
                 return false;
             }
         }
         true
     }
 
-    async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
-        self.send(vec![Incoming::Error { kind, message: message.into(), about: None }]).await;
+    /// Sends an encoded frame; `false` when the device is gone.
+    async fn raw(&mut self, frame: Vec<u8>) -> bool {
+        metrics().frame("out", frame.len());
+        self.tx.send(frame).await.is_ok()
     }
 
-    /// An error about one request; the connection stays open.
+    async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
+        self.error_about(kind, message, None).await;
+    }
+
+    /// An error about one request (`None`: the connection as a whole); the connection stays open.
     async fn error_about(&mut self, kind: ErrorKind, message: impl Into<String>, about: Option<About>) {
+        metrics().error(kind);
         self.send(vec![Incoming::Error { kind, message: message.into(), about }]).await;
+    }
+
+    /// Sends a last error and ends the connection for `reason`; always `false`.
+    async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
+        self.reason = reason;
+        self.error(kind, message).await;
+        false
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.opened {
+            metrics().connection_closed(self.reason);
+            tracing::debug!(reason = self.reason, "connection closed");
+        }
+    }
+}
+
+/// The metric name of a client message.
+fn op_name(msg: &Outgoing) -> &'static str {
+    match msg {
+        Outgoing::Push { .. } => "push",
+        Outgoing::Pull { .. } => "pull",
+        Outgoing::PullKeys { .. } => "pull_keys",
+        Outgoing::Ping => "ping",
+        Outgoing::Subscribe { .. } => "subscribe",
+        Outgoing::Unsubscribe { .. } => "unsubscribe",
+        Outgoing::Hello { .. } => "hello",
+        Outgoing::Ephemeral { .. } => "ephemeral",
+        _ => "other",
+    }
+}
+
+/// Counts each pushed change's outcome.
+fn count_push(reply: &Incoming) {
+    let Incoming::PushResult { results, .. } = reply else { return };
+    for (_, o) in results {
+        metrics().push_change(match o {
+            PushOutcome::Accepted(_) => "accepted",
+            PushOutcome::Rewritten(..) => "rewritten",
+            PushOutcome::Duplicate(_) => "duplicate",
+            PushOutcome::Rejected { retryable: true, .. } => "later",
+            PushOutcome::Rejected { .. } => "rejected",
+        });
+    }
+}
+
+/// Logs a failed request when the server, not the client, is at fault.
+fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
+    let kind = e.kind();
+    if matches!(kind, ErrorKind::Internal | ErrorKind::Io | ErrorKind::Corrupt | ErrorKind::Retry) {
+        tracing::warn!(op, kind = kind.code(), error = %e, "request failed");
     }
 }
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Serves one connection until either side closes it. `rx` brings the device's frames, `tx` takes the
-    /// server's.
-    pub async fn serve(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+    /// server's. Everything it logs is inside a `conn` span with a process-unique id.
+    pub async fn serve(&self, rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+        let span = tracing::info_span!("conn", id = next_id());
+        self.run(rx, tx).instrument(span).await;
+    }
+
+    #[allow(clippy::too_many_lines)] // the connection's life, in order
+    async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
-        let mut conn = Conn { codec: ServerCodec::new(), epoch: epoch.0, tx };
+        let mut conn = Conn { codec: ServerCodec::new(), epoch: epoch.0, tx, opened: false, reason: "client" };
 
         // 1. Hello.
         let first = match tokio::time::timeout(HELLO_TIMEOUT, rx.recv()).await {
-            Ok(Some(bytes)) => decode_frame(&bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())),
+            Ok(Some(bytes)) => {
+                metrics().frame("in", bytes.len());
+                decode_frame(&bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ()))
+            }
             Ok(None) | Err(_) => return,
         };
+        let start = Instant::now();
         let Ok(Some(ClientFrame::Hello { msg, auth_token, .. })) = first else {
             conn.error(ErrorKind::Invalid, "the first message must be hello").await;
             return;
         };
         let principal = match self.auth.authenticate(&auth_token, self.clock.now_ms()).await {
             Ok(p) => p,
-            Err(e) => return conn.error(e.kind(), e.to_string()).await,
+            Err(e) => {
+                metrics().request("hello", false, start.elapsed());
+                return conn.error(e.kind(), e.to_string()).await;
+            }
         };
         let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
-            Err(e) => return conn.error(e.kind(), e.to_string()).await,
+            Err(e) => {
+                metrics().request("hello", false, start.elapsed());
+                log_failure("hello", &e);
+                return conn.error(e.kind(), e.to_string()).await;
+            }
         };
         if principal.device.is_some_and(|d| d != session.device) {
+            metrics().request("hello", false, start.elapsed());
             return conn.error(ErrorKind::Forbidden, "the token is for another device").await;
         }
 
@@ -179,9 +265,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let topics = std::iter::once(None).chain(session.spaces.iter().copied().map(Some));
         for space in topics.collect::<Vec<_>>() {
             if !self.forward(session.tenant, session.account, space, &mut live).await {
+                metrics().request("hello", false, start.elapsed());
                 return conn.error(ErrorKind::Retry, "the server is busy").await;
             }
         }
+        metrics().request("hello", true, start.elapsed());
+        metrics().connection_opened();
+        conn.opened = true;
+        tracing::debug!("connection open");
         if !conn.send(welcome).await {
             return;
         }
@@ -197,6 +288,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
+                    metrics().frame("in", bytes.len());
                     if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx, &mut eph).await {
                         return;
                     }
@@ -221,7 +313,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 () = tokio::time::sleep_until(expires) => {
-                    return conn.error(ErrorKind::Unauthorized, "the token expired").await;
+                    conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
+                    return;
                 }
             }
         }
@@ -230,12 +323,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// A delivery on a space's topic; `false` ends the connection.
     async fn on_space_event(&self, conn: &mut Conn, session: &Session, space: SpaceId, d: Delivery) -> bool {
         match d {
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.tx.send(p.to_vec()).await.is_ok(),
+            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
             Delivery::Event(ev) => conn.send(vec![Incoming::Poke { space, seq: ev.seq }]).await,
-            Delivery::Lagged { .. } => match self.server.store().space_head(session.tenant, space).await {
-                Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
-                Err(_) => true,
-            },
+            Delivery::Lagged { .. } => {
+                metrics().bus_lagged("space");
+                match self.server.store().space_head(session.tenant, space).await {
+                    Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
+                    Err(_) => true,
+                }
+            }
         }
     }
 
@@ -252,14 +348,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         true
                     }
                     Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
-                        conn.error(ErrorKind::Unauthorized, "this device was removed").await;
-                        false
+                        conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
                     }
                     Some(signal::Signal::DeviceRemoved(_)) | None => true,
                 }
             }
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.tx.send(p.to_vec()).await.is_ok(),
-            Delivery::Event(_) | Delivery::Lagged { .. } => self.resync(conn, session, live).await,
+            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
+            Delivery::Event(_) => self.resync(conn, session, live).await,
+            Delivery::Lagged { .. } => {
+                metrics().bus_lagged("account");
+                self.resync(conn, session, live).await
+            }
         }
     }
 
@@ -272,15 +371,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         match self.server.store().membership(session.tenant, space, session.account).await {
             Ok(Some(m)) if m.state == MemberState::Active => {}
             Ok(_) => return true,
-            Err(_) => {
-                // Can't tell: a fresh connection will.
-                conn.error(ErrorKind::Retry, "reconnect").await;
-                return false;
-            }
+            // Can't tell: a fresh connection will.
+            Err(_) => return conn.close("error", ErrorKind::Retry, "reconnect").await,
         }
         if !self.forward(session.tenant, session.account, Some(space), live).await {
-            conn.error(ErrorKind::Retry, "the server is busy").await;
-            return false;
+            return conn.close("error", ErrorKind::Retry, "the server is busy").await;
         }
         session.spaces.push(space);
         match self.server.store().space_head(session.tenant, space).await {
@@ -293,8 +388,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// and pokes every key log. When storage can't say, the connection ends (fail closed); the device reconnects.
     async fn resync(&self, conn: &mut Conn, session: &mut Session, live: &mut Live) -> bool {
         let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
-            conn.error(ErrorKind::Retry, "reconnect").await;
-            return false;
+            return conn.close("error", ErrorKind::Retry, "reconnect").await;
         };
         let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
         for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
@@ -324,17 +418,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let msg = match decode_frame(bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())) {
             Ok(Some(ClientFrame::Msg(m))) => m,
             Ok(Some(ClientFrame::Hello { .. })) => {
-                conn.error(ErrorKind::Invalid, "hello was already sent").await;
-                return false;
+                return conn.close("protocol", ErrorKind::Invalid, "hello was already sent").await;
             }
             Ok(None) => return true,
-            Err(()) => {
-                conn.error(ErrorKind::Invalid, "unreadable frame").await;
-                return false;
-            }
+            Err(()) => return conn.close("protocol", ErrorKind::Invalid, "unreadable frame").await,
         };
+        let op = op_name(&msg);
+        let start = Instant::now();
         if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
-            return match self.server.ephemeral(session, space, &channel, payload, ttl_ms).await {
+            let result = self.server.ephemeral(session, space, &channel, payload, ttl_ms).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            return match result {
                 Ok((out, declared)) => {
                     // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
                     if eph.allow(space, &channel, declared.per_second) {
@@ -343,6 +437,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     true
                 }
                 Err(e) => {
+                    log_failure(op, &e);
                     conn.error_about(e.kind(), e.to_string(), Some(About::Ephemeral(space))).await;
                     true
                 }
@@ -359,8 +454,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             _ => None,
         };
         let about = msg.about();
-        match self.server.handle(session, msg).await {
+        let result = self.server.handle(session, msg).await;
+        metrics().request(op, result.is_ok(), start.elapsed());
+        match result {
             Ok((replies, pushed)) => {
+                if let Some(p) = &pushed {
+                    count_push(&p.reply);
+                }
                 if let Some((id, stream, params)) = wanted
                     && let Some(Incoming::Window { space, .. }) = replies.first()
                     && !windows.0.contains_key(&id)
@@ -368,7 +468,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 {
                     let tx = win_tx.clone();
                     let h = tokio::spawn(async move {
-                        while sub.next().await.is_some() {
+                        while let Some(d) = sub.next().await {
+                            if matches!(d, Delivery::Lagged { .. }) {
+                                metrics().bus_lagged("window");
+                            }
                             if tx.send(id).await.is_err() {
                                 break;
                             }
@@ -383,6 +486,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 ok
             }
             Err(e) => {
+                log_failure(op, &e);
                 conn.error_about(e.kind(), e.to_string(), about).await;
                 true
             }
@@ -400,10 +504,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     ) -> Result<u64, teisync_server_core::CoreError> {
         let version = self.server.publish_window(tenant, stream, key, space, ids).await?;
         // A lost announcement only delays subscribers until they refresh or reconnect.
-        let _ = self
-            .bus
-            .publish(BusEvent::poke(window_topic(tenant, space, stream), teisync_foundation::Seq(version)))
-            .await;
+        self.bus_publish(BusEvent::poke(window_topic(tenant, space, stream), teisync_foundation::Seq(version))).await;
         Ok(version)
     }
 
@@ -448,7 +549,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let ev = BusEvent::change(Topic::account(tenant, account), teisync_foundation::Seq::ZERO, sig.encode());
         // A lost signal is caught up by the next lost-event resync or handshake; the store refuses a removed
         // member's pulls and pushes meanwhile.
-        let _ = self.bus.publish(ev).await;
+        self.bus_publish(ev).await;
     }
 
     /// Sends each account's key events to its connections (after [`Server::post_keys`]).
@@ -473,7 +574,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Err(_) => BusEvent::poke(topic.clone(), seq),
                 };
                 // A lost publish is found by the next key event's `prev`, or the next handshake.
-                let _ = self.bus.publish(ev).await;
+                self.bus_publish(ev).await;
             }
         }
     }
@@ -491,6 +592,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Err(_) => BusEvent::poke(topic, p.head),
         };
         // A lost publish only delays other devices until their next pull or ping.
-        let _ = self.bus.publish(ev).await;
+        self.bus_publish(ev).await;
+    }
+
+    /// Publishes on the bus; a failure is counted and logged, never fatal (storage is the truth).
+    async fn bus_publish(&self, ev: BusEvent) {
+        if let Err(e) = self.bus.publish(ev).await {
+            metrics().bus_publish_failed();
+            tracing::warn!(error = %e, "bus publish failed");
+        }
     }
 }

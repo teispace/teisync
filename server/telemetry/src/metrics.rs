@@ -1,0 +1,231 @@
+//! The server's Prometheus metrics: one process-wide set, encoded in the OpenMetrics text format.
+//!
+//! Labels are small fixed sets (operations, outcomes, error kinds, route templates), never ids or values
+//! (design §8.1), so a series count never grows with users or data.
+
+use std::borrow::Cow;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use prometheus_client::encoding::text::encode;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::registry::{Registry, Unit};
+use teisync_foundation::ErrorKind;
+
+type L1 = [(&'static str, &'static str); 1];
+type L2 = [(&'static str, &'static str); 2];
+type Http = [(&'static str, Cow<'static, str>); 3];
+type Route = [(&'static str, Cow<'static, str>); 1];
+type Timings<L> = Family<L, Histogram, fn() -> Histogram>;
+
+/// Latency buckets: 0.5 ms to about 16 s.
+fn latency() -> Histogram {
+    Histogram::new(exponential_buckets(0.0005, 2.0, 16))
+}
+
+/// Every metric the server keeps.
+#[derive(Debug)]
+pub struct Metrics {
+    registry: Registry,
+    connections_open: Gauge,
+    connections_opened: Counter,
+    connections_closed: Family<L1, Counter>,
+    frames: Family<L1, Counter>,
+    frame_bytes: Family<L1, Counter>,
+    requests: Family<L2, Counter>,
+    request_seconds: Timings<L1>,
+    push_changes: Family<L1, Counter>,
+    bus_lagged: Family<L1, Counter>,
+    bus_publish_errors: Counter,
+    storage_seconds: Timings<L1>,
+    storage_errors: Family<L2, Counter>,
+    errors: Family<L1, Counter>,
+    http_requests: Family<Http, Counter>,
+    http_seconds: Timings<Route>,
+    files: Family<L2, Counter>,
+    file_objects: Family<L1, Counter>,
+    file_bytes: Counter,
+}
+
+static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The process's metrics.
+pub fn metrics() -> &'static Metrics {
+    &METRICS
+}
+
+/// A process-unique id for a connection or a request, for log correlation (never a metric label).
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether a result went through.
+const fn outcome(ok: bool) -> &'static str {
+    if ok { "ok" } else { "error" }
+}
+
+impl Metrics {
+    #[allow(clippy::too_many_lines)] // one registration per metric, with its help text
+    fn new() -> Self {
+        let mut registry = Registry::with_prefix("teisync");
+        let m = Self {
+            registry: Registry::default(),
+            connections_open: Gauge::default(),
+            connections_opened: Counter::default(),
+            connections_closed: Family::default(),
+            frames: Family::default(),
+            frame_bytes: Family::default(),
+            requests: Family::default(),
+            request_seconds: Family::new_with_constructor(latency),
+            push_changes: Family::default(),
+            bus_lagged: Family::default(),
+            bus_publish_errors: Counter::default(),
+            storage_seconds: Family::new_with_constructor(latency),
+            storage_errors: Family::default(),
+            errors: Family::default(),
+            http_requests: Family::default(),
+            http_seconds: Family::new_with_constructor(latency),
+            files: Family::default(),
+            file_objects: Family::default(),
+            file_bytes: Counter::default(),
+        };
+        let r = &mut registry;
+        r.register("connections_open", "Open sync connections", m.connections_open.clone());
+        r.register("connections_opened", "Sync connections that completed the handshake", m.connections_opened.clone());
+        r.register("connections_closed", "Sync connections closed, by reason", m.connections_closed.clone());
+        r.register("frames", "Sync frames, by direction (in, out)", m.frames.clone());
+        r.register_with_unit("frame", "Sync frame bytes, by direction", Unit::Bytes, m.frame_bytes.clone());
+        r.register("requests", "Sync requests, by operation and outcome", m.requests.clone());
+        r.register_with_unit("request", "Sync request latency, by operation", Unit::Seconds, m.request_seconds.clone());
+        r.register("push_changes", "Pushed changes, by outcome", m.push_changes.clone());
+        r.register("bus_lagged", "Bus deliveries lost to lag, by topic kind", m.bus_lagged.clone());
+        r.register("bus_publish_errors", "Bus publishes that failed", m.bus_publish_errors.clone());
+        r.register_with_unit("storage", "Storage call latency, by operation", Unit::Seconds, m.storage_seconds.clone());
+        r.register("storage_errors", "Storage calls that failed, by operation and kind", m.storage_errors.clone());
+        r.register("errors", "Errors and refusals sent to clients, by kind", m.errors.clone());
+        r.register("http_requests", "HTTP requests, by route, method and status", m.http_requests.clone());
+        r.register_with_unit("http_request", "HTTP request latency, by route", Unit::Seconds, m.http_seconds.clone());
+        r.register("file_requests", "File API requests, by operation and outcome", m.files.clone());
+        r.register("file_objects", "File objects presigned or checked, by operation", m.file_objects.clone());
+        r.register_with_unit("file_committed", "File bytes committed to spaces", Unit::Bytes, m.file_bytes.clone());
+        Self { registry, ..m }
+    }
+
+    /// The metrics in the OpenMetrics text format.
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        // Writing to a String can't fail.
+        let _ = encode(&mut out, &self.registry);
+        out
+    }
+
+    /// A connection completed its handshake.
+    pub fn connection_opened(&self) {
+        self.connections_opened.inc();
+        self.connections_open.inc();
+    }
+
+    /// A connection that completed its handshake closed, for `reason` (a fixed word: `client`, `expired`…).
+    pub fn connection_closed(&self, reason: &'static str) {
+        self.connections_open.dec();
+        self.connections_closed.get_or_create(&[("reason", reason)]).inc();
+    }
+
+    /// A frame of `bytes` went `direction` (`in` or `out`).
+    pub fn frame(&self, direction: &'static str, bytes: usize) {
+        let l = [("direction", direction)];
+        self.frames.get_or_create(&l).inc();
+        self.frame_bytes.get_or_create(&l).inc_by(bytes as u64);
+    }
+
+    /// A sync request (`push`, `pull`, `hello`…) finished.
+    pub fn request(&self, op: &'static str, ok: bool, took: Duration) {
+        self.requests.get_or_create(&[("op", op), ("outcome", outcome(ok))]).inc();
+        self.request_seconds.get_or_create(&[("op", op)]).observe(took.as_secs_f64());
+    }
+
+    /// One pushed change's outcome (`accepted`, `rewritten`, `duplicate`, `rejected`, `later`).
+    pub fn push_change(&self, outcome: &'static str) {
+        self.push_changes.get_or_create(&[("outcome", outcome)]).inc();
+    }
+
+    /// A subscriber lost bus events on a topic of this kind (`space`, `account`, `window`).
+    pub fn bus_lagged(&self, topic: &'static str) {
+        self.bus_lagged.get_or_create(&[("topic", topic)]).inc();
+    }
+
+    /// A bus publish failed.
+    pub fn bus_publish_failed(&self) {
+        self.bus_publish_errors.inc();
+    }
+
+    /// A storage call finished; `error` is its kind when it failed.
+    pub fn storage(&self, op: &'static str, took: Duration, error: Option<ErrorKind>) {
+        self.storage_seconds.get_or_create(&[("op", op)]).observe(took.as_secs_f64());
+        if let Some(kind) = error {
+            self.storage_errors.get_or_create(&[("op", op), ("kind", kind.code())]).inc();
+        }
+    }
+
+    /// An error or refusal of this kind went to a client.
+    pub fn error(&self, kind: ErrorKind) {
+        self.errors.get_or_create(&[("kind", kind.code())]).inc();
+    }
+
+    /// An HTTP request finished. `route` is the matched route template (`/v1/devices/{device}`), never a path.
+    pub fn http(&self, route: Cow<'static, str>, method: &'static str, status: u16, took: Duration) {
+        self.http_seconds.get_or_create(&[("route", route.clone())]).observe(took.as_secs_f64());
+        let l = [("route", route), ("method", Cow::Borrowed(method)), ("status", Cow::Owned(status.to_string()))];
+        self.http_requests.get_or_create(&l).inc();
+    }
+
+    /// A file API request (`upload`, `download`, `commit`) finished.
+    pub fn file_request(&self, op: &'static str, ok: bool) {
+        self.files.get_or_create(&[("op", op), ("outcome", outcome(ok))]).inc();
+    }
+
+    /// `n` file objects were presigned or checked for `op`.
+    pub fn file_objects(&self, op: &'static str, n: usize) {
+        self.file_objects.get_or_create(&[("op", op)]).inc_by(n as u64);
+    }
+
+    /// A file of `bytes` was committed to a space.
+    pub fn file_committed(&self, bytes: u64) {
+        self.file_bytes.inc_by(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_encode_with_their_labels() {
+        let m = metrics();
+        m.connection_opened();
+        m.frame("in", 10);
+        m.request("push", true, Duration::from_millis(3));
+        m.storage("begin_write", Duration::from_millis(1), Some(ErrorKind::Retry));
+        m.error(ErrorKind::Quota);
+        m.http(Cow::Borrowed("/v1/devices/{device}"), "DELETE", 204, Duration::from_millis(2));
+        let text = m.encode();
+        for line in [
+            "teisync_connections_open ",
+            "teisync_frames_total{direction=\"in\"}",
+            "teisync_frame_bytes_total{direction=\"in\"}",
+            "teisync_requests_total{op=\"push\",outcome=\"ok\"}",
+            "teisync_request_seconds_bucket{le=",
+            "teisync_storage_errors_total{op=\"begin_write\",kind=\"retry\"}",
+            "teisync_errors_total{kind=\"quota\"}",
+            "teisync_http_requests_total{route=\"/v1/devices/{device}\",method=\"DELETE\",status=\"204\"}",
+        ] {
+            assert!(text.contains(line), "{line} missing from:\n{text}");
+        }
+        assert!(next_id() < next_id());
+    }
+}

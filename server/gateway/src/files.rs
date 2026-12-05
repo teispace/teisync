@@ -21,6 +21,7 @@ use teisync_blobstore::{BlobStore, Presigned};
 use teisync_foundation::{Clock, SpaceId};
 use teisync_server_core::{ROLE_ADMIN, ROLE_WRITER};
 use teisync_storage::{MemberState, SyncStore};
+use teisync_telemetry::metrics;
 
 use crate::rest::{fail, principal, unhex};
 
@@ -155,7 +156,22 @@ async fn batch<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     Json(body): Json<BatchIn>,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, &headers).await {
+    let op = if body.operation == "download" { "download" } else { "upload" };
+    let objects = body.objects.len();
+    let r = batch_inner(&f, &headers, body).await;
+    metrics().file_request(op, r.status().is_success());
+    if r.status().is_success() {
+        metrics().file_objects(op, objects);
+    }
+    r
+}
+
+async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    f: &Files<S, A, BS>,
+    headers: &HeaderMap,
+    body: BatchIn,
+) -> Response {
+    let p = match principal(&*f.auth, &*f.clock, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -205,7 +221,22 @@ async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     Json(body): Json<CommitIn>,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, &headers).await {
+    let (size, objects) = (body.size, body.objects.len());
+    let r = commit_inner(&f, &headers, body).await;
+    metrics().file_request("commit", r.status().is_success());
+    if r.status().is_success() {
+        metrics().file_objects("commit", objects);
+        metrics().file_committed(size);
+    }
+    r
+}
+
+async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    f: &Files<S, A, BS>,
+    headers: &HeaderMap,
+    body: CommitIn,
+) -> Response {
+    let p = match principal(&*f.auth, &*f.clock, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

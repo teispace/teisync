@@ -350,6 +350,10 @@ impl SyncStore for MyStore {
         Ok(())
     }
 
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.conn().await?.ping().await.my()
+    }
+
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
         if let Some(e) = self.epoch.get() {
             return Ok(*e);

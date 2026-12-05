@@ -12,13 +12,14 @@ use teisync_auth::TenantAuthenticator;
 use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus};
 use teisync_foundation::{Clock, SystemClock};
-use teisync_gateway::{Files, Gateway, devices_router, files_router, keys_router};
+use teisync_gateway::{Files, Gateway, devices_router, files_router, keys_router, observe, ops_router};
 use teisync_schema::Schema;
 use teisync_server_core::Server;
 use teisync_storage::SyncStore;
 use teisync_storage_mysql::MyStore;
 use teisync_storage_postgres::PgStore;
 use teisync_storage_sqlite::SqliteStore;
+use teisync_telemetry::MeteredStore;
 use tracing::{error, info};
 
 use crate::config::Config;
@@ -27,14 +28,17 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
     let path = std::env::args()
         .nth(1)
         .or_else(|| std::env::var("TEISYNC_CONFIG").ok())
         .map_or_else(|| PathBuf::from("teisync.toml"), PathBuf::from);
-    match start(&path).await {
+    let config = Config::load(&path);
+    init_logs(config.as_ref().map_or(&config::Log::default(), |c| &c.log));
+    let result = match config {
+        Ok(c) => start(c).await,
+        Err(e) => Err(e.into()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e}");
@@ -43,8 +47,20 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn start(path: &PathBuf) -> Result<(), BoxError> {
-    let config = Config::load(path)?;
+/// Logs on standard error, as text or JSON lines; `RUST_LOG` overrides the configured level.
+fn init_logs(log: &config::Log) {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(&log.level))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let fmt = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
+    match log.format {
+        config::LogFormat::Json => fmt.json().with_current_span(true).with_span_list(true).init(),
+        config::LogFormat::Text => fmt.init(),
+    }
+}
+
+async fn start(config: Config) -> Result<(), BoxError> {
     let schema = match &config.schema {
         Some(p) => {
             let text = std::fs::read_to_string(p)?;
@@ -60,13 +76,13 @@ async fn start(path: &PathBuf) -> Result<(), BoxError> {
     let url = config.storage.url.clone();
     if let Some(file) = url.strip_prefix("sqlite:") {
         let store = SqliteStore::open(file).await?;
-        with_bus(config, schema, store).await
+        with_bus(config, schema, MeteredStore::new(store)).await
     } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let store = PgStore::connect(&url, config.storage.max_connections)?;
-        with_bus(config, schema, store).await
+        with_bus(config, schema, MeteredStore::new(store)).await
     } else if url.starts_with("mysql://") {
         let store = MyStore::connect(&url, config.storage.max_connections)?;
-        with_bus(config, schema, store).await
+        with_bus(config, schema, MeteredStore::new(store)).await
     } else {
         Err("storage.url must start with postgres://, mysql:// or sqlite:".into())
     }
@@ -119,6 +135,17 @@ async fn serve<S: SyncStore, B: Bus>(
     } else {
         info!("admin API off (no admin token)");
     }
+    if let Some(addr) = config.metrics.listen {
+        let ops = tokio::net::TcpListener::bind(addr).await?;
+        info!(addr = %ops.local_addr()?, "metrics listening");
+        let router = ops_router(gw.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(ops, router).await {
+                error!("metrics listener: {e}");
+            }
+        });
+    }
+    let app = app.layer(axum::middleware::from_fn(observe));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(addr = %listener.local_addr()?, "teisync-server listening");
     axum::serve(listener, app)

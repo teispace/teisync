@@ -27,6 +27,7 @@ teisync-storage.workspace = true
 teisync-storage-mysql.workspace = true
 teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
+teisync-telemetry.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml.workspace = true
