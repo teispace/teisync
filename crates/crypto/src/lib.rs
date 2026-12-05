@@ -1,0 +1,21 @@
+//! End-to-end encryption for private spaces (design §7).
+//!
+//! - [`keys`]: the account root key and what derives from it, device keys, device certificates, space epoch keys.
+//! - [`sealed`]: the sealed change envelope: an authenticated cleartext header, XChaCha20-Poly1305 ciphertext,
+//!   and an Ed25519 signature the server can check without any key.
+//! - [`wrap`]: epoch keys wrapped to member accounts with HPKE (RFC 9180).
+//! - [`membership`]: the signed, ordered membership log of a space.
+//! - [`recovery`]: recovery codes as envelopes around the account root key.
+//!
+//! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>`. Secrets are zeroised on drop
+//! and never printed.
+
+mod error;
+pub mod keys;
+pub mod membership;
+mod prim;
+pub mod recovery;
+pub mod sealed;
+pub mod wrap;
+
+pub use error::CryptoError;
