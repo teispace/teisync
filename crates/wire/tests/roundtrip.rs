@@ -7,7 +7,10 @@ use teisync_client::{
     About, Envelope, Incoming, Keyring, MemoryKeyring, NoKeys, Outgoing, PushOutcome, SealError, open, seal,
 };
 use teisync_crypto::keys::{DeviceKeys, EpochKey};
-use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceGrant, SpaceId,
+    SpaceMode, SpaceStatus,
+};
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
 use teisync_wire::{ClientCodec, ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -47,7 +50,17 @@ fn every_message_survives_the_wire() {
         ClientFrame::Hello { msg, auth_token, .. } => assert_eq!((msg, auth_token.as_str()), (hello, "token")),
         other @ ClientFrame::Msg(_) => panic!("{other:?}"),
     }
-    let welcome = Incoming::Welcome { server_ms: 77, spaces: vec![space] };
+    // Every grant field travels: mode, status, role, kind and parent.
+    let grant = |space, mode, status, parent| SpaceGrant { space, kind: "ride".into(), mode, status, role: 3, parent };
+    let welcome = Incoming::Welcome {
+        server_ms: 77,
+        account: AccountId::new_random(),
+        spaces: vec![
+            grant(space, SpaceMode::Private, SpaceStatus::Active, None),
+            grant(SpaceId::new_v7(2), SpaceMode::Server, SpaceStatus::ReadOnly, Some(space)),
+            grant(SpaceId::new_v7(3), SpaceMode::Readable, SpaceStatus::Archived, None),
+        ],
+    };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
     assert_eq!(c.backend_epoch(), [9; 16]);
 

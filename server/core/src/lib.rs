@@ -41,7 +41,8 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId, Value, within_drift,
+    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceGrant, SpaceId, TenantId, Value,
+    within_drift,
 };
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
@@ -202,8 +203,8 @@ impl<S: SyncStore> Server<S> {
                 "the server's schema is older than the app's".into(),
             ));
         }
-        let mut spaces: Vec<SpaceId> =
-            self.store.account_spaces(tenant, account).await?.into_iter().map(|(s, _)| s).collect();
+        let memberships = self.store.account_spaces(tenant, account).await?;
+        let mut spaces: Vec<SpaceId> = memberships.iter().map(|(s, _)| *s).collect();
         if let Some(p) = &self.config.personal_space {
             let id = SpaceId::personal(tenant, account);
             if !spaces.contains(&id) {
@@ -224,7 +225,21 @@ impl<S: SyncStore> Server<S> {
         }
         let sign_key = self.store.device_key(tenant, account, *device).await?.map(SignPublic);
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
-        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), spaces: spaces.clone() }];
+        let mut grants = Vec::with_capacity(spaces.len());
+        for &space in &spaces {
+            let Some(info) = self.store.space(tenant, space).await? else { continue };
+            let role =
+                memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
+            grants.push(SpaceGrant {
+                space,
+                kind: info.kind,
+                mode: info.mode,
+                status: info.status,
+                role,
+                parent: info.parent,
+            });
+        }
+        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
             let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
             out.extend(self.pull(&session, space, after).await?);
