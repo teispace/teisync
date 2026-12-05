@@ -138,6 +138,9 @@ pub struct SyncEngine {
     /// Subscriptions asked for again with exact fingerprints, after a window's checksum showed the device's filter
     /// let the server skip a record it doesn't hold. Asked once per mismatch, so a lasting difference can't loop.
     exact_windows: BTreeSet<u64>,
+    /// Sync-rule subscriptions to ask for again after their stream status: a page said more follow, or a page
+    /// didn't follow on from what the device has.
+    resubscribe: BTreeSet<u64>,
 }
 
 impl SyncEngine {
@@ -160,6 +163,7 @@ impl SyncEngine {
             now_ms: 0,
             keyring: Arc::new(NoKeys),
             exact_windows: BTreeSet::new(),
+            resubscribe: BTreeSet::new(),
         }
     }
 
@@ -199,11 +203,13 @@ impl SyncEngine {
                     self.last_heard_ms = now_ms;
                     self.last_ping_ms = now_ms;
                     self.spaces.extend(store.pending_spaces()?);
-                    let cursors = self
-                        .spaces
-                        .iter()
-                        .map(|s| Ok((*s, store.applied_seq(*s)?)))
-                        .collect::<Result<_, StoreError>>()?;
+                    // Spaces that sync by rules have no log position: their buckets come through subscriptions.
+                    let mut cursors = Vec::with_capacity(self.spaces.len());
+                    for s in &self.spaces {
+                        if !store.syncs_by_rules(*s)? {
+                            cursors.push((*s, store.applied_seq(*s)?));
+                        }
+                    }
                     out.push(Action::Send(Outgoing::Hello {
                         device: store.device_id(),
                         schema: store.schema().version,
@@ -265,6 +271,7 @@ impl SyncEngine {
         self.pulling.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
+        self.resubscribe.clear();
     }
 
     /// Opens what the new keys open and pushes private changes that were waiting for a key.
@@ -484,6 +491,16 @@ impl SyncEngine {
             self.retry.remove(&space);
             self.push_next(store, space, out)?;
         }
+        // A space synced by rules: once its queue has drained, read the subscriptions again. The answer holds
+        // every own write a stream selects, and its StreamStatus is the checkpoint that lets go of the rest
+        // (design §6.3).
+        if progress && !self.in_flight.contains_key(&space) && store.syncs_by_rules(space)? {
+            for sub in store.subscriptions()? {
+                if sub.positions.iter().any(|(s, _, _)| *s == space) {
+                    out.push(Action::Send(self.subscribe_msg(sub)));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -522,6 +539,20 @@ impl SyncEngine {
                 }
             }
             Incoming::StreamError { id, message, .. } => store.window_error(id, &message)?,
+            Incoming::Rows { id, space, bucket, after, upto, records, removed, reset, more } => {
+                let took = store.apply_rows(id, space, bucket, after, upto, &records, &removed, reset)?;
+                if more || took.is_none() {
+                    self.resubscribe.insert(id);
+                }
+            }
+            Incoming::StreamStatus { id, buckets, since } => {
+                store.set_stream_buckets(id, &buckets, since)?;
+                if self.resubscribe.remove(&id)
+                    && let Some(sub) = store.subscriptions()?.into_iter().find(|s| s.id == id)
+                {
+                    out.push(Action::Send(self.subscribe_msg(sub)));
+                }
+            }
             Incoming::KeyPoke { space, seq } => {
                 if let Some(have) = self.keyring.key_cursor(space) {
                     self.spaces.insert(space);
@@ -534,6 +565,8 @@ impl SyncEngine {
                 self.key_event(store, space, seq, prev, &payload, out)?;
             }
             Incoming::PushResult { space, results } => self.push_result(store, space, results, out)?,
+            // A space that syncs by rules is read through its buckets only.
+            Incoming::Changes { space, .. } | Incoming::Poke { space, .. } if store.syncs_by_rules(space)? => {}
             Incoming::Changes { space, after, changes } => {
                 let have = store.applied_seq(space)?;
                 if after > have {
@@ -620,7 +653,8 @@ impl SyncEngine {
     /// A subscription as sent: what the device holds as exact fingerprints or a filter.
     fn subscribe_msg(&self, sub: teisync_store::Subscription) -> Outgoing {
         let (have, have_filter) = sub.have(self.exact_windows.contains(&sub.id));
-        Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter }
+        let positions = sub.positions;
+        Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
     }
 
     fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {

@@ -10,8 +10,10 @@
 //!    events for it and signals: a membership change joins or leaves a space's topic at once (a removed member
 //!    gets nothing more from the space, not even what was already queued, and its presence there clears), and a
 //!    removed device's connections close. Lost account events re-read the account's spaces from storage;
-//! 3. answers pushes, pulls and pings; after a push, publishes the new changes (inline when small, else a poke);
-//! 4. forwards bus events to the device, and a poke after lost events;
+//! 3. answers pushes, pulls and pings; after a push, publishes the new changes (inline when small, else a poke),
+//!    except in spaces that sync by rules, and pokes every sync-rule bucket the commit changed;
+//! 4. forwards bus events to the device, and a poke after lost events; a poke on a bucket a sync-rule subscription
+//!    reads sends the device that bucket's new rows, from where the connection last left it;
 //! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
 //!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
 //!
@@ -49,8 +51,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
-use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, Server, Session};
+use teisync_foundation::{AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
+use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -118,6 +120,43 @@ impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
 /// The bus topic a window's publishes are announced on.
 fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
+}
+
+/// The bus topic a sync-rule bucket's changes are announced on.
+fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
+    Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
+}
+
+/// A connection's sync-rule subscriptions, by id.
+#[derive(Default)]
+struct LiveRules(HashMap<u64, LiveRule>);
+
+/// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
+/// task following each bucket's topic.
+struct LiveRule {
+    stream: String,
+    params: BTreeMap<String, Value>,
+    positions: Vec<(SpaceId, BucketId, BucketPos)>,
+    follows: HashMap<(SpaceId, BucketId), JoinHandle<()>>,
+}
+
+impl Drop for LiveRule {
+    fn drop(&mut self) {
+        for h in self.follows.values() {
+            h.abort();
+        }
+    }
+}
+
+/// A poke for one bucket of one subscription.
+type RulePoke = (u64, SpaceId, BucketId);
+
+/// A connection's subscriptions and the channels their bus followers report on.
+struct Subs<'a> {
+    windows: &'a mut LiveWindows,
+    win_tx: &'a mpsc::Sender<u64>,
+    rules: &'a mut LiveRules,
+    rule_tx: &'a mpsc::Sender<RulePoke>,
 }
 
 /// A connection's live windows: subscription id → (stream, params, the bus forwarder).
@@ -374,6 +413,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
         let mut windows = LiveWindows::default();
+        let (rule_tx, mut rule_rx) = mpsc::channel::<RulePoke>(self.bounds.send_frames);
+        let mut rules = LiveRules::default();
         let mut eph =
             ephemeral::Ephemerals::new(self.bus.clone(), session.tenant, session.device, session.account, conn.epoch);
 
@@ -390,7 +431,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     let Some(bytes) = frame else { return };
                     idle_at = Instant::now() + self.timeouts.idle;
                     metrics().frame("in", bytes.len());
-                    if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx, &mut eph).await {
+                    let mut subs = Subs { windows: &mut windows, win_tx: &win_tx, rules: &mut rules, rule_tx: &rule_tx };
+                    if !self.on_frame(&mut conn, &session, &bytes, &mut subs, &mut eph).await {
+                        return;
+                    }
+                }
+                Some((id, space, bucket)) = rule_rx.recv() => {
+                    // A bucket the device reads changed: send its new rows from where the device got to.
+                    if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
                         return;
                     }
                 }
@@ -411,7 +459,22 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         // Queued before the connection left the space: dropped.
                         Some(space) if !live.follows(space) => true,
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
-                        None => self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await,
+                        None => {
+                            let before = session.spaces.clone();
+                            let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
+                            // Joined or left a space: every sync-rule subscription resolves again, so the device
+                            // drops what it held of a space it left.
+                            if ok && before != session.spaces {
+                                let ids: Vec<u64> = rules.0.keys().copied().collect();
+                                let mut ok = true;
+                                for id in ids {
+                                    ok = ok && self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, None).await;
+                                }
+                                ok
+                            } else {
+                                ok
+                            }
+                        }
                     };
                     if !ok {
                         return;
@@ -543,14 +606,68 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
+    /// Answers a `Subscribe`: a sync-rule stream's bucket pages, or a window; `false` ends the connection.
+    async fn on_subscribe(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        msg: Outgoing,
+        subs: &mut Subs<'_>,
+        op: &'static str,
+        start: Instant,
+    ) -> bool {
+        if let Outgoing::Subscribe { id, .. } = &msg
+            && !subs.windows.0.contains_key(id)
+            && !subs.rules.0.contains_key(id)
+            && subs.windows.0.len() + subs.rules.0.len() >= self.bounds.max_subscriptions
+        {
+            metrics().limited("subscribe", "connection");
+            let message = format!("at most {} live subscriptions per connection", self.bounds.max_subscriptions);
+            return conn.send(vec![Incoming::StreamError { id: *id, kind: ErrorKind::Quota, message }]).await;
+        }
+        let Outgoing::Subscribe { id, stream, params, have, have_filter, positions } = msg else { return true };
+        {
+            let ruled = self.server.subscribe_rules(session, id, &stream, &params, &positions, None).await;
+            match ruled {
+                Ok(Some(answer)) => {
+                    metrics().request(op, true, start.elapsed());
+                    let live = LiveRule { stream, params, positions: Vec::new(), follows: HashMap::new() };
+                    subs.rules.0.entry(id).or_insert(live);
+                    return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    metrics().request(op, false, start.elapsed());
+                    log_failure(op, &e);
+                    return conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await;
+                }
+            }
+            let have = teisync_server_core::Have::new(have, &have_filter);
+            let result = self.server.subscribe(session, id, &stream, &params, &have).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            match result {
+                Ok((reply, listed)) => {
+                    if let Incoming::Window { space, .. } = &reply {
+                        self.follow_window(session, id, *space, stream, params, listed, subs.windows, subs.win_tx)
+                            .await;
+                    }
+                    conn.send(vec![reply]).await
+                }
+                Err(e) => {
+                    log_failure(op, &e);
+                    conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await
+                }
+            }
+        }
+    }
+
     /// Answers one frame; `false` ends the connection.
     async fn on_frame(
         &self,
         conn: &mut Conn,
         session: &Session,
         bytes: &[u8],
-        windows: &mut LiveWindows,
-        win_tx: &mpsc::Sender<u64>,
+        subs: &mut Subs<'_>,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
         let msg = match decode_frame(bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())) {
@@ -590,35 +707,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             };
         }
-        if let Outgoing::Subscribe { id, .. } = &msg
-            && !windows.0.contains_key(id)
-            && windows.0.len() >= self.bounds.max_subscriptions
-        {
-            metrics().limited("subscribe", "connection");
-            let message = format!("at most {} live subscriptions per connection", self.bounds.max_subscriptions);
-            return conn.send(vec![Incoming::StreamError { id: *id, kind: ErrorKind::Quota, message }]).await;
+        if let Outgoing::Subscribe { .. } = msg {
+            return self.on_subscribe(conn, session, msg, subs, op, start).await;
         }
-        if let Outgoing::Subscribe { id, stream, params, have, have_filter } = msg {
-            let have = teisync_server_core::Have::new(have, &have_filter);
-            let result = self.server.subscribe(session, id, &stream, &params, &have).await;
-            metrics().request(op, result.is_ok(), start.elapsed());
-            return match result {
-                Ok((reply, listed)) => {
-                    if let Incoming::Window { space, .. } = &reply {
-                        self.follow_window(session, id, *space, stream, params, listed, windows, win_tx).await;
-                    }
-                    conn.send(vec![reply]).await
-                }
-                Err(e) => {
-                    log_failure(op, &e);
-                    conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await
-                }
-            };
-        }
-        if let Outgoing::Unsubscribe { id } = &msg
-            && let Some((_, _, h, _)) = windows.0.remove(id)
-        {
-            h.abort();
+        if let Outgoing::Unsubscribe { id } = &msg {
+            if let Some((_, _, h, _)) = subs.windows.0.remove(id) {
+                h.abort();
+            }
+            subs.rules.0.remove(id);
         }
         let about = msg.about();
         let result = self.server.handle(session, msg).await;
@@ -640,6 +736,87 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 true
             }
         }
+    }
+
+    /// Reads a sync-rule subscription again with the positions this connection sent the device: one bucket to the
+    /// end (`only`, after a poke), or all of them with a new stream status (after joining or leaving a space).
+    /// `false` ends the connection.
+    async fn reread_rules(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        rules: &mut LiveRules,
+        rule_tx: &mpsc::Sender<RulePoke>,
+        id: u64,
+        only: Option<(SpaceId, BucketId)>,
+    ) -> bool {
+        let Some(live) = rules.0.get(&id) else { return true };
+        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
+        match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
+            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
+            Ok(None) | Err(_) => true,
+        }
+    }
+
+    /// Sends a sync-rule answer and keeps what it says: the positions sent, and (for a whole answer) the buckets
+    /// to follow. `false` ends the connection.
+    #[allow(clippy::too_many_arguments)]
+    async fn took_rules(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        rules: &mut LiveRules,
+        rule_tx: &mpsc::Sender<RulePoke>,
+        id: u64,
+        answer: RuleAnswer,
+        whole: bool,
+    ) -> bool {
+        let refused = answer.msgs.iter().any(|m| matches!(m, Incoming::StreamError { .. }));
+        if refused {
+            rules.0.remove(&id);
+            return conn.send(answer.msgs).await;
+        }
+        let Some(live) = rules.0.get_mut(&id) else { return conn.send(answer.msgs).await };
+        if whole {
+            let now: HashSet<(SpaceId, BucketId)> = answer.positions.iter().map(|(s, b, _)| (*s, *b)).collect();
+            live.follows.retain(|k, h| {
+                let keep = now.contains(k);
+                if !keep {
+                    h.abort();
+                }
+                keep
+            });
+            for &(space, bucket) in &now {
+                if live.follows.contains_key(&(space, bucket)) {
+                    continue;
+                }
+                let Ok(mut sub) = self.bus.subscribe(&bucket_topic(session.tenant, space, bucket)).await else {
+                    return conn.close("error", ErrorKind::Retry, "the server is busy").await;
+                };
+                let tx = rule_tx.clone();
+                let h = tokio::spawn(async move {
+                    while let Some(d) = sub.next().await {
+                        if matches!(d, Delivery::Lagged { .. }) {
+                            metrics().bus_lagged("bucket");
+                        }
+                        if tx.send((id, space, bucket)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                live.follows.insert((space, bucket), h);
+            }
+            live.positions = answer.positions;
+        } else {
+            for (space, bucket, pos) in answer.positions {
+                match live.positions.iter_mut().find(|(s, b, _)| *s == space && *b == bucket) {
+                    Some(p) => p.2 = pos,
+                    None => live.positions.push((space, bucket, pos)),
+                }
+            }
+        }
+        conn.send(answer.msgs).await
     }
 
     /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
@@ -767,6 +944,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// [`Server::write_as_server`] too.
     pub async fn publish(&self, tenant: TenantId, p: Pushed) {
         let Some(first) = p.accepted.first().map(|(s, _)| *s) else { return };
+        // Subscribers of each bucket the commit changed read it again (a lost poke: until they resubscribe).
+        for &bucket in &p.buckets {
+            self.bus_publish(BusEvent::poke(bucket_topic(tenant, p.space, bucket), p.head)).await;
+        }
+        if p.rules {
+            // The space's log goes to nobody: its members read it through their subscriptions.
+            return;
+        }
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let topic = Topic::space(tenant, p.space);
         let msg =

@@ -20,10 +20,10 @@ use teisync_foundation::{
 };
 
 use crate::{
-    AuditEntry, BatchEntry, CommitBatch, CommitOutcome, DeviceLink, FeedId, KeyAppend, KeyBatch, KeyEventKind,
-    KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace,
-    OutboxPos, RecordKey, RecordUpsert, Rejection, SessionRotation, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreError, SyncStore,
+    AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
+    FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
+    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, RecordKey, RecordUpsert, Rejection, SessionRotation,
+    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -90,6 +90,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
+    buckets_page_index_and_prune(&*store).await;
     outbox_claim_and_ack(&*store).await;
     status_blocks_writes(&*store).await;
     tenants_are_isolated(&*store).await;
@@ -779,6 +780,118 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!(p3.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[4..]);
     assert_eq!(p3.next, None);
     assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
+}
+
+/// Bucket rows are written with a commit, read in `(seq, record)` order from any position, filtered to what's in,
+/// indexed only over older rows, and their removals pruned with the log.
+pub async fn buckets_page_index_and_prune<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let coll = CollectionId(u32::from_le_bytes(t.as_bytes()[..4].try_into().unwrap()) | 1);
+    let (rule, other_rule) = (*ChangeId::new_random().as_bytes(), *ChangeId::new_random().as_bytes());
+    let (b, c) = (BucketId(*ChangeId::new_random().as_bytes()), BucketId(*ChangeId::new_random().as_bytes()));
+    let mut recs: Vec<RecordId> = (0..5).map(|i| RecordId::new_v7(NOW_MS as u64 + i)).collect();
+    recs.sort_unstable();
+    let key = |i: usize| RecordKey { coll, rec: recs[i] };
+    let row = |bucket: BucketId, i: usize, present: bool| BucketUpsert {
+        bucket,
+        rule,
+        key: key(i),
+        present,
+        sort: Some(i as i64),
+    };
+    let rec = |i: usize, body: u8| RecordUpsert { key: key(i), deleted: false, body: vec![body; 3] };
+    let d = DeviceId::new_random();
+    let mut buckets: Vec<BucketUpsert> = (0..5).map(|i| row(b, i, true)).collect();
+    buckets.push(BucketUpsert { rule: other_rule, ..row(c, 0, true) });
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 1, vec![]))],
+        records: (0..5).map(|i| rec(i, i as u8)).collect(),
+        buckets,
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, batch).await.unwrap();
+    let read = |after: BucketPos, rows: u32| BucketRead {
+        after,
+        present_only: false,
+        min_sort: None,
+        limit: Limit { rows, bytes: 1 << 20 },
+    };
+
+    // Paged from the start: two rows a page, resuming inside commit 1.
+    let p1 = store.bucket_page(t, s, b, read(BucketPos::START, 2)).await.unwrap();
+    assert_eq!((p1.head, p1.more), (Seq(1), true));
+    assert_eq!(p1.rows.iter().map(|r| r.key).collect::<Vec<_>>(), [key(0), key(1)]);
+    assert_eq!((p1.rows[0].seq, p1.rows[0].present, p1.rows[0].sort), (Seq(1), true, Some(0)));
+    assert_eq!(p1.rows[1].body.as_deref(), Some([1u8; 3].as_slice()));
+    let at = |r: &crate::BucketRow| BucketPos::inside(r.seq, r.key.coll, r.key.rec);
+    let p2 = store.bucket_page(t, s, b, read(at(&p1.rows[1]), 2)).await.unwrap();
+    assert_eq!(p2.rows.iter().map(|r| r.key).collect::<Vec<_>>(), [key(2), key(3)]);
+    let p3 = store.bucket_page(t, s, b, read(at(&p2.rows[1]), 2)).await.unwrap();
+    assert_eq!((p3.rows.iter().map(|r| r.key).collect::<Vec<_>>(), p3.more), (vec![key(4)], false));
+    assert_eq!(store.bucket_page(t, s, b, read(BucketPos::at(Seq(1)), 9)).await.unwrap().rows.len(), 0);
+    // A byte limit stops a page early, but never before its first row.
+    let small = BucketRead { limit: Limit { rows: 9, bytes: 4 }, ..read(BucketPos::START, 9) };
+    let p = store.bucket_page(t, s, b, small).await.unwrap();
+    assert_eq!((p.rows.len(), p.more), (1, true));
+    // Another bucket and another tenant see nothing of this one.
+    assert_eq!(store.bucket_page(t, s, c, read(BucketPos::START, 9)).await.unwrap().rows.len(), 1);
+    let (u, _) = fresh(store).await;
+    assert!(store.bucket_page(u, s, b, read(BucketPos::START, 9)).await.is_err());
+
+    // Commit 2: record 1 leaves, record 0 changes.
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 2, vec![]))],
+        records: vec![rec(0, 7), rec(1, 8)],
+        buckets: vec![row(b, 0, true), row(b, 1, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, batch).await.unwrap();
+    let p = store.bucket_page(t, s, b, read(BucketPos::at(Seq(1)), 9)).await.unwrap();
+    assert_eq!(p.head, Seq(2));
+    assert_eq!(
+        p.rows.iter().map(|r| (r.key, r.seq, r.present)).collect::<Vec<_>>(),
+        [(key(0), Seq(2), true), (key(1), Seq(2), false)]
+    );
+    assert_eq!((p.rows[0].body.as_deref(), p.rows[1].body.as_deref()), (Some([7u8; 3].as_slice()), None));
+    // From nothing, only what's in, in commit order; and only what's in from a time.
+    let only = BucketRead { present_only: true, ..read(BucketPos::START, 9) };
+    let p = store.bucket_page(t, s, b, only).await.unwrap();
+    assert_eq!(p.rows.iter().map(|r| r.key).collect::<Vec<_>>(), [key(2), key(3), key(4), key(0)]);
+    let recent = BucketRead { min_sort: Some(3), ..only };
+    let p = store.bucket_page(t, s, b, recent).await.unwrap();
+    assert_eq!(p.rows.iter().map(|r| r.key).collect::<Vec<_>>(), [key(3), key(4)]);
+
+    // Indexing (a rule built later) never overwrites a newer row.
+    store.bucket_index(t, s, &[(row(b, 1, true), Seq(1)), (row(c, 3, true), Seq(1))]).await.unwrap();
+    let p = store.bucket_page(t, s, b, read(BucketPos::at(Seq(1)), 9)).await.unwrap();
+    assert!(p.rows.iter().any(|r| r.key == key(1) && !r.present));
+    let p = store.bucket_page(t, s, c, read(BucketPos::START, 9)).await.unwrap();
+    assert_eq!(p.rows.iter().map(|r| r.key).collect::<Vec<_>>(), [key(0), key(3)]);
+
+    // A scan of the collection from this space's start finds its records in id order.
+    let scan = store.records_scan(coll, Some((t, s, RecordId::from_bytes([0; 16]))), 5).await.unwrap();
+    assert_eq!(
+        scan.iter().map(|r| (r.tenant, r.space, r.row.key)).collect::<Vec<_>>(),
+        (0..5).map(|i| (t, s, key(i))).collect::<Vec<_>>()
+    );
+
+    // Pruning drops removals below the floor; rows that are in stay.
+    store.prune(t, s, Seq(3)).await.unwrap();
+    let p = store.bucket_page(t, s, b, read(BucketPos::START, 9)).await.unwrap();
+    assert_eq!((p.floor, p.rows.len()), (Seq(3), 4));
+    assert!(p.rows.iter().all(|r| r.present));
+
+    // Rules: built marks, and retiring a rule drops its rows.
+    store.rule_built(rule, NOW_MS).await.unwrap();
+    store.rule_built(other_rule, NOW_MS).await.unwrap();
+    let built = store.rules_built().await.unwrap();
+    assert!(built.contains(&rule) && built.contains(&other_rule));
+    let mut keep: Vec<[u8; 16]> = built.into_iter().filter(|r| *r != other_rule).collect();
+    keep.push(rule);
+    assert!(store.rules_retire(&keep).await.unwrap() >= 1);
+    assert!(!store.rules_built().await.unwrap().contains(&other_rule));
+    assert!(store.bucket_page(t, s, c, read(BucketPos::START, 9)).await.unwrap().rows.iter().all(|r| r.key == key(3)));
+    assert_eq!(store.bucket_page(t, s, b, read(BucketPos::START, 9)).await.unwrap().rows.len(), 4);
 }
 
 /// Outbox events are written with the commit, claimed per feed in order, and removed when acknowledged.
