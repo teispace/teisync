@@ -1,11 +1,34 @@
-# The teisync server. Build: docker build -t teisync-server .
+# syntax=docker/dockerfile:1.7
+# The teisync server on distroless, as an unprivileged user.
+#
+#   docker build -t teisync-server .
+#   docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/teisync-server:<tag> --push .
+#
+# Both base images are multi-arch and the build runs natively on the target platform, so a multi-arch image needs a
+# builder per architecture (or QEMU). Cargo's registry and build output are cached between builds.
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p teisync-server && strip target/release/teisync-server
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --release --locked -p teisync-server \
+    && install -D -s target/release/teisync-server /out/teisync-server
 
+# distroless/cc: glibc, libgcc, CA certificates and tzdata; no shell and no package manager.
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=build /src/target/release/teisync-server /usr/local/bin/teisync-server
+LABEL org.opencontainers.image.title="teisync-server" \
+      org.opencontainers.image.description="teisync: the local-first sync engine's server" \
+      org.opencontainers.image.source="https://github.com/teispace/teisync" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
+COPY --from=build /out/teisync-server /usr/local/bin/teisync-server
+# 65532 is distroless's nonroot user. Mount the configuration read-only; the server writes nothing to the image.
+USER 65532:65532
 EXPOSE 8080 9464
 ENV TEISYNC_CONFIG=/etc/teisync/teisync.toml
+# Asks /readyz on the metrics listener ([metrics] listen, or TEISYNC_METRICS_LISTEN); orchestrators use their own
+# probes on /healthz and /readyz.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/teisync-server", "probe", "127.0.0.1:9464"]
+# SIGTERM starts the graceful drain ([shutdown]): allow drain_secs and a few seconds more before SIGKILL.
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/teisync-server"]

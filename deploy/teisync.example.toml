@@ -16,7 +16,10 @@ listen = "0.0.0.0:8080"
 [storage]
 # postgres://user:password@host/db, mysql://user:password@host/db (MySQL 8.0.19+) or sqlite:/var/lib/teisync/data.db
 url = "postgres://teisync:teisync@postgres/teisync"
-max_connections = 16
+# Connections per node (default 16). Size for the write rate: about pushes per second x commit time x 3; at R1
+# (10,000 devices, 200 pushes/s) 64 kept push p99 under 150 ms (docs/benchmarks.md). Use PgBouncer when several
+# nodes share a database.
+max_connections = 64
 
 [bus]
 # Valkey/Redis pub/sub between server nodes. Leave out for a single node.

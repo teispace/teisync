@@ -610,7 +610,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
   labels. Today: `/metrics` (OpenMetrics text) on a separate listener; `/healthz` (process) and `/readyz` (storage
-  and bus answer) on both listeners; connections, frames, requests and their latency, pushed changes by outcome,
+  and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
+  the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
   sent to clients by kind, HTTP requests by route template, and file transfers. Each connection logs inside a
   `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when sane, echoed
@@ -1254,5 +1255,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §9, §8.3, §8.5: file lifecycle: releases, a grace period and garbage collection; quotas per space and per account (set by the backend); `file.*` events; `fs` checks chunk addresses and serves ranges | Teiride backs up private photos and papers end to end encrypted (#8, #45 T6) |
 | 2026-12-05 | §9, §11: device side of files: releases queued and sent, resumable downloads, transfer conditions and policy from the host and app, a worker that sleeps instead of polling; `ReleaseFile` (57), `FileUsage` (58), `SetTransferConditions` (59), `SetTransferPolicy` (60) | Phones back up files without wasting battery, CPU or data (#8, #45 T6) |
 | 2026-12-05 | §7.5: rustls on aws-lc-rs with X25519MLKEM768 first (SDK and server); optional TLS on the server's own listener with certificate reload | Post-quantum transport before 1.0 (#45, D-045) |
+| 2026-12-05 | §8.1: `teisync-server probe` for image health checks; the image runs as nonroot and is built for amd64 and arm64; WebSocket read buffers start at 8 KiB (idle connection about 20 KiB on the server); R1 load test, 10,000 devices | Run teisync in production (#45, B2) |
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
