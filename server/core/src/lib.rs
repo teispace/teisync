@@ -60,6 +60,9 @@ pub struct Config {
     pub pull_rows: u32,
     /// Bytes per pull page (at least one change is always sent).
     pub pull_bytes: u32,
+    /// The most changes one push may carry. The rest are answered as refused for now (retryable), so the device
+    /// sends them again in its next push; one transaction never grows past this.
+    pub max_push_changes: usize,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
@@ -86,6 +89,7 @@ impl Default for Config {
         Self {
             pull_rows: 500,
             pull_bytes: 1 << 20,
+            max_push_changes: 1000,
             inline_publish_bytes: 4096,
             require_device_keys: true,
             personal_space: None,
@@ -436,8 +440,34 @@ impl<S: SyncStore> Server<S> {
         Ok(out)
     }
 
-    /// Accepts what it can of one device's changes to one space (§4.5).
-    pub async fn push(&self, session: &Session, space: SpaceId, changes: Vec<Envelope>) -> Result<Pushed, CoreError> {
+    /// Accepts what it can of one device's changes to one space (§4.5). Changes past
+    /// [`Config::max_push_changes`] are not looked at: they are answered as refused for now (retryable,
+    /// `quota`), and the device sends them again.
+    pub async fn push(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        mut changes: Vec<Envelope>,
+    ) -> Result<Pushed, CoreError> {
+        let over = changes.split_off(changes.len().min(self.config.max_push_changes.max(1)));
+        let mut pushed = self.push_within(session, space, changes).await?;
+        if !over.is_empty()
+            && let Incoming::PushResult { results, .. } = &mut pushed.reply
+        {
+            let why = format!("at most {} changes per push; send the rest again", self.config.max_push_changes);
+            results.extend(over.iter().map(|e| {
+                (e.change_id(), PushOutcome::Rejected { kind: ErrorKind::Quota, message: why.clone(), retryable: true })
+            }));
+        }
+        Ok(pushed)
+    }
+
+    async fn push_within(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        changes: Vec<Envelope>,
+    ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
         let fresh;
         let session = if session.sign_key.is_none() && changes.iter().any(|e| matches!(e, Envelope::Sealed(_))) {

@@ -41,6 +41,7 @@ listen = "0.0.0.0:9464"
 # max_change_bytes = 1048576        # larger changes are refused for good (too_large)
 # max_spaces_per_account = 10000    # spaces an account may be in when it creates one
 # max_tenant_file_bytes = 107374182400
+# max_body_bytes = 4194304         # largest JSON request body (413 above); file bytes have their own limit
 # [limits.push]
 # connection = { per_sec = 20, burst = 100 }
 # account = { per_sec = 50, burst = 200 }
@@ -54,6 +55,12 @@ listen = "0.0.0.0:9464"
 # idle_secs = 90               # a sync connection with nothing from the device (devices ping every 30 s)
 # request_secs = 30            # an HTTP API request, body included (file bytes are exempt)
 # connection_idle_secs = 120   # a TCP connection with no bytes either way
+
+[sync]
+# Page and batch sizes (design §8.4).
+# pull_rows = 500              # changes per pull page (and key events per key pull)
+# pull_bytes = 1048576         # bytes per pull page; a single larger change still goes, alone
+# max_push_changes = 1000      # changes per push; the rest are answered "retry" and come again
 
 [connection]
 # What one sync connection may hold in memory (design §8.4). A device that leaves its outbound queue full, or a
