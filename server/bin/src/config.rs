@@ -54,6 +54,9 @@ pub(crate) struct Config {
     pub shutdown: Shutdown,
     /// Server-issued sessions (`/v1/auth/*`); absent turns them off.
     pub sessions: Option<SessionsConfig>,
+    /// Events for the app's backend: webhooks and pull feeds (design §8.5).
+    #[serde(default)]
+    pub events: EventsConfig,
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
@@ -104,6 +107,154 @@ impl SessionsConfig {
             })?;
         teisync_auth::Sessions::new(&self.issuer, seed, self.access_ttl_secs, self.refresh_ttl_secs)
             .map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+}
+
+/// Events for the app's backend (design §8.5). Feeds listed here are written to storage at start; the admin API
+/// may add more.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct EventsConfig {
+    /// The most undelivered events a feed holds before its `on_full` applies, unless it sets its own.
+    pub max_pending: u64,
+    /// The most bytes of field values one event carries.
+    pub max_values_bytes: usize,
+    /// How often each node looks for events to post, in milliseconds.
+    pub poll_ms: u64,
+    /// Events per webhook post.
+    pub batch: u32,
+    /// How long a webhook post may take, in seconds.
+    pub timeout_secs: u64,
+    /// Attempts at an event before it is a dead letter.
+    pub max_attempts: u32,
+    /// The longest wait between attempts, in seconds.
+    pub max_backoff_secs: u64,
+    /// How long delivered events are kept, in seconds.
+    pub retain_delivered_secs: u64,
+    /// How long dead letters are kept, in seconds.
+    pub retain_dead_secs: u64,
+    /// Warn when a feed's oldest undelivered event is this old, in seconds.
+    pub alert_after_secs: u64,
+    /// The feeds.
+    pub feeds: Vec<FeedConfig>,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        let l = teisync_server_core::EventLimits::default();
+        Self {
+            max_pending: l.max_pending,
+            max_values_bytes: l.max_values_bytes,
+            poll_ms: 500,
+            batch: 100,
+            timeout_secs: 10,
+            max_attempts: 20,
+            max_backoff_secs: 3600,
+            retain_delivered_secs: 24 * 3600,
+            retain_dead_secs: 7 * 24 * 3600,
+            alert_after_secs: 300,
+            feeds: Vec::new(),
+        }
+    }
+}
+
+/// One feed in the configuration file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FeedConfig {
+    /// Its name: 1 to 64 letters, digits, `-`, `_` or `.`.
+    pub name: String,
+    #[serde(default)]
+    pub kind: teisync_server_core::FeedKind,
+    pub url: Option<String>,
+    /// The signing key; better in the environment variable named by `secret_env`.
+    pub secret: Option<String>,
+    pub secret_env: Option<String>,
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub space_kinds: Vec<String>,
+    #[serde(default)]
+    pub collections: Vec<String>,
+    #[serde(default)]
+    pub values: Vec<String>,
+    pub max_pending: Option<u64>,
+    #[serde(default)]
+    pub on_full: teisync_server_core::OnFull,
+}
+
+impl FeedConfig {
+    /// Its definition, checked, with the secret read from the environment when named there.
+    pub(crate) fn spec(&self) -> Result<teisync_server_core::FeedSpec, ConfigError> {
+        let bad = |why: String| ConfigError::Invalid(format!("events.feeds {:?}: {why}", self.name));
+        if !teisync_server_core::events::valid_feed_name(&self.name) {
+            return Err(bad("the name is 1 to 64 letters, digits, '-', '_' or '.'".into()));
+        }
+        let secret = match (&self.secret, &self.secret_env) {
+            (Some(_), Some(_)) => return Err(bad("give secret or secret_env, not both".into())),
+            (_, Some(var)) => Some(std::env::var(var).map_err(|_| bad(format!("{var} is not set")))?),
+            (s, None) => s.clone(),
+        };
+        let spec = teisync_server_core::FeedSpec {
+            kind: self.kind,
+            url: self.url.clone(),
+            secret,
+            tenant: self.tenant.clone(),
+            kinds: self.kinds.clone(),
+            space_kinds: self.space_kinds.clone(),
+            collections: self.collections.clone(),
+            values: self.values.clone(),
+            max_pending: self.max_pending,
+            on_full: self.on_full,
+            origin: teisync_server_core::events::Origin::Config,
+        };
+        spec.validate().map_err(bad)?;
+        Ok(spec)
+    }
+}
+
+impl EventsConfig {
+    /// Checks the settings and every feed.
+    pub(crate) fn check(&self) -> Result<(), ConfigError> {
+        let bad = |s: &str| Err(ConfigError::Invalid(format!("events.{s}")));
+        if self.max_pending == 0 {
+            return bad("max_pending must be at least 1");
+        }
+        if self.max_values_bytes > 16 << 20 {
+            return bad("max_values_bytes: at most 16777216");
+        }
+        if !(10..=60_000).contains(&self.poll_ms) {
+            return bad("poll_ms: 10 to 60000");
+        }
+        if !(1..=1000).contains(&self.batch) {
+            return bad("batch: 1 to 1000");
+        }
+        if !(1..=300).contains(&self.timeout_secs) {
+            return bad("timeout_secs: 1 to 300");
+        }
+        if !(1..=1000).contains(&self.max_attempts) {
+            return bad("max_attempts: 1 to 1000");
+        }
+        if !(1..=7 * 24 * 3600).contains(&self.max_backoff_secs) {
+            return bad("max_backoff_secs: 1 to 604800");
+        }
+        if self.alert_after_secs == 0 {
+            return bad("alert_after_secs must be at least 1");
+        }
+        let mut names = std::collections::HashSet::new();
+        for f in &self.feeds {
+            if !names.insert(f.name.as_str()) {
+                return Err(ConfigError::Invalid(format!("events.feeds {:?} is listed twice", f.name)));
+            }
+            f.spec()?;
+        }
+        Ok(())
+    }
+
+    /// The core's limits.
+    pub(crate) fn limits(&self) -> teisync_server_core::EventLimits {
+        teisync_server_core::EventLimits { max_pending: self.max_pending, max_values_bytes: self.max_values_bytes }
     }
 }
 
@@ -609,6 +760,7 @@ impl Config {
             return Err(ConfigError::Invalid("bus.capacity: 16 to 1048576".into()));
         }
         c.timeouts.check()?;
+        c.events.check()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }
@@ -687,6 +839,53 @@ mod tests {
         assert_eq!((c.sync.pull_rows, c.sync.pull_bytes, c.sync.max_push_changes), (500, 1 << 20, 1000));
         assert_eq!((d.pull_rows, d.pull_bytes, d.max_push_changes), (500, 1 << 20, 1000));
         assert_eq!(c.limits.body_bytes().unwrap(), DEFAULT_BODY_BYTES);
+        assert!(c.events.check().is_ok());
+        assert_eq!(c.events.feeds.len(), 0);
+    }
+
+    #[test]
+    fn event_feeds_are_checked() {
+        let ok = r#"
+            poll_ms = 100
+            [[feeds]]
+            name = "backend"
+            url = "https://api.example.com/hooks"
+            secret = "sixteen-bytes-or-more"
+            kinds = ["record.*"]
+            values = ["task"]
+            on_full = "block"
+            [[feeds]]
+            name = "pulled"
+            kind = "pull"
+        "#;
+        let c: EventsConfig = toml::from_str(ok).unwrap();
+        assert!(c.check().is_ok());
+        let spec = c.feeds[0].spec().unwrap();
+        assert_eq!(
+            (spec.origin, spec.on_full, spec.kind),
+            (
+                teisync_server_core::events::Origin::Config,
+                teisync_server_core::OnFull::Block,
+                teisync_server_core::FeedKind::Webhook
+            )
+        );
+        assert_eq!(c.feeds[1].spec().unwrap().kind, teisync_server_core::FeedKind::Pull);
+        for bad in [
+            "poll_ms = 1",
+            "batch = 0",
+            "max_attempts = 0",
+            "[[feeds]]\nname = \"nourl\"\nsecret = \"sixteen-bytes-or-more\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"ftp://x\"\nsecret = \"sixteen-bytes-or-more\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"short\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"sixteen-bytes-or-more\"\nsecret_env = \"A\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret_env = \"TEISYNC_SURELY_UNSET_FOR_TESTS\"",
+            "[[feeds]]\nname = \"p\"\nkind = \"pull\"\n[[feeds]]\nname = \"p\"\nkind = \"pull\"",
+            "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nurl = \"https://x\"",
+        ] {
+            let c: EventsConfig = toml::from_str(bad).unwrap();
+            assert!(c.check().is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<EventsConfig>("[[feeds]]\nname = \"x\"\nkind = \"pull\"\nnope = 1").is_err());
     }
 
     #[test]

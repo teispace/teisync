@@ -2,6 +2,7 @@
 
 mod admin;
 mod config;
+mod events;
 mod export;
 
 use std::collections::HashMap;
@@ -139,7 +140,8 @@ async fn serve<S: SyncStore, B: Bus>(
     let core = config.core()?;
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
-    let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
+    let feeds = events::start(&store, &config.events, &clock).await?;
+    let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds));
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
     let timeouts = config.timeouts.core();

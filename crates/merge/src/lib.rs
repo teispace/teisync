@@ -12,4 +12,4 @@ mod record;
 pub use change::{ChangeSet, MutationCall, Op};
 pub use field::{COUNTER_RECENT, FieldState, MergeKind, SetElement, Tally};
 pub use kv::KvEntry;
-pub use record::{ApplyError, DeletePolicy, Record};
+pub use record::{ApplyError, Counted, DeletePolicy, Record};

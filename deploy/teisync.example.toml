@@ -80,6 +80,37 @@ listen = "0.0.0.0:9464"
 # delay_secs = 0
 # drain_secs = 25
 
+[events]
+# Events for the app's backend (design §8.5): every accepted change, membership change, device registered or
+# removed, and space created or deleted, written to a durable outbox with the write. Each feed below gets its own
+# copy. Webhooks are posted as {"events": [...]}, signed in the `teisync-signature` header:
+# t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>" with the feed's secret>. Check it, reject an old t
+# (replay), and de-duplicate by each event's `id`: delivery is at least once. A 2xx takes the whole post; anything
+# else is retried with backoff (Retry-After is honoured), one space's events always in order.
+# max_pending = 1000000          # undelivered events a feed holds before its on_full applies
+# max_values_bytes = 65536       # field values per event; larger ones carry "fields_omitted": true
+# poll_ms = 500                  # how often each node looks for events to post
+# batch = 100                    # events per post
+# timeout_secs = 10              # per post
+# max_attempts = 20              # then the event is a dead letter
+# max_backoff_secs = 3600        # 1 s, doubling, with jitter, up to this
+# retain_delivered_secs = 86400  # delivered events are deleted after this
+# retain_dead_secs = 604800      # dead letters are deleted after this
+# alert_after_secs = 300         # warn when a feed's oldest undelivered event is this old
+#
+# [[events.feeds]]
+# name = "backend"                         # letters, digits, - _ . (the metrics label)
+# kind = "webhook"                         # or "pull" (no url or secret)
+# url = "https://api.example.com/teisync/events"
+# secret_env = "TEISYNC_WEBHOOK_SECRET"    # or secret = "..." (16 to 256 bytes)
+# tenant = "0193a1b2-0000-7000-8000-000000000001"   # only this tenant's events
+# kinds = ["record.*", "member.changed", "space.*", "device.*"]   # empty: every kind
+# space_kinds = ["team"]                   # empty: every space kind
+# collections = ["task"]                   # record and entry events of these only; empty: all
+# values = ["task"]                        # collections whose field values the events carry ("*": all), readable spaces only
+# max_pending = 100000
+# on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
+
 [admin]
 # Bearer token for /v1/admin (spaces, members, export, delete, Trash, audit log); at least 32 characters.
 # Leave out to disable.

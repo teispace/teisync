@@ -190,9 +190,7 @@ fn history(max: usize) -> impl Strategy<Value = Vec<ChangeSet>> {
 }
 
 fn apply(r: &mut Record, cs: &ChangeSet, policy: DeletePolicy) {
-    for op in &cs.ops {
-        let _ = r.apply(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, &kinds, policy);
-    }
+    r.apply_change(cs, &kinds, policy);
 }
 
 fn run<'a>(order: impl IntoIterator<Item = &'a ChangeSet>, policy: DeletePolicy) -> Record {
