@@ -157,7 +157,7 @@ impl Keys {
             .and_then(|s| s.as_array())
             .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
             .unwrap_or_default();
-        let Some(first) = seqs.first().copied() else { return Ok(()) };
+        let (Some(first), Some(last)) = (seqs.first().copied(), seqs.last().copied()) else { return Ok(()) };
         let changed = {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             if self.ring.key_cursor(space) == Some(Seq(first - 1)) {
@@ -167,6 +167,9 @@ impl Keys {
                 }
                 changed
             } else {
+                // Another event came first: these arrive through the sync connection. Until they're applied a
+                // rotation isn't known here, so nothing in the space is sealed with the epoch it replaces.
+                self.ring.hold(space, Seq(last));
                 false
             }
         };
