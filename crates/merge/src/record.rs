@@ -1,0 +1,394 @@
+//! A record's merged state and how ops apply to it (design §4.2). Deletion is its own last-writer-wins register
+//! that field ops never touch, unless the collection's policy lets edits restore.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
+
+use crate::change::Op;
+use crate::field::{FieldState, MergeKind};
+
+/// What happens when an edit and a delete are concurrent.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum DeletePolicy {
+    /// The record stays deleted (in Trash); the edit is kept underneath.
+    #[default]
+    DeleteWins,
+    /// An edit newer than the delete brings the record back.
+    EditRestores,
+}
+
+/// An op that can't apply to this record. Every device skips it the same way, so they still converge.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApplyError {
+    /// The op is for another record or collection, or isn't a record op.
+    #[error("op is not for this record")]
+    WrongRecord,
+    /// The op doesn't fit the field's merge kind (an `Add` to a text field…).
+    #[error("op does not fit field {tag}'s merge kind")]
+    KindMismatch {
+        /// The field.
+        tag: FieldTag,
+    },
+    /// Not built into this version (collaborative text without the `text` feature).
+    #[error("op not supported by this build")]
+    Unsupported,
+}
+
+/// A record's merged state.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Record {
+    /// Its collection.
+    pub coll: CollectionId,
+    /// Its id.
+    pub id: RecordId,
+    /// The stamp of its create, once seen.
+    pub created: Option<Stamp>,
+    /// Whether it's deleted, and the stamp that decided.
+    pub deleted: (bool, Stamp),
+    /// Where it moved, if a move deleted it.
+    pub moved_to: Option<SpaceId>,
+    /// Field states by tag, including tags this schema doesn't know (kept and passed through).
+    pub fields: BTreeMap<FieldTag, FieldState>,
+}
+
+impl Record {
+    /// An empty record that nothing has written yet.
+    pub fn new(coll: CollectionId, id: RecordId) -> Self {
+        Self { coll, id, created: None, deleted: (false, Stamp::default()), moved_to: None, fields: BTreeMap::new() }
+    }
+
+    /// Whether it's deleted.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.0
+    }
+
+    /// A field's current value.
+    pub fn get(&self, tag: FieldTag) -> Option<Value> {
+        self.fields.get(&tag).map(FieldState::value)
+    }
+
+    /// Applies one op written at `stamp` by change `change`. `kind_of` gives each field's merge kind from the
+    /// schema; a tag it doesn't know is merged last-writer-wins and kept.
+    pub fn apply(
+        &mut self,
+        op: &Op,
+        stamp: Stamp,
+        change: ChangeId,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+    ) -> Result<(), ApplyError> {
+        if op.collection() != self.coll || op.record() != Some(self.id) {
+            return Err(ApplyError::WrongRecord);
+        }
+        let kind = |t: FieldTag| kind_of(t).unwrap_or(MergeKind::Lww);
+        match op {
+            Op::Create { fields, .. } => {
+                self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));
+                for (tag, value) in fields {
+                    self.write(*tag, kind(*tag), value.clone(), stamp, change)?;
+                }
+                self.touch(stamp, policy);
+            }
+            Op::Append { items, .. } => {
+                self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));
+                self.write(FieldTag(0), MergeKind::Immutable, Value::List(items.clone()), stamp, change)?;
+            }
+            Op::Set { tag, value, .. } => {
+                self.write(*tag, kind(*tag), value.clone(), stamp, change)?;
+                self.touch(stamp, policy);
+            }
+            Op::Resolve { tag, value, .. } => {
+                if kind(*tag) != MergeKind::Review {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                self.write(*tag, MergeKind::Review, value.clone(), stamp, change)?;
+                if let Some(f) = self.fields.get_mut(tag) {
+                    f.resolve(stamp);
+                }
+                self.touch(stamp, policy);
+            }
+            Op::Add { tag, delta, .. } => {
+                if kind(*tag) != MergeKind::Counter {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                match self.fields.entry(*tag).or_insert_with(|| FieldState::Counter(BTreeMap::new())) {
+                    FieldState::Counter(d) => {
+                        d.insert(change, *delta);
+                    }
+                    _ => return Err(ApplyError::KindMismatch { tag: *tag }),
+                }
+                self.touch(stamp, policy);
+            }
+            Op::SetAdd { tag, elem, .. } | Op::SetRemove { tag, elem, .. } => {
+                if kind(*tag) != MergeKind::Set {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                let FieldState::Set(m) = self.fields.entry(*tag).or_insert_with(|| FieldState::Set(BTreeMap::new()))
+                else {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                };
+                let entry = m.entry(elem.canonical()).or_insert_with(|| (elem.clone(), BTreeSet::new()));
+                match op {
+                    Op::SetAdd { .. } => {
+                        entry.1.insert(change);
+                    }
+                    Op::SetRemove { observed, .. } => observed.iter().for_each(|c| {
+                        entry.1.remove(c);
+                    }),
+                    _ => {}
+                }
+                self.touch(stamp, policy);
+            }
+            Op::Put { tag, key, .. } | Op::Del { tag, key, .. } => {
+                if kind(*tag) != MergeKind::Map {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                let FieldState::Map(m) = self.fields.entry(*tag).or_insert_with(|| FieldState::Map(BTreeMap::new()))
+                else {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                };
+                let value = if let Op::Put { value, .. } = op { Some(value.clone()) } else { None };
+                match m.get(key) {
+                    Some((s, _)) if *s >= stamp => {}
+                    _ => {
+                        m.insert(key.clone(), (stamp, value));
+                    }
+                }
+                self.touch(stamp, policy);
+            }
+            Op::Text { .. } => return Err(ApplyError::Unsupported),
+            Op::Delete { .. } => self.set_deleted(true, stamp, None),
+            Op::Restore { .. } => self.set_deleted(false, stamp, None),
+            Op::Move { to_space, .. } => self.set_deleted(true, stamp, Some(*to_space)),
+            Op::KvPut { .. } | Op::KvDel { .. } => return Err(ApplyError::WrongRecord),
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        tag: FieldTag,
+        kind: MergeKind,
+        value: Value,
+        stamp: Stamp,
+        change: ChangeId,
+    ) -> Result<(), ApplyError> {
+        match kind {
+            MergeKind::Counter => {
+                let delta = match value {
+                    Value::I64(d) => d,
+                    Value::Null => 0,
+                    _ => return Err(ApplyError::KindMismatch { tag }),
+                };
+                if let FieldState::Counter(d) =
+                    self.fields.entry(tag).or_insert_with(|| FieldState::Counter(BTreeMap::new()))
+                {
+                    d.insert(change, delta);
+                }
+            }
+            MergeKind::Set | MergeKind::Map => {
+                // Initial values on create: each element or key is written as if added by this change.
+                match (kind, value) {
+                    (MergeKind::Set, Value::List(items)) => {
+                        let st = self.fields.entry(tag).or_insert_with(|| FieldState::Set(BTreeMap::new()));
+                        if let FieldState::Set(m) = st {
+                            for e in items {
+                                m.entry(e.canonical()).or_insert_with(|| (e.clone(), BTreeSet::new())).1.insert(change);
+                            }
+                        }
+                    }
+                    (MergeKind::Map, Value::Map(kv)) => {
+                        let st = self.fields.entry(tag).or_insert_with(|| FieldState::Map(BTreeMap::new()));
+                        if let FieldState::Map(m) = st {
+                            for (k, v) in kv {
+                                match m.get(&k) {
+                                    Some((s, _)) if *s >= stamp => {}
+                                    _ => {
+                                        m.insert(k, (stamp, Some(v)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (_, Value::Null) => {}
+                    _ => return Err(ApplyError::KindMismatch { tag }),
+                }
+            }
+            _ => {
+                if let Some(new) = FieldState::set(self.fields.get_mut(&tag), kind, value, stamp) {
+                    self.fields.insert(tag, new);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_deleted(&mut self, deleted: bool, stamp: Stamp, moved_to: Option<SpaceId>) {
+        if stamp > self.deleted.1 {
+            self.deleted = (deleted, stamp);
+            self.moved_to = if deleted { moved_to } else { None };
+        }
+    }
+
+    /// Under [`DeletePolicy::EditRestores`], an edit counts as an "alive" write to the deletion register.
+    fn touch(&mut self, stamp: Stamp, policy: DeletePolicy) {
+        if policy == DeletePolicy::EditRestores {
+            self.set_deleted(false, stamp, None);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::many_single_char_names, clippy::unnecessary_wraps)]
+mod tests {
+    use super::*;
+    use crate::change::ChangeSet;
+    use teisync_foundation::{DeviceId, DeviceSeq, Hlc, Seq};
+
+    const C: CollectionId = CollectionId(1);
+    const TITLE: FieldTag = FieldTag(1);
+    const ODO: FieldTag = FieldTag(2);
+    const LIKES: FieldTag = FieldTag(3);
+    const TAGS: FieldTag = FieldTag(4);
+    const META: FieldTag = FieldTag(5);
+
+    fn kinds(t: FieldTag) -> Option<MergeKind> {
+        Some(match t.0 {
+            2 => MergeKind::Max,
+            3 => MergeKind::Counter,
+            4 => MergeKind::Set,
+            5 => MergeKind::Map,
+            _ => MergeKind::Lww,
+        })
+    }
+
+    fn change(dev: u8, ms: u64, ops: Vec<Op>) -> ChangeSet {
+        ChangeSet {
+            change_id: ChangeId::from_bytes([dev ^ (ms as u8); 16]),
+            space_id: SpaceId::nil(),
+            device_id: DeviceId::from_bytes([dev; 16]),
+            device_seq: DeviceSeq(1),
+            base_seq: Seq::ZERO,
+            hlc: Hlc::new(ms, 0),
+            schema: 1,
+            mutation: None,
+            ops,
+        }
+    }
+
+    fn apply_all(rec: RecordId, changes: &[&ChangeSet], policy: DeletePolicy) -> Record {
+        let mut r = Record::new(C, rec);
+        for c in changes {
+            for op in &c.ops {
+                let _ = r.apply(op, Stamp::new(c.hlc, c.device_id), c.change_id, &kinds, policy);
+            }
+        }
+        r
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let x = rest.remove(i);
+            for mut p in permutations(&rest) {
+                p.insert(0, x.clone());
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_order_converges() {
+        let rec = RecordId::new_v7(1);
+        let s = |tag, v: Value| Op::Set { coll: C, rec, tag, value: v };
+        let create =
+            change(1, 10, vec![Op::Create { coll: C, rec, fields: vec![(TITLE, "a".into()), (LIKES, 0i64.into())] }]);
+        let a = change(
+            1,
+            20,
+            vec![s(TITLE, "phone".into()), s(ODO, 100i64.into()), Op::Add { coll: C, rec, tag: LIKES, delta: 1 }],
+        );
+        let b = change(
+            2,
+            20,
+            vec![s(TITLE, "tablet".into()), s(ODO, 90i64.into()), Op::Add { coll: C, rec, tag: LIKES, delta: 2 }],
+        );
+        let c = change(
+            3,
+            15,
+            vec![
+                Op::SetAdd { coll: C, rec, tag: TAGS, elem: "trip".into() },
+                Op::Put { coll: C, rec, tag: META, key: "k".into(), value: 1i64.into() },
+            ],
+        );
+        let d = change(2, 30, vec![Op::Delete { coll: C, rec }]);
+        let all = [&create, &a, &b, &c, &d];
+        let first = apply_all(rec, &all, DeletePolicy::DeleteWins);
+        for p in permutations(&all) {
+            assert_eq!(apply_all(rec, &p, DeletePolicy::DeleteWins), first);
+        }
+        assert_eq!(first.get(TITLE), Some("tablet".into())); // same hlc: higher device id wins
+        assert_eq!(first.get(ODO), Some(100i64.into()));
+        assert_eq!(first.get(LIKES), Some(3i64.into()));
+        assert_eq!(first.get(TAGS), Some(Value::List(vec!["trip".into()])));
+        assert!(first.is_deleted());
+    }
+
+    #[test]
+    fn delete_policies() {
+        let rec = RecordId::new_v7(1);
+        let del = change(1, 10, vec![Op::Delete { coll: C, rec }]);
+        let edit = change(2, 20, vec![Op::Set { coll: C, rec, tag: TITLE, value: "x".into() }]);
+        for p in permutations(&[&del, &edit]) {
+            assert!(apply_all(rec, &p, DeletePolicy::DeleteWins).is_deleted());
+            assert!(!apply_all(rec, &p, DeletePolicy::EditRestores).is_deleted());
+        }
+    }
+
+    #[test]
+    fn set_add_beats_concurrent_remove_and_counters_are_idempotent() {
+        let rec = RecordId::new_v7(1);
+        let add1 = change(1, 10, vec![Op::SetAdd { coll: C, rec, tag: TAGS, elem: "x".into() }]);
+        let remove = change(
+            2,
+            20,
+            vec![Op::SetRemove { coll: C, rec, tag: TAGS, elem: "x".into(), observed: vec![add1.change_id] }],
+        );
+        let add2 = change(3, 15, vec![Op::SetAdd { coll: C, rec, tag: TAGS, elem: "x".into() }]);
+        let r = apply_all(rec, &[&add1, &add2, &remove], DeletePolicy::DeleteWins);
+        assert_eq!(r.get(TAGS), Some(Value::List(vec!["x".into()])));
+
+        let mut inc = change(
+            1,
+            10,
+            vec![Op::Add { coll: C, rec, tag: LIKES, delta: 1 }, Op::Add { coll: C, rec, tag: LIKES, delta: 4 }],
+        );
+        inc.squash_adds();
+        assert_eq!(inc.ops.len(), 1);
+        let twice = apply_all(rec, &[&inc, &inc], DeletePolicy::DeleteWins);
+        assert_eq!(twice.get(LIKES), Some(5i64.into()));
+    }
+
+    #[test]
+    fn wrong_kind_is_refused() {
+        let rec = RecordId::new_v7(1);
+        let mut r = Record::new(C, rec);
+        let op = Op::Add { coll: C, rec, tag: TITLE, delta: 1 };
+        assert_eq!(
+            r.apply(&op, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+            Err(ApplyError::KindMismatch { tag: TITLE })
+        );
+        let other = Op::Delete { coll: C, rec: RecordId::new_v7(2) };
+        assert_eq!(
+            r.apply(&other, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+            Err(ApplyError::WrongRecord)
+        );
+    }
+}
