@@ -94,7 +94,7 @@ jwks_url = "https://auth.example.com/.well-known/jwks.json"
 # issuer = "https://appleid.apple.com"
 # audiences = ["com.example.app"]
 # jwks_url = "https://appleid.apple.com/auth/keys"
-# Google (`aud` is each OAuth client id that signs riders in):
+# Google (`aud` is each OAuth client id that signs users in):
 # [[tenants]]
 # id = "0193a1b2-0000-7000-8000-000000000001"
 # issuer = "https://accounts.google.com"

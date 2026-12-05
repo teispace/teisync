@@ -3,8 +3,8 @@
 A local-first sync engine in Rust: every read is local, writes apply at once and sync when they can, and any data
 can be end-to-end encrypted. One core runs on iOS, Android, macOS, Windows, Linux and the browser.
 
-> **Status: design.** No usable release yet. The design is in [docs/design.md](docs/design.md). The first users
-> are two apps by Teispace: Teiride (riders) and Tithipatra (calendar). Once it is proven there, it is for anyone.
+> **Status: design.** No usable release yet. The design is in [docs/design.md](docs/design.md); the road to 1.0 is
+> [#45](https://github.com/teispace/teisync/issues/45).
 
 ## What it aims to be
 

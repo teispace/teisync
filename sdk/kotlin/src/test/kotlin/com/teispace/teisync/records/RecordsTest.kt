@@ -36,63 +36,63 @@ class RecordsTest {
             try {
                 TeisyncClient(schema, files = FilesConfig(dir.path, url = "http://127.0.0.1:9")).use { client ->
                     val space = newId()
-                    val (route, rider) = newId() to newId()
+                    val (project, owner) = newId() to newId()
                     val photo = client.attach(space, ByteString.copyFromUtf8("tiny"), "image/png", FileMode.FILE_MODE_INLINE)
                     val id = client.write(
                         space,
                         listOf(
-                            Ride.create(
-                                title = "Pass", distanceKm = 12.5, laps = 2, done = false,
-                                raw = ByteString.copyFrom(byteArrayOf(1, 2)), routeId = route, rider = rider, photo = photo,
-                                tags = listOf("dawn"), splits = listOf(3.5, 4.25), notes = mapOf("sky" to "clear"),
-                                extra = Values.int(9), legs = listOf(listOf(1L, 2L), listOf(3L)),
+                            Todo.create(
+                                title = "Plan", estimateHours = 12.5, votes = 2, done = false,
+                                raw = ByteString.copyFrom(byteArrayOf(1, 2)), projectId = project, owner = owner, photo = photo,
+                                tags = listOf("dawn"), durations = listOf(3.5, 4.25), notes = mapOf("sky" to "clear"),
+                                extra = Values.int(9), grid = listOf(listOf(1L, 2L), listOf(3L)),
                             ),
                         ),
                     ).getCreated(0)
-                    val ride = Ride.get(client, space, id)!!
-                    assertEquals("Pass", ride.title)
-                    assertEquals(12.5, ride.distanceKm!!, 0.0)
-                    assertEquals(2L, ride.laps)
-                    assertEquals(false, ride.done)
-                    assertEquals(ByteString.copyFrom(byteArrayOf(1, 2)), ride.raw)
-                    assertEquals(route, ride.routeId)
-                    assertEquals(rider, ride.rider)
-                    assertEquals(listOf("dawn"), ride.tags)
-                    assertEquals(listOf(3.5, 4.25), ride.splits)
-                    assertEquals(mapOf("sky" to "clear"), ride.notes)
-                    assertEquals(Values.int(9), ride.extra)
-                    assertEquals(listOf(listOf(1L, 2L), listOf(3L)), ride.legs)
-                    assertEquals("tiny", client.fetch(ride.photo!!).toStringUtf8())
+                    val todo = Todo.get(client, space, id)!!
+                    assertEquals("Plan", todo.title)
+                    assertEquals(12.5, todo.estimateHours!!, 0.0)
+                    assertEquals(2L, todo.votes)
+                    assertEquals(false, todo.done)
+                    assertEquals(ByteString.copyFrom(byteArrayOf(1, 2)), todo.raw)
+                    assertEquals(project, todo.projectId)
+                    assertEquals(owner, todo.owner)
+                    assertEquals(listOf("dawn"), todo.tags)
+                    assertEquals(listOf(3.5, 4.25), todo.durations)
+                    assertEquals(mapOf("sky" to "clear"), todo.notes)
+                    assertEquals(Values.int(9), todo.extra)
+                    assertEquals(listOf(listOf(1L, 2L), listOf(3L)), todo.grid)
+                    assertEquals("tiny", client.fetch(todo.photo!!).toStringUtf8())
 
                     // Ops shaped by merge kinds.
                     client.write(
                         space,
                         listOf(
-                            Ride.addLaps(id, 3),
-                            Ride.addTags(id, "dusk"),
-                            Ride.putNotes(id, "wind", "calm"),
-                            Ride.setDistanceKm(id, 9.0), // max: a smaller value doesn't win
-                            Ride.resolveTitle(id, "The Pass"),
-                            Ride.setDone(id, null),
+                            Todo.addVotes(id, 3),
+                            Todo.addTags(id, "dusk"),
+                            Todo.putNotes(id, "wind", "calm"),
+                            Todo.setEstimateHours(id, 9.0), // max: a smaller value doesn't win
+                            Todo.resolveTitle(id, "The plan"),
+                            Todo.setDone(id, null),
                         ),
                     )
-                    client.write(space, listOf(Ride.removeTags(id, "dawn"), Ride.delNotes(id, "sky")))
-                    val after = Ride.get(client, space, id)!!
-                    assertEquals(5L, after.laps)
+                    client.write(space, listOf(Todo.removeTags(id, "dawn"), Todo.delNotes(id, "sky")))
+                    val after = Todo.get(client, space, id)!!
+                    assertEquals(5L, after.votes)
                     assertEquals(listOf("dusk"), after.tags)
                     assertEquals(mapOf("wind" to "calm"), after.notes)
-                    assertEquals(12.5, after.distanceKm!!, 0.0)
-                    assertEquals("The Pass", after.title)
+                    assertEquals(12.5, after.estimateHours!!, 0.0)
+                    assertEquals("The plan", after.title)
                     assertNull(after.done)
 
-                    client.write(space, listOf(Ride.delete(id)))
-                    assertTrue(Ride.list(client, space).isEmpty())
-                    assertEquals(listOf(id), Ride.list(client, space, trash = true).map { it.id })
-                    client.write(space, listOf(Ride.restore(id)))
+                    client.write(space, listOf(Todo.delete(id)))
+                    assertTrue(Todo.list(client, space).isEmpty())
+                    assertEquals(listOf(id), Todo.list(client, space, trash = true).map { it.id })
+                    client.write(space, listOf(Todo.restore(id)))
 
                     // Fields named after keywords.
-                    val p = client.write(space, listOf(RiderProfile.create(`func` = "hi", `val` = 3))).getCreated(0)
-                    val profile = RiderProfile.get(client, space, p)!!
+                    val p = client.write(space, listOf(UserProfile.create(`func` = "hi", `val` = 3))).getCreated(0)
+                    val profile = UserProfile.get(client, space, p)!!
                     assertEquals("hi", profile.`func`)
                     assertEquals(3L, profile.`val`)
                 }
@@ -106,12 +106,12 @@ class RecordsTest {
     fun aMistypedFieldIsAnInvalidError() {
         val row = Row.newBuilder().putFields("done", Values.text("yes")).build()
         try {
-            Ride.fromRow(row)
+            Todo.fromRow(row)
             fail("a text in a bool field")
         } catch (e: TeisyncException) {
             assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             assertEquals("field done: expected bool, found text", e.detail)
         }
-        assertNull(Ride.fromRow(Row.getDefaultInstance()).title)
+        assertNull(Todo.fromRow(Row.getDefaultInstance()).title)
     }
 }

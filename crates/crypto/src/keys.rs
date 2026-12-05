@@ -380,7 +380,7 @@ mod tests {
         assert_ne!(k.subkey("change"), k.subkey("snapshot"));
         let k2 = EpochKey::from_bytes(s, 2, k.secret().clone());
         assert_ne!(k.subkey("change"), k2.subkey("change"));
-        assert_eq!(k.blind("ride"), k.blind("ride"));
-        assert_ne!(k.blind("ride"), k.blind("bike"));
+        assert_eq!(k.blind("note"), k.blind("note"));
+        assert_ne!(k.blind("note"), k.blind("task"));
     }
 }

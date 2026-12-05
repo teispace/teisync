@@ -287,8 +287,8 @@ impl<S: SyncStore> Server<S> {
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
-            Outgoing::Subscribe { id, stream, params, have } => {
-                let have: HashSet<u64> = have.into_iter().collect();
+            Outgoing::Subscribe { id, stream, params, have, have_filter } => {
+                let have = Have::new(have, &have_filter);
                 Ok((vec![self.subscribe(session, id, &stream, &params, &have).await?.0], None))
             }
             // Windows aren't live yet, so there is nothing to stop.
@@ -368,15 +368,16 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Answers a subscription with its window: the `key` parameter's window, else the account's, else everyone's.
-    /// Records whose fingerprint is in `have` are named but not sent (the device holds that exact version). Also
-    /// returns the fingerprints of every listed record: what the device holds once it takes the window.
+    /// Records the device holds in that exact version ([`Have`]) are named but not sent. The window carries the
+    /// sum of every listed record's fingerprint, so a device that was wrongly skipped (a filter's false positive)
+    /// notices. Also returns those fingerprints: what the device holds once it takes the window.
     pub async fn subscribe(
         &self,
         session: &Session,
         id: u64,
         stream: &str,
         params: &BTreeMap<String, Value>,
-        have: &HashSet<u64>,
+        have: &Have,
     ) -> Result<(Incoming, Vec<u64>), CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
@@ -403,12 +404,13 @@ impl<S: SyncStore> Server<S> {
             let fp = teisync_foundation::fingerprint(&row.body);
             listed.push(fp);
             // The device holds this exact version already: the window only names it.
-            if !have.contains(&fp) {
+            if !have.holds(fp) {
                 records.push(postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?);
             }
         }
         let ids = w.ids.iter().map(|k| (k.coll, k.rec)).collect();
-        Ok((Incoming::Window { id, space: w.space, list_version: w.version, ids, records }, listed))
+        let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
+        Ok((Incoming::Window { id, space: w.space, list_version: w.version, ids, records, checksum }, listed))
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
@@ -764,6 +766,31 @@ impl<S: SyncStore> Server<S> {
 
 /// The most records a window holds.
 pub const MAX_WINDOW: usize = 1000;
+
+/// The versions of window records a device says it holds (design §6.4): exact fingerprints, a Bloom filter of
+/// them, or both.
+#[derive(Clone, Debug, Default)]
+pub struct Have {
+    exact: HashSet<u64>,
+    filter: Option<teisync_foundation::Bloom>,
+}
+
+impl Have {
+    /// From a subscription's fields. A filter this server can't read counts as none (everything is sent).
+    pub fn new(exact: impl IntoIterator<Item = u64>, filter: &[u8]) -> Self {
+        Self { exact: exact.into_iter().collect(), filter: teisync_foundation::Bloom::from_bytes(filter) }
+    }
+
+    /// Exactly these fingerprints.
+    pub fn exact(fps: impl IntoIterator<Item = u64>) -> Self {
+        Self::new(fps, &[])
+    }
+
+    /// Whether the device may hold this version (a filter can be wrong; the window's checksum catches it).
+    pub fn holds(&self, fp: u64) -> bool {
+        self.exact.contains(&fp) || self.filter.as_ref().is_some_and(|f| f.contains(fp))
+    }
+}
 
 /// The window key for one account's own list (a personal feed).
 pub fn account_key(account: AccountId) -> String {

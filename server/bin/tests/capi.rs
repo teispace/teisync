@@ -136,8 +136,8 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     assert_eq!(status, 201, "{out}");
     let feed = space_of(&out);
     let ops = format!(
-        r#"{{"tenant":"{TENANT}","ops":[{{"op":"create","collection":"post","id":"{P1}","fields":{{"body":"first ride"}}}},
-           {{"op":"create","collection":"post","id":"{P2}","fields":{{"body":"second ride"}}}}]}}"#
+        r#"{{"tenant":"{TENANT}","ops":[{{"op":"create","collection":"post","id":"{P1}","fields":{{"body":"first post"}}}},
+           {{"op":"create","collection":"post","id":"{P2}","fields":{{"body":"second post"}}}}]}}"#
     );
     assert_eq!(admin("POST", format!("/v1/admin/spaces/{feed}/changes"), ops).0, 201);
     let window = format!(
@@ -185,7 +185,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         w.map(|w| w.rows.iter().map(|r| text(r.fields.get("body"))).collect()).unwrap_or_default()
     };
     eventually("the feed arrives in order", || {
-        bodies(&alice) == [Value::from("second ride"), Value::from("first ride")]
+        bodies(&alice) == [Value::from("second post"), Value::from("first post")]
     });
     let w = alice.ok::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).window.unwrap();
     assert_eq!(w.space, feed.as_bytes());
@@ -201,7 +201,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         data: photo.clone(),
         mode: pb::FileMode::Sealed.into(),
         media_type: "image/jpeg".into(),
-        name: Some("ride.jpg".into()),
+        name: Some("photo.jpg".into()),
     };
     let value = alice.ok::<pb::AttachReply>(Method::Attach, &attach).value.unwrap();
     let create = pb::write_op::Op::Create(pb::write_op::Create {

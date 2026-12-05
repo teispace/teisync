@@ -113,6 +113,9 @@ pub enum Outgoing {
         params: BTreeMap<String, Value>,
         /// Fingerprints of the records the device already holds; the server leaves those out.
         have: Vec<u64>,
+        /// The same as a Bloom filter ([`teisync_foundation::Bloom`] bytes; empty: none), for long lists: about 10
+        /// bits a record instead of 64. A false positive is caught by [`Incoming::Window`]'s checksum.
+        have_filter: Vec<u8>,
     },
     /// Ends a subscription.
     Unsubscribe {
@@ -217,8 +220,12 @@ pub enum Incoming {
         list_version: u64,
         /// The records, in order.
         ids: Vec<(CollectionId, RecordId)>,
-        /// Their state (records the device may already have are sent too, for now).
+        /// The state of the records the device didn't say it holds.
         records: Vec<Record>,
+        /// The wrapping sum of the fingerprints of every listed record's state on the server (0: not given). A
+        /// device whose own sum differs holds a stale or missing record (a filter's false positive) and asks again
+        /// with exact fingerprints.
+        checksum: u64,
     },
     /// A session-level error.
     Error {

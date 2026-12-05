@@ -110,7 +110,7 @@ fn derive16(parts: &[&[u8]]) -> [u8; 16] {
 }
 
 impl RecordId {
-    /// The id of the one record for `key` in a collection of a space (settings rows, one metric per ride, one-to-one
+    /// The id of the one record for `key` in a collection of a space (settings rows, one metric per day, one-to-one
     /// chats): the first 16 bytes of `SHA-256("teisync/v1/rid" ‖ space ‖ collection ‖ key)`. Every device derives
     /// the same id, so concurrent creates merge into one record. Design §14.1.
     pub fn derived(space: SpaceId, coll: CollectionId, key: &[u8]) -> Self {

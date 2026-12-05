@@ -247,7 +247,7 @@ impl<'a> Writer<'a> {
         self.push(Op::KvDel { coll: c.id, key: key.to_vec() })
     }
 
-    /// Names the intent of this transaction (`ride.finish@2`), for servers that re-run it.
+    /// Names the intent of this transaction (`task.finish@2`), for servers that re-run it.
     pub fn mutation(&mut self, name: &str, version: u32, args: Value) {
         self.mutation = Some(MutationCall { name: name.into(), version, args });
     }

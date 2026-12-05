@@ -24,7 +24,7 @@
 //! let config = Config::new(schema).path("app.db").token("<jwt>").account_root(root).server("https://sync.example.com");
 //! let client = Client::open(config, WsTransport::new("wss://sync.example.com/v1/sync"))?;
 //! client.start();
-//! let space = client.create_private_space("garage").await?;
+//! let space = client.create_private_space("notes").await?;
 //! client.add_account(space, friend, teisync::keys::ROLE_WRITER).await?;
 //! # Ok(()) }
 //! ```

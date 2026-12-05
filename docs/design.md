@@ -8,9 +8,8 @@ Where this file and a research note disagree, this file wins. Sections marked **
 change once data exists: change them only with a new version number and a migration plan.
 
 teisync is a local-first sync engine in Rust with optional end-to-end encryption. Any app can adopt it, as with
-PowerSync. Its first users are Teiride (a riders' app: garages, rides and GPS tracks, papers, family safety and live
-location, messages, a social feed) and Tithipatra (a calendar for families and organisations). Nothing
-app-specific lives in the engine.
+PowerSync. It is built for apps such as notes, tasks, chat, shared calendars, a social feed and live location,
+from one person's private data up to large shared spaces. Nothing app-specific lives in the engine.
 
 **How we build it:** phases B1–B7 are coded back to back with quick "it works" tests. Then phase H hardens it
 (simulation, property tests, fuzzing, benchmarks, audit) while internal alpha users try it. Their data can be wiped
@@ -55,13 +54,13 @@ tenant (an app or organisation using one server)
   `SHA-256("teisync/v1/personal" ‖ tenant ‖ account)` **[frozen]**, so a new install writes into it before it ever
   connects; a server with `personal_space` set creates it at the account's first handshake. Devices derive the
   account id the way the server does (`AccountId::derived(tenant, issuer, subject)`, **[frozen]**).
-  Records can move between spaces (a bike sold to a new owner); this is an engine operation (§4.6).
+  Records can move between spaces (a project handed to another team); this is an engine operation (§4.6).
 - **Space mode [frozen per space]:**
 
 | Mode | Who can read values | Who merges | Use |
 |---|---|---|---|
-| `private` | Members' devices only (E2EE) | Every device, deterministically | Rides, tracks, papers, medical ID, messages |
-| `readable` | Server and permitted members (field visibility per role) | Server materialises; devices merge the same way | Shared data the server must check or act on (family calendar, club rosters, uniqueness, quotas) |
+| `private` | Members' devices only (E2EE) | Every device, deterministically | Notes, journals, documents, medical ID, messages |
+| `readable` | Server and permitted members (field visibility per role) | Server materialises; devices merge the same way | Shared data the server must check or act on (family calendar, team rosters, uniqueness, quotas) |
 | `server` | Server, and whoever a stream allows | Server only; devices send intents | Social feed, posts, comments, likes, shop orders, catalogues |
 
 - **Collection kinds:**
@@ -113,7 +112,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (odometers, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
 | `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
@@ -157,7 +156,7 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
   - `readable` and `server` spaces: the server may re-run it and replace the ops with its own (`rewritten`).
   - `private` spaces: it travels inside the ciphertext for audit and member-side validation, and the ops stand.
 - **Mutations are deterministic:** no wall clock (they get the HLC), no randomness (ids come in the arguments), no
-  I/O. Names are versioned (`ride.finish@2`), and the server keeps upcasters for old versions.
+  I/O. Names are versioned (`task.finish@2`), and the server keeps upcasters for old versions.
 
 ### 4.4 Device-side writes and the outbox **[frozen: durability]**
 
@@ -188,7 +187,7 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
 
 `Move` writes a tombstone with `moved_to` in the source space, and a create with `moved_from` in the target. In
 private spaces the device re-encrypts the record under the target space's key. Blobs are shared, not re-uploaded
-(§9). This powers "sell a bike with its history" and "move a private note into a family space".
+(§9). This powers "hand a project over with its history" and "move a private note into a family space".
 
 ---
 
@@ -204,23 +203,23 @@ form lets one engine binary serve any app. The schema produces:
 - the privacy manifest: every field a private space exposes to the server is listed.
 
 ```toml
-[collections.ride]
+[collections.note]
 id = 12
 kind = "table"
 load = "instant"            # instant | lazy | on_demand | pinned
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
 retention_days = 0          # 0 = forever
-[collections.ride.fields]
+[collections.note.fields]
 title    = { tag = 1, type = "text", merge = "lww", max = 200 }
-distance = { tag = 2, type = "f64",  merge = "lww" }
-odometer = { tag = 3, type = "i64",  merge = "max" }
+rating   = { tag = 2, type = "f64",  merge = "lww" }
+opened   = { tag = 3, type = "i64",  merge = "max" }
 tags     = { tag = 4, type = "set<text>", merge = "set" }
-bike     = { tag = 5, type = "ref<bike>", merge = "ref" }
-started  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
-track    = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
-[collections.ride.indexes]
-by_bike = ["bike", "started"]
+notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
+created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
+file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
+[collections.note.indexes]
+by_notebook = ["notebook", "created"]
 
 [collections.prefs]
 id = 13
@@ -289,8 +288,14 @@ range, so the server tells a too-old client to update rather than letting it cor
 
 - Posts, comments and profiles live in `server` spaces and are cached on devices with the eviction class `cache`.
   The feed therefore reads offline, with "loaded 2 h ago", a small offline banner and pull to refresh.
-- A ranked feed is delivered as a `Window`: ordered ids, a `list_version`, and the records not already cached. Cached
-  records are validated with an existence filter instead of being downloaded again.
+- A ranked feed is delivered as a `Window`: ordered ids, a `list_version`, and the records not already cached.
+  **Existence filter:** with `Subscribe` the device says which versions it holds, as fingerprints (the first 8 bytes
+  of SHA-256 of a record's encoded state) for a short list, or as a Bloom filter of them for a longer one (about
+  10 bits a record, 1 % false positives; format frozen in `teisync_foundation::Bloom`). The server sends only
+  records whose current version isn't held. A false positive would leave the device without a record, so every
+  `Window` carries a checksum, the wrapping sum of the listed records' fingerprints: a device whose own sum differs
+  asks once more with exact fingerprints, which can't be wrong that way. A mismatch costs a resend, never a stale
+  record.
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.
@@ -611,7 +616,7 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
 |---|---|---|
 | `inline` | Bytes inside the record, 16 KiB or less | Icons, tiny images |
 | `direct` | Server-readable upload to object storage through presigned PUT or multipart. Server hooks can process it (transcode, thumbnails, moderation) and write variants back. CDN with signed URLs | Reels, videos, public photos, avatars |
-| `sealed` (default in private spaces) | E2EE. Fixed 4 MiB chunks, each stored at `SHA-256(ciphertext)` and encrypted as XChaCha20-Poly1305 STREAM in 64 KiB segments with a per-chunk key from the file key. An encrypted manifest lists the chunks | Papers, private photos, tracks |
+| `sealed` (default in private spaces) | E2EE. Fixed 4 MiB chunks, each stored at `SHA-256(ciphertext)` and encrypted as XChaCha20-Poly1305 STREAM in 64 KiB segments with a per-chunk key from the file key. An encrypted manifest lists the chunks | Documents, private photos, recordings |
 | `sealed_cdc` | Like `sealed`, with FastCDC content-defined chunks keyed per space, deduplicated within the space | Large files edited in place |
 | `external` | A URL the app manages; teisync only syncs the reference | Existing media pipelines |
 
@@ -702,8 +707,8 @@ Details, alternatives and sources: [research/sdks.md](research/sdks.md).
   - enums carry an `_UNKNOWN` member;
   - versioned symbols;
   - every function is thread-safe.
-- **Host cores:** teiride-core and tithipatra-core link `teisync-capi` and export the `tsync_*` symbols from their
-  single library. The language SDK finds them there, so no second copy of SQLite or tokio ships.
+- **Host cores:** an app with its own Rust core links `teisync-capi` into it and exports the `tsync_*` symbols from
+  its single library. The language SDK finds them there, so no second copy of SQLite or tokio ships.
 
 ### 11.2 Typed code from two sources
 
@@ -785,7 +790,7 @@ lines each.
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
 | Local database corrupted | Integrity check on open; rebuild from the server; outbox re-applied |
-| Large account (years of rides) | Hot data first, the rest lazily; resumable snapshot pages; append chunks |
+| Large account (years of messages) | Hot data first, the rest lazily; resumable snapshot pages; append chunks |
 | Several accounts on one device | One database and key set per account |
 | iOS and Android background limits | Correctness never depends on background time; sync on open, push and OS schedulers |
 | Floods and oversized writes | Rate limits and quotas per tenant, account, device and space; size limits on both sides |
@@ -800,7 +805,7 @@ Each phase is coded fast, gets a quick test, and merges.
 |---|---|---|---|
 | B1 | #4 | `foundation`, `schema`, `merge`, `store` (tables, kv, outbox, base and overlay, live queries), `client` state machine | Two in-process devices converge through a fake server |
 | B2 | #5 | `proto`, `server-core`, `server-http`, `auth`, `storage` with Postgres and SQLite, `bus` (memory, valkey), docker compose | Two devices sync through a real server on Postgres, offline then online |
-| B3 | #6 | `sdk`, `capi`, client.v1 protos, S0 binding spike; Swift and Kotlin packages; Teiride integration behind a flag | Teiride on the simulator syncs a garage between two installs |
+| B3 | #6 | `sdk`, `capi`, client.v1 protos, S0 binding spike; Swift and Kotlin packages; a first app integration behind a flag | An app on the simulator syncs a space between two installs |
 | B4 | #7 | `crypto`, `cipher`; private spaces, membership, rotation, recovery code, device link | A private space syncs; the server holds only ciphertext; member removal rotates the key |
 | B5 | #8 | `blobs`, `blobstore`; inline, direct, sealed and sealed_cdc modes; background hooks | A 50 MB sealed file round-trips over an interrupted link |
 | B6 | #9 | server spaces, streams, windows, intents; ephemeral channels; presence | An offline feed reads from cache; a like queued offline lands once |
@@ -810,7 +815,7 @@ Each phase is coded fast, gets a quick test, and merges.
 ## 14. Decisions from the research round (v2.1)
 
 Sources:
-- [fit-teiride-tithipatra.md](research/fit-teiride-tithipatra.md) (G-numbers)
+- a fit check of the engine against the first apps' needs (G-numbers; kept with those apps, not in this repository)
 - [rules-realtime-ops.md](research/rules-realtime-ops.md)
 - [sdks.md](research/sdks.md)
 
@@ -820,10 +825,10 @@ Frozen items are settled now. Additive ones land in the phase shown.
 
 | # | Decision |
 |---|---|
-| G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per ride, one-to-one chat spaces) |
+| G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per day, one-to-one chat spaces) |
 | G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
-| G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, plate uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
-| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A bike space under a family space opens for every family member |
+| G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, username uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
 | G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
 | G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
 | Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
@@ -858,7 +863,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - **Watcher count** sent to the sharer: 5 s updates when watched, minutes when not.
   - Sealed, signed payloads.
   - An HTTP path for backgrounded phones.
-  - **SOS is a stored record,** never ephemeral.
+  - **Emergency alerts are stored records,** never ephemeral.
   - **`notify` worker:**
     - APNs (`apns-h2`), FCM HTTP v1 and Web Push (`web-push-native`), which also covers UnifiedPush;
     - sealed fan-out, decrypted by the notification extension;
@@ -878,17 +883,16 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - `governor` rate limits plus a Valkey script for cluster-wide limits.
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.
   - **Later P2P:** iroh, with `device_seq` and `prev_hash` kept mandatory.
-- **Teiride integration (B3):** the migration plan in the fit check §6, table by table behind flags.
-  - **First:** widget snapshots, iCloud backup off for moved tables, and pre-sign-in data in a local space.
-  - **Per table:** ids rewritten, rows stamped from `updated_at`, papers re-sealed from PaperVault.
+- **Moving an existing app onto teisync (B3):** table by table, behind flags.
+  - **First:** widget snapshots, OS backup off for moved tables, and pre-sign-in data in a local space.
+  - **Per table:** ids rewritten, rows stamped from `updated_at`, encrypted files re-sealed.
   - **Checks:** count, checksum and parity before reads switch.
   - **Cleanup:** old tables dropped two releases later.
 
 ### 14.3 Owner decisions this round needs
 
-- **Apple entitlements** for critical SOS alerts and notification filtering (muted chats). The owner applies.
+- **Apple entitlements** for critical alerts and notification filtering (muted chats). Each app applies for its own.
 - **Licences:** PowerSync's service repo now carries Apache-2.0, and Sygnal is AGPL-3.0. Check each package before reusing any code; teisync stays Apache-2.0 OR MIT with no AGPL.
-- **The hub's `04-architecture/pulled-data.md`:** it serves the Loop feed through the backend API, while §6.4 uses server spaces. Server spaces win, and the hub doc is to be updated.
 
 ---
 
@@ -896,7 +900,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 
 | Date | Change | Why |
 |---|---|---|
-| 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
+| 2026-12-04 | v1 draft | Owner: our own open-source engine, built on the first apps' schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
 | 2026-12-05 | §4.2: `immutable` keeps the earliest stamp; `max`/`min` use a total order; sets remember removed adds; review picks settle by stamp | Property tests found orders that didn't converge (#11) |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
@@ -907,4 +911,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §7.3: revoking a device moves the account to a random box key (`AccountBox`, `SetBox`) and starts a new epoch in its spaces; members may rotate after their own `SetBox` | A revoked device holds the ARK, so the ABK can't leave it out (#45, T5) |
+| 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
