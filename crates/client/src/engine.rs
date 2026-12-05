@@ -1,11 +1,14 @@
 //! The state machine.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use teisync_foundation::{ErrorKind, Seq, SpaceId};
-use teisync_store::{Store, StoreError};
+use teisync_merge::ChangeSet;
+use teisync_store::{Quarantined, Store, StoreError};
 
 use crate::msg::{Incoming, Outgoing, PushOutcome};
+use crate::seal::{Envelope, Keyring, NoKeys, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -31,6 +34,8 @@ pub enum Event {
     Tick,
     /// A local write committed in this space.
     LocalWrite(SpaceId),
+    /// The keyring gained keys: quarantined changes are opened again and waiting private changes are pushed.
+    KeysChanged,
 }
 
 /// Something the host must do.
@@ -84,6 +89,7 @@ pub struct SyncEngine {
     last_heard_ms: u64,
     last_ping_ms: u64,
     now_ms: u64,
+    keyring: Arc<dyn Keyring>,
 }
 
 impl SyncEngine {
@@ -100,7 +106,15 @@ impl SyncEngine {
             last_heard_ms: 0,
             last_ping_ms: 0,
             now_ms: 0,
+            keyring: Arc::new(NoKeys),
         }
+    }
+
+    /// Seals and opens private spaces' changes with `keyring` (the default has no private spaces).
+    #[must_use]
+    pub fn with_keyring(mut self, keyring: Arc<dyn Keyring>) -> Self {
+        self.keyring = keyring;
+        self
     }
 
     /// The current status.
@@ -154,6 +168,16 @@ impl SyncEngine {
                 self.spaces.insert(space);
                 if self.conn == Conn::Live {
                     self.push_next(store, space, &mut out)?;
+                }
+            }
+            Event::KeysChanged => {
+                self.reopen_quarantined(store)?;
+                if self.conn == Conn::Live {
+                    self.spaces.extend(store.pending_spaces()?);
+                    let spaces: Vec<_> = self.spaces.iter().copied().collect();
+                    for s in spaces {
+                        self.push_next(store, s, &mut out)?;
+                    }
                 }
             }
         }
@@ -248,8 +272,8 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let fresh: Vec<_> = changes.into_iter().filter(|(s, _)| *s > have).collect();
-                    store.apply_remote(space, &fresh)?;
+                    let (opened, held) = self.open_run(space, changes.into_iter().filter(|(s, _)| *s > have));
+                    store.apply_remote_quarantining(space, &opened, &held)?;
                     self.pulling.remove(&space);
                 }
             }
@@ -275,6 +299,50 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Opens a run of a space's changes; what doesn't open goes to quarantine and the run goes on.
+    fn open_run(
+        &self,
+        space: SpaceId,
+        changes: impl Iterator<Item = (Seq, Envelope)>,
+    ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>) {
+        let keys = self.keyring.as_ref();
+        let private = keys.is_private(space);
+        let (mut opened, mut held) = (Vec::new(), Vec::new());
+        for (seq, env) in changes {
+            let res = match env {
+                Envelope::Plain(cs) if !private => Ok(cs),
+                env => open(space, &env, keys).map_err(|e| (e, env)),
+            };
+            match res {
+                Ok(cs) => opened.push((seq, cs)),
+                Err((e, env)) => held.push(Quarantined {
+                    space,
+                    seq,
+                    change_id: env.change_id(),
+                    reason: e.to_string(),
+                    body: env.to_bytes().unwrap_or_default(),
+                }),
+            }
+        }
+        (opened, held)
+    }
+
+    /// Applies the quarantined changes that open now.
+    fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
+        let mut by_space: BTreeMap<SpaceId, Vec<(Seq, ChangeSet)>> = BTreeMap::new();
+        for q in store.quarantined()? {
+            if let Ok(env) = Envelope::from_bytes(&q.body)
+                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref())
+            {
+                by_space.entry(q.space).or_default().push((q.seq, cs));
+            }
+        }
+        for (space, changes) in by_space {
+            store.apply_remote(space, &changes)?;
+        }
+        Ok(())
+    }
+
     fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {
         if self.pulling.insert(space) {
             out.push(Action::Send(Outgoing::Pull { space, after }));
@@ -285,7 +353,12 @@ impl SyncEngine {
         if self.conn != Conn::Live || self.in_flight.contains_key(&space) {
             return Ok(());
         }
-        let changes = store.pending(space, PUSH_BATCH)?;
+        // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).
+        let changes: Vec<Envelope> = store
+            .pending(space, PUSH_BATCH)?
+            .into_iter()
+            .map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok())
+            .collect();
         if !changes.is_empty() {
             self.in_flight.insert(space, changes.len());
             out.push(Action::Send(Outgoing::Push { space, changes }));

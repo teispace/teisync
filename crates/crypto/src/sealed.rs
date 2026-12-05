@@ -1,7 +1,7 @@
 //! The sealed change (design §7.2, §14.1): how a private space's change set travels and is stored.
 //!
 //! ```text
-//! header (cleartext, authenticated): v, suite, space, epoch, change_id, device, device_seq,
+//! header (cleartext, authenticated): v, suite, space, epoch, change_id, device, device_seq, hlc,
 //!        blinded collection, prev_hash (per-device chain), exposed metadata, size_class, ext
 //! nonce 24 B (random)
 //! ciphertext = XChaCha20-Poly1305(change subkey, nonce, pad(body), aad = "teisync/v1/change" ‖ header)
@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use teisync_foundation::{ChangeId, DeviceId, SpaceId};
+use teisync_foundation::{ChangeId, DeviceId, Hlc, SpaceId};
 
 use crate::CryptoError;
 use crate::keys::{DeviceKeys, EpochKey, SignPublic, sig_serde, tagged};
@@ -42,12 +42,14 @@ pub struct SealedHeader {
     pub device: DeviceId,
     /// The device's count in this space.
     pub device_seq: u64,
+    /// The change's clock stamp, so the server can check drift and order without the body.
+    pub hlc: Hlc,
     /// The collection, blinded with the epoch key ([`EpochKey::blind`]).
     pub collection: [u8; 16],
     /// The previous sealed change's [`SealedChange::chain_hash`] from this device in this space (zeros first).
     pub prev_hash: [u8; 32],
-    /// Metadata the schema opted to expose to the server (listed in the privacy manifest).
-    pub exposed: BTreeMap<String, Vec<u8>>,
+    /// Metadata the schema opted to expose to the server (listed in the privacy manifest), by field tag.
+    pub exposed: BTreeMap<u32, Vec<u8>>,
     /// The padded size class: the plaintext was padded to `2^size_class` bytes (or a 64 KiB multiple above that).
     pub size_class: u8,
     /// Extensions (first use: message franking). Authenticated; unknown ones are kept.
@@ -83,12 +85,14 @@ pub struct SealInput<'a> {
     pub device: DeviceId,
     /// The device's count in this space.
     pub device_seq: u64,
+    /// The change's clock stamp.
+    pub hlc: Hlc,
     /// The collection's name (blinded in the header).
     pub collection: &'a str,
     /// This device's previous chain hash in the space.
     pub prev_hash: [u8; 32],
-    /// Exposed metadata.
-    pub exposed: BTreeMap<String, Vec<u8>>,
+    /// Exposed metadata, by field tag.
+    pub exposed: BTreeMap<u32, Vec<u8>>,
     /// The encoded (and compressed) change set body.
     pub body: &'a [u8],
 }
@@ -143,6 +147,7 @@ impl SealedChange {
             change_id: input.change_id,
             device: input.device,
             device_seq: input.device_seq,
+            hlc: input.hlc,
             collection: key.blind(input.collection),
             prev_hash: input.prev_hash,
             exposed: input.exposed.clone(),
@@ -190,6 +195,7 @@ mod tests {
             change_id: ChangeId::new_random(),
             device: DeviceId::new_random(),
             device_seq: 1,
+            hlc: Hlc::from_u64(1 << 20),
             collection: "ride",
             prev_hash: [0; 32],
             exposed: BTreeMap::new(),

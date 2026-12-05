@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 prost.workspace = true
+teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 thiserror.workspace = true

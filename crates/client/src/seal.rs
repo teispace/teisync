@@ -1,0 +1,284 @@
+//! Private spaces on the device (design §7.2): changes are sealed on push and opened on receive.
+//!
+//! An [`Envelope`] is a change set as it travels: plain in readable and server spaces, sealed in private ones. The
+//! [`Keyring`] says which spaces are private and holds the keys; [`seal`] and [`open`] turn one into the other.
+//! The sealed body is the change set's protobuf encoding (`ChangeSetMsg`, frozen field numbers), padded by the
+//! crypto layer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+
+use prost::Message;
+use teisync_crypto::CryptoError;
+use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
+use teisync_crypto::sealed::{SealInput, SealedChange};
+use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, SpaceId};
+use teisync_merge::ChangeSet;
+use teisync_proto::ProtoError;
+use teisync_proto::pb::{self, change_envelope::Body};
+use teisync_schema::Schema;
+
+/// A change set as it travels.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Envelope {
+    /// Readable and server spaces: the server reads it.
+    Plain(ChangeSet),
+    /// Private spaces: the server sees the header only.
+    Sealed(SealedChange),
+}
+
+impl Envelope {
+    /// The change id.
+    pub fn change_id(&self) -> ChangeId {
+        match self {
+            Self::Plain(c) => c.change_id,
+            Self::Sealed(s) => s.header.change_id,
+        }
+    }
+
+    /// The space.
+    pub fn space(&self) -> SpaceId {
+        match self {
+            Self::Plain(c) => c.space_id,
+            Self::Sealed(s) => s.header.space,
+        }
+    }
+
+    /// The writing device.
+    pub fn device(&self) -> DeviceId {
+        match self {
+            Self::Plain(c) => c.device_id,
+            Self::Sealed(s) => s.header.device,
+        }
+    }
+
+    /// The device's count in the space.
+    pub fn device_seq(&self) -> DeviceSeq {
+        match self {
+            Self::Plain(c) => c.device_seq,
+            Self::Sealed(s) => DeviceSeq(s.header.device_seq),
+        }
+    }
+
+    /// The clock stamp.
+    pub fn hlc(&self) -> Hlc {
+        match self {
+            Self::Plain(c) => c.hlc,
+            Self::Sealed(s) => s.header.hlc,
+        }
+    }
+
+    /// The protobuf bytes (what the quarantine keeps).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(pb::ChangeEnvelope::try_from(self.clone())?.encode_to_vec())
+    }
+
+    /// Reads [`Envelope::to_bytes`].
+    pub fn from_bytes(b: &[u8]) -> Result<Self, ProtoError> {
+        pb::ChangeEnvelope::decode(b)?.try_into()
+    }
+}
+
+impl TryFrom<Envelope> for pb::ChangeEnvelope {
+    type Error = ProtoError;
+
+    fn try_from(e: Envelope) -> Result<Self, ProtoError> {
+        Ok(Self {
+            body: Some(match e {
+                Envelope::Plain(c) => Body::Plain(c.try_into()?),
+                Envelope::Sealed(s) => Body::Sealed(s.into()),
+            }),
+        })
+    }
+}
+
+impl TryFrom<pb::ChangeEnvelope> for Envelope {
+    type Error = ProtoError;
+
+    fn try_from(m: pb::ChangeEnvelope) -> Result<Self, ProtoError> {
+        match m.body.ok_or(ProtoError::Missing("ChangeEnvelope.body"))? {
+            Body::Plain(c) => Ok(Self::Plain(c.try_into()?)),
+            Body::Sealed(s) => Ok(Self::Sealed(s.try_into()?)),
+        }
+    }
+}
+
+/// Why a change couldn't be sealed or opened.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SealError {
+    /// The keyring has no key for this (an epoch key, this device's keys, or the writer's public key).
+    #[error("no {0} for this change")]
+    NoKey(&'static str),
+    /// Verification or decryption failed.
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    /// The body isn't a change set.
+    #[error(transparent)]
+    Body(#[from] ProtoError),
+    /// The envelope doesn't fit the space: plain in a private space, sealed elsewhere, or a body that
+    /// disagrees with its signed header.
+    #[error("{0}")]
+    Mismatch(&'static str),
+}
+
+/// The keys a device holds, per space. The host fills it from its key store and the membership log
+/// (`teisync-crypto`'s `wrap` and `membership`), and tells the engine with `Event::KeysChanged` when keys arrive.
+pub trait Keyring: Send + Sync + std::fmt::Debug {
+    /// Whether `space` is private: its changes are sealed on push and must arrive sealed.
+    fn is_private(&self, space: SpaceId) -> bool;
+    /// The space's current epoch key, for sealing.
+    fn current(&self, space: SpaceId) -> Option<EpochKey>;
+    /// One epoch's key (the key id is `(space, epoch)`), for opening.
+    fn epoch(&self, space: SpaceId, epoch: u32) -> Option<EpochKey>;
+    /// This device's keys, which sign what it seals.
+    fn device_keys(&self) -> Option<Arc<DeviceKeys>>;
+    /// A member device's signing key in `space` (from its certificate).
+    fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic>;
+}
+
+/// No private spaces: everything travels plain.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoKeys;
+
+impl Keyring for NoKeys {
+    fn is_private(&self, _: SpaceId) -> bool {
+        false
+    }
+    fn current(&self, _: SpaceId) -> Option<EpochKey> {
+        None
+    }
+    fn epoch(&self, _: SpaceId, _: u32) -> Option<EpochKey> {
+        None
+    }
+    fn device_keys(&self) -> Option<Arc<DeviceKeys>> {
+        None
+    }
+    fn device_public(&self, _: SpaceId, _: DeviceId) -> Option<SignPublic> {
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct Keys {
+    private: BTreeSet<SpaceId>,
+    epochs: BTreeMap<(SpaceId, u32), EpochKey>,
+    devices: BTreeMap<(SpaceId, DeviceId), SignPublic>,
+}
+
+/// A keyring in memory (tests, the simulator, hosts that keep keys elsewhere and load them at start).
+#[derive(Debug)]
+pub struct MemoryKeyring {
+    device: Option<Arc<DeviceKeys>>,
+    keys: RwLock<Keys>,
+}
+
+impl MemoryKeyring {
+    /// A keyring for a device with these keys (`None`: this device can open but not seal).
+    pub fn new(device: Option<Arc<DeviceKeys>>) -> Self {
+        Self { device, keys: RwLock::new(Keys::default()) }
+    }
+
+    fn with(&self, f: impl FnOnce(&mut Keys)) {
+        if let Ok(mut k) = self.keys.write() {
+            f(&mut k);
+        }
+    }
+
+    /// Marks `space` private.
+    pub fn set_private(&self, space: SpaceId) {
+        self.with(|k| {
+            k.private.insert(space);
+        });
+    }
+
+    /// Adds an epoch key; the highest epoch of a space is the current one.
+    pub fn add_epoch(&self, key: EpochKey) {
+        self.with(|k| {
+            k.private.insert(key.space);
+            k.epochs.insert((key.space, key.epoch), key);
+        });
+    }
+
+    /// Adds a member device's signing key.
+    pub fn add_device(&self, space: SpaceId, device: DeviceId, key: SignPublic) {
+        self.with(|k| {
+            k.devices.insert((space, device), key);
+        });
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Keys) -> Option<T>) -> Option<T> {
+        self.keys.read().ok().and_then(|k| f(&k))
+    }
+}
+
+impl Keyring for MemoryKeyring {
+    fn is_private(&self, space: SpaceId) -> bool {
+        self.read(|k| k.private.contains(&space).then_some(())).is_some()
+    }
+    fn current(&self, space: SpaceId) -> Option<EpochKey> {
+        self.read(|k| k.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, v)| v.clone()))
+    }
+    fn epoch(&self, space: SpaceId, epoch: u32) -> Option<EpochKey> {
+        self.read(|k| k.epochs.get(&(space, epoch)).cloned())
+    }
+    fn device_keys(&self) -> Option<Arc<DeviceKeys>> {
+        self.device.clone()
+    }
+    fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic> {
+        self.read(|k| k.devices.get(&(space, device)).copied())
+    }
+}
+
+/// The envelope a change set travels in: sealed with the space's current epoch key when the space is private.
+///
+/// The header's blinded collection is the first op's. The per-device hash chain (`prev_hash`) is not linked yet:
+/// a retry re-seals with a fresh nonce, so the chain needs the sealed form kept in the outbox first.
+pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelope, SealError> {
+    if !keys.is_private(cs.space_id) {
+        return Ok(Envelope::Plain(cs));
+    }
+    let key = keys.current(cs.space_id).ok_or(SealError::NoKey("epoch key"))?;
+    let device = keys.device_keys().ok_or(SealError::NoKey("device key"))?;
+    let collection = cs.ops.first().and_then(|o| schema.by_id(o.collection())).map_or("", |c| c.name.as_str());
+    let input = SealInput {
+        change_id: cs.change_id,
+        device: cs.device_id,
+        device_seq: cs.device_seq.0,
+        hlc: cs.hlc,
+        collection,
+        prev_hash: [0; 32],
+        exposed: BTreeMap::new(),
+        body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
+    };
+    Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
+}
+
+/// The change set in an envelope that arrived in `space`. Refuses plain changes in private spaces, sealed ones
+/// elsewhere, and bodies that disagree with their signed header.
+pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring) -> Result<ChangeSet, SealError> {
+    let s = match env {
+        Envelope::Plain(_) if keys.is_private(space) => {
+            return Err(SealError::Mismatch("a plain change in a private space"));
+        }
+        Envelope::Plain(cs) => return Ok(cs.clone()),
+        Envelope::Sealed(_) if !keys.is_private(space) => {
+            return Err(SealError::Mismatch("a sealed change outside a private space"));
+        }
+        Envelope::Sealed(s) => s,
+    };
+    let h = &s.header;
+    if h.space != space {
+        return Err(SealError::Mismatch("a sealed change for another space"));
+    }
+    let key = keys.epoch(space, h.epoch).ok_or(SealError::NoKey("epoch key"))?;
+    let author = keys.device_public(space, h.device).ok_or(SealError::NoKey("writer's public key"))?;
+    let cs =
+        ChangeSet::try_from(pb::ChangeSetMsg::decode(s.open(&key, &author)?.as_slice()).map_err(ProtoError::from)?)?;
+    if (cs.change_id, cs.space_id, cs.device_id, cs.device_seq.0, cs.hlc)
+        != (h.change_id, h.space, h.device, h.device_seq, h.hlc)
+    {
+        return Err(SealError::Mismatch("the sealed body disagrees with its header"));
+    }
+    Ok(cs)
+}

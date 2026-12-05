@@ -212,6 +212,8 @@ message SealedHeader {
   uint32 size_class = 11;
   // Extension slot (design §14.1 G13), authenticated with the header. First use: message franking.
   map<uint32, bytes> ext = 12;
+  // The change's clock stamp (the u64 HLC), so the server checks drift without the body.
+  fixed64 hlc = 13;
 }
 
 // A change sealed for a private space: header, nonce, ciphertext of the padded, compressed change set, signature.

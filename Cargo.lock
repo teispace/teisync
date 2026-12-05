@@ -2620,10 +2620,14 @@ dependencies = [
 name = "teisync-client"
 version = "0.1.0"
 dependencies = [
+ "prost",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
+ "teisync-proto",
  "teisync-schema",
  "teisync-store",
+ "thiserror",
 ]
 
 [[package]]
@@ -2693,6 +2697,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protoc-bin-vendored",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
  "thiserror",
@@ -2717,6 +2722,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "teisync-client",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
  "teisync-schema",
@@ -2780,9 +2786,11 @@ name = "teisync-wire"
 version = "0.1.0"
 dependencies = [
  "teisync-client",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
  "teisync-proto",
+ "teisync-schema",
 ]
 
 [[package]]

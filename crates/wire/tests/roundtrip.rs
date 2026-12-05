@@ -1,9 +1,15 @@
 //! Client and server codecs agree, through real frame bytes.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use teisync_client::{Incoming, Outgoing, PushOutcome};
+use std::sync::Arc;
+
+use teisync_client::{
+    Envelope, Incoming, Keyring, MemoryKeyring, NoKeys, Outgoing, PushOutcome, SealError, open, seal,
+};
+use teisync_crypto::keys::{DeviceKeys, EpochKey};
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId};
 use teisync_merge::{ChangeSet, Op};
+use teisync_schema::Schema;
 use teisync_wire::{ClientCodec, ClientFrame, ServerCodec, decode_frame, encode_frame};
 
 fn change(space: SpaceId) -> ChangeSet {
@@ -46,7 +52,7 @@ fn every_message_survives_the_wire() {
     assert_eq!(c.backend_epoch(), [9; 16]);
 
     let cs = change(space);
-    let push = Outgoing::Push { space, changes: vec![cs.clone()] };
+    let push = Outgoing::Push { space, changes: vec![Envelope::Plain(cs.clone())] };
     assert_eq!(to_server(&mut c, &mut s, push.clone()), ClientFrame::Msg(push));
     let result = Incoming::PushResult {
         space,
@@ -60,7 +66,7 @@ fn every_message_survives_the_wire() {
     let pull = Outgoing::Pull { space, after: Seq(7) };
     assert_eq!(to_server(&mut c, &mut s, pull.clone()), ClientFrame::Msg(pull));
     for m in [
-        Incoming::Changes { space, after: Seq(7), changes: vec![(Seq(8), cs)] },
+        Incoming::Changes { space, after: Seq(7), changes: vec![(Seq(8), Envelope::Plain(cs))] },
         Incoming::Changes { space, after: Seq(8), changes: vec![] },
         Incoming::Poke { space, seq: Seq(9) },
         Incoming::Pong { server_ms: 5 },
@@ -69,4 +75,57 @@ fn every_message_survives_the_wire() {
         assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
     }
     assert_eq!(to_server(&mut c, &mut s, Outgoing::Ping), ClientFrame::Msg(Outgoing::Ping));
+}
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+"#;
+
+/// A keyring that holds `space`'s epoch 1 key and the writer's public key.
+fn keyring(space: SpaceId, writer: DeviceId) -> MemoryKeyring {
+    let dev = Arc::new(DeviceKeys::generate().unwrap());
+    let keys = MemoryKeyring::new(Some(dev.clone()));
+    keys.add_epoch(EpochKey::generate(space, 1).unwrap());
+    keys.add_device(space, writer, dev.public().sign);
+    keys
+}
+
+#[test]
+fn sealed_changes_survive_the_wire_and_open() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let schema = Schema::from_toml(SCHEMA).unwrap();
+    let space = SpaceId::new_v7(1);
+    let cs = change(space);
+    let keys = keyring(space, cs.device_id);
+
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    let Envelope::Sealed(inner) = &sealed else { panic!("a private space seals") };
+    assert_eq!((inner.header.change_id, inner.header.hlc), (cs.change_id, cs.hlc));
+    assert_eq!(inner.header.collection, keys.current(space).unwrap().blind("note"));
+
+    // Up as a push and down as a change run, byte for byte the same envelope.
+    let push = Outgoing::Push { space, changes: vec![sealed.clone()] };
+    assert_eq!(to_server(&mut c, &mut s, push.clone()), ClientFrame::Msg(push));
+    let down = Incoming::Changes { space, after: Seq(0), changes: vec![(Seq(1), sealed.clone())] };
+    let got = to_client(&mut c, &mut s, down.clone());
+    assert_eq!(got, down);
+    let Incoming::Changes { changes, .. } = got else { panic!() };
+    assert_eq!(open(space, &changes[0].1, &keys).unwrap(), cs);
+
+    // The quarantine's bytes read back too.
+    assert_eq!(Envelope::from_bytes(&sealed.to_bytes().unwrap()).unwrap(), sealed);
+
+    // Tampered, wrong space mode, or no key: refused.
+    let mut bad = inner.clone();
+    bad.ciphertext[3] ^= 1;
+    assert!(matches!(open(space, &Envelope::Sealed(bad), &keys), Err(SealError::Crypto(_))));
+    assert!(matches!(open(space, &sealed, &NoKeys), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Plain(cs.clone()), &keys), Err(SealError::Mismatch(_))));
+    let stranger = keyring(space, DeviceId::new_random());
+    assert!(matches!(open(space, &sealed, &stranger), Err(SealError::NoKey(_))));
+    // Plain spaces stay plain.
+    assert_eq!(seal(cs.clone(), &NoKeys, &schema).unwrap(), Envelope::Plain(cs));
 }

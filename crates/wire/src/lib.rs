@@ -6,14 +6,14 @@
 //! - [`ServerCodec`] is the mirror image for the server.
 //!
 //! A space's log is the scope `{space_id, bucket: ""}`. `Pull` travels as a `Fetch` with no record keys and the
-//! cursor as page token. Change sets travel as plain envelopes here; sealing for private spaces wraps them in
-//! the crypto layer.
+//! cursor as page token. Change sets travel as [`Envelope`]s: plain, or sealed in private spaces (the engine
+//! seals and opens them; the codec maps both forms).
 
 use std::collections::BTreeMap;
 
-use teisync_client::{Incoming, Outgoing, PushOutcome};
+use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{ChangeId, Cursor, DeviceId, ErrorKind, Seq, SpaceId};
-use teisync_merge::{ChangeSet, Op};
+use teisync_merge::Op;
 use teisync_proto::pb::{self, frame::Body};
 use teisync_proto::{PROTO_VERSION, ProtoError};
 
@@ -32,18 +32,8 @@ fn scope(space: SpaceId) -> pb::Scope {
     pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }
 }
 
-fn envelope(cs: ChangeSet) -> Result<pb::ChangeEnvelope, ProtoError> {
-    Ok(pb::ChangeEnvelope { body: Some(pb::change_envelope::Body::Plain(cs.try_into()?)) })
-}
-
-fn unenvelope(e: Option<pb::ChangeEnvelope>) -> Result<ChangeSet, ProtoError> {
-    match e.and_then(|e| e.body) {
-        Some(pb::change_envelope::Body::Plain(m)) => m.try_into(),
-        Some(pb::change_envelope::Body::Sealed(_)) => {
-            Err(ProtoError::Missing("plain change (sealed needs the crypto layer)"))
-        }
-        None => Err(ProtoError::Missing("change")),
-    }
+fn unenvelope(e: Option<pb::ChangeEnvelope>) -> Result<Envelope, ProtoError> {
+    e.ok_or(ProtoError::Missing("change"))?.try_into()
 }
 
 fn frame(body: Body) -> pb::Frame {
@@ -144,7 +134,7 @@ impl ClientCodec {
                 self.pushes.insert(self.next_request, space);
                 Body::Push(pb::Push {
                     request_id: self.next_request,
-                    changes: changes.into_iter().map(envelope).collect::<Result<_, _>>()?,
+                    changes: changes.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
                 })
             }
             Outgoing::Pull { space, after } => {
@@ -252,10 +242,9 @@ impl ServerCodec {
                 }
             }
             Body::Push(p) => {
-                let changes: Vec<ChangeSet> =
-                    p.changes.into_iter().map(|e| unenvelope(Some(e))).collect::<Result<_, _>>()?;
-                let space = changes.first().map(|c| c.space_id).ok_or(ProtoError::Missing("push.changes"))?;
-                if changes.iter().any(|c| c.space_id != space) {
+                let changes: Vec<Envelope> = p.changes.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?;
+                let space = changes.first().map(Envelope::space).ok_or(ProtoError::Missing("push.changes"))?;
+                if changes.iter().any(|c| c.space() != space) {
                     return Err(ProtoError::Missing("one space per push"));
                 }
                 self.push_requests.insert(space, p.request_id);
@@ -298,7 +287,7 @@ impl ServerCodec {
                     to_seq: to.0,
                     changes: changes
                         .into_iter()
-                        .map(|(s, cs)| Ok(pb::SequencedChange { seq: s.0, change: Some(envelope(cs)?) }))
+                        .map(|(s, e)| Ok(pb::SequencedChange { seq: s.0, change: Some(e.try_into()?) }))
                         .collect::<Result<_, ProtoError>>()?,
                     cursor: Cursor::new(backend_epoch, to).encode(),
                 })

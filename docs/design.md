@@ -330,7 +330,7 @@ File: random 32 B file key per blob, carried inside the encrypted change
 
 ```
 SealedChange
-  header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq,
+  header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class
   nonce 24 B
@@ -777,4 +777,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 |---|---|---|
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on Teiride's schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
+| 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

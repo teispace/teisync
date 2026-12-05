@@ -26,6 +26,9 @@ const ENGINE_DDL: &[&str] = &[
     // Changes the server refused, with the reason, shown to the user.
     "CREATE TABLE IF NOT EXISTS _ts_couldnt_sync (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      code TEXT NOT NULL, message TEXT NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",
+    // Remote changes this device couldn't open (no key yet, or a bad signature), kept as the envelope bytes.
+    "CREATE TABLE IF NOT EXISTS _ts_quarantine (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
+     seq INTEGER NOT NULL, reason TEXT NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",
 ];
 
 /// Prepares a connection: pragmas, engine tables, collection tables, and columns a newer schema added.

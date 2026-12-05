@@ -25,6 +25,9 @@ pub enum ProtoError {
         /// The raw value.
         value: i32,
     },
+    /// A field has the wrong length or a number out of range.
+    #[error("{0} has the wrong length or is out of range")]
+    Bad(&'static str),
     /// An op the merge crate has but this protocol version can't carry.
     #[error("op not supported by protocol v1")]
     UnsupportedOp,

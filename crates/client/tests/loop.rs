@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_client::{Action, Event, Incoming, Outgoing, PushOutcome, SyncEngine, SyncStatus};
+use teisync_client::{Action, Envelope, Event, Incoming, Outgoing, PushOutcome, SyncEngine, SyncStatus};
 use teisync_foundation::{Clock, ErrorKind, Seq, SpaceId, Value};
-use teisync_merge::ChangeSet;
 use teisync_schema::Schema;
 use teisync_store::Store;
 
@@ -34,7 +33,7 @@ struct Device {
 
 #[derive(Default)]
 struct Server {
-    logs: BTreeMap<SpaceId, Vec<(Seq, ChangeSet)>>,
+    logs: BTreeMap<SpaceId, Vec<(Seq, Envelope)>>,
     refuse_body: Option<String>,
 }
 
@@ -55,7 +54,8 @@ impl Server {
             Outgoing::Push { space, changes } => {
                 let log = self.logs.entry(space).or_default();
                 let mut results = Vec::new();
-                for cs in changes {
+                for env in changes {
+                    let Envelope::Plain(cs) = env else { panic!("this server takes plain changes") };
                     let refused = self
                         .refuse_body
                         .as_ref()
@@ -67,12 +67,12 @@ impl Server {
                         ));
                         continue;
                     }
-                    if let Some((s, _)) = log.iter().find(|(_, c)| c.change_id == cs.change_id) {
+                    if let Some((s, _)) = log.iter().find(|(_, c)| c.change_id() == cs.change_id) {
                         results.push((cs.change_id, PushOutcome::Duplicate(*s)));
                         continue;
                     }
                     let seq = Seq(log.len() as u64 + 1);
-                    log.push((seq, cs.clone()));
+                    log.push((seq, Envelope::Plain(cs.clone())));
                     results.push((cs.change_id, PushOutcome::Accepted(seq)));
                 }
                 let head = Seq(log.len() as u64);

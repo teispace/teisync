@@ -1,6 +1,6 @@
 //! teisync's sync protocol (design §6): the `teisync.sync.v1` protobuf messages, lossless conversions between them
-//! and the engine's types (`teisync-foundation`, `teisync-merge`), and the frame codec that compresses frames with
-//! zstd and bounds what a peer can make us decode.
+//! and the engine's types (`teisync-foundation`, `teisync-merge`, and `teisync-crypto`'s sealed change), and the
+//! frame codec that compresses frames with zstd and bounds what a peer can make us decode.
 //!
 //! The `.proto` files under `proto/` are the source of truth; field numbers are frozen. `pb` holds the generated
 //! types.
@@ -8,6 +8,7 @@
 mod codec;
 mod convert;
 mod error;
+mod sealed;
 
 pub use codec::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ZSTD_LEVEL, decode_frame, encode_frame};
 pub use error::ProtoError;

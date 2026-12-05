@@ -1,7 +1,9 @@
 //! Protocol messages as plain Rust (design §6.2). `teisync-proto` maps them to and from the wire.
 
 use teisync_foundation::{ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
-use teisync_merge::{ChangeSet, Op};
+use teisync_merge::Op;
+
+use crate::seal::Envelope;
 
 /// What happened to one pushed change.
 #[derive(Clone, PartialEq, Debug)]
@@ -36,12 +38,12 @@ pub enum Outgoing {
         /// The last seq applied per space.
         cursors: Vec<(SpaceId, Seq)>,
     },
-    /// Local change sets of one space, oldest first.
+    /// Local change sets of one space, oldest first (sealed in private spaces).
     Push {
         /// The space.
         space: SpaceId,
         /// The change sets.
-        changes: Vec<ChangeSet>,
+        changes: Vec<Envelope>,
     },
     /// Asks for a space's changes after `after` (a gap or a poke).
     Pull {
@@ -78,8 +80,8 @@ pub enum Incoming {
         space: SpaceId,
         /// The seq just before the first change.
         after: Seq,
-        /// The changes with their seqs.
-        changes: Vec<(Seq, ChangeSet)>,
+        /// The changes with their seqs (sealed in private spaces).
+        changes: Vec<(Seq, Envelope)>,
     },
     /// A space reached `seq`.
     Poke {

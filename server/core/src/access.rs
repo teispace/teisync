@@ -1,7 +1,7 @@
 //! Who may read and write a space.
 
+use teisync_client::Envelope;
 use teisync_foundation::ErrorKind;
-use teisync_merge::ChangeSet;
 use teisync_storage::{Member, MemberState, SpaceInfo, SpaceMode};
 
 /// Manages the space and its members.
@@ -15,12 +15,13 @@ pub const ROLE_READER: u16 = 3;
 pub trait Access: Send + Sync {
     /// Whether this membership (or none) may read the space's log.
     fn can_read(&self, space: &SpaceInfo, member: Option<&Member>) -> bool;
-    /// Whether an active member may write this change; the error is the refusal sent back.
+    /// Whether an active member may write this change; the error is the refusal sent back. In private spaces the
+    /// change is sealed, so only its header can be checked.
     fn can_write(
         &self,
         space: &SpaceInfo,
         member: Option<&Member>,
-        change: &ChangeSet,
+        change: &Envelope,
     ) -> Result<(), (ErrorKind, String)>;
 }
 
@@ -37,7 +38,7 @@ impl Access for MemberAccess {
         &self,
         space: &SpaceInfo,
         member: Option<&Member>,
-        _change: &ChangeSet,
+        _change: &Envelope,
     ) -> Result<(), (ErrorKind, String)> {
         if space.mode == SpaceMode::Server {
             return Err((ErrorKind::Forbidden, "only the server writes this space".into()));

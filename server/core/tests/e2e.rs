@@ -1,14 +1,19 @@
-//! Two devices sync through the real server on SQLite, with every message as frame bytes.
+//! Devices sync through the real server on SQLite, with every message as frame bytes: readable spaces, and
+//! private spaces whose changes the server only ever holds sealed.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use teisync_client::{Action, Event, Incoming, Outgoing, PushOutcome, SyncEngine, SyncStatus};
-use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceId, TenantId, Value};
+use teisync_client::{
+    Action, Envelope, Event, Incoming, MemoryKeyring, Outgoing, PushOutcome, SyncEngine, SyncStatus, seal,
+};
+use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, Seq, SpaceId, TenantId, Value};
 use teisync_schema::Schema;
-use teisync_server_core::{ROLE_ADMIN, ROLE_READER, Server, Session};
-use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
+use teisync_server_core::{DeviceRegistry, ROLE_ADMIN, ROLE_READER, Server, Session};
+use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
 use teisync_wire::{ClientCodec, ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -50,12 +55,22 @@ struct Device {
     inbox: Vec<Vec<u8>>,
 }
 
+/// The server's device keys (what a stored registry will hold, #29).
+#[derive(Default)]
+struct Registry(Mutex<HashMap<DeviceId, SignPublic>>);
+impl DeviceRegistry for Registry {
+    fn signing_key(&self, _: TenantId, _: AccountId, device: DeviceId) -> Option<SignPublic> {
+        self.0.lock().unwrap().get(&device).copied()
+    }
+}
+
 struct World {
     _db: TempDb,
     tenant: TenantId,
     server: Server<SqliteStore>,
     devs: Vec<Device>,
     clock: Arc<AtomicU64>,
+    registry: Arc<Registry>,
 }
 
 impl World {
@@ -65,7 +80,9 @@ impl World {
         let store = SqliteStore::open(&db.0).await.unwrap();
         store.migrate().await.unwrap();
         let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
-        let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(Wall(clock.clone())));
+        let registry = Arc::new(Registry::default());
+        let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(Wall(clock.clone())))
+            .with_devices(registry.clone());
         let devs = accounts
             .iter()
             .enumerate()
@@ -80,7 +97,34 @@ impl World {
                 inbox: vec![],
             })
             .collect();
-        Self { _db: db, tenant: TenantId::new_random(), server, devs, clock }
+        Self { _db: db, tenant: TenantId::new_random(), server, devs, clock, registry }
+    }
+
+    /// Makes `space` private: every device gets signing keys (registered with the server) and a keyring that
+    /// knows every device; those marked in `with_key` also get the epoch key.
+    fn private(&mut self, space: SpaceId, key: &EpochKey, with_key: &[bool]) -> Vec<Arc<MemoryKeyring>> {
+        let keys: Vec<_> = self.devs.iter().map(|_| Arc::new(DeviceKeys::generate().unwrap())).collect();
+        let rings: Vec<_> = keys.iter().map(|k| Arc::new(MemoryKeyring::new(Some(k.clone())))).collect();
+        for (i, ring) in rings.iter().enumerate() {
+            ring.set_private(space);
+            if with_key[i] {
+                ring.add_epoch(key.clone());
+            }
+            for (d, k) in self.devs.iter().zip(&keys) {
+                ring.add_device(space, d.store.device_id(), k.public().sign);
+            }
+            let id = self.devs[i].store.device_id();
+            self.registry.0.lock().unwrap().insert(id, keys[i].public().sign);
+            self.devs[i].engine = SyncEngine::new(i as u64 + 1).with_keyring(ring.clone());
+        }
+        rings
+    }
+
+    /// Every change body the server stored for `space`.
+    async fn stored_bodies(&self, space: SpaceId) -> Vec<Vec<u8>> {
+        let limit = Limit { rows: 1000, bytes: 1 << 24 };
+        let page = self.server.store().changes_after(self.tenant, space, Seq::ZERO, limit).await.unwrap();
+        page.changes.into_iter().map(|c| c.body).collect()
     }
 
     async fn space(&self, mode: SpaceMode, members: Vec<Member>) -> SpaceId {
@@ -265,8 +309,159 @@ async fn readers_and_strangers_are_refused() {
     let change = w.devs[0].store.pending(space, 10).unwrap();
     assert_eq!(change.len(), 1);
     let session = w.devs[0].session.clone().unwrap();
+    let change: Vec<Envelope> = change.into_iter().map(Envelope::Plain).collect();
     let first = w.server.push(&session, space, change.clone()).await.unwrap();
     let again = w.server.push(&session, space, change).await.unwrap();
     let Incoming::PushResult { results, .. } = again.reply else { panic!() };
     assert_eq!(results, vec![(cs, PushOutcome::Duplicate(first.head))]);
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+async fn offline_edits(w: &mut World, space: SpaceId, note: teisync_foundation::RecordId) {
+    for d in &mut w.devs {
+        d.online = false;
+        d.engine.handle(&mut d.store, 20_000, Event::Disconnected).unwrap();
+        d.session = None;
+    }
+    w.clock.store(30_000, Ordering::Relaxed);
+    w.devs[0].store.write(space, |x| x.add("note", note, "stars", 2)).unwrap();
+    w.clock.store(31_000, Ordering::Relaxed);
+    w.devs[1]
+        .store
+        .write(space, |x| {
+            x.add("note", note, "stars", 3)?;
+            x.set("note", note, "body", "MIDNIGHT-PASS-ROUTE")
+        })
+        .unwrap();
+    w.clock.store(40_000, Ordering::Relaxed);
+    for i in 0..2 {
+        w.devs[i].online = true;
+        w.devs[i].server = ServerCodec::new();
+        w.act(i, Event::Tick).await;
+    }
+    w.act(0, Event::Tick).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_space_converges_and_the_server_holds_ciphertext_only() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account]).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]);
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+
+    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "SECRET-RIDE-NOTE".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("SECRET-RIDE-NOTE"));
+
+    offline_edits(&mut w, space, note).await;
+    for d in &w.devs {
+        let row = d.store.get(space, "note", note).unwrap().unwrap();
+        assert_eq!((row.get("stars"), row.get("body")), (Value::I64(5), Value::from("MIDNIGHT-PASS-ROUTE")));
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![]);
+        assert_eq!(d.store.quarantined().unwrap(), vec![]);
+    }
+
+    // The server ordered three sealed changes, never saw the values and materialised nothing.
+    let bodies = w.stored_bodies(space).await;
+    assert_eq!(bodies.len(), 3);
+    for b in &bodies {
+        assert!(!contains(b, "SECRET-RIDE-NOTE") && !contains(b, "MIDNIGHT-PASS-ROUTE"));
+        assert!(postcard::from_bytes::<teisync_crypto::sealed::SealedChange>(b).is_ok());
+    }
+    let page =
+        w.server.store().snapshot_page(w.tenant, space, teisync_foundation::CollectionId(1), None, 10).await.unwrap();
+    assert_eq!(page.records.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_without_the_key_quarantines_and_catches_up_when_it_arrives() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account]).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    let key = EpochKey::generate(space, 1).unwrap();
+    let rings = w.private(space, &key, &[true, false]);
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+
+    // Device 1 can't open device 0's changes: they wait in quarantine and the stream goes on.
+    let (a, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "a".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    let (b, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "b".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].engine.status(), SyncStatus::Live);
+    assert!(w.devs[1].store.get(space, "note", a).unwrap().is_none());
+    assert_eq!(w.devs[1].store.quarantined().unwrap().len(), 2);
+    assert_eq!(w.devs[1].store.applied_seq(space).unwrap(), Seq(2));
+
+    // Nor can it seal: its own write stays pending.
+    let (c, _) = w.devs[1].store.write(space, |x| x.create("note", [("body", "c".into())])).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.pending(space, 10).unwrap().len(), 1);
+
+    // The key arrives: the quarantine opens and the pending write goes up.
+    rings[1].add_epoch(key);
+    w.act(1, Event::KeysChanged).await;
+    assert_eq!(w.devs[1].store.quarantined().unwrap(), vec![]);
+    assert_eq!(w.devs[1].store.pending(space, 10).unwrap(), vec![]);
+    for (d, n) in [(1, a), (1, b), (0, c)] {
+        assert!(w.devs[d].store.get(space, "note", n).unwrap().is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tampered_or_misplaced_envelopes_are_refused() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account]).await;
+    let member = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let space = w.space(SpaceMode::Private, member()).await;
+    let readable = w.space(SpaceMode::Readable, member()).await;
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]);
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let session = w.devs[0].session.clone().unwrap();
+    let schema = Schema::from_toml(SCHEMA).unwrap();
+    let refused = |p: teisync_server_core::Pushed| {
+        let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+        assert!(
+            matches!(results[0].1, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, .. }),
+            "{results:?}"
+        );
+    };
+
+    // The server refuses a sealed change whose ciphertext was changed after signing.
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "x".into())])).unwrap();
+    let cs = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let Envelope::Sealed(mut bad) = seal(cs.clone(), rings[0].as_ref(), &schema).unwrap() else { panic!() };
+    bad.ciphertext[0] ^= 1;
+    refused(w.server.push(&session, space, vec![Envelope::Sealed(bad)]).await.unwrap());
+
+    // A plain change in a private space, and a sealed one in a readable space.
+    let mut plain = cs.clone();
+    plain.device_seq = teisync_foundation::DeviceSeq(2);
+    plain.change_id = teisync_foundation::ChangeId::new_random();
+    refused(w.server.push(&session, space, vec![Envelope::Plain(plain)]).await.unwrap());
+    rings[0].add_epoch(EpochKey::generate(readable, 1).unwrap());
+    w.devs[0].store.write(readable, |x| x.create("note", [("body", "y".into())])).unwrap();
+    let other = w.devs[0].store.pending(readable, 1).unwrap().remove(0);
+    refused(w.server.push(&session, readable, vec![seal(other, rings[0].as_ref(), &schema).unwrap()]).await.unwrap());
+
+    // A receiving device refuses a tampered change the server let through, and the stream goes on.
+    let Envelope::Sealed(mut bad) = seal(cs, rings[0].as_ref(), &schema).unwrap() else { panic!() };
+    bad.ciphertext[0] ^= 1;
+    let have = w.devs[1].store.applied_seq(space).unwrap();
+    let next = Seq(have.0 + 1);
+    let run = Incoming::Changes { space, after: have, changes: vec![(next, Envelope::Sealed(bad))] };
+    w.act(1, Event::Received(run)).await;
+    let q = w.devs[1].store.quarantined().unwrap();
+    assert_eq!(q.len(), 1);
+    assert!(q[0].reason.contains("signature"), "{}", q[0].reason);
+    assert_eq!(w.devs[1].store.applied_seq(space).unwrap(), next);
+    assert_eq!(w.devs[1].engine.status(), SyncStatus::Live);
 }

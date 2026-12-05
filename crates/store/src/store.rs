@@ -16,6 +16,22 @@ use crate::{StoreError, engine};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
+/// A remote change this device couldn't open, held until it can (design §7: a missing epoch key or a bad
+/// signature must not stop the stream).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Quarantined {
+    /// Its space.
+    pub space: SpaceId,
+    /// Its seq in the space's log.
+    pub seq: Seq,
+    /// Its change id.
+    pub change_id: ChangeId,
+    /// Why it couldn't be opened.
+    pub reason: String,
+    /// The envelope as it arrived (opaque to the store).
+    pub body: Vec<u8>,
+}
+
 /// One account's local database.
 pub struct Store {
     pub(crate) conn: Connection,
@@ -138,8 +154,42 @@ impl Store {
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the
     /// base; others apply to both base and visible state. Already-applied changes are skipped.
+    /// A change applied here leaves the quarantine if it was there.
     pub fn apply_remote(&mut self, space: SpaceId, changes: &[(Seq, ChangeSet)]) -> Result<ChangeTags, StoreError> {
-        self.apply_changes(space, changes, true)
+        self.apply_changes(space, changes, &[], true)
+    }
+
+    /// Like [`Store::apply_remote`], and in the same transaction puts the changes of the run this device couldn't
+    /// open into quarantine. The applied seq moves past them, so the stream goes on; they are applied later with
+    /// [`Store::apply_remote`] once they open (a key arrived).
+    pub fn apply_remote_quarantining(
+        &mut self,
+        space: SpaceId,
+        changes: &[(Seq, ChangeSet)],
+        quarantine: &[Quarantined],
+    ) -> Result<ChangeTags, StoreError> {
+        self.apply_changes(space, changes, quarantine, true)
+    }
+
+    /// Changes in quarantine, oldest first.
+    pub fn quarantined(&self) -> Result<Vec<Quarantined>, StoreError> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT space, seq, change_id, reason, body FROM _ts_quarantine ORDER BY space, seq")?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.map(|r| {
+            let (space, seq, change, reason, body) = r?;
+            Ok(Quarantined {
+                space: SpaceId::from_slice(&space).ok_or_else(|| StoreError::Corrupt("space id".into()))?,
+                seq: Seq(seq as u64),
+                change_id: ChangeId::from_slice(&change).ok_or_else(|| StoreError::Corrupt("change id".into()))?,
+                reason,
+                body,
+            })
+        })
+        .collect()
     }
 
     /// `advance`: the changes come from the ordered stream, so the applied seq moves. An ack doesn't move it: the
@@ -148,6 +198,7 @@ impl Store {
         &mut self,
         space: SpaceId,
         changes: &[(Seq, ChangeSet)],
+        quarantine: &[Quarantined],
         advance: bool,
     ) -> Result<ChangeTags, StoreError> {
         let wall = self.wall.now_ms();
@@ -157,6 +208,14 @@ impl Store {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance)?);
+            tx.execute("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
+        }
+        for q in quarantine {
+            tx.execute(
+                "INSERT OR REPLACE INTO _ts_quarantine (change_id, space, seq, reason, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![q.change_id.as_bytes(), space.as_bytes(), q.seq.0 as i64, q.reason, q.body],
+            )?;
+            advance_seq(&tx, space, q.seq)?;
         }
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
@@ -167,7 +226,7 @@ impl Store {
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
         let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
-        self.apply_changes(space, &[(seq, cs)], false).map(|_| ())
+        self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
