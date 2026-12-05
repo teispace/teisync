@@ -1,0 +1,59 @@
+//! The HTTP side: the WebSocket route and a health check.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use teisync_auth::Authenticator;
+use teisync_bus::Bus;
+use teisync_storage::SyncStore;
+use tokio::sync::mpsc;
+
+use crate::{Gateway, SEND_QUEUE};
+
+/// The largest frame a device may send (the server's push limit plus framing).
+pub const MAX_FRAME_BYTES: usize = 8 << 20;
+
+/// The routes: `GET /v1/sync` (WebSocket, subprotocol `teisync.v1`) and `GET /healthz`.
+pub fn router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> Router {
+    Router::new().route("/v1/sync", get(upgrade::<S, A, B>)).route("/healthz", get(|| async { "ok" })).with_state(gw)
+}
+
+async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.protocols(["teisync.v1"]).max_message_size(MAX_FRAME_BYTES).on_upgrade(move |socket| pump(gw, socket))
+}
+
+/// Moves frames between the socket and the connection task.
+async fn pump<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>, mut socket: WebSocket) {
+    let (in_tx, in_rx) = mpsc::channel(SEND_QUEUE);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
+    let conn = tokio::spawn(async move { gw.serve(in_rx, out_tx).await });
+    loop {
+        tokio::select! {
+            out = out_rx.recv() => {
+                let Some(bytes) = out else { break };
+                if socket.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Binary(b))) => {
+                    if in_tx.send(b.to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    drop(in_tx);
+    conn.abort();
+    let _ = socket.send(Message::Close(None)).await;
+}
