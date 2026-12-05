@@ -432,7 +432,9 @@ impl SyncStore for SqliteStore {
         now_ms: i64,
     ) -> Result<DeviceRegistration, StoreError> {
         call(&self.writer, move |conn| {
-            let tx = conn.transaction().db()?;
+            // Immediate: it reads, then writes. A deferred transaction would have to upgrade its lock, and with a
+            // second process on the same file that upgrade fails with SQLITE_BUSY instead of waiting.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             tx.execute(
                 "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT DO NOTHING",

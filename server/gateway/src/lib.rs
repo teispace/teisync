@@ -13,6 +13,7 @@
 //! 5. closes with `Unauthorized` when the token expires.
 
 mod devices;
+mod ephemeral;
 mod files;
 mod http;
 mod keys;
@@ -31,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::{Incoming, Outgoing};
+use teisync_client::{About, Incoming, Outgoing};
 use teisync_foundation::{Clock, ErrorKind, SpaceId, Value};
 use teisync_server_core::{KeyPosted, Pushed, Server, Session};
 use teisync_storage::SyncStore;
@@ -120,7 +121,12 @@ impl Conn {
     }
 
     async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
-        self.send(vec![Incoming::Error { kind, message: message.into() }]).await;
+        self.send(vec![Incoming::Error { kind, message: message.into(), about: None }]).await;
+    }
+
+    /// An error about one request; the connection stays open.
+    async fn error_about(&mut self, kind: ErrorKind, message: impl Into<String>, about: Option<About>) {
+        self.send(vec![Incoming::Error { kind, message: message.into(), about }]).await;
     }
 }
 
@@ -170,6 +176,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(SEND_QUEUE);
         let mut windows = LiveWindows::default();
+        let mut eph =
+            ephemeral::Ephemerals::new(self.bus.clone(), session.tenant, session.device, session.account, conn.epoch);
 
         // 3–5.
         let expires = tokio::time::Instant::now()
@@ -178,7 +186,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
-                    if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx).await {
+                    if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx, &mut eph).await {
                         return;
                     }
                 }
@@ -258,6 +266,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         bytes: &[u8],
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
+        eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
         let msg = match decode_frame(bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())) {
             Ok(Some(ClientFrame::Msg(m))) => m,
@@ -271,6 +280,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return false;
             }
         };
+        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
+            return match self.server.ephemeral(session, space, &channel, payload, ttl_ms).await {
+                Ok((out, declared)) => {
+                    // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
+                    if eph.allow(space, &channel, declared.per_second) {
+                        eph.fan_out(space, out).await;
+                    }
+                    true
+                }
+                Err(e) => {
+                    conn.error_about(e.kind(), e.to_string(), Some(About::Ephemeral(space))).await;
+                    true
+                }
+            };
+        }
         let wanted = match &msg {
             Outgoing::Subscribe { id, stream, params } => Some((*id, stream.clone(), params.clone())),
             Outgoing::Unsubscribe { id } => {
@@ -281,6 +305,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
             _ => None,
         };
+        let about = msg.about();
         match self.server.handle(session, msg).await {
             Ok((replies, pushed)) => {
                 if let Some((id, stream, params)) = wanted
@@ -305,7 +330,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 ok
             }
             Err(e) => {
-                conn.error(e.kind(), e.to_string()).await;
+                conn.error_about(e.kind(), e.to_string(), about).await;
                 true
             }
         }

@@ -149,7 +149,7 @@ impl World {
                 let session = self.devs[i].session.clone().unwrap();
                 match self.server.handle(&session, m).await {
                     Ok(r) => r,
-                    Err(e) => (vec![Incoming::Error { kind: e.kind(), message: e.to_string() }], None),
+                    Err(e) => (vec![Incoming::Error { kind: e.kind(), message: e.to_string(), about: None }], None),
                 }
             }
         };

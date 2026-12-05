@@ -33,6 +33,7 @@
 //! keeps one connection to the server, pushes the outbox, pulls other devices' changes and reconnects with backoff.
 
 mod driver;
+mod ephemeral;
 #[cfg(feature = "files")]
 mod files;
 #[cfg(feature = "http")]
@@ -44,11 +45,13 @@ mod transport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use ephemeral::Ephemeral;
 #[cfg(feature = "files")]
 pub use files::{FileMode, FilesConfig};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, TenantId, Value,
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode,
+    SpaceStatus, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Window, Writer};
@@ -130,6 +133,7 @@ pub struct Config {
     clock: Arc<dyn Clock>,
     account: Option<Arc<keys::AccountKeys>>,
     server: Option<String>,
+    window_ttl: std::time::Duration,
     #[cfg(feature = "files")]
     files: Option<FilesConfig>,
 }
@@ -151,9 +155,18 @@ impl Config {
             clock: Arc::new(SystemClock),
             account: None,
             server: None,
+            window_ttl: std::time::Duration::from_millis(teisync_store::WINDOW_TTL_MS),
             #[cfg(feature = "files")]
             files: None,
         }
+    }
+
+    /// How long a record from a window (a feed post, say) stays on the device after no window lists it, so it still
+    /// reads offline once the feed moves on. Default 7 days; records in spaces synced in full are never evicted.
+    #[must_use]
+    pub fn window_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.window_ttl = ttl;
+        self
     }
 
     /// The signed-in account's keys, for private spaces. The host keeps the account root key in the platform's
@@ -219,6 +232,12 @@ impl Config {
 /// Commands for the background task.
 #[derive(Debug)]
 pub(crate) enum Cmd {
+    Ephemeral {
+        space: SpaceId,
+        channel: String,
+        payload: Vec<u8>,
+        ttl_ms: u32,
+    },
     Start,
     Stop,
     Wrote(SpaceId),
@@ -271,6 +290,9 @@ pub struct Client {
     cmds: mpsc::UnboundedSender<Cmd>,
     status: watch::Receiver<SyncStatus>,
     changes: broadcast::Sender<ChangeTags>,
+    ephemeral: broadcast::Sender<Ephemeral>,
+    presence: ephemeral::Presence,
+    clock: ephemeral::Now,
     #[cfg(feature = "files")]
     files: Option<Arc<files::Files>>,
     ring: Option<Arc<teisync_client::StoreKeyring>>,
@@ -286,6 +308,7 @@ impl Client {
             Some(p) => Store::open(p, config.schema.clone(), config.clock.clone())?,
             None => Store::open_in_memory(config.schema.clone(), config.clock.clone())?,
         };
+        store.set_window_ttl(u64::try_from(config.window_ttl.as_millis()).unwrap_or(u64::MAX));
         let (changes, _) = broadcast::channel(256);
         let tx = changes.clone();
         store.on_change(move |tags| {
@@ -304,6 +327,8 @@ impl Client {
         if let Some(r) = &ring {
             engine = engine.with_keyring(Arc::new(Ring { inner: r.clone(), changed: keys_changed.clone() }));
         }
+        let (eph_tx, _) = broadcast::channel(256);
+        let presence = ephemeral::Presence::default();
         let d = driver::Driver::new(
             store.clone(),
             Arc::new(transport),
@@ -312,6 +337,7 @@ impl Client {
             &config.token,
             &config.build,
             status_tx,
+            (eph_tx.clone(), presence.clone()),
         );
         #[cfg(feature = "private")]
         let keys = match (&ring, &config.server) {
@@ -345,6 +371,9 @@ impl Client {
             cmds,
             status,
             changes,
+            ephemeral: eph_tx,
+            presence,
+            clock: ephemeral::Now(config.clock.clone()),
             #[cfg(feature = "files")]
             files,
             ring,
@@ -414,6 +443,17 @@ impl Client {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)
     }
 
+    /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.
+    /// Refreshed at every handshake: read it again when [`Client::status`] turns live.
+    pub fn spaces(&self) -> Result<Vec<SpaceGrant>, Error> {
+        self.read(Store::grants)
+    }
+
+    /// The signed-in account, once the server has told it (after the first connection).
+    pub fn account(&self) -> Result<Option<AccountId>, Error> {
+        self.read(Store::account)
+    }
+
     /// Subscribes to a server stream, such as a ranked feed or a post's comments (design §6.4). The window is kept
     /// on this device and read with [`Client::window`], offline too; [`Client::changes`] tells when it changes.
     pub fn subscribe(&self, stream: &str, params: &std::collections::BTreeMap<String, Value>) -> Result<u64, Error> {
@@ -448,6 +488,25 @@ impl Client {
     /// these collections).
     pub fn changes(&self) -> broadcast::Receiver<ChangeTags> {
         self.changes.subscribe()
+    }
+
+    /// Sends an ephemeral message on a channel the schema declares (presence, typing, live location) to the
+    /// space's connected members. Never stored, sealed in private spaces, dropped when offline (it would be stale).
+    /// `ttl_ms` 0 uses the channel's own. The server enforces the channel's size and rate.
+    pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
+        let payload = ephemeral::encode(value);
+        let _ = self.cmds.send(Cmd::Ephemeral { space, channel: channel.to_owned(), payload, ttl_ms });
+    }
+
+    /// Other devices' ephemeral messages as they arrive (a `None` value: that device left).
+    pub fn ephemeral(&self) -> broadcast::Receiver<Ephemeral> {
+        self.ephemeral.subscribe()
+    }
+
+    /// Who is present in `space` on `channel` now: each device's latest message that hasn't expired, newest first.
+    /// Empty while offline.
+    pub fn presence(&self, space: SpaceId, channel: &str) -> Vec<Ephemeral> {
+        self.presence.get(space, channel, self.clock.0.now_ms())
     }
 
     fn ring(&self) -> Result<&teisync_client::StoreKeyring, Error> {

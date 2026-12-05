@@ -6,7 +6,7 @@ use serde::Deserialize;
 use teisync_foundation::{CollectionId, ErrorKind, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
-use crate::model::{Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
+use crate::model::{Channel, Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
 
 /// Why a schema was refused. Every message names the collection and field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,7 +33,38 @@ struct RawSchema {
     version: u32,
     #[serde(default)]
     collections: BTreeMap<String, RawCollection>,
+    #[serde(default)]
+    channels: BTreeMap<String, RawChannel>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChannel {
+    #[serde(default = "default_channel_bytes")]
+    max_bytes: u32,
+    #[serde(default = "default_channel_rate")]
+    per_second: u32,
+    #[serde(default = "default_channel_ttl")]
+    ttl_ms: u32,
+}
+
+const fn default_channel_bytes() -> u32 {
+    1024
+}
+
+const fn default_channel_rate() -> u32 {
+    5
+}
+
+const fn default_channel_ttl() -> u32 {
+    30_000
+}
+
+/// The most a channel may allow: ephemeral messages are small and short-lived by design.
+/// Sealed and framed, a message must stay under the bus's inline limit (4 KiB).
+const CHANNEL_MAX_BYTES: u32 = 3 * 1024;
+const CHANNEL_MAX_RATE: u32 = 50;
+const CHANNEL_MAX_TTL_MS: u32 = 10 * 60 * 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,7 +207,26 @@ impl Schema {
                 },
             );
         }
-        Ok(Schema { version: raw.version, collections })
+        let mut channels = BTreeMap::new();
+        for (name, rc) in &raw.channels {
+            if !is_ident(name) {
+                return Err(bad(format!("channel name `{name}` must be lower_snake_case, 1–48 characters")));
+            }
+            if rc.max_bytes == 0 || rc.max_bytes > CHANNEL_MAX_BYTES {
+                return Err(bad(format!("channel `{name}`: max_bytes must be 1–{CHANNEL_MAX_BYTES}")));
+            }
+            if rc.per_second == 0 || rc.per_second > CHANNEL_MAX_RATE {
+                return Err(bad(format!("channel `{name}`: per_second must be 1–{CHANNEL_MAX_RATE}")));
+            }
+            if rc.ttl_ms == 0 || rc.ttl_ms > CHANNEL_MAX_TTL_MS {
+                return Err(bad(format!("channel `{name}`: ttl_ms must be 1–{CHANNEL_MAX_TTL_MS}")));
+            }
+            channels.insert(
+                name.clone(),
+                Channel { name: name.clone(), max_bytes: rc.max_bytes, per_second: rc.per_second, ttl_ms: rc.ttl_ms },
+            );
+        }
+        Ok(Schema { version: raw.version, collections, channels })
     }
 }
 
@@ -410,6 +460,28 @@ colour="red""#,
         for (text, want) in cases {
             let err = Schema::from_toml(text).unwrap_err().to_string();
             assert!(err.contains(want), "{err} should mention {want}");
+        }
+    }
+
+    #[test]
+    fn channels_are_declared_with_limits() {
+        let s = Schema::from_toml(
+            "version = 1\n[channels.location]\nmax_bytes = 256\nper_second = 2\nttl_ms = 60000\n[channels.typing]\n",
+        )
+        .unwrap();
+        let loc = &s.channels["location"];
+        assert_eq!((loc.max_bytes, loc.per_second, loc.ttl_ms), (256, 2, 60_000));
+        let typing = &s.channels["typing"];
+        assert_eq!((typing.max_bytes, typing.per_second, typing.ttl_ms), (1024, 5, 30_000), "defaults");
+        for bad in [
+            "version = 1\n[channels.Big]\n",
+            "version = 1\n[channels.x]\nmax_bytes = 0\n",
+            "version = 1\n[channels.x]\nmax_bytes = 99999\n",
+            "version = 1\n[channels.x]\nper_second = 500\n",
+            "version = 1\n[channels.x]\nttl_ms = 0\n",
+            "version = 1\n[channels.x]\nretain = true\n",
+        ] {
+            assert!(Schema::from_toml(bad).is_err(), "{bad}");
         }
     }
 }

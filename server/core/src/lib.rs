@@ -41,7 +41,8 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId, Value, within_drift,
+    AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceGrant, SpaceId, TenantId, Value,
+    within_drift,
 };
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
@@ -202,8 +203,8 @@ impl<S: SyncStore> Server<S> {
                 "the server's schema is older than the app's".into(),
             ));
         }
-        let mut spaces: Vec<SpaceId> =
-            self.store.account_spaces(tenant, account).await?.into_iter().map(|(s, _)| s).collect();
+        let memberships = self.store.account_spaces(tenant, account).await?;
+        let mut spaces: Vec<SpaceId> = memberships.iter().map(|(s, _)| *s).collect();
         if let Some(p) = &self.config.personal_space {
             let id = SpaceId::personal(tenant, account);
             if !spaces.contains(&id) {
@@ -224,7 +225,21 @@ impl<S: SyncStore> Server<S> {
         }
         let sign_key = self.store.device_key(tenant, account, *device).await?.map(SignPublic);
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
-        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), spaces: spaces.clone() }];
+        let mut grants = Vec::with_capacity(spaces.len());
+        for &space in &spaces {
+            let Some(info) = self.store.space(tenant, space).await? else { continue };
+            let role =
+                memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
+            grants.push(SpaceGrant {
+                space,
+                kind: info.kind,
+                mode: info.mode,
+                status: info.status,
+                role,
+                parent: info.parent,
+            });
+        }
+        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
             let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
             out.extend(self.pull(&session, space, after).await?);
@@ -253,8 +268,52 @@ impl<S: SyncStore> Server<S> {
             // Windows aren't live yet, so there is nothing to stop.
             Outgoing::Unsubscribe { .. } => Ok((vec![], None)),
             Outgoing::Hello { .. } => Err(CoreError::Protocol("hello was already sent")),
+            Outgoing::Ephemeral { .. } => Err(CoreError::Protocol("ephemeral messages go through Server::ephemeral")),
             _ => Err(CoreError::Protocol("unknown message")),
         }
+    }
+
+    /// Checks an ephemeral message (design §6.6) and stamps who sent it: the channel must be declared, the sender an
+    /// active member, the payload within the channel's size (sealed in private spaces). Returns the message to fan
+    /// out to the space and the channel, whose rate the transport enforces. Nothing is stored.
+    pub async fn ephemeral(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        channel: &str,
+        payload: Vec<u8>,
+        ttl_ms: u32,
+    ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
+        let declared = self
+            .schema
+            .as_ref()
+            .and_then(|s| s.channels.get(channel))
+            .cloned()
+            .ok_or_else(|| CoreError::Refused(ErrorKind::NotFound, format!("no channel {channel}")))?;
+        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        if !member.is_some_and(|m| m.state == MemberState::Active) {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        let room = declared.max_bytes as usize
+            + if info.mode == SpaceMode::Private { teisync_crypto::ephemeral::OVERHEAD } else { 0 };
+        if payload.len() > room {
+            return Err(CoreError::Refused(ErrorKind::TooLarge, format!("over {} bytes", declared.max_bytes)));
+        }
+        if info.mode == SpaceMode::Private && !payload.is_empty() && payload.len() < teisync_crypto::ephemeral::OVERHEAD
+        {
+            return Err(CoreError::Refused(ErrorKind::Invalid, "private spaces take sealed messages only".into()));
+        }
+        let ttl_ms = if ttl_ms == 0 { declared.ttl_ms } else { ttl_ms.min(declared.ttl_ms) };
+        let msg = Incoming::Ephemeral {
+            space,
+            channel: channel.to_owned(),
+            device: session.device,
+            account: session.account,
+            payload,
+            ttl_ms,
+        };
+        Ok((msg, declared))
     }
 
     /// Publishes a window (design §6.4): the ordered records stream `stream` shows under `key` (`""` for

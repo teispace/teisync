@@ -15,7 +15,7 @@ can be end-to-end encrypted. One core runs on iOS, Android, macOS, Windows, Linu
 - **Configurable, not forked.** Merge rules per field, load strategy per collection, roles per space, storage,
   auth, push and recovery methods are configuration.
 - **Never loses an accepted write.** Checked by deterministic simulation of devices and servers on every change.
-- **Self-hostable.** A Rust server on Postgres (or SQLite for a single node) with S3-compatible blob storage.
+- **Self-hostable.** A Rust server on Postgres or MySQL (or SQLite for a single node) with S3-compatible blob storage.
 - **Small and kind to batteries.** No polling; pushes coalesced; a compact client library.
 
 ## How it compares
