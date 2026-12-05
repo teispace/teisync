@@ -7,43 +7,70 @@ import com.google.protobuf.ByteString
 import com.google.protobuf.InvalidProtocolBufferException
 import com.google.protobuf.MessageLite
 import com.teispace.teisync.proto.client.v1.AccountCardReply
+import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AttachReply
+import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
+import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
+import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.ListReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OpenReply
+import com.teispace.teisync.proto.client.v1.PendingReply
+import com.teispace.teisync.proto.client.v1.PresenceReply
+import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
+import com.teispace.teisync.proto.client.v1.RecoverReply
+import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
+import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
+import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
+import com.teispace.teisync.proto.client.v1.accountRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
+import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
+import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
+import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
+import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
+import com.teispace.teisync.proto.client.v1.invitationsRequest
+import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.listRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
+import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.openRequest
+import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
+import com.teispace.teisync.proto.client.v1.pendingRequest
+import com.teispace.teisync.proto.client.v1.presenceRequest
+import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
+import com.teispace.teisync.proto.client.v1.recoverRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
+import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
+import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
+import com.teispace.teisync.proto.client.v1.spacesRequest
 import com.teispace.teisync.proto.client.v1.startPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.startRequest
 import com.teispace.teisync.proto.client.v1.statusRequest
@@ -81,6 +108,14 @@ public typealias UploadState = com.teispace.teisync.proto.client.v1.UploadState
 public typealias UploadPhase = com.teispace.teisync.proto.client.v1.UploadPhase
 public typealias Role = com.teispace.teisync.proto.client.v1.Role
 public typealias Member = com.teispace.teisync.proto.client.v1.Member
+public typealias Ephemeral = com.teispace.teisync.proto.client.v1.Ephemeral
+public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
+public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
+public typealias SpaceStatus = com.teispace.teisync.proto.client.v1.SpaceStatus
+public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
+public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
+public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
+public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 
 /** An account's card: [card] (encoded, to add the account to a space) and its [identity] key (to remove it). */
 public typealias AccountCard = AccountCardReply
@@ -116,7 +151,8 @@ private fun engineCancelled(): CancellationException = CancellationException("te
  * `wss://…/v1/sync`) null stays local. `apiUrl` is the server's base URL for its HTTP API
  * (`https://sync.example.com`), needed by private spaces and, unless `files.url` is set, files. `files` turns files
  * on. `accountRoot` (32 bytes) turns private spaces on: keep it in the Android Keystore and pass it at every open;
- * the engine keeps it in memory only.
+ * the engine keeps it in memory only. `windowTtlMs` is how long a record from a window stays on the device after no
+ * window lists it; null for the engine's default (7 days).
  * Close it with [close]: calls and streams in flight then end with a [CancellationException].
  *
  * Cancelling the coroutine of a call cancels the call in the engine. Each collection of a Flow opens its own
@@ -133,6 +169,7 @@ public class TeisyncClient(
     apiUrl: String? = null,
     files: FilesConfig? = null,
     accountRoot: ByteString? = null,
+    windowTtlMs: Long? = null,
 ) : AutoCloseable {
     /** Readers are native calls on the handle; [close] takes the write side so it never frees it under them. */
     private val lock = ReentrantReadWriteLock()
@@ -164,6 +201,7 @@ public class TeisyncClient(
                 }
             }
             this.accountRoot = accountRoot ?: ByteString.EMPTY
+            if (windowTtlMs != null) this.windowTtlMs = windowTtlMs
         }
         val out = LongArray(1)
         val reply = NativeBridge.open(request.toByteArray(), out)
@@ -334,6 +372,108 @@ public class TeisyncClient(
     public fun changes(): Flow<ChangesItem> =
         stream(Method.METHOD_CHANGES, changesRequest {}) { ChangesItem.parseFrom(it) }
 
+    /**
+     * Other devices' ephemeral messages as they arrive (a message without a value: that device left). An item with
+     * `lagged` set means the collector fell behind and messages were dropped.
+     */
+    public fun ephemeral(): Flow<EphemeralItem> =
+        stream(Method.METHOD_EPHEMERAL, ephemeralRequest {}) { EphemeralItem.parseFrom(it) }
+
+    // Ephemeral channels
+
+    /**
+     * Sends an ephemeral message on a [channel] the schema declares (presence, typing, live location) to the space's
+     * connected members. Never stored, sealed in private spaces, dropped when offline (it would be stale). [ttlMs] 0
+     * uses the channel's own. The server enforces the channel's size and rate.
+     */
+    public suspend fun send(space: ByteString, channel: String, value: Value, ttlMs: Int = 0) {
+        val request = sendRequest {
+            this.space = space
+            this.channel = channel
+            this.value = value
+            this.ttlMs = ttlMs
+        }
+        call(Method.METHOD_SEND, request)
+    }
+
+    /** Who is present in [space] on [channel] now: each device's latest unexpired message, newest first. */
+    public suspend fun presence(space: ByteString, channel: String): List<Ephemeral> {
+        val request = presenceRequest {
+            this.space = space
+            this.channel = channel
+        }
+        return PresenceReply.parseFrom(call(Method.METHOD_PRESENCE, request)).messagesList
+    }
+
+    // Account and grants
+
+    /**
+     * The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.
+     * Read it again when [status] turns live.
+     */
+    public suspend fun spaces(): List<SpaceGrant> =
+        SpacesReply.parseFrom(call(Method.METHOD_SPACES, spacesRequest {})).spacesList
+
+    /** The signed-in account (16 bytes), once the server has told it (after the first connection), else null. */
+    public suspend fun account(): ByteString? {
+        val account = AccountReply.parseFrom(call(Method.METHOD_ACCOUNT, accountRequest {})).account
+        return if (account.isEmpty) null else account
+    }
+
+    // Recovery
+
+    /** A new random recovery code, as the user writes it down (`XXXX-XXXX-…`). Show it once and never keep it. */
+    public suspend fun newRecoveryCode(): String =
+        RecoveryCodeReply.parseFrom(call(Method.METHOD_NEW_RECOVERY_CODE, newRecoveryCodeRequest {})).code
+
+    /**
+     * Reads a code the user typed (case, spaces and dashes don't matter) and returns it as written down; throws
+     * `ERROR_CODE_INVALID` when it isn't a code.
+     */
+    public suspend fun parseRecoveryCode(text: String): String =
+        RecoveryCodeReply.parseFrom(call(Method.METHOD_PARSE_RECOVERY_CODE, parseRecoveryCodeRequest { this.text = text })).code
+
+    /**
+     * Stores this account's root key on the server sealed under [code], so a new device can get the account back with
+     * [recover]. Saving again with a new code replaces the old one. Needs the network, `accountRoot` and `apiUrl`.
+     */
+    public suspend fun saveRecovery(code: String) {
+        call(Method.METHOD_SAVE_RECOVERY, saveRecoveryRequest { this.code = code })
+    }
+
+    /**
+     * Gets an account back on a new device: fetches the recovery envelope of the account [token] signs in as, from
+     * [url] (null for `apiUrl`), and opens it with [code]. Returns the account root key (32 bytes): keep it in the
+     * Android Keystore and open the client again with it. Throws `ERROR_CODE_NOT_FOUND` when the account saved none.
+     */
+    public suspend fun recover(code: String, token: String, url: String? = null): ByteString {
+        val request = recoverRequest {
+            this.code = code
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        return RecoverReply.parseFrom(call(Method.METHOD_RECOVER, request)).accountRoot
+    }
+
+    // Outbox
+
+    /** The changes waiting to upload, oldest first within each space: [space] null for every space, [limit] per space (0 for all). */
+    public suspend fun pending(space: ByteString? = null, limit: Int = 0): List<LocalChange> {
+        val request = pendingRequest {
+            this.space = space ?: ByteString.EMPTY
+            this.limit = limit
+        }
+        return PendingReply.parseFrom(call(Method.METHOD_PENDING, request)).changesList
+    }
+
+    /** The changes the server refused for good, with its code and reason. */
+    public suspend fun couldntSync(): List<CouldntSync> =
+        CouldntSyncReply.parseFrom(call(Method.METHOD_COULDNT_SYNC, couldntSyncRequest {})).changesList
+
+    /** Changes from the server this device couldn't open (a missing key, a bad signature). */
+    public suspend fun quarantined(): List<Quarantined> =
+        QuarantinedReply.parseFrom(call(Method.METHOD_QUARANTINED, quarantinedRequest {})).changesList
+
     /** Every live entry of a kv collection in a space, in key order. */
     public suspend fun kvEntries(space: ByteString, collection: String): List<KvEntry> {
         val request = kvEntriesRequest {
@@ -395,6 +535,27 @@ public class TeisyncClient(
             if (name != null) this.name = name
         }
         return AttachReply.parseFrom(call(Method.METHOD_ATTACH, request)).value
+    }
+
+    /**
+     * Attaches the file at [path] like [attach], without reading it into memory: it is sealed and staged chunk by
+     * chunk, so a large video costs one chunk of memory. Needs `files` at open.
+     */
+    public suspend fun attachPath(
+        space: ByteString,
+        path: String,
+        mediaType: String,
+        mode: FileMode = FileMode.FILE_MODE_SEALED,
+        name: String? = null,
+    ): Value {
+        val request = attachPathRequest {
+            this.space = space
+            this.path = path
+            this.mode = mode
+            this.mediaType = mediaType
+            if (name != null) this.name = name
+        }
+        return AttachReply.parseFrom(call(Method.METHOD_ATTACH_PATH, request)).value
     }
 
     /** A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked. */
@@ -462,6 +623,42 @@ public class TeisyncClient(
             if (identity != null) this.identity = identity else if (account != null) this.account = account
         }
         call(Method.METHOD_REMOVE_MEMBER, request)
+    }
+
+    /**
+     * Invites an account to [space] with [role], by its [card] or its [account] id (exactly one). It joins only when
+     * it accepts; until then it reads nothing and isn't a member. With [history] it reads everything written before
+     * too once it accepts. Only an admin can.
+     */
+    public suspend fun invite(
+        space: ByteString,
+        role: Role,
+        card: ByteString? = null,
+        account: ByteString? = null,
+        history: Boolean = true,
+    ) {
+        require((card == null) != (account == null)) { "pass a card or an account" }
+        val request = inviteRequest {
+            this.space = space
+            this.role = role
+            this.history = history
+            if (card != null) this.card = card else if (account != null) this.account = account
+        }
+        call(Method.METHOD_INVITE, request)
+    }
+
+    /** The private spaces this account is invited to and hasn't answered, as this device knows them. */
+    public suspend fun invitations(): List<Invitation> =
+        InvitationsReply.parseFrom(call(Method.METHOD_INVITATIONS, invitationsRequest {})).invitationsList
+
+    /** Accepts the invitation to [space]: this account becomes a member and the space syncs. Needs the network. */
+    public suspend fun accept(space: ByteString) {
+        call(Method.METHOD_ACCEPT, acceptRequest { this.space = space })
+    }
+
+    /** Declines the invitation to [space]. Needs the network. */
+    public suspend fun decline(space: ByteString) {
+        call(Method.METHOD_DECLINE, declineRequest { this.space = space })
     }
 
     // Derived ids

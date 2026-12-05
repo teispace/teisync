@@ -1,9 +1,11 @@
 package com.teispace.teisync
 
 import com.google.protobuf.ByteString
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -333,6 +335,89 @@ class TeisyncClientTest {
             assertEquals(16, personal.size())
             assertFalse(personal == account)
             assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
+        }
+    }
+
+    private suspend fun assertInvalid(block: suspend () -> Unit) {
+        try {
+            block()
+            fail("expected ERROR_CODE_INVALID")
+        } catch (e: TeisyncException) {
+            assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+        }
+    }
+
+    @Test
+    fun ephemeralGrantsAndRecoveryOffline() = test {
+        val client = TeisyncClient(schema, windowTtlMs = 60_000)
+        val space = newSpace()
+        // Never connected: no grants, no account, nobody present; a send while offline is dropped.
+        assertTrue(client.spaces().isEmpty())
+        assertNull(client.account())
+        client.send(space, "location", Values.text("27.7,85.3"))
+        assertTrue(client.presence(space, "location").isEmpty())
+
+        val code = client.newRecoveryCode()
+        assertEquals(26 + 6, code.length)
+        assertEquals(code, client.parseRecoveryCode(code.lowercase().replace('-', ' ')))
+        assertInvalid { client.parseRecoveryCode("not a code") }
+        assertInvalid { client.saveRecovery(code) }
+        assertInvalid { client.recover(code, "token") }
+
+        // The ephemeral flow ends with a CancellationException when the client closes.
+        val heard = async(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                client.ephemeral().first()
+                fail("nothing is heard offline")
+            } catch (_: CancellationException) {
+            }
+        }
+        client.close()
+        heard.await()
+    }
+
+    @Test
+    fun invitationsNeedAnAccountAndAServer() = test {
+        val space = newSpace()
+        TeisyncClient(schema).use { assertInvalid { it.invitations() } }
+        TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 9 })).use { client ->
+            assertTrue(client.invitations().isEmpty())
+            val card = client.accountCard()
+            assertInvalid { client.invite(space, Role.ROLE_READER, card = card.card, history = false) }
+            assertInvalid { client.accept(space) }
+            assertInvalid { client.decline(space) }
+        }
+    }
+
+    @Test
+    fun outboxAndAttachFromAPath() = test {
+        val dir = createTempDirectory("teisync-kt").toFile()
+        try {
+            TeisyncClient(schema, files = FilesConfig(File(dir, "files").path, "http://127.0.0.1:9")).use { client ->
+                val space = newSpace()
+                val reply = client.write(
+                    space,
+                    listOf(Ops.create("note", mapOf("body" to Values.text("waiting")))),
+                    mutation("note.add", 1),
+                )
+                val pending = client.pending()
+                assertEquals(1, pending.size)
+                assertEquals(reply.changeId, pending[0].changeId)
+                assertEquals("note", pending[0].getRecords(0).collection)
+                assertEquals(reply.createdList, pending[0].getRecords(0).idsList)
+                assertEquals("note.add", pending[0].mutation.name)
+                assertTrue(client.pending(newSpace(), limit = 5).isEmpty())
+                assertTrue(client.couldntSync().isEmpty())
+                assertTrue(client.quarantined().isEmpty())
+
+                val clip = ByteArray(120_000) { (it % 249).toByte() }
+                val file = File(dir, "clip.bin").apply { writeBytes(clip) }
+                val value = client.attachPath(space, file.path, "video/mp4", name = "clip.bin")
+                assertTrue(client.fetch(value).toByteArray().contentEquals(clip))
+                assertInvalid { client.attachPath(space, File(dir, "nope").path, "x/y") }
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

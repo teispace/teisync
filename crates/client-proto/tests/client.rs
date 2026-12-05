@@ -46,6 +46,23 @@ fn method_ids_are_frozen() {
         (Method::RemoveMember, 26),
         (Method::DeriveId, 27),
         (Method::KvEntries, 28),
+        (Method::Send, 29),
+        (Method::Ephemeral, 30),
+        (Method::Presence, 31),
+        (Method::Spaces, 32),
+        (Method::Account, 33),
+        (Method::NewRecoveryCode, 34),
+        (Method::ParseRecoveryCode, 35),
+        (Method::SaveRecovery, 36),
+        (Method::Recover, 37),
+        (Method::Invite, 38),
+        (Method::Invitations, 39),
+        (Method::Accept, 40),
+        (Method::Decline, 41),
+        (Method::CouldntSync, 42),
+        (Method::Quarantined, 43),
+        (Method::Pending, 44),
+        (Method::AttachPath, 45),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");
