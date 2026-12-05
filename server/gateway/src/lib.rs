@@ -546,7 +546,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
                         conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
                     }
-                    Some(signal::Signal::DeviceRemoved(_)) | None => true,
+                    Some(signal::Signal::AccountErased(account)) if account == session.account => {
+                        conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
+                    }
+                    Some(signal::Signal::DeviceRemoved(_) | signal::Signal::AccountErased(_)) | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
@@ -906,6 +909,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Closes the open connections of a removed device (after [`Server::revoke_device`]).
     pub async fn publish_device_removed(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
         self.signal(tenant, account, signal::Signal::DeviceRemoved(device)).await;
+    }
+
+    /// Closes every open connection of an erased account.
+    pub async fn publish_account_erased(&self, tenant: TenantId, account: AccountId) {
+        self.signal(tenant, account, signal::Signal::AccountErased(account)).await;
     }
 
     async fn signal(&self, tenant: TenantId, account: AccountId, sig: signal::Signal) {

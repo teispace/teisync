@@ -1,18 +1,21 @@
 //! Signals to an account's open connections, sent on the account's bus topic: membership changes and device
 //! removals take effect on connections that are already open, on every node.
 //!
+//! An erased account's connections close at once.
+//!
 //! The account topic carries two kinds of payload: encoded server frames (key events, design §7.3), which start
 //! with the frame codec's encoding byte (0 plain, 1 zstd), and signals, which start with [`TAG`]. A frame can never
 //! start with [`TAG`], so the two never mix up.
 
 use bytes::Bytes;
-use teisync_foundation::{DeviceId, SpaceId};
+use teisync_foundation::{AccountId, DeviceId, SpaceId};
 
 /// The first byte of every signal.
 const TAG: u8 = 0xf5;
 const JOINED: u8 = 1;
 const LEFT: u8 = 2;
 const DEVICE_REMOVED: u8 = 3;
+const ACCOUNT_ERASED: u8 = 4;
 const LEN: usize = 2 + 16;
 
 /// What changed for an account.
@@ -25,6 +28,8 @@ pub(crate) enum Signal {
     Left(SpaceId),
     /// The device was removed: its connections close.
     DeviceRemoved(DeviceId),
+    /// The account was erased: all its connections close.
+    AccountErased(AccountId),
 }
 
 impl Signal {
@@ -34,6 +39,7 @@ impl Signal {
             Self::Joined(s) => (JOINED, *s.as_bytes()),
             Self::Left(s) => (LEFT, *s.as_bytes()),
             Self::DeviceRemoved(d) => (DEVICE_REMOVED, *d.as_bytes()),
+            Self::AccountErased(a) => (ACCOUNT_ERASED, *a.as_bytes()),
         };
         let mut out = Vec::with_capacity(LEN);
         out.extend_from_slice(&[TAG, kind]);
@@ -49,6 +55,7 @@ impl Signal {
             JOINED => Some(Self::Joined(SpaceId::from_bytes(id))),
             LEFT => Some(Self::Left(SpaceId::from_bytes(id))),
             DEVICE_REMOVED => Some(Self::DeviceRemoved(DeviceId::from_bytes(id))),
+            ACCOUNT_ERASED => Some(Self::AccountErased(AccountId::from_bytes(id))),
             _ => None,
         }
     }
@@ -67,7 +74,8 @@ mod tests {
     #[test]
     fn signals_round_trip_and_frames_are_not_signals() {
         let (s, d) = (SpaceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
-        for sig in [Signal::Joined(s), Signal::Left(s), Signal::DeviceRemoved(d)] {
+        let a = AccountId::from_bytes([5; 16]);
+        for sig in [Signal::Joined(s), Signal::Left(s), Signal::DeviceRemoved(d), Signal::AccountErased(a)] {
             let b = sig.encode();
             assert_eq!(b.len(), LEN);
             assert!(Signal::is_signal(&b));
