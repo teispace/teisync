@@ -17,6 +17,19 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_listed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_listed_at ON _ts_listed (at_ms)",
+    // Sync-rule subscriptions (design §6.3): the bucket each reads per space and how far, the records each holds,
+    // and its time window.
+    "CREATE TABLE IF NOT EXISTS _ts_rule_pos (sub INTEGER NOT NULL, space BLOB NOT NULL, bucket BLOB NOT NULL, \
+     pos BLOB NOT NULL, PRIMARY KEY (sub, space)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_held (sub INTEGER NOT NULL, space BLOB NOT NULL, coll INTEGER NOT NULL, \
+     id BLOB NOT NULL, PRIMARY KEY (sub, space, coll, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_held_rec ON _ts_held (space, coll, id)",
+    "CREATE TABLE IF NOT EXISTS _ts_rule_sub (sub INTEGER PRIMARY KEY NOT NULL, since_field INTEGER, \
+     since_window_ms INTEGER)",
+    // Records this device wrote in a space that syncs by rules: kept for the window TTL unless a subscription
+    // holds them (a bucket that lets go of one drops it at once).
+    "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \

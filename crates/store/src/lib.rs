@@ -17,6 +17,7 @@ mod files;
 mod grants;
 mod keys;
 mod read;
+mod rules;
 mod sql;
 mod store;
 mod tags;

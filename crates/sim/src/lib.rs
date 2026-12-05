@@ -5,7 +5,8 @@
 //! simulated network that delays frames, cuts connections (resets, and half-open ones the device only notices by
 //! its ping timeout), lets a dead connection's last frames still reach the server, takes devices offline, and
 //! restarts devices (reopening their database file) and the server. Devices write all the time, readable spaces
-//! and a private (sealed) space whose keys travel through the server's key log.
+//! and a private (sealed) space whose keys travel through the server's key log, and a space that syncs by rules
+//! (design §6.3), where each device subscribes to its account's open tasks.
 //!
 //! Everything that decides *what happens when* comes from one seed: virtual time, latencies, faults, writes and
 //! the tenant, account and space ids. Record, change and device ids and keys still come from the OS, so a value
@@ -25,6 +26,9 @@
 //! - **convergence:** each device's stored state equals a fresh device that only read the server's log, and the
 //!   server's materialised records in readable spaces; in the private space every device holds the same state and
 //!   the server only ever held ciphertext;
+//! - **sync rules:** in the space that syncs by rules, each device holds exactly the tasks its stream selects for its
+//!   account (no more: nothing it may not read, nothing that left; no less), each in the server's state, and its
+//!   position has reached the space's head;
 //! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -35,7 +39,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use teisync_client::{Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine};
 use teisync_crypto::delivery::AccountCard;
 use teisync_crypto::keys::AccountKeys;
-use teisync_foundation::{AccountId, ChangeId, Clock, CollectionId, RecordId, Seq, SpaceId, TenantId, Value};
+use teisync_foundation::{
+    AccountId, BucketId, BucketPos, ChangeId, Clock, CollectionId, RecordId, Seq, SpaceId, TenantId, Value,
+};
 use teisync_merge::Record;
 use teisync_schema::Schema;
 use teisync_server_core::{KeyPosted, ROLE_ADMIN, ROLE_WRITER, Server, Session};
@@ -59,7 +65,26 @@ born  = { tag = 6, type = "i64", merge = "immutable" }
 [collections.prefs]
 id = 2
 kind = "kv"
+[collections.task]
+id = 3
+[collections.task.fields]
+owner  = { tag = 1, type = "uuid" }
+status = { tag = 2, type = "text" }
+title  = { tag = 3, type = "text" }
+
+[spaces.board]
+sync = "rules"
+
+[streams.my_open]
+collection = "task"
+kinds = ["board"]
+where = { status = "open" }
+by = { owner = "account" }
 "#;
+
+/// The stream every device subscribes to in the space that syncs by rules.
+const STREAM: &str = "my_open";
+const TASK: CollectionId = CollectionId(3);
 
 /// Marks plaintext written into the private space; the server must never hold it.
 const SECRET: &str = "SECRET-";
@@ -131,6 +156,10 @@ pub struct Report {
     pub writes: u64,
     /// Of those, in the private space.
     pub private_writes: u64,
+    /// Of those, to the board (a space synced by rules).
+    pub board_writes: u64,
+    /// Board tasks the devices held at the end (each held only what its stream selects).
+    pub board_held: u64,
     /// Changes in the server's logs at the end.
     pub logged: u64,
     /// Frames sent either way.
@@ -240,6 +269,8 @@ struct Conn {
     session: Option<Session>,
     /// Spaces whose new changes this connection is sent (the bus topics it follows).
     follows: BTreeSet<SpaceId>,
+    /// Sync-rule subscriptions: id → (stream, parameters, the positions this connection sent the device).
+    rules: BTreeMap<u64, RuleSub>,
     /// The server side is gone: nothing more is answered.
     server_gone: bool,
     /// Half-open: the device still thinks it is connected, but nothing gets through either way.
@@ -283,6 +314,8 @@ pub struct Sim {
     conns: BTreeMap<u64, Conn>,
     next_conn: u64,
     shared: SpaceId,
+    /// The space that syncs by rules.
+    board: SpaceId,
     personal: Vec<SpaceId>,
     private: Option<SpaceId>,
     private_id: SpaceId,
@@ -331,6 +364,7 @@ impl Sim {
         let tenant = TenantId::from_bytes(id16());
         let shared = SpaceId::from_bytes(id16());
         let private_id = SpaceId::from_bytes(id16());
+        let board = SpaceId::from_bytes(id16());
         let account_ids = [AccountId::from_bytes(id16()), AccountId::from_bytes(id16())];
         let mut sim = Self {
             rng,
@@ -347,6 +381,7 @@ impl Sim {
             conns: BTreeMap::new(),
             next_conn: 1,
             shared,
+            board,
             personal: Vec::new(),
             private: None,
             private_id,
@@ -361,40 +396,7 @@ impl Sim {
             let keys = Arc::new(AccountKeys::generate().map_err(err("account keys"))?);
             sim.accounts.push((id, keys));
         }
-        let members: Vec<Member> = sim
-            .accounts
-            .iter()
-            .map(|(a, _)| Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active })
-            .collect();
-        let (shared, tenant) = (sim.shared, sim.tenant);
-        let mut personal = Vec::new();
-        {
-            let server = sim.server.as_ref().ok_or("no server")?;
-            let ns = NewSpace {
-                id: shared,
-                kind: "shared".into(),
-                mode: SpaceMode::Readable,
-                parent: None,
-                created_ms: 1,
-                members,
-            };
-            sim.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create space"))?;
-            // A personal space per account: readable, one member.
-            for (a, _) in &sim.accounts {
-                let id = SpaceId::personal(tenant, *a);
-                let ns = NewSpace {
-                    id,
-                    kind: "personal".into(),
-                    mode: SpaceMode::Readable,
-                    parent: None,
-                    created_ms: 1,
-                    members: vec![Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active }],
-                };
-                sim.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create personal space"))?;
-                personal.push(id);
-            }
-        }
-        sim.personal = personal;
+        sim.create_spaces()?;
         for i in 0..sim.cfg.devices {
             let account = i % 2;
             let mut skew_ms = sim.rng.below(4_000) as i64 - 2_000 + i as i64 * 7;
@@ -416,6 +418,58 @@ impl Sim {
             sim.event(i, Event::Start)?;
         }
         Ok(sim)
+    }
+
+    /// The shared space, the board (synced by rules) and a personal space per account.
+    fn create_spaces(&mut self) -> R<()> {
+        let members: Vec<Member> = self
+            .accounts
+            .iter()
+            .map(|(a, _)| Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active })
+            .collect();
+        let (shared, tenant) = (self.shared, self.tenant);
+        let mut personal = Vec::new();
+        {
+            let server = self.server.as_ref().ok_or("no server")?;
+            let ns = NewSpace {
+                id: shared,
+                kind: "shared".into(),
+                mode: SpaceMode::Readable,
+                parent: None,
+                created_ms: 1,
+                members,
+            };
+            self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create space"))?;
+            let ns = NewSpace {
+                id: self.board,
+                kind: "board".into(),
+                mode: SpaceMode::Readable,
+                parent: None,
+                created_ms: 1,
+                members: self
+                    .accounts
+                    .iter()
+                    .map(|(a, _)| Member { account: *a, role: ROLE_WRITER, state: MemberState::Active })
+                    .collect(),
+            };
+            self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create board"))?;
+            // A personal space per account: readable, one member.
+            for (a, _) in &self.accounts {
+                let id = SpaceId::personal(tenant, *a);
+                let ns = NewSpace {
+                    id,
+                    kind: "personal".into(),
+                    mode: SpaceMode::Readable,
+                    parent: None,
+                    created_ms: 1,
+                    members: vec![Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active }],
+                };
+                self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create personal space"))?;
+                personal.push(id);
+            }
+        }
+        self.personal = personal;
+        Ok(())
     }
 
     fn now(&self) -> u64 {
@@ -444,8 +498,10 @@ impl Sim {
             max_push_changes: self.cfg.max_push_changes,
             ..Default::default()
         };
-        self.server =
-            Some(Server::new(Arc::new(store), Some(self.schema.clone()), Arc::new(clock)).with_config(config));
+        let server = Server::new(Arc::new(store), Some(self.schema.clone()), Arc::new(clock)).with_config(config);
+        // As the binary does at startup (nothing to build after the first start).
+        self.rt.block_on(server.build_rules()).map_err(err("build rules"))?;
+        self.server = Some(server);
         Ok(())
     }
 
@@ -455,6 +511,8 @@ impl Sim {
         let ring = Arc::new(StoreKeyring::open(&mut store, self.accounts[account].1.clone()).map_err(err("keyring"))?);
         let jitter = seed.unwrap_or_else(|| self.cfg.seed.wrapping_mul(31).wrapping_add(account as u64 + 1)) | 1;
         let engine = SyncEngine::new(jitter).with_keyring(ring.clone());
+        // Every device reads its account's open tasks (the same subscription again after a restart).
+        store.subscribe(STREAM, &BTreeMap::new()).map_err(err("subscribe"))?;
         let id = store.device_id();
         Ok(Device {
             account,
@@ -594,6 +652,7 @@ impl Sim {
                                 codec: ServerCodec::new(),
                                 session: None,
                                 follows: BTreeSet::new(),
+                                rules: BTreeMap::new(),
                                 server_gone: false,
                                 half_open: false,
                             },
@@ -781,6 +840,22 @@ impl Sim {
                     ),
                 }
             }
+            ClientFrame::Msg(Outgoing::Subscribe { id: sub, stream, params, positions, .. })
+                if self.schema.streams.contains_key(&stream) =>
+            {
+                // A sync-rule subscription, answered and followed as the gateway does.
+                let Some(session) = c.session.clone() else { return Ok(()) };
+                if c.server_gone {
+                    return Ok(());
+                }
+                let answer = self
+                    .rt
+                    .block_on(server.subscribe_rules(&session, sub, &stream, &params, &positions, None))
+                    .map_err(err("subscribe rules"))?
+                    .ok_or("a sync-rule stream")?;
+                c.rules.insert(sub, (stream, params, answer.positions));
+                (answer.msgs, None)
+            }
             ClientFrame::Msg(m) => {
                 // A frame of a connection the server already dropped still lands (its last packets): pushes are
                 // applied, nothing is answered.
@@ -807,8 +882,12 @@ impl Sim {
                 self.report.frames += 1;
             }
         }
-        // The bus: new changes go to every connection following the space, inline, as the gateway sends them.
-        if let Some(p) = pushed.filter(|p| !p.accepted.is_empty()) {
+        // The bus: every connection reading a bucket the commit changed gets its new rows; a space that syncs by
+        // rules sends its log to nobody.
+        if let Some(p) = pushed.as_ref().filter(|p| !p.accepted.is_empty() && !p.buckets.is_empty()) {
+            self.bucket_pokes(p.space, &p.buckets.clone())?;
+        }
+        if let Some(p) = pushed.filter(|p| !p.accepted.is_empty() && !p.rules) {
             let first = p.accepted.first().map_or(Seq::ZERO, |(s, _)| *s);
             let msg = if self.rng.chance(self.cfg.poke) {
                 Incoming::Poke { space: p.space, seq: p.head }
@@ -822,6 +901,44 @@ impl Sim {
                 let f = ServerCodec::new().encode(msg.clone(), epoch).map_err(err("bus encode"))?;
                 let lat = latency(&mut self.rng, self.cfg.max_latency_ms);
                 c.down.send(now + lat, encode_frame(&f));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends every connection reading one of `buckets` of `space` that bucket's rows after the position it sent
+    /// last, as the gateway does on a bucket's poke.
+    fn bucket_pokes(&mut self, space: SpaceId, buckets: &[BucketId]) -> R<()> {
+        let epoch = self.backend_epoch()?;
+        let now = self.now();
+        let server = self.server.as_ref().ok_or("no server")?;
+        for c in self.conns.values_mut() {
+            if c.server_gone {
+                continue;
+            }
+            let Some(session) = c.session.clone() else { continue };
+            let subs: Vec<u64> = c.rules.keys().copied().collect();
+            for sub in subs {
+                let Some((stream, params, positions)) = c.rules.get(&sub).cloned() else { continue };
+                for &(s, b, _) in positions.iter().filter(|(s, b, _)| *s == space && buckets.contains(b)) {
+                    let answer = self
+                        .rt
+                        .block_on(server.subscribe_rules(&session, sub, &stream, &params, &positions, Some((s, b))))
+                        .map_err(err("bucket poke"))?
+                        .ok_or("a sync-rule stream")?;
+                    if let Some(entry) = c.rules.get_mut(&sub) {
+                        for (s, b, pos) in &answer.positions {
+                            if let Some(p) = entry.2.iter_mut().find(|(s2, b2, _)| s2 == s && b2 == b) {
+                                p.2 = *pos;
+                            }
+                        }
+                    }
+                    for m in answer.msgs {
+                        let f = c.codec.encode(m, epoch).map_err(err("bucket encode"))?;
+                        let lat = latency(&mut self.rng, self.cfg.max_latency_ms);
+                        c.down.send(now + lat, encode_frame(&f));
+                    }
+                }
             }
         }
         Ok(())
@@ -882,13 +999,16 @@ impl Sim {
     /// One random local transaction on device `i`.
     fn write(&mut self, i: usize) -> R<()> {
         let d = &self.devs[i];
-        let mut spaces = vec![self.shared, self.personal[d.account]];
+        let mut spaces = vec![self.shared, self.personal[d.account], self.board];
         if let Some(p) = self.private
             && d.ring.current(p).is_some()
         {
             spaces.push(p);
         }
         let space = spaces[self.rng.below(spaces.len() as u64) as usize];
+        if space == self.board {
+            return self.write_task(i);
+        }
         let n = 1 + self.rng.below(3);
         let mut ops = Vec::new();
         for _ in 0..n {
@@ -936,6 +1056,46 @@ impl Sim {
             self.report.writes += 1;
             self.report.private_writes += u64::from(secret);
             self.event(i, Event::LocalWrite(space))?;
+        }
+        Ok(())
+    }
+
+    /// One random transaction on the board's tasks: tasks are created, opened and closed, handed between the two
+    /// accounts, deleted and restored, so they move in and out of each account's bucket.
+    fn write_task(&mut self, i: usize) -> R<()> {
+        let board = self.board;
+        let n = 1 + self.rng.below(2);
+        let ops: Vec<u64> = (0..n).map(|_| self.rng.next_u64()).collect();
+        let owners: Vec<AccountId> = self.accounts.iter().map(|(a, _)| *a).collect();
+        let d = &mut self.devs[i];
+        let ((), change) = d
+            .store
+            .write(board, |w| {
+                for r in &ops {
+                    let rec = RecordId::derived(board, TASK, &[(*r % 8) as u8]);
+                    let owner = Value::Uuid(*owners[((r >> 8) % 2) as usize].as_bytes());
+                    let status = if (r >> 9) % 3 == 0 { "done" } else { "open" };
+                    match (r >> 4) % 6 {
+                        0 => w.create_with_id(
+                            "task",
+                            rec,
+                            [("owner", owner), ("status", status.into()), ("title", format!("t{}", r % 100).into())],
+                        )?,
+                        1 => w.set("task", rec, "status", status)?,
+                        2 => w.set("task", rec, "owner", owner)?,
+                        3 => w.set("task", rec, "title", format!("t{}", r % 100))?,
+                        4 => w.delete("task", rec)?,
+                        _ => w.restore("task", rec)?,
+                    }
+                }
+                Ok(())
+            })
+            .map_err(err("task write"))?;
+        if let Some(c) = change {
+            d.committed.insert(c);
+            self.report.writes += 1;
+            self.report.board_writes += 1;
+            self.event(i, Event::LocalWrite(board))?;
         }
         Ok(())
     }
@@ -1097,6 +1257,18 @@ impl Sim {
             if !d.store.quarantined().map_err(err("quarantine"))?.is_empty() {
                 return Ok(false);
             }
+            // The board: nothing waiting to go up.
+            if !d.store.pending(self.board, 1).map_err(err("pending"))?.is_empty() {
+                return Ok(false);
+            }
+        }
+        // The board: each device holds what its stream selects. (Its position need not reach the head: writes to
+        // other buckets never poke it.)
+        let tasks = self.server_tasks()?;
+        for i in 0..self.devs.len() {
+            if held_tasks(&self.devs[i].store, self.board)? != self.board_want(&tasks, i)? {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -1109,8 +1281,20 @@ impl Sim {
             let q = d.store.quarantined().map_or(0, |q| q.len());
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
+            let board = match self
+                .server_tasks()
+                .and_then(|t| Ok((held_tasks(&d.store, self.board)?, self.board_want(&t, i)?)))
+            {
+                Ok((have, want)) => format!(
+                    "board {} extra, {} missing, {} stale",
+                    have.keys().filter(|k| !want.contains_key(*k)).count(),
+                    want.keys().filter(|k| !have.contains_key(*k)).count(),
+                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                ),
+                Err(e) => e,
+            };
             out.push(format!(
-                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}",
+                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}",
                 d.engine.status(),
                 d.conn,
                 d.ring.unannounced().len()
@@ -1139,7 +1323,7 @@ impl Sim {
     }
 
     fn check(&mut self) -> R<()> {
-        let mut spaces = vec![self.shared];
+        let mut spaces = vec![self.shared, self.board];
         spaces.extend(self.personal.iter().copied());
         spaces.extend(self.private);
         let mut logged: BTreeSet<ChangeId> = BTreeSet::new();
@@ -1189,6 +1373,25 @@ impl Sim {
                 }
             }
         }
+        // The board: each device holds exactly what its stream selects for its account, in the server's state.
+        let tasks = self.server_tasks()?;
+        let mut held = 0;
+        for (i, d) in self.devs.iter().enumerate() {
+            let want = self.board_want(&tasks, i)?;
+            let have = held_tasks(&d.store, self.board)?;
+            held += have.len() as u64;
+            if have != want {
+                let extra: Vec<_> = have.keys().filter(|k| !want.contains_key(*k)).collect();
+                let missing: Vec<_> = want.keys().filter(|k| !have.contains_key(*k)).collect();
+                return Err(format!(
+                    "dev{i}: the board differs from what its stream selects: {} extra, {} missing, {} stale",
+                    extra.len(),
+                    missing.len(),
+                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                ));
+            }
+        }
+        self.report.board_held = held;
         // The private space: every device that holds its key agrees.
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
@@ -1244,6 +1447,37 @@ impl Sim {
                 return Ok(store);
             }
         }
+    }
+
+    /// The board's tasks device `i`'s stream selects: open, not deleted, owned by its account.
+    fn board_want(&self, tasks: &BTreeMap<Vec<u8>, Record>, i: usize) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let account = Value::Uuid(*self.accounts[self.devs[i].account].0.as_bytes());
+        tasks
+            .iter()
+            .filter(|(_, r)| {
+                !r.is_deleted()
+                    && r.created.is_some()
+                    && r.get(teisync_foundation::FieldTag(1)).as_ref() == Some(&account)
+                    && r.get(teisync_foundation::FieldTag(2)) == Some(Value::from("open"))
+            })
+            .map(|(id, r)| Ok((id.clone(), postcard::to_stdvec(r).map_err(err("encode"))?)))
+            .collect()
+    }
+
+    /// The board's tasks as the server materialised them.
+    fn server_tasks(&self) -> R<BTreeMap<Vec<u8>, Record>> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        let page = self
+            .rt
+            .block_on(server.store().snapshot_page(self.tenant, self.board, TASK, None, 10_000))
+            .map_err(err("snapshot"))?;
+        page.records
+            .into_iter()
+            .map(|r| {
+                let rec: Record = postcard::from_bytes(&r.body).map_err(err("server task"))?;
+                Ok((rec.id.as_bytes().to_vec(), rec))
+            })
+            .collect()
     }
 
     fn server_records(&self, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -1313,6 +1547,24 @@ fn records(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
         })
         .collect()
 }
+
+/// The board's tasks a device holds (as merge state by id), deleted ones included.
+fn held_tasks(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let sp = Value::Bytes(space.as_bytes().to_vec());
+    let rows = store.query("SELECT id, _meta FROM c_task WHERE _space = ?1", &[sp]).map_err(err("query"))?;
+    rows.into_iter()
+        .map(|r| match (r.first(), r.get(1)) {
+            (Some(Value::Bytes(id)), Some(Value::Bytes(meta))) => {
+                let rec: Record = postcard::from_bytes(meta).map_err(err("device task"))?;
+                Ok((id.clone(), postcard::to_stdvec(&rec).map_err(err("encode"))?))
+            }
+            _ => Err("a row without id or state".to_owned()),
+        })
+        .collect()
+}
+
+/// A sync-rule subscription a connection reads: stream, parameters and the positions it last left.
+type RuleSub = (String, BTreeMap<String, Value>, Vec<(SpaceId, BucketId, BucketPos)>);
 
 /// Runs one seed with its drawn configuration.
 pub fn run_seed(seed: u64) -> Result<Report, Failure> {

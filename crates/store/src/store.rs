@@ -233,6 +233,18 @@ impl Store {
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
         let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
+        if self.syncs_by_rules(space)? {
+            // In a space that syncs by rules, what this device wrote stays while a subscription selects it (or a
+            // window lists it); otherwise until the next stream status, or the window TTL if none comes.
+            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+            let mut st = self.conn.prepare_cached(
+                "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+            )?;
+            for (coll, rec) in cs.ops.iter().filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+                st.execute(params![space.as_bytes(), coll.0, rec.as_bytes(), now])?;
+            }
+        }
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 

@@ -4,11 +4,15 @@
 //! checked here: unique ids and tags, merge kinds that fit their types, references and indexes that exist.
 //! From it come the device tables ([`sqlite`]), the wire field maps and the typed SDK code.
 //!
+//! Sync rules ([`rules`]) say which records of a collection a subscribing device holds.
+//!
 //! Evolution is additive: new collections, new tags, new mutation versions. A field is retired, never reused.
 
 mod model;
 mod parse;
+pub mod rules;
 pub mod sqlite;
 
 pub use model::{Channel, Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
 pub use parse::SchemaError;
+pub use rules::{BucketId, RuleId, SpaceKind, Stream, SyncMode, Who};

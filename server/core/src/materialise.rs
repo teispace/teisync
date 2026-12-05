@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use teisync_foundation::{ErrorKind, FieldTag, Stamp};
 use teisync_merge::{ChangeSet, Op, Record};
-use teisync_schema::{CollectionKind, Schema};
-use teisync_storage::{RecordKey, RecordUpsert, SpaceWrite};
+use teisync_schema::{CollectionKind, Schema, Stream};
+use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
 
 use crate::CoreError;
 
@@ -49,12 +49,15 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
     Ok(())
 }
 
-/// Folds the accepted changes' record ops into the stored records, in log order.
+/// Folds the accepted changes' record ops into the stored records, in log order, and works out how each touched
+/// record moves between the buckets of `streams` (design §6.3): in every bucket it is in now (so devices get its
+/// new state), and out of every bucket it was in before but isn't any more.
 pub(crate) async fn fold<W: SpaceWrite + Send>(
     w: &mut W,
     schema: &Schema,
     accepted: &[&ChangeSet],
-) -> Result<Vec<RecordUpsert>, CoreError> {
+    streams: &[&Stream],
+) -> Result<(Vec<RecordUpsert>, Vec<BucketUpsert>), CoreError> {
     let mut keys: Vec<RecordKey> = accepted
         .iter()
         .flat_map(|c| &c.ops)
@@ -63,13 +66,20 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
     keys.sort_unstable();
     keys.dedup();
     if keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let rows = w.read_records(&keys).await?;
     let mut records: BTreeMap<RecordKey, Record> = BTreeMap::new();
+    let mut before: BTreeMap<RecordKey, Record> = BTreeMap::new();
     for (key, row) in keys.iter().zip(rows) {
         let rec = match row {
-            Some(r) => postcard::from_bytes(&r.body).map_err(|_| CoreError::Corrupt(r.seq))?,
+            Some(r) => {
+                let rec: Record = postcard::from_bytes(&r.body).map_err(|_| CoreError::Corrupt(r.seq))?;
+                if streams.iter().any(|s| s.collection == key.coll) {
+                    before.insert(*key, rec.clone());
+                }
+                rec
+            }
             None => Record::new(key.coll, key.rec),
         };
         records.insert(*key, rec);
@@ -87,7 +97,13 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
             }
         }
     }
-    records
+    let mut buckets = Vec::new();
+    for (key, rec) in &records {
+        for stream in streams.iter().filter(|s| s.collection == key.coll) {
+            buckets.extend(moves(stream, *key, before.get(key), rec));
+        }
+    }
+    let upserts = records
         .into_iter()
         .map(|(key, rec)| {
             Ok(RecordUpsert {
@@ -96,5 +112,24 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
                 body: postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?,
             })
         })
-        .collect()
+        .collect::<Result<_, CoreError>>()?;
+    Ok((upserts, buckets))
+}
+
+/// A record's bucket rows for one stream after a write: present in each bucket it is in now, removed from each it
+/// was in before and has left.
+pub(crate) fn moves(stream: &Stream, key: RecordKey, old: Option<&Record>, new: &Record) -> Vec<BucketUpsert> {
+    let now = stream.buckets_of(new);
+    let sort = stream.sort_of(new);
+    let rule = stream.id.0;
+    let mut out: Vec<BucketUpsert> =
+        now.iter().map(|&bucket| BucketUpsert { bucket, rule, key, present: true, sort }).collect();
+    if let Some(old) = old {
+        for bucket in stream.buckets_of(old) {
+            if !now.contains(&bucket) {
+                out.push(BucketUpsert { bucket, rule, key, present: false, sort: None });
+            }
+        }
+    }
+    out
 }
