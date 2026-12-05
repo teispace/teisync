@@ -1,0 +1,13 @@
+[package]
+name = "teisync-foundation"
+description = "Identifiers, clocks, errors and bytes shared by every teisync crate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
