@@ -69,7 +69,9 @@ tenant (an app or organisation using one server)
     value. Used for settings, flags, preferences, small caches and app state. A kv collection syncs, encrypts and
     streams like any table.
   - `append`: high-volume append-only items (GPS points, sensor samples, messages), stored as immutable chunk
-    records (up to 1,000 items each), not one record per item.
+    records (up to 1,000 items each), not one record per item. An append collection with a `parent` (a table
+    collection) holds **series** instead: each parent record (a ride) owns one series (its track) of numeric points,
+    written in packed chunks numbered per parent, read back by key range, and deleted with the parent (§9b).
 
 ---
 
@@ -149,8 +151,15 @@ ChangeSet {
 Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAdd{rec, tag, e}
    | SetRemove{rec, tag, e, observed} | Put{rec, tag, k, v} | Del{rec, tag, k} | Append{coll, chunk}
    | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
-   | KvPut{coll, key, v, expires_at} | KvDel{coll, key}
+   | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
+Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
 ```
+
+- **Series chunks** (§9b): in an append collection with a parent, `Append` carries a series chunk: the parent
+  record, the chunk's number in its series (1, 2, 3… as the writing device saw it) and the packed points, never
+  items. A change set that adds chunks adds chunks of one series and nothing else, so the server can index it and
+  drop it whole. `DeleteSeries` (proto field 16) deletes a series for good; deleting a parent record whose child
+  collection says `on_delete = "cascade"` puts it in the same change set.
 
 - **Ops are the truth** for merging: they replay without app code. The named mutation carries the intent:
   - `readable` and `server` spaces: the server may re-run it and replace the ops with its own (`rewritten`).
@@ -444,14 +453,19 @@ File: random 32 B file key per blob, carried inside the encrypted change
 SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
-         exposed (opt-in metadata), size_class
+         exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[2] = the series index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
 ```
 
 The server verifies the signature and membership without any key, then stores and orders the ciphertext. Record ids,
-values and mutation names stay inside the ciphertext. Readable spaces use the same envelope without encryption, still
+values and mutation names stay inside the ciphertext. The one exception is the **series index** (`SeriesIndexMsg` in
+`ext[2]`, only when the change touches series): the series a change holds chunks of (collection id, parent id, first
+chunk number) and the series it deletes. The server needs it to drop a deleted series' chunks and refuse late ones
+(§9b). It is authenticated with the header, and every member checks it against the decrypted body and refuses a
+change whose index disagrees, so a device can't hide chunks from a delete or delete what it didn't name. It shows
+the server which parent ids have series and how many chunks, not what is in them. Readable spaces use the same envelope without encryption, still
 signed.
 
 ### 7.3 Membership and rotation
@@ -645,11 +659,14 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError>;
     async fn outbox_lease(&self, feed: &FeedId, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<OutboxEvent>, StoreError>;
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
+    async fn series_chunks(&self, t: TenantId, s: SpaceId, series: SeriesKey, after: Option<(u64, Seq)>, limit: u32)
+        -> Result<Vec<SeriesChunkRow>, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
 }
 pub trait SpaceWrite {
     fn head(&self) -> Seq;
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<StoredResult>, StoreError>;
+    async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError>;
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError>;
     async fn commit(self, batch: CommitBatch) -> Result<CommitOutcome, StoreError>;
 }
@@ -661,6 +678,12 @@ pub trait SpaceWrite {
 | MySQL 8.0.19+ (`mysql_async`) | `UPDATE … SET seq = LAST_INSERT_ID(seq + n)` under READ COMMITTED; the OK packet returns it | Same tables; multi-row `VALUES` in chunks instead of arrays; MariaDB unsupported (row-alias upserts) |
 | SQLite (`rusqlite`) | single writer | Small self-hosts, tests, the simulator |
 | **Ordered KV** (`OrderedKv` trait) | `seq` key read and written inside the transaction | One generic adapter maps tables to key ranges (`tenant/space/changes/seq` …). FoundationDB and TiKV for scale; fjall or RocksDB embedded. Needs serialisable transactions and range scans. Redis/Valkey and DynamoDB only with their limits documented |
+
+Series (§9b) add two tables: `series` (tenant, space, collection, parent, chunk number, change seq, bytes) indexes
+each change that holds chunks of one series, and `series_deleted` remembers deleted series. A commit's
+`NewChange.series` fills the first; `CommitBatch.series_deleted`, applied after the entries, deletes the indexed
+changes from `changes`, subtracts their bytes from the space and records the series. Prune drops index rows below
+the floor; deleting a space empties both.
 
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
@@ -869,10 +892,13 @@ export class TeisyncEvents {
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
+  | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
 
 - **Reads:**
   - A typed query plan from the schema: filters, order, limit, joins on `ref`.
   - Read-only SQL on a reader connection, for apps that need it. Raw SQL can never write.
+  - Series by key range (`read_series(space, coll, parent, {from, to, limit})`): only the chunks whose first and
+    last key overlap the range are unpacked, and `more` says the limit cut it short (§9b).
   - Results cross the FFI as one compact row buffer per call.
 - **Live queries:** each write emits change tags `(space, collection, record ids)`. A watched query re-runs when its
   tags match, throttled to one run per frame, and emits a diff by key. Simple single-record watches take a fast path.
@@ -947,6 +973,63 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   beside the destination, re-checks its whole chunks and renames it into place only when `plain_hash` matches.
 - **Storage:** a `BlobStore` trait, with S3-compatible stores (AWS, R2, MinIO, GCS through interop) and the
   filesystem built in. Object keys are prefixed per space: `{tenant}/{space}/c|m|b|v/…`.
+
+---
+
+## 9b. Series
+
+A **series** is the run of numeric points a parent record owns: a ride's GPS track, a trip's OBD log, a workout's
+heart rate. It lives in an `append` collection that names the parent:
+
+```toml
+[collections.ride]
+id = 20
+[collections.ride.fields]
+name = { tag = 1, type = "text" }
+
+[collections.ride_track]
+id = 21
+kind = "append"
+parent = "ride"             # a table collection
+on_delete = "cascade"       # cascade (default): deleting the ride deletes its track; keep: the app deletes it
+```
+
+- **Points.** Each point is a row of 1 to 64 `i64` columns. Apps scale real numbers to integers first, as FIT and
+  Google's encoded polyline do: latitude and longitude in degrees × 10⁷ (about 1 cm), altitude in centimetres, time
+  in milliseconds. Column 0 is the series key: it never goes down within a chunk (time, distance), so ranges are
+  read by it. A chunk holds at most 65,536 values.
+- **Packed form** (version 1), column by column: `0x01, varint columns, varint points`, then per column an order
+  byte and one zigzag varint per point. Each column picks plain values (order 0), deltas (order 1, the polyline
+  idea) or deltas of deltas (order 2, Gorilla's timestamp scheme), whichever is smallest for it, in one pass.
+  Time at a steady rate costs one byte a point, smooth position one to two, noisy speed or altitude keeps
+  first-order deltas. Arithmetic wraps, so every `i64` round-trips exactly. A 1 Hz track of five columns packs to
+  about 5.4 bytes a point (1.1 bytes a value, against 40 bytes a point raw); the chunk is then compressed and, in
+  private spaces, sealed with the rest of the change.
+- **Chunks.** `append_series(coll, parent, points)` writes one chunk, numbered one past the series' last chunk on the
+  device. A write that adds chunks adds chunks of one series and nothing else (the server indexes and drops such
+  changes whole); batch points into chunks of a few hundred (a minute or five of a 1 Hz track), one write each.
+  Two devices writing one series offline may repeat a number; readers order by `(number, chunk id)`. A chunk is
+  immutable and has no merge state, so it isn't a record: no `_meta`, no typed table, nothing materialised on
+  the server.
+- **Reads.** `read_series(space, coll, parent, {from, to, limit})` returns the points whose key is in
+  `[from, to)`, chunk by chunk in series order, at most `limit` (0: all), with `more` when the limit cut it short;
+  page on from the last key plus one. Only overlapping chunks are unpacked (`_ts_series` keeps each chunk's first
+  and last key).
+- **Delete.** `delete_series(coll, parent)` deletes a series for good, and deleting a parent deletes the series of
+  its `cascade` children in the same change; restoring the parent doesn't bring them back. Devices drop the chunks
+  at once (pending ones too). The server drops every change it indexed for the series from its log, so they stop
+  counting toward quotas and new devices never download them, remembers the series as deleted, and refuses later
+  chunks of it as `not_found` (also within one push: a chunk after the delete). The refused device removes the
+  chunk. A change that deletes series always fits the space quota, since it frees space.
+- **Validation.** The server checks plain changes: chunks only in append collections with a parent, numbered from
+  1, points that unpack; `DeleteSeries` only on such collections; one series per change. In private spaces it sees
+  only the series index (§7.2), which members check against the body.
+- **Cost** (Apple M2 Pro, `benches/series.rs`, per 1,000 points of five columns): pack 25 µs, unpack 15 µs, write a
+  chunk to the device store on disk 210 µs (one transaction, packing included), read 1,000 points of a two-hour
+  ride back 44 µs (unpacking included).
+- **Sources.** Google's encoded polyline (degrees × 10⁵, delta, zigzag, varint); Garmin FIT compressed timestamps
+  (small offsets against a reference); Gorilla (Pelkonen et al., VLDB 2015) delta-of-delta timestamps; PowerSync
+  and Couchbase guidance to bucket high-volume rows instead of syncing one document per point.
 
 ---
 
@@ -1238,4 +1321,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §9, §11: device side of files: releases queued and sent, resumable downloads, transfer conditions and policy from the host and app, a worker that sleeps instead of polling; `ReleaseFile` (57), `FileUsage` (58), `SetTransferConditions` (59), `SetTransferPolicy` (60) | Phones back up files without wasting battery, CPU or data (#8, #45 T6) |
 | 2026-12-05 | §7.5: rustls on aws-lc-rs with X25519MLKEM768 first (SDK and server); optional TLS on the server's own listener with certificate reload | Post-quantum transport before 1.0 (#45, D-045) |
 | 2026-12-05 | §8.1: `teisync-server probe` for image health checks; the image runs as nonroot and is built for amd64 and arm64; WebSocket read buffers start at 8 KiB (idle connection about 20 KiB on the server); R1 load test, 10,000 devices | Run teisync in production (#45, B2) |
+| 2026-12-05 | §2, §4.3, §7.2, §8.2, §8b, §9b: series: append collections with a `parent` and `on_delete`; packed chunks numbered per parent (`Append` fields 4–6), `DeleteSeries` (16); the series index in the sealed header's `ext[2]`; `_ts_series` and range reads on devices; `series` and `series_deleted` on the server, which drops a deleted series' changes and refuses its late chunks | Teiride stores ride tracks: a track read by ride and range, gone with its ride (#106) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

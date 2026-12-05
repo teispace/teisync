@@ -60,6 +60,22 @@ A store on a file (WAL, `synchronous = NORMAL`) for writes, in memory for reads 
 A local write commits well inside the design's 5 ms budget. Applying a remote change costs about half as much as a
 local transaction per change, and pending local changes barely affect it (ops commute, so no rebase runs).
 
+### Series (`benches/series.rs`)
+
+A 1 Hz ride track of five columns (time, latitude, longitude, altitude, speed), 1,000 points per run. Measured on
+2026-12-05 on the series branch (#106), with the shared Mac under load (expect some noise).
+
+| What | Time | Per 1,000 points |
+|---|---|---|
+| Pack 1,000 points | 25 µs | 25 µs |
+| Unpack 1,000 points | 15 µs | 15 µs |
+| Write a 1,000-point chunk to a store on a file (one transaction, packing included) | 209 µs | 209 µs |
+| Read 1,000 points from the middle of a 7,200-point ride (in memory, unpacking included) | 44 µs | 44 µs |
+| Read the whole 7,200-point ride | 332 µs | 46 µs |
+
+Packed, 1,000 points take 5,392 bytes: 5.4 bytes a point, 1.1 bytes a value, against 40,000 bytes raw. A two-hour
+ride is about 39 KB before compression and sealing.
+
 ### Merge (`benches/merge.rs`)
 
 1,000 ops from four devices onto one record, in stamp order and in a fixed shuffled order.

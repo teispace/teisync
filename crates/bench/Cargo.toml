@@ -1,6 +1,6 @@
 [package]
 name = "teisync-bench"
-description = "Criterion benchmarks for teisync: the device store, merge, the frame codec, the server core on SQLite and file sealing."
+description = "Criterion benchmarks for teisync: the device store, merge, the frame codec, the server core on SQLite, file sealing and series."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -46,6 +46,10 @@ harness = false
 
 [[bench]]
 name = "files"
+harness = false
+
+[[bench]]
+name = "series"
 harness = false
 
 [lints]
