@@ -1,0 +1,557 @@
+// The v1 sync protocol messages (design §6.2) and the Frame that wraps each of them.
+//
+// Numbering plan [frozen]: numbers are never reused or renumbered. In Frame.body, 1-15 (one-byte tags) are for the
+// frequent frames, with 10-15 kept free for future frequent frames; 16-99 are the other v1 frames and later
+// additions. In every other message, the numbers after the last one used are free for additive fields.
+// Fields named request_id or subscription_id are chosen by the sender and echoed in the answer.
+syntax = "proto3";
+
+package teisync.sync.v1;
+
+import "teisync/sync/v1/change.proto";
+import "teisync/sync/v1/value.proto";
+
+// Every message on a session is one Frame. The body's field number is the frame kind.
+message Frame {
+  oneof body {
+    Push push = 1;
+    PushResult push_result = 2;
+    Changes changes = 3;
+    Poke poke = 4;
+    Checkpoint checkpoint = 5;
+    Ping ping = 6;
+    Pong pong = 7;
+    Ephemeral ephemeral = 8;
+    Error error = 9;
+    Hello hello = 16;
+    Welcome welcome = 17;
+    Refresh refresh = 18;
+    Subscribe subscribe = 19;
+    Unsubscribe unsubscribe = 20;
+    StreamStatus stream_status = 21;
+    SnapshotPage snapshot_page = 22;
+    Window window = 23;
+    Fetch fetch = 24;
+    KeyEvent key_event = 25;
+    BlobNegotiate blob_negotiate = 26;
+    BlobPresign blob_presign = 27;
+    BlobCommit blob_commit = 28;
+    BlobCommitResult blob_commit_result = 29;
+  }
+}
+
+// Stable error codes. They match teisync_foundation::ErrorKind::code (the lower-case name after ERROR_CODE_).
+// Append-only.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_RETRY = 1;
+  ERROR_CODE_CONFLICT = 2;
+  ERROR_CODE_NOT_FOUND = 3;
+  ERROR_CODE_UNAUTHORIZED = 4;
+  ERROR_CODE_FORBIDDEN = 5;
+  ERROR_CODE_QUOTA = 6;
+  ERROR_CODE_INVALID = 7;
+  ERROR_CODE_TOO_LARGE = 8;
+  ERROR_CODE_CLOCK_AHEAD = 9;
+  ERROR_CODE_MUST_RESYNC = 10;
+  ERROR_CODE_UPGRADE_REQUIRED = 11;
+  ERROR_CODE_CORRUPT = 12;
+  ERROR_CODE_IO = 13;
+  ERROR_CODE_UNSUPPORTED = 14;
+  ERROR_CODE_INTERNAL = 15;
+}
+
+// Who can read a space's values and who merges (design §2) [frozen per space].
+enum SpaceMode {
+  SPACE_MODE_UNSPECIFIED = 0;
+  // Members' devices only (end-to-end encrypted).
+  SPACE_MODE_PRIVATE = 1;
+  // Server and permitted members.
+  SPACE_MODE_READABLE = 2;
+  // Server only; devices send intents.
+  SPACE_MODE_SERVER = 3;
+}
+
+// A space's lifecycle status (design §14.1 G9/G22).
+enum SpaceStatus {
+  SPACE_STATUS_UNSPECIFIED = 0;
+  SPACE_STATUS_ACTIVE = 1;
+  SPACE_STATUS_READ_ONLY = 2;
+  SPACE_STATUS_FROZEN = 3;
+  SPACE_STATUS_ARCHIVED = 4;
+}
+
+// What a log position or a page refers to: a whole space, or one shared bucket of a space.
+message Scope {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The bucket name; empty for the whole space.
+  string bucket = 2;
+}
+
+// A device's position in one scope.
+message Position {
+  // The space or bucket.
+  Scope scope = 1;
+  // The opaque cursor (teisync_foundation::Cursor bytes).
+  bytes cursor = 2;
+}
+
+// C to S: opens a session.
+message Hello {
+  // The newest protocol version the client speaks.
+  uint32 proto_version = 1;
+  // The oldest protocol version the client accepts.
+  uint32 min_proto = 2;
+  // The client build, such as teisync-swift/0.1.0 (app 2.3.1).
+  string client_build = 3;
+  // This install (16 bytes).
+  bytes device_id = 4;
+  // The auth token (never in URLs).
+  string auth_token = 5;
+  // The server database id the client last saw (16 bytes, or empty).
+  bytes backend_epoch = 6;
+  // Where the client is in each scope it holds.
+  repeated Position positions = 7;
+  // The oldest schema version the client can read.
+  uint32 schema_min = 8;
+  // The newest schema version the client writes.
+  uint32 schema_max = 9;
+}
+
+// Session limits the server enforces.
+message Limits {
+  // The largest decoded frame, in bytes.
+  uint32 max_frame_bytes = 1;
+  // The most change sets in one Push.
+  uint32 max_push_changes = 2;
+  // The largest single change set, in bytes.
+  uint32 max_change_bytes = 3;
+  // Seconds between pings.
+  uint32 ping_interval_secs = 4;
+  // Seconds without traffic before the server drops the session.
+  uint32 idle_timeout_secs = 5;
+}
+
+// One space the account belongs to, as Welcome lists it.
+message SpaceGrant {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // Its mode.
+  SpaceMode mode = 2;
+  // The member's role id (declared per space kind).
+  uint32 role = 3;
+  // The space's head sequence.
+  uint64 head_seq = 4;
+  // Its status.
+  SpaceStatus status = 5;
+  // The app-defined space kind.
+  string kind = 6;
+  // The parent space (16 bytes, or empty).
+  bytes parent_id = 7;
+  // The current key epoch.
+  uint64 epoch = 8;
+}
+
+// S to C: accepts a session.
+message Welcome {
+  // The protocol version chosen for this session.
+  uint32 proto_version = 1;
+  // The server's time, in Unix milliseconds.
+  uint64 server_time_ms = 2;
+  // The server database id (16 bytes).
+  bytes backend_epoch = 3;
+  // Session limits.
+  Limits limits = 4;
+  // The account's spaces and roles.
+  repeated SpaceGrant spaces = 5;
+  // The signed-in account (16 bytes).
+  bytes account_id = 6;
+  // Seconds until the token expires.
+  uint64 token_expires_in_secs = 7;
+}
+
+// C to S: subscribes to a named, parameterised stream.
+message Subscribe {
+  // Chosen by the client; names the subscription in later frames.
+  uint64 subscription_id = 1;
+  // The stream's name, as declared on the server.
+  string stream = 2;
+  // The stream's parameters.
+  map<string, ValueMsg> params = 3;
+  // Download priority (lower first).
+  uint32 priority = 4;
+  // Seconds to keep the data after unsubscribing (0 = server default).
+  uint32 ttl_secs = 5;
+}
+
+// C to S: ends a subscription.
+message Unsubscribe {
+  // The subscription.
+  uint64 subscription_id = 1;
+}
+
+// S to C: what a subscription resolved to, or why it failed.
+message StreamStatus {
+  // The subscription.
+  uint64 subscription_id = 1;
+  // The spaces and buckets it yields.
+  repeated Scope scopes = 2;
+  // Set when the subscription failed.
+  Error error = 3;
+}
+
+// C to S: change sets to accept, ordered per space.
+message Push {
+  // Chosen by the client; echoed in PushResult.
+  uint64 request_id = 1;
+  // The change sets.
+  repeated ChangeEnvelope changes = 2;
+}
+
+// The server's answer for one pushed change set.
+message PushOutcome {
+  // Accepted at seq.
+  message Accepted {
+    uint64 seq = 1;
+  }
+  // Accepted at seq, with the ops the server's re-run produced in place of the device's.
+  message Rewritten {
+    uint64 seq = 1;
+    repeated OpMsg ops = 2;
+  }
+  // Already accepted earlier at seq.
+  message Duplicate {
+    uint64 seq = 1;
+  }
+  // Refused.
+  message Rejected {
+    ErrorCode code = 1;
+    bool retryable = 2;
+    string message = 3;
+  }
+
+  // The change set (16 bytes).
+  bytes change_id = 1;
+  oneof outcome {
+    Accepted accepted = 2;
+    Rewritten rewritten = 3;
+    Duplicate duplicate = 4;
+    Rejected rejected = 5;
+  }
+}
+
+// S to C: the answer to a Push, one outcome per change set in the same order.
+message PushResult {
+  // The Push's request id.
+  uint64 request_id = 1;
+  // One outcome per change set.
+  repeated PushOutcome outcomes = 2;
+  // The server's time, in Unix milliseconds.
+  uint64 server_time_ms = 3;
+}
+
+// A change set with the sequence number the server assigned.
+message SequencedChange {
+  // Its place in the scope's log.
+  uint64 seq = 1;
+  // The change set.
+  ChangeEnvelope change = 2;
+}
+
+// S to C: a run of a scope's log.
+message Changes {
+  // The space or bucket.
+  Scope scope = 1;
+  // The first sequence number included.
+  uint64 from_seq = 2;
+  // The last sequence number included.
+  uint64 to_seq = 3;
+  // The change sets, in order.
+  repeated SequencedChange changes = 4;
+  // The cursor after applying them.
+  bytes cursor = 5;
+}
+
+// A record in a snapshot: its merged state in readable and server spaces, or a sealed blob in private ones.
+message SnapshotRecord {
+  oneof body {
+    // The record's state.
+    RecordMsg plain = 1;
+    // The record's state sealed by a member device.
+    bytes sealed = 2;
+  }
+}
+
+// S to C: one page of a bootstrap snapshot.
+message SnapshotPage {
+  // The space or bucket.
+  Scope scope = 1;
+  // The sequence number the snapshot is at.
+  uint64 snapshot_seq = 2;
+  // The token of this page.
+  bytes page_token = 3;
+  // The records.
+  repeated SnapshotRecord records = 4;
+  // Whether more pages follow.
+  bool has_more = 5;
+  // The token of the next page.
+  bytes next_page_token = 6;
+  // The priority band this page belongs to.
+  uint32 priority = 7;
+}
+
+// S to C: a scope is consistent up to seq.
+message Checkpoint {
+  // Everything up to seq has been sent.
+  message Complete {}
+  // Everything of this priority and above has been sent.
+  message Partial {
+    uint32 priority = 1;
+  }
+
+  // The space or bucket.
+  Scope scope = 1;
+  // The sequence number.
+  uint64 seq = 2;
+  // Additive 64-bit checksum of the scope at seq.
+  fixed64 checksum = 3;
+  oneof state {
+    Complete complete = 4;
+    Partial partial = 5;
+  }
+}
+
+// A record's place: its collection and id.
+message RecordKey {
+  // The collection.
+  uint32 coll = 1;
+  // The record (16 bytes).
+  bytes id = 2;
+}
+
+// S to C: an ordered list of records, such as a ranked feed.
+message Window {
+  // The subscription it belongs to.
+  uint64 subscription_id = 1;
+  // The list's version; a newer version replaces the list.
+  uint64 list_version = 2;
+  // The records, in order.
+  repeated RecordKey ids = 3;
+  // A filter of records the device may keep from its cache.
+  bytes existence_filter = 4;
+  // The records the device doesn't have yet.
+  repeated SnapshotRecord records = 5;
+  // The scope the records belong to.
+  Scope scope = 6;
+}
+
+// C to S: asks for records on demand or for older pages.
+message Fetch {
+  // Chosen by the client; echoed in the answering frames.
+  uint64 request_id = 1;
+  // The space or bucket.
+  Scope scope = 2;
+  // Specific records.
+  repeated RecordKey records = 3;
+  // The page to continue from.
+  bytes page_token = 4;
+  // The most records to return.
+  uint32 limit = 5;
+}
+
+// Both ways: membership and key epochs. Opaque to the server in private spaces.
+message KeyEvent {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The key epoch it concerns.
+  uint64 epoch = 2;
+  // Its place in the membership sub-log (0 when not yet assigned).
+  uint64 seq = 3;
+  // The signed event (crypto crate format).
+  bytes payload = 4;
+}
+
+// Both ways: presence, typing, live location. Never stored.
+message Ephemeral {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+  // The sending device (16 bytes).
+  bytes device_id = 3;
+  // The payload; sealed in private spaces.
+  bytes payload = 4;
+  // Milliseconds after which receivers drop it.
+  uint32 ttl_ms = 5;
+}
+
+// S to C: a scope has reached seq (also the silent-push payload).
+message Poke {
+  // The space or bucket.
+  Scope scope = 1;
+  // Its head sequence.
+  uint64 seq = 2;
+}
+
+// Both ways: keepalive.
+message Ping {
+  // Echoed in the Pong.
+  uint64 nonce = 1;
+  // The sender's time, in Unix milliseconds.
+  uint64 time_ms = 2;
+}
+
+// Both ways: the answer to a Ping.
+message Pong {
+  // The Ping's nonce.
+  uint64 nonce = 1;
+  // The answering side's time, in Unix milliseconds.
+  uint64 time_ms = 2;
+  // Seconds until the session's token expires (from the server).
+  uint64 token_expires_in_secs = 3;
+}
+
+// C to S: a new token on the open session.
+message Refresh {
+  // The new auth token.
+  string auth_token = 1;
+}
+
+// S to C: something went wrong.
+message Error {
+  // The stable code.
+  ErrorCode code = 1;
+  // A human-readable message (never field values).
+  string message = 2;
+  // Whether the same request can succeed later.
+  bool retryable = 3;
+  // The request it answers, if any.
+  uint64 request_id = 4;
+  // Milliseconds to wait before retrying (0 = the client's own backoff).
+  uint32 retry_after_ms = 5;
+}
+
+// How a blob's bytes are stored (design §9) [frozen].
+enum BlobMode {
+  BLOB_MODE_UNSPECIFIED = 0;
+  BLOB_MODE_INLINE = 1;
+  BLOB_MODE_DIRECT = 2;
+  BLOB_MODE_SEALED = 3;
+  BLOB_MODE_SEALED_CDC = 4;
+  BLOB_MODE_EXTERNAL = 5;
+}
+
+// Whether a blob transfer is an upload or a download.
+enum BlobDirection {
+  BLOB_DIRECTION_UNSPECIFIED = 0;
+  BLOB_DIRECTION_UPLOAD = 1;
+  BLOB_DIRECTION_DOWNLOAD = 2;
+}
+
+// One stored object of a blob: a whole file, a chunk or a manifest.
+message BlobObject {
+  // The blob (16 bytes).
+  bytes blob_id = 1;
+  // The object's address within the blob: empty for the whole file, else a chunk or manifest hash.
+  bytes object = 2;
+  // Its size in bytes.
+  uint64 size = 3;
+  // SHA-256 of its stored bytes.
+  bytes sha256 = 4;
+  // Its media type (direct mode).
+  string media_type = 5;
+}
+
+// C to S: asks to move a batch of blob objects.
+message BlobNegotiate {
+  // Chosen by the client; echoed in BlobPresign.
+  uint64 request_id = 1;
+  // The space the blobs belong to (16 bytes).
+  bytes space_id = 2;
+  // Upload or download.
+  BlobDirection direction = 3;
+  // The storage mode.
+  BlobMode mode = 4;
+  // The objects.
+  repeated BlobObject objects = 5;
+}
+
+// Where and how to move one object.
+message BlobAction {
+  // One part of a multipart upload.
+  message Part {
+    uint32 number = 1;
+    string url = 2;
+    uint64 size = 3;
+  }
+
+  // The object.
+  BlobObject object = 1;
+  // The server already has it; nothing to upload.
+  bool present = 2;
+  // The presigned URL (single part).
+  string url = 3;
+  // Headers to send with the request.
+  map<string, string> headers = 4;
+  // Multipart parts, when the object is split.
+  repeated Part parts = 5;
+  // The multipart upload id.
+  string upload_id = 6;
+  // When the URLs expire, in Unix milliseconds.
+  uint64 expires_at_ms = 7;
+  // Set when this object can't be moved.
+  Error error = 8;
+}
+
+// S to C: presigned actions for a BlobNegotiate.
+message BlobPresign {
+  // The BlobNegotiate's request id.
+  uint64 request_id = 1;
+  // One action per object, in the same order.
+  repeated BlobAction actions = 2;
+}
+
+// One uploaded object, with what the store returned for it.
+message BlobUploaded {
+  // One uploaded part of a multipart upload.
+  message Part {
+    uint32 number = 1;
+    string etag = 2;
+  }
+
+  // The object.
+  BlobObject object = 1;
+  // The multipart upload id.
+  string upload_id = 2;
+  // The uploaded parts.
+  repeated Part parts = 3;
+}
+
+// C to S: the uploads are done.
+message BlobCommit {
+  // Chosen by the client; echoed in BlobCommitResult.
+  uint64 request_id = 1;
+  // The space (16 bytes).
+  bytes space_id = 2;
+  // The uploaded objects.
+  repeated BlobUploaded objects = 3;
+}
+
+// S to C: the answer to a BlobCommit.
+message BlobCommitResult {
+  // The BlobCommit's request id.
+  uint64 request_id = 1;
+  // The blobs now committed (16 bytes each).
+  repeated bytes committed = 2;
+  // Objects that failed.
+  repeated BlobFailure failed = 3;
+}
+
+// One blob object a commit couldn't accept.
+message BlobFailure {
+  // The object.
+  BlobObject object = 1;
+  // Why.
+  Error error = 2;
+}

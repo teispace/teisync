@@ -1,0 +1,22 @@
+[package]
+name = "teisync-proto"
+description = "teisync's sync protocol: protobuf messages, conversions to engine types and the compressed frame codec."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,43 @@
+// Field values (design §4.1). ValueMsg is the canonical wire and storage encoding of a value.
+//
+// Numbering plan [frozen]: numbers are never reused. In ValueMsg.kind, 1-10 are the v1 kinds and 11-15 are kept
+// for future kinds that need a one-byte tag. Ids are 16 bytes everywhere.
+syntax = "proto3";
+
+package teisync.sync.v1;
+
+// One field's value: null, bool, i64, f64, text, bytes, uuid, list, map or a file reference.
+message ValueMsg {
+  oneof kind {
+    // No value. Always sent as true; decoders treat any value of this field as null.
+    bool null_value = 1;
+    // True or false.
+    bool bool_value = 2;
+    // A 64-bit integer (zigzag, so small negatives stay small).
+    sint64 i64_value = 3;
+    // A 64-bit float.
+    double f64_value = 4;
+    // UTF-8 text.
+    string text_value = 5;
+    // Raw bytes.
+    bytes bytes_value = 6;
+    // A 16-byte id.
+    bytes uuid_value = 7;
+    // An ordered list.
+    ValueList list_value = 8;
+    // A map with text keys.
+    ValueMap map_value = 9;
+    // A file reference: the encoded BlobRef (design §9; defined by the blobs crate).
+    bytes blob_value = 10;
+  }
+}
+
+// An ordered list of values.
+message ValueList {
+  repeated ValueMsg items = 1;
+}
+
+// A map with text keys. Encoders write keys in sorted order so equal maps encode equally.
+message ValueMap {
+  map<string, ValueMsg> entries = 1;
+}

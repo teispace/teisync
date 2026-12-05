@@ -1,0 +1,10 @@
+# buf lint and buf breaking for the sync protocol (design §6.1). Run from crates/proto.
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE
