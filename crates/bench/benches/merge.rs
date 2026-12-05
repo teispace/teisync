@@ -9,6 +9,7 @@ use teisync_merge::{DeletePolicy, MergeKind, Op, Record};
 
 const C: CollectionId = CollectionId(1);
 
+#[allow(clippy::unnecessary_wraps)] // the signature `Record::apply` takes
 fn kind_of(t: FieldTag) -> Option<MergeKind> {
     Some(match t.0 {
         3 => MergeKind::Counter,
@@ -43,7 +44,7 @@ fn apply(c: &mut Criterion) {
     let n = 1000;
     g.throughput(Throughput::Elements(n as u64));
     for (kind, name) in [(1, "lww"), (3, "counter"), (4, "set"), (5, "map"), (6, "max")] {
-        let rec = RecordId::new_random();
+        let rec = RecordId::new_v7(1_000_000);
         let in_order = ops(rec, kind, n);
         let mut shuffled = in_order.clone();
         // A fixed shuffle: reversed halves interleaved.

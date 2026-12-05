@@ -49,8 +49,8 @@ impl Clock for Wall {
 #[must_use]
 pub fn prose(len: usize, salt: u64) -> String {
     const WORDS: [&str; 16] = [
-        "ride", "the", "morning", "road", "was", "wet", "and", "cold", "we", "stopped", "for", "tea", "near",
-        "river", "then", "climbed",
+        "ride", "the", "morning", "road", "was", "wet", "and", "cold", "we", "stopped", "for", "tea", "near", "river",
+        "then", "climbed",
     ];
     let mut s = String::with_capacity(len + 8);
     let mut x = salt.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -77,7 +77,13 @@ impl Changes {
     /// A device writing to `space`, with bodies of about `body_len` bytes.
     #[must_use]
     pub fn new(space: SpaceId, body_len: usize) -> Self {
-        Self { space, device: DeviceId::new_random(), next: 0, body_len }
+        Self::for_device(space, DeviceId::new_random(), body_len)
+    }
+
+    /// The same, from a given device (the server takes a session's changes only from its own device).
+    #[must_use]
+    pub fn for_device(space: SpaceId, device: DeviceId, body_len: usize) -> Self {
+        Self { space, device, next: 0, body_len }
     }
 
     /// The next `n` change sets, stamped now.
@@ -90,7 +96,7 @@ impl Changes {
         self.next += 1;
         let i = self.next;
         let coll = teisync_foundation::CollectionId(1);
-        let rec = RecordId::new_random();
+        let rec = RecordId::new_v7(Wall.now_ms());
         let tag = teisync_foundation::FieldTag;
         let ops = vec![
             Op::Create {

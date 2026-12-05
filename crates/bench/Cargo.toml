@@ -9,20 +9,20 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-teisync-client.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
-teisync-proto.workspace = true
 teisync-schema.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+teisync-client.workspace = true
+teisync-proto.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-store.workspace = true
 teisync-wire.workspace = true
 tokio = { workspace = true, features = ["rt"] }
-
-[dev-dependencies]
-criterion.workspace = true
 
 [lib]
 bench = false

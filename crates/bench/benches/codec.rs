@@ -12,8 +12,11 @@ use teisync_wire::{ClientCodec, ClientFrame, ServerCodec};
 
 fn page(n: usize, body: usize) -> Incoming {
     let space = SpaceId::new_v7(1);
-    let changes =
-        Changes::new(space, body).take(n).into_iter().enumerate().map(|(i, cs)| (Seq(i as u64 + 1), Envelope::Plain(cs)));
+    let changes = Changes::new(space, body)
+        .take(n)
+        .into_iter()
+        .enumerate()
+        .map(|(i, cs)| (Seq(i as u64 + 1), Envelope::Plain(cs)));
     Incoming::Changes { space, after: Seq::ZERO, changes: changes.collect() }
 }
 

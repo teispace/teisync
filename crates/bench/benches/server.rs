@@ -18,6 +18,7 @@ struct Fixture {
     server: Server<SqliteStore>,
     session: Session,
     space: SpaceId,
+    device: DeviceId,
     dir: std::path::PathBuf,
 }
 
@@ -33,6 +34,7 @@ fn fixture(name: &str) -> Fixture {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let store = rt.block_on(SqliteStore::open(dir.join("server.db"))).unwrap();
+    rt.block_on(store.migrate()).unwrap();
     let server = Server::new(Arc::new(store), Some(schema()), Arc::new(Wall));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
@@ -44,9 +46,10 @@ fn fixture(name: &str) -> Fixture {
         members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
     };
     rt.block_on(server.store().create_space(tenant, ns)).unwrap();
-    let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: vec![] };
+    let device = DeviceId::new_random();
+    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
     let (session, _) = rt.block_on(server.hello(tenant, account, &hello)).unwrap();
-    Fixture { rt, server, session, space, dir }
+    Fixture { rt, server, session, space, device, dir }
 }
 
 fn push(c: &mut Criterion) {
@@ -54,7 +57,7 @@ fn push(c: &mut Criterion) {
     g.sample_size(30);
     for n in [1usize, 100] {
         let f = fixture(&format!("push{n}"));
-        let mut from = Changes::new(f.space, 200);
+        let mut from = Changes::for_device(f.space, f.device, 200);
         g.throughput(Throughput::Elements(n as u64));
         g.bench_function(format!("{n} change sets per push, 200 B bodies"), |b| {
             b.iter_batched(
@@ -74,7 +77,7 @@ fn push(c: &mut Criterion) {
 fn pull(c: &mut Criterion) {
     let mut g = c.benchmark_group("server/pull");
     let f = fixture("pull");
-    let mut from = Changes::new(f.space, 200);
+    let mut from = Changes::for_device(f.space, f.device, 200);
     for _ in 0..20 {
         let changes = from.take(500).into_iter().map(Envelope::Plain).collect();
         f.rt.block_on(f.server.push(&f.session, f.space, changes)).unwrap();
