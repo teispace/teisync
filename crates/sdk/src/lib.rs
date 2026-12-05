@@ -313,6 +313,8 @@ pub struct Client {
 
 impl Client {
     /// Opens the database and starts the background task (stopped until [`Client::start`]).
+    // Without files nothing keeps the config; the signature stays the same in every build.
+    #[cfg_attr(not(feature = "files"), allow(clippy::needless_pass_by_value))]
     pub fn open(config: Config, transport: impl Transport) -> Result<Self, Error> {
         let rt = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
         let mut store = match &config.path {
@@ -550,6 +552,7 @@ impl Client {
         self.keys()?.save_recovery(code).await
     }
 
+    #[cfg(feature = "private")]
     fn keys(&self) -> Result<&private::Keys, Error> {
         self.keys.as_deref().ok_or(Error::NotConfigured("private spaces need Config::account and Config::server"))
     }
