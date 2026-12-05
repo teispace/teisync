@@ -23,10 +23,12 @@ use bytes::Bytes;
 pub use devices::devices_router;
 pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
 pub use http::{MAX_FRAME_BYTES, router};
+use std::collections::{BTreeMap, HashMap};
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::Incoming;
-use teisync_foundation::{Clock, ErrorKind, SpaceId};
+
+use teisync_client::{Incoming, Outgoing};
+use teisync_foundation::{Clock, ErrorKind, SpaceId, Value};
 use teisync_server_core::{Pushed, Server, Session};
 use teisync_storage::SyncStore;
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -58,6 +60,26 @@ impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
 
 /// Aborts the bus forwarders when the connection ends.
 struct Forwarders(Vec<JoinHandle<()>>);
+
+/// The bus topic a window's publishes are announced on.
+fn window_topic(tenant: teisync_foundation::TenantId, space: SpaceId, stream: &str) -> Topic {
+    Topic::bucket(tenant, space, format!("window/{stream}"))
+}
+
+/// A connection's live windows: subscription id → (stream, params, the bus forwarder).
+#[derive(Default)]
+struct LiveWindows(HashMap<u64, LiveWindow>);
+
+/// A subscription's stream, its parameters, and the task forwarding its announcements.
+type LiveWindow = (String, BTreeMap<String, Value>, JoinHandle<()>);
+
+impl Drop for LiveWindows {
+    fn drop(&mut self) {
+        for (_, _, h) in self.0.values() {
+            h.abort();
+        }
+    }
+}
 
 impl Drop for Forwarders {
     fn drop(&mut self) {
@@ -138,6 +160,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         if !conn.send(welcome).await {
             return;
         }
+        let (win_tx, mut win_rx) = mpsc::channel::<u64>(SEND_QUEUE);
+        let mut windows = LiveWindows::default();
 
         // 3–5.
         let expires = tokio::time::Instant::now()
@@ -146,7 +170,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
-                    if !self.on_frame(&mut conn, &session, &bytes).await {
+                    if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx).await {
+                        return;
+                    }
+                }
+                Some(id) = win_rx.recv() => {
+                    // The window was published again: send the new list.
+                    let Some((stream, params, _)) = windows.0.get(&id) else { continue };
+                    let Ok(reply) = self.server.subscribe(&session, id, stream, params).await else { continue };
+                    if !conn.send(vec![reply]).await {
                         return;
                     }
                 }
@@ -171,7 +203,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Answers one frame; `false` ends the connection.
-    async fn on_frame(&self, conn: &mut Conn, session: &Session, bytes: &[u8]) -> bool {
+    async fn on_frame(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        bytes: &[u8],
+        windows: &mut LiveWindows,
+        win_tx: &mpsc::Sender<u64>,
+    ) -> bool {
         let msg = match decode_frame(bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())) {
             Ok(Some(ClientFrame::Msg(m))) => m,
             Ok(Some(ClientFrame::Hello { .. })) => {
@@ -184,8 +223,33 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return false;
             }
         };
+        let wanted = match &msg {
+            Outgoing::Subscribe { id, stream, params } => Some((*id, stream.clone(), params.clone())),
+            Outgoing::Unsubscribe { id } => {
+                if let Some((_, _, h)) = windows.0.remove(id) {
+                    h.abort();
+                }
+                None
+            }
+            _ => None,
+        };
         match self.server.handle(session, msg).await {
             Ok((replies, pushed)) => {
+                if let Some((id, stream, params)) = wanted
+                    && let Some(Incoming::Window { space, .. }) = replies.first()
+                    && !windows.0.contains_key(&id)
+                    && let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, *space, &stream)).await
+                {
+                    let tx = win_tx.clone();
+                    let h = tokio::spawn(async move {
+                        while sub.next().await.is_some() {
+                            if tx.send(id).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    windows.0.insert(id, (stream, params, h));
+                }
                 let ok = conn.send(replies).await;
                 if let Some(p) = pushed {
                     self.publish(session.tenant, p).await;
@@ -197,6 +261,24 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 true
             }
         }
+    }
+
+    /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.
+    pub async fn publish_window(
+        &self,
+        tenant: teisync_foundation::TenantId,
+        stream: &str,
+        key: &str,
+        space: SpaceId,
+        ids: &[teisync_storage::RecordKey],
+    ) -> Result<u64, teisync_server_core::CoreError> {
+        let version = self.server.publish_window(tenant, stream, key, space, ids).await?;
+        // A lost announcement only delays subscribers until they refresh or reconnect.
+        let _ = self
+            .bus
+            .publish(BusEvent::poke(window_topic(tenant, space, stream), teisync_foundation::Seq(version)))
+            .await;
+        Ok(version)
     }
 
     /// Tells every connection in the space about new changes: the changes themselves when small. Use it after
