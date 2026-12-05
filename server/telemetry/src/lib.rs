@@ -9,5 +9,5 @@
 mod metrics;
 mod store;
 
-pub use metrics::{Metrics, metrics, next_id};
+pub use metrics::{FeedBacklog, Metrics, metrics, next_id};
 pub use store::{MeteredStore, MeteredWrite};
