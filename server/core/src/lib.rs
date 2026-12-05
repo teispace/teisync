@@ -26,6 +26,7 @@ mod error;
 mod intents;
 mod json;
 mod keys;
+pub mod limits;
 mod materialise;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,6 +38,7 @@ pub use error::CoreError;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json};
 pub use keys::{KeyPosted, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
+pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
@@ -66,6 +68,8 @@ pub struct Config {
     /// When set, every account gets its personal space ([`SpaceId::personal`]) at its first handshake, with the
     /// account as its admin.
     pub personal_space: Option<PersonalSpace>,
+    /// Rate limits and quotas.
+    pub limits: Limits,
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -85,6 +89,7 @@ impl Default for Config {
             inline_publish_bytes: 4096,
             require_device_keys: true,
             personal_space: None,
+            limits: Limits::default(),
         }
     }
 }
@@ -125,6 +130,7 @@ pub struct Server<S> {
     access: Arc<dyn Access>,
     intents: Arc<dyn Intents>,
     config: Config,
+    limiter: Arc<Limiter>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
@@ -149,6 +155,7 @@ impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
             store,
             schema,
             clock,
@@ -175,8 +182,14 @@ impl<S: SyncStore> Server<S> {
     /// Replaces the limits.
     #[must_use]
     pub fn with_config(mut self, config: Config) -> Self {
+        self.limiter = Arc::new(Limiter::new(config.limits.clone(), self.clock.clone()));
         self.config = config;
         self
+    }
+
+    /// The rate limiter (account and tenant buckets of this node), shared with the HTTP routes.
+    pub const fn limiter(&self) -> &Arc<Limiter> {
+        &self.limiter
     }
 
     /// The storage backend.
@@ -203,6 +216,12 @@ impl<S: SyncStore> Server<S> {
                 "the server's schema is older than the app's".into(),
             ));
         }
+        // A removed device stays out, whatever token it holds.
+        let registered = self.store.device(tenant, account, *device).await?;
+        if registered.is_some_and(|d| d.revoked_ms.is_some()) {
+            return Err(CoreError::Refused(ErrorKind::Unauthorized, "this device was removed".into()));
+        }
+        let sign_key = registered.map(|d| SignPublic(d.sign_key));
         let memberships = self.store.account_spaces(tenant, account).await?;
         let mut spaces: Vec<SpaceId> = memberships.iter().map(|(s, _)| *s).collect();
         if let Some(p) = &self.config.personal_space {
@@ -223,7 +242,6 @@ impl<S: SyncStore> Server<S> {
                 }
             }
         }
-        let sign_key = self.store.device_key(tenant, account, *device).await?.map(SignPublic);
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
         let mut grants = Vec::with_capacity(spaces.len());
         for &space in &spaces {
@@ -243,6 +261,13 @@ impl<S: SyncStore> Server<S> {
         for space in spaces {
             let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
             out.extend(self.pull(&session, space, after).await?);
+            let keys = self.store.key_head(tenant, space).await?;
+            if keys > Seq::ZERO {
+                out.push(Incoming::KeyPoke { space, seq: keys });
+            }
+        }
+        // Open invitations: the device pulls their key logs to learn of them (no data until it accepts).
+        for (space, _) in self.store.account_spaces_in(tenant, account, MemberState::Invited).await? {
             let keys = self.store.key_head(tenant, space).await?;
             if keys > Seq::ZERO {
                 out.push(Incoming::KeyPoke { space, seq: keys });
@@ -444,25 +469,7 @@ impl<S: SyncStore> Server<S> {
             })
             .collect();
 
-        let mut batch = CommitBatch::default();
-        for (e, v) in changes.iter().zip(&verdicts) {
-            match v {
-                Verdict::Accept(_) => batch.entries.push(BatchEntry::Accept(NewChange {
-                    change_id: e.change_id(),
-                    device_id: e.device(),
-                    device_seq: e.device_seq(),
-                    hlc: e.hlc(),
-                    body: encode_body(e)?,
-                })),
-                Verdict::Refuse(kind, _) => batch.entries.push(BatchEntry::Reject(Rejection {
-                    change_id: e.change_id(),
-                    device_id: e.device(),
-                    device_seq: e.device_seq(),
-                    code: kind.code().to_owned(),
-                })),
-                Verdict::Known(_) | Verdict::Later(..) => {}
-            }
-        }
+        let mut batch = self.batch(&changes, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
@@ -646,6 +653,42 @@ impl<S: SyncStore> Server<S> {
         }
 
         verdicts
+    }
+
+    /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
+    /// becomes a refusal (`too_large`).
+    fn batch(&self, changes: &[Envelope], verdicts: &mut [Verdict]) -> Result<CommitBatch, CoreError> {
+        let mut batch = CommitBatch::default();
+        // The store's own cap is the ceiling: past it the whole commit would fail.
+        let max = self.config.limits.max_change_bytes.min(self.store.caps().max_value_bytes);
+        for (e, v) in changes.iter().zip(verdicts.iter_mut()) {
+            if matches!(v, Verdict::Accept(_)) {
+                let body = encode_body(e)?;
+                if body.len() > max {
+                    // Refused for good, like any other rule: the device keeps its other changes going.
+                    let why = format!("a {}-byte change; the limit is {max} (put large values in files)", body.len());
+                    *v = Verdict::Refuse(ErrorKind::TooLarge, why);
+                } else {
+                    batch.entries.push(BatchEntry::Accept(NewChange {
+                        change_id: e.change_id(),
+                        device_id: e.device(),
+                        device_seq: e.device_seq(),
+                        hlc: e.hlc(),
+                        body,
+                    }));
+                    continue;
+                }
+            }
+            if let Verdict::Refuse(kind, _) = v {
+                batch.entries.push(BatchEntry::Reject(Rejection {
+                    change_id: e.change_id(),
+                    device_id: e.device(),
+                    device_seq: e.device_seq(),
+                    code: kind.code().to_owned(),
+                }));
+            }
+        }
+        Ok(batch)
     }
 
     /// The rules for one new change.

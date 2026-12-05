@@ -71,6 +71,42 @@ enum Method {
   METHOD_DERIVE_ID = 27;
   // KvEntriesRequest -> KvEntriesReply.
   METHOD_KV_ENTRIES = 28;
+  // SendRequest -> SendReply. Ephemeral channels (design §6.6).
+  METHOD_SEND = 29;
+  // Stream: EphemeralRequest -> EphemeralItem, other devices' ephemeral messages as they arrive.
+  METHOD_EPHEMERAL = 30;
+  // PresenceRequest -> PresenceReply.
+  METHOD_PRESENCE = 31;
+  // SpacesRequest -> SpacesReply. The handshake's grants, as of the last connection.
+  METHOD_SPACES = 32;
+  // AccountRequest -> AccountReply.
+  METHOD_ACCOUNT = 33;
+  // NewRecoveryCodeRequest -> RecoveryCodeReply. Recovery (design §7.4).
+  METHOD_NEW_RECOVERY_CODE = 34;
+  // ParseRecoveryCodeRequest -> RecoveryCodeReply.
+  METHOD_PARSE_RECOVERY_CODE = 35;
+  // SaveRecoveryRequest -> SaveRecoveryReply. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_SAVE_RECOVERY = 36;
+  // RecoverRequest -> RecoverReply. Needs the network.
+  METHOD_RECOVER = 37;
+  // InviteRequest -> InviteReply. Needs the network and OpenRequest.api_url.
+  METHOD_INVITE = 38;
+  // InvitationsRequest -> InvitationsReply.
+  METHOD_INVITATIONS = 39;
+  // AcceptRequest -> AcceptReply. Needs the network and OpenRequest.api_url.
+  METHOD_ACCEPT = 40;
+  // DeclineRequest -> DeclineReply. Needs the network and OpenRequest.api_url.
+  METHOD_DECLINE = 41;
+  // CouldntSyncRequest -> CouldntSyncReply. The outbox and what didn't sync.
+  METHOD_COULDNT_SYNC = 42;
+  // QuarantinedRequest -> QuarantinedReply.
+  METHOD_QUARANTINED = 43;
+  // PendingRequest -> PendingReply.
+  METHOD_PENDING = 44;
+  // AttachPathRequest -> AttachReply. Needs OpenRequest.files.
+  METHOD_ATTACH_PATH = 45;
+  // FetchToPathRequest -> FetchToPathReply. May download.
+  METHOD_FETCH_TO_PATH = 46;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -124,6 +160,9 @@ message OpenRequest {
   // The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
   // platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
   bytes account_root = 9;
+  // How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
+  // default (7 days). Records in spaces synced in full are never evicted.
+  optional uint64 window_ttl_ms = 10;
 }
 
 // Where the files API is and where files are kept on this device.
@@ -805,3 +844,319 @@ message CloseRequest {}
 
 // The engine closed.
 message CloseReply {}
+
+// Sends an ephemeral message on a channel the schema declares (presence, typing, live location) to the space's
+// connected members. Never stored, sealed in private spaces, dropped when offline (it would be stale).
+message SendRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+  // What to say.
+  teisync.sync.v1.ValueMsg value = 3;
+  // How long receivers keep it (ms); 0 for the channel's own.
+  uint32 ttl_ms = 4;
+}
+
+// The message was queued (the server enforces the channel's size and rate).
+message SendReply {}
+
+// Subscribes to other devices' ephemeral messages.
+message EphemeralRequest {}
+
+// Another device's ephemeral message.
+message Ephemeral {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+  // The sending device (16 bytes).
+  bytes device = 3;
+  // The sending account (16 bytes).
+  bytes account = 4;
+  // What it said; absent when the device left (disconnected) and its presence should go.
+  teisync.sync.v1.ValueMsg value = 5;
+  // When to forget it (this device's clock, Unix ms).
+  uint64 expires_at_ms = 6;
+}
+
+// One ephemeral message, or word that some were dropped.
+message EphemeralItem {
+  // The message; absent when `lagged`.
+  Ephemeral message = 1;
+  // The reader fell behind and messages were dropped: read PRESENCE again.
+  bool lagged = 2;
+}
+
+// Who is present in a space on a channel now.
+message PresenceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel.
+  string channel = 2;
+}
+
+// Each device's latest message that hasn't expired, newest first. Empty while offline.
+message PresenceReply {
+  // The messages.
+  repeated Ephemeral messages = 1;
+}
+
+// The spaces this account belongs to, as of the last connection; offline too. Read again when the status turns
+// LIVE.
+message SpacesRequest {}
+
+// The spaces.
+message SpacesReply {
+  // By kind, then id.
+  repeated SpaceGrant spaces = 1;
+}
+
+// A space the account belongs to.
+message SpaceGrant {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The app-defined kind.
+  string kind = 2;
+  // Its mode.
+  SpaceMode mode = 3;
+  // Its lifecycle state.
+  SpaceStatus status = 4;
+  // The account's role in it (declared per space kind).
+  uint32 role = 5;
+  // The parent space (16 bytes); empty when it has none.
+  bytes parent = 6;
+}
+
+// How a space syncs.
+enum SpaceMode {
+  SPACE_MODE_UNSPECIFIED = 0;
+  // End-to-end encrypted: the server orders ciphertext only.
+  SPACE_MODE_PRIVATE = 1;
+  // The server can read values and materialises records.
+  SPACE_MODE_READABLE = 2;
+  // Server-owned: devices send intents.
+  SPACE_MODE_SERVER = 3;
+}
+
+// A space's lifecycle state.
+enum SpaceStatus {
+  SPACE_STATUS_UNSPECIFIED = 0;
+  // Accepts writes.
+  SPACE_STATUS_ACTIVE = 1;
+  // Readable, no writes.
+  SPACE_STATUS_READ_ONLY = 2;
+  // Locked by an admin.
+  SPACE_STATUS_FROZEN = 3;
+  // Kept for history only.
+  SPACE_STATUS_ARCHIVED = 4;
+}
+
+// The signed-in account.
+message AccountRequest {}
+
+// The account, once the server has told it (after the first connection).
+message AccountReply {
+  // 16 bytes; empty before the first connection.
+  bytes account = 1;
+}
+
+// A new random recovery code.
+message NewRecoveryCodeRequest {}
+
+// Reads a recovery code the user typed: case, spaces and dashes don't matter; I and L read as 1, O as 0.
+message ParseRecoveryCodeRequest {
+  // What the user typed.
+  string text = 1;
+}
+
+// A recovery code, as the user writes it down. Show it once and never keep it.
+message RecoveryCodeReply {
+  // `XXXX-XXXX-…` (26 characters in groups of 4).
+  string code = 1;
+}
+
+// Stores this account's root key on the server sealed under a recovery code, so a new device can get the account
+// back with RECOVER. Saving again with a new code replaces the old one.
+message SaveRecoveryRequest {
+  // The code (RecoveryCodeReply.code, or anything PARSE_RECOVERY_CODE reads).
+  string code = 1;
+}
+
+// The envelope is stored.
+message SaveRecoveryReply {}
+
+// Gets an account back on a new device: fetches the signed-in account's recovery envelope and opens it with the
+// code. Open the engine again with the root key it returns. Fails with NOT_FOUND when the account saved none, and
+// with an error on a wrong code.
+message RecoverRequest {
+  // The code the user typed.
+  string code = 1;
+  // The app's sign-in token for the account.
+  string token = 2;
+  // The server's base URL (`https://sync.example.com`); empty for OpenRequest.api_url.
+  string url = 3;
+}
+
+// The account's keys.
+message RecoverReply {
+  // The account root key (32 bytes), for OpenRequest.account_root. Keep it in the platform's key store.
+  bytes account_root = 1;
+}
+
+// Invites an account to a private space. It joins only when it accepts; until then it reads nothing and isn't a
+// member. Only an admin can. The keys travel with the invitation, so no admin has to be online when it accepts.
+message InviteRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Who.
+  oneof who {
+    // Their card (AccountCardReply.card).
+    bytes card = 2;
+    // Their account id (16 bytes); their card is looked up on the server.
+    bytes account = 3;
+  }
+  // The role it offers.
+  Role role = 4;
+  // Whether it reads everything written before too once it accepts; false for only what is written from now on.
+  bool history = 5;
+}
+
+// The invitation was posted.
+message InviteReply {}
+
+// The private spaces this account is invited to and hasn't answered, as this device knows them.
+message InvitationsRequest {}
+
+// The invitations.
+message InvitationsReply {
+  // The invitations.
+  repeated Invitation invitations = 1;
+}
+
+// An invitation to a private space.
+message Invitation {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The role it offers.
+  Role role = 2;
+  // The admin who invited (an account identity, 32 bytes).
+  bytes by = 3;
+}
+
+// Accepts the invitation to a space: this account becomes a member and the space syncs.
+message AcceptRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The invitation was accepted.
+message AcceptReply {}
+
+// Declines the invitation to a space.
+message DeclineRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The invitation was declined.
+message DeclineReply {}
+
+// A local change set, as an app shows it: what it wrote where.
+message LocalChange {
+  // Its change id (16 bytes).
+  bytes change_id = 1;
+  // The space (16 bytes).
+  bytes space = 2;
+  // This device's count of change sets in the space (1, 2, 3…).
+  uint64 device_seq = 3;
+  // Its hybrid clock reading.
+  uint64 hlc = 4;
+  // The intent, if any.
+  MutationCall mutation = 5;
+  // Collections with written records.
+  repeated Touched records = 6;
+  // kv collections with written entries.
+  repeated Touched kv = 7;
+}
+
+// The changes the server refused for good.
+message CouldntSyncRequest {}
+
+// The refused changes.
+message CouldntSyncReply {
+  // The changes.
+  repeated CouldntSync changes = 1;
+}
+
+// A change the server refused.
+message CouldntSync {
+  // The change.
+  LocalChange change = 1;
+  // The server's error code (such as `FORBIDDEN`).
+  string code = 2;
+  // The server's reason.
+  string message = 3;
+}
+
+// Changes from the server this device couldn't open (a missing key, a bad signature).
+message QuarantinedRequest {}
+
+// The quarantined changes.
+message QuarantinedReply {
+  // Oldest first, by space.
+  repeated Quarantined changes = 1;
+}
+
+// A change in quarantine.
+message Quarantined {
+  // Its space (16 bytes).
+  bytes space = 1;
+  // Its seq in the space's log.
+  uint64 seq = 2;
+  // Its change id (16 bytes).
+  bytes change_id = 3;
+  // Why it couldn't be opened.
+  string reason = 4;
+}
+
+// The changes waiting in the outbox to upload.
+message PendingRequest {
+  // The space (16 bytes); empty for every space.
+  bytes space = 1;
+  // The most to return per space; 0 for all.
+  uint32 limit = 2;
+}
+
+// The pending changes.
+message PendingReply {
+  // Oldest first within each space.
+  repeated LocalChange changes = 1;
+}
+
+// Attaches the file at a path like ATTACH, without reading it into memory: it is sealed and staged chunk by chunk.
+message AttachPathRequest {
+  // The space the record that holds the file is in (16 bytes).
+  bytes space = 1;
+  // The file's path on this device.
+  string path = 2;
+  // How to store it.
+  FileMode mode = 3;
+  // Its media type, such as `video/mp4`.
+  string media_type = 4;
+  // Its name, if it has one.
+  optional string name = 5;
+}
+
+// Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
+// the whole checked against the file's hash. The path appears only once it is complete; a failed download leaves
+// nothing behind. For large files; FETCH for small ones.
+message FetchToPathRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+  // Where to write it on this device.
+  string path = 2;
+}
+
+// The file is at the path.
+message FetchToPathReply {}

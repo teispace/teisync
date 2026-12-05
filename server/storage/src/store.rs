@@ -5,13 +5,15 @@
 
 use std::future::Future;
 
-use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, RecordId, Seq, SpaceId, TenantId};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
 
 use crate::error::StoreError;
 use crate::types::{
-    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, StoreCaps, StoredWindow,
+    AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSpace, OutboxEvent, OutboxPos, RecordKey,
+    RecordRow, SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -27,6 +29,9 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Creates or upgrades the tables, and makes the backend epoch on first run. Safe to run on every start and
     /// from several nodes at once.
     fn migrate(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Checks the database answers (readiness probes). Cheap: one round trip, no locks.
+    fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// The database's epoch (made by the first `migrate`, then stable).
     fn backend_epoch(&self) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
@@ -98,6 +103,16 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         tenant: TenantId,
         account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
+        self.account_spaces_in(tenant, account, MemberState::Active)
+    }
+
+    /// The spaces where an account's membership is in `state` (for example its open invitations).
+    fn account_spaces_in(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        state: MemberState,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send;
 
     /// Records that `space` holds the file `blob` of `size` bytes. Idempotent; a file may be in several spaces.
@@ -147,6 +162,15 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         device: DeviceId,
     ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
+
+    /// A registered device, revoked or not (`None`: never registered).
+    fn device(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<StoredDevice>, StoreError>> + Send;
+
     /// Publishes a window: the list of records stream `stream` shows under `key` (an account, a post, or `""` for
     /// everyone). Returns its new version.
     fn window_put(
@@ -256,6 +280,50 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         space: SpaceId,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// The bytes of files a tenant holds, each file counted once however many spaces it is in (for quotas).
+    fn tenant_blob_bytes(&self, tenant: TenantId) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// A page of a tenant's spaces in id order, after `after` (`None`: from the start).
+    fn spaces_page(
+        &self,
+        tenant: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SpaceInfo>, StoreError>> + Send;
+
+    /// A page of a space's members in account id order, after `after` (`None`: from the start).
+    fn members_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
+
+    /// Deletes a space and everything in it, in one transaction: its changes, dedupe and device rows, members,
+    /// records, key log, windows, pending outbox events and file references. Returns the files no other space of
+    /// the tenant holds, for the caller to delete from object storage. [`StoreError::SpaceNotFound`] when absent.
+    fn space_delete(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;
+
+    /// Empties Trash: deletes the tenant's tombstones (deleted records) whose deleting change is still in the log
+    /// and is stamped before `before`. Returns how many went.
+    fn purge_trash(&self, tenant: TenantId, before: Hlc) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Appends to the admin audit log; returns the entry's id (ids grow).
+    fn audit_append(&self, entry: AuditEntry) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// A page of the audit log after id `after`, oldest first; one tenant's entries when `tenant` is given.
+    fn audit_page(
+        &self,
+        tenant: Option<TenantId>,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<AuditRecord>, StoreError>> + Send;
 
     /// Every member of a space, by account id.
     fn members(&self, tenant: TenantId, space: SpaceId)

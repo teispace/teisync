@@ -5,43 +5,54 @@
 //! serve any device; the bus carries new changes between nodes.
 //!
 //! A connection:
-//! 1. waits up to [`HELLO_TIMEOUT`] for `Hello`, authenticates its token and answers with `Welcome` and catch-up;
+//! 1. waits up to [`Timeouts::hello`] for `Hello`, authenticates its token and answers with `Welcome` and catch-up;
 //! 2. subscribes to each of the account's spaces on the bus, and to the account's own topic, which carries key
-//!    events for it (and joins a space's topic when a key event for a new space arrives);
+//!    events for it and signals: a membership change joins or leaves a space's topic at once (a removed member
+//!    gets nothing more from the space, not even what was already queued), and a removed device's connections
+//!    close. Lost account events re-read the account's spaces from storage;
 //! 3. answers pushes, pulls and pings; after a push, publishes the new changes (inline when small, else a poke);
 //! 4. forwards bus events to the device, and a poke after lost events;
-//! 5. closes with `Unauthorized` when the token expires.
+//! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
+//!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
 
 mod devices;
 mod ephemeral;
 mod files;
 mod http;
 mod keys;
+mod lifecycle;
+mod ops;
 mod rest;
+mod signal;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 pub use devices::devices_router;
 pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router};
-pub use http::{MAX_FRAME_BYTES, router};
+pub use http::router;
 pub use keys::keys_router;
-use std::collections::{BTreeMap, HashMap};
+pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
+pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::{About, Incoming, Outgoing};
-use teisync_foundation::{Clock, ErrorKind, SpaceId, Value, fingerprint};
-use teisync_server_core::{KeyPosted, Pushed, Server, Session};
-use teisync_storage::SyncStore;
+use teisync_client::{About, Incoming, Outgoing, PushOutcome};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value, fingerprint};
+use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, Server, Session};
+use teisync_storage::{Member, MemberState, SyncStore};
+use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::Instrument;
 
-/// How long a new connection may take to send `Hello`.
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
+const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
+
 /// Frames waiting to go to one device; a device that falls this far behind is disconnected.
 pub const SEND_QUEUE: usize = 256;
 
@@ -55,6 +66,24 @@ pub struct Gateway<S, A, B> {
     pub bus: Arc<B>,
     /// The wall clock.
     pub clock: Arc<dyn Clock>,
+    /// How long things may take.
+    pub timeouts: Timeouts,
+    /// Shutdown: readiness, and telling connections to go.
+    pub drain: Drain,
+}
+
+impl<S, A, B> Gateway<S, A, B> {
+    /// A gateway with the default timeouts.
+    pub fn new(server: Arc<Server<S>>, auth: Arc<A>, bus: Arc<B>, clock: Arc<dyn Clock>) -> Self {
+        Self { server, auth, bus, clock, timeouts: Timeouts::default(), drain: Drain::default() }
+    }
+
+    /// Replaces the timeouts.
+    #[must_use]
+    pub const fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
 }
 
 impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
@@ -63,11 +92,8 @@ impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
     }
 }
 
-/// Aborts the bus forwarders when the connection ends.
-struct Forwarders(Vec<JoinHandle<()>>);
-
 /// The bus topic a window's publishes are announced on.
-fn window_topic(tenant: teisync_foundation::TenantId, space: SpaceId, stream: &str) -> Topic {
+fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
 }
 
@@ -87,26 +113,46 @@ impl Drop for LiveWindows {
     }
 }
 
-impl Drop for Forwarders {
+/// A connection's bus subscriptions: one forwarder task per topic, tagged with its space (`None`: the account's
+/// topic). Dropping it aborts them all.
+struct Live {
+    tx: mpsc::Sender<(Option<SpaceId>, Delivery)>,
+    forwarders: HashMap<Option<SpaceId>, JoinHandle<()>>,
+}
+
+impl Live {
+    /// Whether the connection follows `space`.
+    fn follows(&self, space: SpaceId) -> bool {
+        self.forwarders.contains_key(&Some(space))
+    }
+
+    /// Stops following `space`; deliveries already queued for it are dropped on arrival.
+    fn leave(&mut self, session: &mut Session, space: SpaceId) {
+        if let Some(h) = self.forwarders.remove(&Some(space)) {
+            h.abort();
+        }
+        session.spaces.retain(|s| *s != space);
+    }
+}
+
+impl Drop for Live {
     fn drop(&mut self) {
-        for h in &self.0 {
+        for h in self.forwarders.values() {
             h.abort();
         }
     }
 }
 
-/// The bus subscriptions of one connection.
-struct Subs<'a> {
-    set: &'a mut HashSet<SpaceId>,
-    tx: &'a mpsc::Sender<(Option<SpaceId>, Delivery)>,
-    forwarders: &'a mut Forwarders,
-}
-
-/// One connection's state.
+/// One connection's state. Once the handshake is done it counts as open in the metrics until dropped, closed
+/// for `reason`.
 struct Conn {
     codec: ServerCodec,
     epoch: [u8; 16],
     tx: mpsc::Sender<Vec<u8>>,
+    opened: bool,
+    reason: &'static str,
+    /// This connection's rate-limit buckets.
+    buckets: ConnBuckets,
 }
 
 impl Conn {
@@ -114,64 +160,180 @@ impl Conn {
     async fn send(&mut self, msgs: Vec<Incoming>) -> bool {
         for m in msgs {
             let Ok(frame) = self.codec.encode(m, self.epoch) else { continue };
-            if self.tx.send(encode_frame(&frame)).await.is_err() {
+            if !self.raw(encode_frame(&frame)).await {
                 return false;
             }
         }
         true
     }
 
-    async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
-        self.send(vec![Incoming::Error { kind, message: message.into(), about: None }]).await;
+    /// Sends an encoded frame; `false` when the device is gone.
+    async fn raw(&mut self, frame: Vec<u8>) -> bool {
+        metrics().frame("out", frame.len());
+        self.tx.send(frame).await.is_ok()
     }
 
-    /// An error about one request; the connection stays open.
+    async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
+        self.reply_error(kind, message, None, 0).await;
+    }
+
+    /// An error about one request (`None`: the connection as a whole); the connection stays open.
     async fn error_about(&mut self, kind: ErrorKind, message: impl Into<String>, about: Option<About>) {
-        self.send(vec![Incoming::Error { kind, message: message.into(), about }]).await;
+        self.reply_error(kind, message, about, 0).await;
+    }
+
+    /// An error that also asks the device to wait `retry_after_ms` before trying again.
+    async fn reply_error(
+        &mut self,
+        kind: ErrorKind,
+        message: impl Into<String>,
+        about: Option<About>,
+        retry_after_ms: u64,
+    ) {
+        metrics().error(kind);
+        let retry_after_ms = u32::try_from(retry_after_ms).unwrap_or(u32::MAX);
+        self.send(vec![Incoming::Error { kind, message: message.into(), about, retry_after_ms }]).await;
+    }
+
+    /// Sends a last error and ends the connection for `reason`; always `false`.
+    async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
+        self.reason = reason;
+        self.error(kind, message).await;
+        false
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.opened {
+            metrics().connection_closed(self.reason);
+            tracing::debug!(reason = self.reason, "connection closed");
+        }
+    }
+}
+
+/// The metric name of a client message.
+/// The rate limit a message counts against, if any.
+const fn limited_op(msg: &Outgoing) -> Option<Limited> {
+    match msg {
+        Outgoing::Push { .. } => Some(Limited::Push),
+        Outgoing::Pull { .. } | Outgoing::PullKeys { .. } => Some(Limited::Pull),
+        Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
+        _ => None,
+    }
+}
+
+fn op_name(msg: &Outgoing) -> &'static str {
+    match msg {
+        Outgoing::Push { .. } => "push",
+        Outgoing::Pull { .. } => "pull",
+        Outgoing::PullKeys { .. } => "pull_keys",
+        Outgoing::Ping => "ping",
+        Outgoing::Subscribe { .. } => "subscribe",
+        Outgoing::Unsubscribe { .. } => "unsubscribe",
+        Outgoing::Hello { .. } => "hello",
+        Outgoing::Ephemeral { .. } => "ephemeral",
+        _ => "other",
+    }
+}
+
+/// Counts each pushed change's outcome.
+fn count_push(reply: &Incoming) {
+    let Incoming::PushResult { results, .. } = reply else { return };
+    for (_, o) in results {
+        metrics().push_change(match o {
+            PushOutcome::Accepted(_) => "accepted",
+            PushOutcome::Rewritten(..) => "rewritten",
+            PushOutcome::Duplicate(_) => "duplicate",
+            PushOutcome::Rejected { retryable: true, .. } => "later",
+            PushOutcome::Rejected { .. } => "rejected",
+        });
+    }
+}
+
+/// Logs a failed request when the server, not the client, is at fault.
+fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
+    let kind = e.kind();
+    if matches!(kind, ErrorKind::Internal | ErrorKind::Io | ErrorKind::Corrupt | ErrorKind::Retry) {
+        tracing::warn!(op, kind = kind.code(), error = %e, "request failed");
     }
 }
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Serves one connection until either side closes it. `rx` brings the device's frames, `tx` takes the
-    /// server's.
-    pub async fn serve(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+    /// server's. Everything it logs is inside a `conn` span with a process-unique id.
+    pub async fn serve(&self, rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+        let span = tracing::info_span!("conn", id = next_id());
+        self.run(rx, tx).instrument(span).await;
+    }
+
+    #[allow(clippy::too_many_lines)] // the connection's life, in order
+    async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
-        let mut conn = Conn { codec: ServerCodec::new(), epoch: epoch.0, tx };
+        let mut conn = Conn {
+            codec: ServerCodec::new(),
+            epoch: epoch.0,
+            tx,
+            opened: false,
+            reason: "client",
+            buckets: ConnBuckets::default(),
+        };
+
+        // Held for the connection's life: shutdown reaches it, and the drain counts it.
+        let mut stop = self.drain.watch();
 
         // 1. Hello.
-        let first = match tokio::time::timeout(HELLO_TIMEOUT, rx.recv()).await {
-            Ok(Some(bytes)) => decode_frame(&bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())),
-            Ok(None) | Err(_) => return,
+        let first = tokio::select! {
+            r = tokio::time::timeout(self.timeouts.hello, rx.recv()) => match r {
+                Ok(Some(bytes)) => {
+                    metrics().frame("in", bytes.len());
+                    decode_frame(&bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ()))
+                }
+                Ok(None) | Err(_) => return,
+            },
+            // Shutting down: not signed in yet, so the close code says it all.
+            Ok(_) = stop.wait_for(|d| *d) => return,
         };
+        let start = Instant::now();
         let Ok(Some(ClientFrame::Hello { msg, auth_token, .. })) = first else {
             conn.error(ErrorKind::Invalid, "the first message must be hello").await;
             return;
         };
         let principal = match self.auth.authenticate(&auth_token, self.clock.now_ms()).await {
             Ok(p) => p,
-            Err(e) => return conn.error(e.kind(), e.to_string()).await,
+            Err(e) => {
+                metrics().request("hello", false, start.elapsed());
+                return conn.error(e.kind(), e.to_string()).await;
+            }
         };
-        let (session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
+        let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
-            Err(e) => return conn.error(e.kind(), e.to_string()).await,
+            Err(e) => {
+                metrics().request("hello", false, start.elapsed());
+                log_failure("hello", &e);
+                return conn.error(e.kind(), e.to_string()).await;
+            }
         };
         if principal.device.is_some_and(|d| d != session.device) {
+            metrics().request("hello", false, start.elapsed());
             return conn.error(ErrorKind::Forbidden, "the token is for another device").await;
         }
 
         // 2. Subscribe before sending catch-up, so nothing committed in between is missed: each space, and the
         //    account's own topic (key events for it).
         let (bus_tx, mut bus_rx) = mpsc::channel::<(Option<SpaceId>, Delivery)>(SEND_QUEUE);
-        let mut forwarders = Forwarders(Vec::new());
-        let mut subscribed = HashSet::new();
-        let topics = std::iter::once((None, Topic::account(session.tenant, session.account)))
-            .chain(session.spaces.iter().map(|s| (Some(*s), Topic::space(session.tenant, *s))));
-        for (space, topic) in topics {
-            if !self.forward(&topic, space, &bus_tx, &mut forwarders).await {
+        let mut live = Live { tx: bus_tx, forwarders: HashMap::new() };
+        let topics = std::iter::once(None).chain(session.spaces.iter().copied().map(Some));
+        for space in topics.collect::<Vec<_>>() {
+            if !self.forward(session.tenant, session.account, space, &mut live).await {
+                metrics().request("hello", false, start.elapsed());
                 return conn.error(ErrorKind::Retry, "the server is busy").await;
             }
-            subscribed.extend(space);
         }
+        metrics().request("hello", true, start.elapsed());
+        metrics().connection_opened();
+        conn.opened = true;
+        tracing::debug!("connection open");
         if !conn.send(welcome).await {
             return;
         }
@@ -183,10 +345,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // 3–5.
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
+        let mut idle_at = Instant::now() + self.timeouts.idle;
+        if *stop.borrow_and_update() {
+            return self.go_elsewhere(&mut conn).await;
+        }
         loop {
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
+                    idle_at = Instant::now() + self.timeouts.idle;
+                    metrics().frame("in", bytes.len());
                     if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx, &mut eph).await {
                         return;
                     }
@@ -203,62 +371,124 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 Some((tag, d)) = bus_rx.recv() => {
-                    let ok = if let Some(space) = tag {
-                        self.on_space_event(&mut conn, &session, space, d).await
-                    } else {
-                        let mut subs = Subs { set: &mut subscribed, tx: &bus_tx, forwarders: &mut forwarders };
-                        self.on_account_event(&mut conn, &session, d, &mut subs).await
+                    let ok = match tag {
+                        // Queued before the connection left the space: dropped.
+                        Some(space) if !live.follows(space) => true,
+                        Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
+                        None => self.on_account_event(&mut conn, &mut session, d, &mut live).await,
                     };
                     if !ok {
                         return;
                     }
                 }
                 () = tokio::time::sleep_until(expires) => {
-                    return conn.error(ErrorKind::Unauthorized, "the token expired").await;
+                    conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
+                    return;
+                }
+                () = tokio::time::sleep_until(idle_at) => {
+                    conn.close("idle", ErrorKind::Retry, "nothing heard from the device").await;
+                    return;
+                }
+                Ok(()) = stop.changed() => {
+                    if *stop.borrow_and_update() {
+                        return self.go_elsewhere(&mut conn).await;
+                    }
                 }
             }
         }
+    }
+
+    /// The server is shutting down: asks the device to reconnect after a short, spread-out wait (to another node).
+    async fn go_elsewhere(&self, conn: &mut Conn) {
+        let (lo, hi) = RECONNECT_SPREAD_MS;
+        let wait = lo
+            + std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), next_id()) % (hi - lo);
+        conn.reason = "shutdown";
+        conn.reply_error(ErrorKind::Retry, "the server is restarting; connect again", None, wait).await;
     }
 
     /// A delivery on a space's topic; `false` ends the connection.
     async fn on_space_event(&self, conn: &mut Conn, session: &Session, space: SpaceId, d: Delivery) -> bool {
         match d {
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.tx.send(p.to_vec()).await.is_ok(),
+            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
             Delivery::Event(ev) => conn.send(vec![Incoming::Poke { space, seq: ev.seq }]).await,
-            Delivery::Lagged { .. } => match self.server.store().space_head(session.tenant, space).await {
-                Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
-                Err(_) => true,
-            },
-        }
-    }
-
-    /// A delivery on the account's topic: key events for it. One for a space this connection doesn't follow yet
-    /// (the account was just added) subscribes to the space and pokes the device to pull it. A lost event pokes
-    /// every space's key log. `false` ends the connection.
-    async fn on_account_event(&self, conn: &mut Conn, session: &Session, d: Delivery, subs: &mut Subs<'_>) -> bool {
-        match d {
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => {
-                if let Some(space) = key_event_space(&p)
-                    && !subs.set.contains(&space)
-                {
-                    let topic = Topic::space(session.tenant, space);
-                    if self.forward(&topic, Some(space), subs.tx, subs.forwarders).await {
-                        subs.set.insert(space);
-                    }
-                    if let Ok(h) = self.server.store().space_head(session.tenant, space).await
-                        && !conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await
-                    {
-                        return false;
-                    }
-                }
-                conn.tx.send(p.to_vec()).await.is_ok()
-            }
-            Delivery::Event(_) | Delivery::Lagged { .. } => {
-                match self.server.key_pokes(session.tenant, session.account).await {
-                    Ok(pokes) => conn.send(pokes).await,
+            Delivery::Lagged { .. } => {
+                metrics().bus_lagged("space");
+                match self.server.store().space_head(session.tenant, space).await {
+                    Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
                     Err(_) => true,
                 }
             }
+        }
+    }
+
+    /// A delivery on the account's topic: a key event for it (sent on to the device) or a signal. A lost event
+    /// re-reads the account's spaces and pokes every space's key log. `false` ends the connection.
+    async fn on_account_event(&self, conn: &mut Conn, session: &mut Session, d: Delivery, live: &mut Live) -> bool {
+        match d {
+            Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(&p) => {
+                match signal::Signal::decode(&p) {
+                    Some(signal::Signal::Joined(space)) => self.join(conn, session, space, live).await,
+                    // Fail closed: leaving needs no lookup.
+                    Some(signal::Signal::Left(space)) => {
+                        live.leave(session, space);
+                        true
+                    }
+                    Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
+                        conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
+                    }
+                    Some(signal::Signal::DeviceRemoved(_)) | None => true,
+                }
+            }
+            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
+            Delivery::Event(_) => self.resync(conn, session, live).await,
+            Delivery::Lagged { .. } => {
+                metrics().bus_lagged("account");
+                self.resync(conn, session, live).await
+            }
+        }
+    }
+
+    /// Follows `space` if the account is an active member of it now (signals are hints; storage decides), and
+    /// pokes the device to pull it. `false` ends the connection.
+    async fn join(&self, conn: &mut Conn, session: &mut Session, space: SpaceId, live: &mut Live) -> bool {
+        if live.follows(space) {
+            return true;
+        }
+        match self.server.store().membership(session.tenant, space, session.account).await {
+            Ok(Some(m)) if m.state == MemberState::Active => {}
+            Ok(_) => return true,
+            // Can't tell: a fresh connection will.
+            Err(_) => return conn.close("error", ErrorKind::Retry, "reconnect").await,
+        }
+        if !self.forward(session.tenant, session.account, Some(space), live).await {
+            return conn.close("error", ErrorKind::Retry, "the server is busy").await;
+        }
+        session.spaces.push(space);
+        match self.server.store().space_head(session.tenant, space).await {
+            Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
+            Err(_) => true,
+        }
+    }
+
+    /// After lost account events: follows exactly the spaces the account is an active member of, from storage,
+    /// and pokes every key log. When storage can't say, the connection ends (fail closed); the device reconnects.
+    async fn resync(&self, conn: &mut Conn, session: &mut Session, live: &mut Live) -> bool {
+        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
+            return conn.close("error", ErrorKind::Retry, "reconnect").await;
+        };
+        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
+        for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
+            live.leave(session, gone);
+        }
+        for space in now {
+            if !self.join(conn, session, space, live).await {
+                return false;
+            }
+        }
+        match self.server.key_pokes(session.tenant, session.account).await {
+            Ok(pokes) => conn.send(pokes).await,
+            Err(_) => true,
         }
     }
 
@@ -275,17 +505,26 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let msg = match decode_frame(bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())) {
             Ok(Some(ClientFrame::Msg(m))) => m,
             Ok(Some(ClientFrame::Hello { .. })) => {
-                conn.error(ErrorKind::Invalid, "hello was already sent").await;
-                return false;
+                return conn.close("protocol", ErrorKind::Invalid, "hello was already sent").await;
             }
             Ok(None) => return true,
-            Err(()) => {
-                conn.error(ErrorKind::Invalid, "unreadable frame").await;
-                return false;
-            }
+            Err(()) => return conn.close("protocol", ErrorKind::Invalid, "unreadable frame").await,
         };
+        if let Some(l) = limited_op(&msg)
+            && let Err(r) =
+                self.server.limiter().check(l, Some(&mut conn.buckets), session.tenant, Some(session.account))
+        {
+            // The request is dropped, not queued; the device sends it again after the wait.
+            metrics().limited(l.name(), r.scope);
+            conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
+            return true;
+        }
+        let op = op_name(&msg);
+        let start = Instant::now();
         if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
-            return match self.server.ephemeral(session, space, &channel, payload, ttl_ms).await {
+            let result = self.server.ephemeral(session, space, &channel, payload, ttl_ms).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            return match result {
                 Ok((out, declared)) => {
                     // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
                     if eph.allow(space, &channel, declared.per_second) {
@@ -294,6 +533,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     true
                 }
                 Err(e) => {
+                    log_failure(op, &e);
                     conn.error_about(e.kind(), e.to_string(), Some(About::Ephemeral(space))).await;
                     true
                 }
@@ -312,8 +552,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             _ => None,
         };
         let about = msg.about();
-        match self.server.handle(session, msg).await {
+        let result = self.server.handle(session, msg).await;
+        metrics().request(op, result.is_ok(), start.elapsed());
+        match result {
             Ok((replies, pushed)) => {
+                if let Some(p) = &pushed {
+                    count_push(&p.reply);
+                }
                 if let Some((id, stream, params, mut have)) = wanted
                     && let Some(Incoming::Window { space, records, .. }) = replies.first()
                     && !windows.0.contains_key(&id)
@@ -321,7 +566,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 {
                     let tx = win_tx.clone();
                     let h = tokio::spawn(async move {
-                        while sub.next().await.is_some() {
+                        while let Some(d) = sub.next().await {
+                            if matches!(d, Delivery::Lagged { .. }) {
+                                metrics().bus_lagged("window");
+                            }
                             if tx.send(id).await.is_err() {
                                 break;
                             }
@@ -338,6 +586,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 ok
             }
             Err(e) => {
+                log_failure(op, &e);
                 conn.error_about(e.kind(), e.to_string(), about).await;
                 true
             }
@@ -347,7 +596,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.
     pub async fn publish_window(
         &self,
-        tenant: teisync_foundation::TenantId,
+        tenant: TenantId,
         stream: &str,
         key: &str,
         space: SpaceId,
@@ -355,38 +604,65 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     ) -> Result<u64, teisync_server_core::CoreError> {
         let version = self.server.publish_window(tenant, stream, key, space, ids).await?;
         // A lost announcement only delays subscribers until they refresh or reconnect.
-        let _ = self
-            .bus
-            .publish(BusEvent::poke(window_topic(tenant, space, stream), teisync_foundation::Seq(version)))
-            .await;
+        self.bus_publish(BusEvent::poke(window_topic(tenant, space, stream), teisync_foundation::Seq(version))).await;
         Ok(version)
     }
 
-    /// Subscribes to `topic` and forwards its deliveries, tagged with `space` (`None`: the account's topic).
-    async fn forward(
-        &self,
-        topic: &Topic,
-        space: Option<SpaceId>,
-        tx: &mpsc::Sender<(Option<SpaceId>, Delivery)>,
-        forwarders: &mut Forwarders,
-    ) -> bool {
-        let Ok(mut sub) = self.bus.subscribe(topic).await else { return false };
-        let tx = tx.clone();
-        forwarders.0.push(tokio::spawn(async move {
+    /// Subscribes to `space`'s topic (`None`: the account's) and forwards its deliveries, tagged with `space`.
+    async fn forward(&self, tenant: TenantId, account: AccountId, space: Option<SpaceId>, live: &mut Live) -> bool {
+        let topic = space.map_or_else(|| Topic::account(tenant, account), |s| Topic::space(tenant, s));
+        let Ok(mut sub) = self.bus.subscribe(&topic).await else { return false };
+        let tx = live.tx.clone();
+        let task = tokio::spawn(async move {
             while let Some(d) = sub.next().await {
                 if tx.send((space, d)).await.is_err() {
                     break;
                 }
             }
-        }));
+        });
+        if let Some(old) = live.forwarders.insert(space, task) {
+            old.abort();
+        }
         true
     }
 
+    /// Tells the open connections of each of `members` about its membership of `space`: an active member's
+    /// connections follow the space at once, anyone else's stop following it. Call it after any membership change
+    /// (the admin API, key events, a new space).
+    pub async fn publish_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
+        for m in members {
+            let sig = if m.state == MemberState::Active {
+                signal::Signal::Joined(space)
+            } else {
+                signal::Signal::Left(space)
+            };
+            self.signal(tenant, m.account, sig).await;
+        }
+    }
+
+    /// Closes the open connections of a removed device (after [`Server::revoke_device`]).
+    pub async fn publish_device_removed(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
+        self.signal(tenant, account, signal::Signal::DeviceRemoved(device)).await;
+    }
+
+    async fn signal(&self, tenant: TenantId, account: AccountId, sig: signal::Signal) {
+        let ev = BusEvent::change(Topic::account(tenant, account), teisync_foundation::Seq::ZERO, sig.encode());
+        // A lost signal is caught up by the next lost-event resync or handshake; the store refuses a removed
+        // member's pulls and pushes meanwhile.
+        self.bus_publish(ev).await;
+    }
+
     /// Sends each account's key events to its connections (after [`Server::post_keys`]).
-    pub async fn publish_keys(&self, tenant: teisync_foundation::TenantId, posted: KeyPosted) {
+    pub async fn publish_keys(&self, tenant: TenantId, posted: KeyPosted) {
+        // Key events first, so a removed member's connections get the removal before they leave the space.
+        self.publish_key_events(tenant, posted.deliveries).await;
+        self.publish_members(tenant, posted.space, &posted.members).await;
+    }
+
+    async fn publish_key_events(&self, tenant: TenantId, deliveries: Vec<(AccountId, Vec<Incoming>)>) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let mut codec = ServerCodec::new();
-        for (account, msgs) in posted.deliveries {
+        for (account, msgs) in deliveries {
             let topic = Topic::account(tenant, account);
             for m in msgs {
                 let seq = match &m {
@@ -398,14 +674,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Err(_) => BusEvent::poke(topic.clone(), seq),
                 };
                 // A lost publish is found by the next key event's `prev`, or the next handshake.
-                let _ = self.bus.publish(ev).await;
+                self.bus_publish(ev).await;
             }
         }
     }
 
     /// Tells every connection in the space about new changes: the changes themselves when small. Use it after
     /// [`Server::write_as_server`] too.
-    pub async fn publish(&self, tenant: teisync_foundation::TenantId, p: Pushed) {
+    pub async fn publish(&self, tenant: TenantId, p: Pushed) {
         let Some(first) = p.accepted.first().map(|(s, _)| *s) else { return };
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let topic = Topic::space(tenant, p.space);
@@ -416,14 +692,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Err(_) => BusEvent::poke(topic, p.head),
         };
         // A lost publish only delays other devices until their next pull or ping.
-        let _ = self.bus.publish(ev).await;
+        self.bus_publish(ev).await;
     }
-}
 
-/// The space of an encoded `KeyEvent` frame.
-fn key_event_space(frame: &[u8]) -> Option<SpaceId> {
-    match decode_frame(frame).ok()?.body? {
-        teisync_proto::pb::frame::Body::KeyEvent(k) => SpaceId::from_slice(&k.space_id),
-        _ => None,
+    /// Publishes on the bus; a failure is counted and logged, never fatal (storage is the truth).
+    async fn bus_publish(&self, ev: BusEvent) {
+        if let Err(e) = self.bus.publish(ev).await {
+            metrics().bus_publish_failed();
+            tracing::warn!(error = %e, "bus publish failed");
+        }
     }
 }

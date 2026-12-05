@@ -44,6 +44,20 @@ pub enum Action {
         /// The new epoch number.
         epoch: u32,
     },
+    /// Invites an account with a role: it joins only when it accepts. Keys wrapped to it may follow at once, so
+    /// no admin has to be online when it accepts.
+    Invite {
+        /// Its identity key.
+        account: SignPublic,
+        /// Its box key.
+        boxk: BoxPublic,
+        /// The role it gets when it accepts.
+        role: u16,
+    },
+    /// The author accepts its invitation and becomes a member.
+    Accept,
+    /// The author declines its invitation.
+    Decline,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -104,6 +118,7 @@ pub struct Log {
     space: Option<SpaceId>,
     entries: Vec<Entry>,
     members: BTreeMap<[u8; 32], Member>,
+    invited: BTreeMap<[u8; 32], Member>,
     epoch: u32,
 }
 
@@ -156,19 +171,41 @@ impl Log {
         let author_is_admin = self.members.get(&b.author.0).is_some_and(|m| m.role == ROLE_ADMIN);
         let self_add =
             matches!(&b.action, Action::Add { account, role, .. } if *account == b.author && *role == ROLE_ADMIN);
-        if !(author_is_admin || genesis && self_add) {
+        let answer = matches!(b.action, Action::Accept | Action::Decline);
+        let allowed =
+            if answer { self.invited.contains_key(&b.author.0) } else { author_is_admin || genesis && self_add };
+        if !allowed {
             return Err(CryptoError::Chain("author may not change membership"));
         }
         match &b.action {
             Action::Add { account, boxk, role } => {
+                self.invited.remove(&account.0);
                 self.members.insert(account.0, Member { boxk: *boxk, role: *role });
+            }
+            Action::Invite { account, boxk, role } => {
+                if self.members.contains_key(&account.0) {
+                    return Err(CryptoError::Chain("already a member"));
+                }
+                self.invited.insert(account.0, Member { boxk: *boxk, role: *role });
+            }
+            Action::Accept => {
+                let m = self.invited.remove(&b.author.0).ok_or(CryptoError::Chain("not invited"))?;
+                self.members.insert(b.author.0, m);
+            }
+            Action::Decline => {
+                self.invited.remove(&b.author.0);
             }
             Action::SetRole { account, role } => {
                 let m = self.members.get_mut(&account.0).ok_or(CryptoError::Chain("not a member"))?;
                 m.role = *role;
             }
             Action::Remove { account } => {
-                self.members.remove(&account.0).ok_or(CryptoError::Chain("not a member"))?;
+                // A member, or an invitation an admin takes back.
+                let member = self.members.remove(&account.0);
+                let invite = self.invited.remove(&account.0);
+                if member.is_none() && invite.is_none() {
+                    return Err(CryptoError::Chain("not a member"));
+                }
             }
             Action::Rotate { epoch } => {
                 if *epoch <= self.epoch {
@@ -192,6 +229,16 @@ impl Log {
     /// Whether an account is a member.
     pub fn member(&self, account: &SignPublic) -> Option<Member> {
         self.members.get(&account.0).copied()
+    }
+
+    /// Accounts invited and not yet answered, by identity key.
+    pub fn invited(&self) -> impl Iterator<Item = (SignPublic, Member)> + '_ {
+        self.invited.iter().map(|(k, m)| (SignPublic(*k), *m))
+    }
+
+    /// An open invitation of `account`.
+    pub fn invitation(&self, account: &SignPublic) -> Option<Member> {
+        self.invited.get(&account.0).copied()
     }
 
     /// The current key epoch.
@@ -246,5 +293,58 @@ mod tests {
         assert!(Log::replay(space, dropped).is_err());
         let last_admin_leaves = log.sign(&alice, Action::Remove { account: alice.identity_public() }).unwrap();
         assert!(log.apply(last_admin_leaves).is_err());
+    }
+
+    #[test]
+    fn invitees_accept_or_decline_and_only_they_can() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob, carol) =
+            (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let invite = |log: &Log, who: &AccountKeys| {
+            log.sign(&alice, Action::Invite { account: who.identity_public(), boxk: who.box_public(), role: 2 })
+                .unwrap()
+        };
+        let e = invite(&log, &bob);
+        log.apply(e).unwrap();
+        assert_eq!(log.invitation(&bob.identity_public()).unwrap().role, 2);
+        assert!(log.member(&bob.identity_public()).is_none(), "not a member until bob accepts");
+        assert!(log.clone().apply(log.sign(&carol, Action::Accept).unwrap()).is_err(), "carol wasn't invited");
+        assert!(
+            log.clone()
+                .apply(
+                    log.sign(
+                        &bob,
+                        Action::Add { account: bob.identity_public(), boxk: bob.box_public(), role: ROLE_ADMIN }
+                    )
+                    .unwrap()
+                )
+                .is_err(),
+            "an invitee can't add itself"
+        );
+
+        let accept = log.sign(&bob, Action::Accept).unwrap();
+        log.apply(accept).unwrap();
+        assert_eq!(log.member(&bob.identity_public()).unwrap().role, 2);
+        assert_eq!(log.invited().count(), 0);
+        assert!(log.clone().apply(log.sign(&bob, Action::Accept).unwrap()).is_err(), "only once");
+        let again = invite(&log, &bob);
+        assert!(log.clone().apply(again).is_err(), "already a member");
+
+        let e = invite(&log, &carol);
+        log.apply(e).unwrap();
+        let decline = log.sign(&carol, Action::Decline).unwrap();
+        log.apply(decline).unwrap();
+        assert!(log.invitation(&carol.identity_public()).is_none() && log.member(&carol.identity_public()).is_none());
+
+        // An admin takes an invitation back.
+        let e = invite(&log, &carol);
+        log.apply(e).unwrap();
+        let take_back = log.sign(&alice, Action::Remove { account: carol.identity_public() }).unwrap();
+        log.apply(take_back).unwrap();
+        assert!(log.clone().apply(log.sign(&carol, Action::Accept).unwrap()).is_err());
+
+        let replayed = Log::replay(space, log.entries().to_vec()).unwrap();
+        assert_eq!(replayed.members().count(), 2);
     }
 }

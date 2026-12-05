@@ -9,7 +9,7 @@ use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, acco
 use teisync_blobstore::{FsBlobStore, fs_routes};
 use teisync_foundation::{Clock, SpaceId, SystemClock, TenantId};
 use teisync_gateway::{Files, files_router};
-use teisync_server_core::{ROLE_ADMIN, ROLE_READER};
+use teisync_server_core::{Limiter, Limits, ROLE_ADMIN, ROLE_READER};
 use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -70,7 +70,10 @@ async fn upload_commit_download() {
     let addr = listener.local_addr().unwrap().to_string();
     let blobs = Arc::new(FsBlobStore::new(dir.join("objects"), format!("http://{addr}"), [9; 32]));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let files = Arc::new(Files { store, auth: Arc::new(auth), blobs: blobs.clone(), clock });
+    // Room for one 18-byte file per tenant.
+    let limits = Limits { max_tenant_file_bytes: Some(30), ..Limits::default() };
+    let limiter = Arc::new(Limiter::new(limits, clock.clone()));
+    let files = Arc::new(Files { store, auth: Arc::new(auth), blobs: blobs.clone(), clock, limiter });
     let app = files_router(files).merge(fs_routes(blobs));
     let task = tokio::spawn(axum::serve(listener, app).into_future());
 
@@ -114,6 +117,16 @@ async fn upload_commit_download() {
     let get = v["objects"][0]["action"]["url"].as_str().unwrap().to_owned();
     assert_eq!(http(&addr, "GET", &get, None, b"").await, (200, chunk.to_vec()));
     assert_eq!(http(&addr, "POST", &batch, Some(&x), req("download").as_bytes()).await.0, 404);
+
+    // The tenant's file quota: the same file again is free, a second one doesn't fit.
+    assert_eq!(http(&addr, "POST", &commit_url, Some(&w), commit.as_bytes()).await.0, 204);
+    let second = req("upload").replace(&blob, &hex(&[6u8; 16]));
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), second.as_bytes()).await;
+    assert_eq!(st, 507, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["kind"], "quota");
+    let second = commit.replace(&blob, &hex(&[6u8; 16]));
+    assert_eq!(http(&addr, "POST", &commit_url, Some(&w), second.as_bytes()).await.0, 507);
 
     task.abort();
     let _ = std::fs::remove_dir_all(dir);

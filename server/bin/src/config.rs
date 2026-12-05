@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
@@ -37,6 +38,16 @@ pub(crate) struct Config {
     pub files: Option<Files>,
     /// Personal spaces; absent means accounts get none and the backend creates every space.
     pub personal_space: Option<PersonalSpace>,
+    #[serde(default)]
+    pub log: Log,
+    #[serde(default)]
+    pub metrics: Metrics,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub timeouts: Timeouts,
+    #[serde(default)]
+    pub shutdown: Shutdown,
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
 }
@@ -96,6 +107,203 @@ impl PersonalSpace {
         };
         Ok(teisync_server_core::PersonalSpace { kind: self.kind.clone(), mode })
     }
+}
+
+/// Logs on standard error.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Log {
+    /// `text` (default) or `json` (one object per line, with the span's fields: `conn.id`, `http.request_id`).
+    #[serde(default)]
+    pub format: LogFormat,
+    /// A `tracing` filter such as `info` or `info,teisync_gateway=debug`. `RUST_LOG` overrides it.
+    #[serde(default = "default_level")]
+    pub level: String,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self { format: LogFormat::Text, level: default_level() }
+    }
+}
+
+fn default_level() -> String {
+    "info".into()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Rate limits and quotas; anything left out keeps its default (`teisync_server_core::Limits::default`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Limits {
+    pub push: Option<ScopeRates>,
+    pub pull: Option<ScopeRates>,
+    pub subscribe: Option<ScopeRates>,
+    pub http: Option<ScopeRates>,
+    pub max_frame_bytes: Option<usize>,
+    pub max_change_bytes: Option<usize>,
+    pub max_spaces_per_account: Option<usize>,
+    pub max_tenant_file_bytes: Option<u64>,
+}
+
+/// One operation's rates; a scope left out keeps its default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopeRates {
+    pub connection: Option<Rate>,
+    pub account: Option<Rate>,
+    pub tenant: Option<Rate>,
+}
+
+/// `{ per_sec = 20, burst = 100 }`; `per_sec = 0` turns the limit off.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rate {
+    pub per_sec: u32,
+    pub burst: u32,
+}
+
+/// The largest frame the wire format decodes.
+const FRAME_CEILING: usize = teisync_proto::MAX_FRAME_BYTES;
+
+impl Limits {
+    /// The limits the server enforces.
+    pub(crate) fn core(&self) -> Result<teisync_server_core::Limits, ConfigError> {
+        let mut l = teisync_server_core::Limits::default();
+        for (name, rates, into) in [
+            ("push", &self.push, &mut l.push),
+            ("pull", &self.pull, &mut l.pull),
+            ("subscribe", &self.subscribe, &mut l.subscribe),
+            ("http", &self.http, &mut l.http),
+        ] {
+            let Some(r) = rates else { continue };
+            for (scope, rate, into) in [
+                ("connection", r.connection, &mut into.connection),
+                ("account", r.account, &mut into.account),
+                ("tenant", r.tenant, &mut into.tenant),
+            ] {
+                let Some(rate) = rate else { continue };
+                if rate.per_sec > 0 && rate.burst == 0 {
+                    return Err(ConfigError::Invalid(format!("limits.{name}.{scope}: burst must be at least 1")));
+                }
+                *into = teisync_server_core::Rate::new(rate.per_sec, rate.burst);
+            }
+        }
+        if let Some(n) = self.max_frame_bytes {
+            if !(64 << 10..=FRAME_CEILING).contains(&n) {
+                return Err(ConfigError::Invalid(format!("limits.max_frame_bytes: 65536 to {FRAME_CEILING}")));
+            }
+            l.max_frame_bytes = n;
+        }
+        if let Some(n) = self.max_change_bytes {
+            l.max_change_bytes = n;
+        }
+        if !(1 << 10..l.max_frame_bytes).contains(&l.max_change_bytes) {
+            return Err(ConfigError::Invalid("limits.max_change_bytes: at least 1024, below max_frame_bytes".into()));
+        }
+        if let Some(n) = self.max_spaces_per_account {
+            if n == 0 {
+                return Err(ConfigError::Invalid("limits.max_spaces_per_account must be at least 1".into()));
+            }
+            l.max_spaces_per_account = n;
+        }
+        l.max_tenant_file_bytes = self.max_tenant_file_bytes;
+        Ok(l)
+    }
+}
+
+/// How long things may take, in seconds.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+#[allow(clippy::struct_field_names)] // the unit belongs in the config key
+pub(crate) struct Timeouts {
+    /// From the WebSocket upgrade to `Hello`.
+    pub hello_secs: u64,
+    /// A sync connection with nothing from the device this long is closed (devices ping every 30 s).
+    pub idle_secs: u64,
+    /// An HTTP API request, body included (file bytes are exempt).
+    pub request_secs: u64,
+    /// A TCP connection with no bytes either way this long is closed.
+    pub connection_idle_secs: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        let d = teisync_gateway::Timeouts::default();
+        Self {
+            hello_secs: d.hello.as_secs(),
+            idle_secs: d.idle.as_secs(),
+            request_secs: d.request.as_secs(),
+            connection_idle_secs: d.connection_idle.as_secs(),
+        }
+    }
+}
+
+impl Timeouts {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.hello_secs == 0 || self.request_secs == 0 {
+            return Err(ConfigError::Invalid("timeouts must be at least 1 second".into()));
+        }
+        if self.idle_secs < 45 {
+            return Err(ConfigError::Invalid(
+                "timeouts.idle_secs must be at least 45 (devices ping every 30 s)".into(),
+            ));
+        }
+        if self.connection_idle_secs <= self.idle_secs {
+            return Err(ConfigError::Invalid("timeouts.connection_idle_secs must exceed idle_secs".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn core(&self) -> teisync_gateway::Timeouts {
+        teisync_gateway::Timeouts {
+            hello: Duration::from_secs(self.hello_secs),
+            idle: Duration::from_secs(self.idle_secs),
+            request: Duration::from_secs(self.request_secs),
+            connection_idle: Duration::from_secs(self.connection_idle_secs),
+        }
+    }
+}
+
+/// Graceful shutdown on SIGTERM or Ctrl-C.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Shutdown {
+    /// How long `/readyz` reports 503 before the server stops accepting, so load balancers stop sending first.
+    pub delay_secs: u64,
+    /// How long open connections and requests get to finish after that.
+    pub drain_secs: u64,
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self { delay_secs: 0, drain_secs: 25 }
+    }
+}
+
+impl Shutdown {
+    pub(crate) const fn delay(&self) -> Duration {
+        Duration::from_secs(self.delay_secs)
+    }
+
+    pub(crate) const fn drain(&self) -> Duration {
+        Duration::from_secs(self.drain_secs)
+    }
+}
+
+/// The metrics listener: `/metrics`, `/healthz` and `/readyz` on their own address, away from the public API.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Metrics {
+    /// Such as `127.0.0.1:9464`; absent turns the listener off. `TEISYNC_METRICS_LISTEN` overrides it.
+    pub listen: Option<SocketAddr>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,6 +382,18 @@ impl Config {
         }
         if let Ok(t) = std::env::var("TEISYNC_ADMIN_TOKEN") {
             c.admin.token = Some(t);
+        }
+        if let Ok(a) = std::env::var("TEISYNC_METRICS_LISTEN") {
+            let a = a.parse().map_err(|_| ConfigError::Invalid("TEISYNC_METRICS_LISTEN is not an address".into()))?;
+            c.metrics.listen = Some(a);
+        }
+        if tracing_subscriber::EnvFilter::try_new(&c.log.level).is_err() {
+            return Err(ConfigError::Invalid(format!("log.level {:?} is not a valid filter", c.log.level)));
+        }
+        c.limits.core()?;
+        c.timeouts.check()?;
+        if c.metrics.listen.is_some_and(|m| m == c.listen) {
+            return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }
         if c.storage.url.is_empty() {
             return Err(ConfigError::Invalid("storage.url (or TEISYNC_DATABASE_URL) is required".into()));

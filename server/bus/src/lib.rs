@@ -43,4 +43,7 @@ pub trait Bus: Send + Sync + 'static {
     /// Subscribes to `topic`. Events published after this returns are delivered; dropping the [`Subscription`]
     /// unsubscribes.
     fn subscribe(&self, topic: &Topic) -> impl Future<Output = Result<Subscription, BusError>> + Send;
+
+    /// Checks the backend answers (readiness probes).
+    fn ping(&self) -> impl Future<Output = Result<(), BusError>> + Send;
 }

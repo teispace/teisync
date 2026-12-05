@@ -1,5 +1,5 @@
 # teisync-server configuration. Secrets can come from the environment instead:
-# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN.
+# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN, TEISYNC_METRICS_LISTEN.
 
 listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
@@ -20,8 +20,49 @@ url = "redis://valkey:6379"
 # kind = "personal"
 # mode = "readable"   # or "private"
 
+[log]
+# "text" (default) or "json": one object per line, with the span's fields (conn.id, http.request_id).
+format = "json"
+# A tracing filter; RUST_LOG overrides it.
+level = "info"
+
+[metrics]
+# /metrics (Prometheus, OpenMetrics text), /healthz and /readyz on their own address, away from the public API.
+# TEISYNC_METRICS_LISTEN overrides it; leave out to turn the listener off. /healthz and /readyz are on the main
+# listener too.
+listen = "0.0.0.0:9464"
+
+[limits]
+# Every value has a safe default; set only what you change. Rates are token buckets held per node:
+# { per_sec, burst }, per_sec = 0 turns one off. Refusals tell the device how long to wait.
+# max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
+# max_change_bytes = 1048576        # larger changes are refused for good (too_large)
+# max_spaces_per_account = 10000    # spaces an account may be in when it creates one
+# max_tenant_file_bytes = 107374182400
+# [limits.push]
+# connection = { per_sec = 20, burst = 100 }
+# account = { per_sec = 50, burst = 200 }
+# tenant = { per_sec = 2000, burst = 5000 }
+# [limits.pull]       # pulls and key pulls: 50/200, 100/400, 5000/10000
+# [limits.subscribe]  # 10/50, 20/100, 1000/2000
+# [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
+
+[timeouts]
+# hello_secs = 10              # from the WebSocket upgrade to Hello
+# idle_secs = 90               # a sync connection with nothing from the device (devices ping every 30 s)
+# request_secs = 30            # an HTTP API request, body included (file bytes are exempt)
+# connection_idle_secs = 120   # a TCP connection with no bytes either way
+
+[shutdown]
+# On SIGTERM: /readyz answers 503 for delay_secs (so load balancers stop sending), then the server stops
+# accepting, tells devices to reconnect elsewhere (WebSocket close 1012) and waits up to drain_secs.
+# Give the orchestrator's stop timeout at least delay_secs + drain_secs.
+# delay_secs = 0
+# drain_secs = 25
+
 [admin]
-# Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
+# Bearer token for /v1/admin (spaces, members, export, delete, Trash, audit log); at least 32 characters.
+# Leave out to disable.
 # token = "..."
 
 [files]

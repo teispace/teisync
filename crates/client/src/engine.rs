@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_store::{Quarantined, Store, StoreError};
 
@@ -345,13 +345,18 @@ impl SyncEngine {
     }
 
     fn lost(&mut self, out: &mut Vec<Action>) {
+        self.lost_for(out, 0);
+    }
+
+    /// The connection is gone; reconnect after the backoff, and not before `at_least_ms`.
+    fn lost_for(&mut self, out: &mut Vec<Action>, at_least_ms: u64) {
         if matches!(self.conn, Conn::Stopped | Conn::Waiting) {
             return;
         }
         self.reset_session();
         self.failures = self.failures.saturating_add(1);
         self.conn = Conn::Waiting;
-        out.push(Action::ConnectAfter(self.backoff_ms()));
+        out.push(Action::ConnectAfter(self.backoff_ms().max(at_least_ms)));
     }
 
     /// 1 s, 2 s, 4 s … up to 60 s, each with up to 25 % jitter so many devices don't reconnect at once.
@@ -422,6 +427,44 @@ impl SyncEngine {
         }
     }
 
+    /// The server's answer to a push: acks, rewrites and rejections; a change refused for now waits behind a
+    /// growing pause, holding the space's later changes (FIFO).
+    fn push_result(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        results: Vec<(ChangeId, PushOutcome)>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        self.in_flight.remove(&space);
+        let mut retry_later = false;
+        for (change, outcome) in results {
+            match outcome {
+                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
+                PushOutcome::Rewritten(seq, ops) => {
+                    store.rewritten(change, seq, ops)?;
+                }
+                PushOutcome::Rejected { retryable: true, .. } => {
+                    // FIFO: later changes of this space wait behind this one, and it goes up again after a
+                    // growing pause (the server's clock catches up with ours, a busy server recovers).
+                    retry_later = true;
+                    let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
+                    let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
+                    self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
+                    break;
+                }
+                PushOutcome::Rejected { kind, message, retryable: false } => {
+                    store.reject(change, kind.code(), &message)?;
+                }
+            }
+        }
+        if !retry_later {
+            self.retry.remove(&space);
+            self.push_next(store, space, out)?;
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, account, spaces } => {
@@ -464,34 +507,7 @@ impl SyncEngine {
             Incoming::KeyEvent { space, seq, prev, payload } => {
                 self.key_event(store, space, seq, prev, &payload, out)?;
             }
-            Incoming::PushResult { space, results } => {
-                self.in_flight.remove(&space);
-                let mut retry_later = false;
-                for (change, outcome) in results {
-                    match outcome {
-                        PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => store.ack(change, seq)?,
-                        PushOutcome::Rewritten(seq, ops) => {
-                            store.rewritten(change, seq, ops)?;
-                        }
-                        PushOutcome::Rejected { retryable: true, .. } => {
-                            // FIFO: later changes of this space wait behind this one, and it goes up again after a
-                            // growing pause (the server's clock catches up with ours, a busy server recovers).
-                            retry_later = true;
-                            let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
-                            let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
-                            self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
-                            break;
-                        }
-                        PushOutcome::Rejected { kind, message, retryable: false } => {
-                            store.reject(change, kind.code(), &message)?;
-                        }
-                    }
-                }
-                if !retry_later {
-                    self.retry.remove(&space);
-                    self.push_next(store, space, out)?;
-                }
-            }
+            Incoming::PushResult { space, results } => self.push_result(store, space, results, out)?,
             Incoming::Changes { space, after, changes } => {
                 let have = store.applied_seq(space)?;
                 if after > have {
@@ -510,12 +526,12 @@ impl SyncEngine {
                     self.pull(space, have, out);
                 }
             }
-            Incoming::Error { kind, message, about: Some(about) }
+            Incoming::Error { kind, message, about: Some(about), .. }
                 if !kind.is_retryable() && !matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) =>
             {
                 self.refused(store, about, kind, &message, out)?;
             }
-            Incoming::Error { kind, .. } => {
+            Incoming::Error { kind, retry_after_ms, .. } => {
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
                     // The host must refresh the token or ask for an update; stop until told to start.
                     self.reset_session();
@@ -523,7 +539,8 @@ impl SyncEngine {
                     out.push(Action::Close);
                 } else {
                     out.push(Action::Close);
-                    self.lost(out);
+                    // A rate limit or a draining server says how long to stay away; the backoff never shortens it.
+                    self.lost_for(out, u64::from(retry_after_ms));
                 }
             }
         }

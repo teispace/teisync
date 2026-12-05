@@ -40,6 +40,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  # A short smoke run of every fuzz target (fuzz/, cargo-fuzz on nightly): they build and nothing obvious crashes.
+  # The long runs happen locally; see fuzz/README.md.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run each target for 20 s
+        run: |
+          for t in $(cargo +nightly fuzz list); do
+            cargo +nightly fuzz run -O "$t" -- -max_total_time=20 || exit 1
+          done
+
   # The C ABI: its tests (open, write, read, streams, two engines syncing through the gateway) and a check that the
   # committed include/teisync.h matches cbindgen's output. The Swift package (sdk/swift) needs a macOS runner and
   # is built locally for now.
@@ -92,6 +111,11 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/build-android.sh
           ./gradlew assembleRelease --console=plain
           unzip -l build/outputs/aar/*-release.aar | grep -E "jni/(arm64-v8a|x86_64)/libteisync_jni.so"
+      - name: Maven publication (staged on disk, not uploaded)
+        run: |
+          ./gradlew publishReleasePublicationToStagingRepository --console=plain
+          v="$(../scripts/version.sh)"
+          ls build/staging-repo/com/teispace/teisync/"$v"/teisync-"$v"{.aar,.pom,-sources.jar,-javadoc.jar}
 
   # The storage conformance suite against a real Postgres (the `test` job skips it without TEISYNC_TEST_PG).
   postgres:

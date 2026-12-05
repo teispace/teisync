@@ -157,8 +157,10 @@ impl Record {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 };
                 let value = if let Op::Put { value, .. } = op { Some(value.clone()) } else { None };
+                // A newer write wins. An equal stamp is the same change: its later op wins, so a put then a del
+                // of one key in one write removes it (and applying the change again ends the same way).
                 match m.get(key) {
-                    Some((s, _)) if *s >= stamp => {}
+                    Some((s, _)) if *s > stamp => {}
                     _ => {
                         m.insert(key.clone(), (stamp, value));
                     }
@@ -211,7 +213,7 @@ impl Record {
                         if let FieldState::Map(m) = st {
                             for (k, v) in kv {
                                 match m.get(&k) {
-                                    Some((s, _)) if *s >= stamp => {}
+                                    Some((s, _)) if *s > stamp => {}
                                     _ => {
                                         m.insert(k, (stamp, Some(v)));
                                     }
@@ -442,5 +444,25 @@ mod tests {
             r.apply(&other, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
             Err(ApplyError::WrongRecord)
         );
+    }
+
+    #[test]
+    fn a_put_then_del_in_one_write_removes_the_key() {
+        let rec = RecordId::new_v7(1);
+        let both = change(
+            1,
+            10,
+            vec![
+                Op::Put { coll: C, rec, tag: META, key: "k".into(), value: 1i64.into() },
+                Op::Del { coll: C, rec, tag: META, key: "k".into() },
+                Op::Put { coll: C, rec, tag: META, key: "j".into(), value: 2i64.into() },
+            ],
+        );
+        let once = apply_all(rec, &[&both], DeletePolicy::DeleteWins);
+        let twice = apply_all(rec, &[&both, &both], DeletePolicy::DeleteWins);
+        assert_eq!(twice.get(META), once.get(META), "applying the change again changes nothing");
+        let Some(Value::Map(m)) = once.get(META) else { panic!("{:?}", once.get(META)) };
+        assert!(!m.iter().any(|(k, _)| k == "k"), "the later del wins: {m:?}");
+        assert!(m.iter().any(|(k, v)| k == "j" && *v == Value::I64(2)));
     }
 }
