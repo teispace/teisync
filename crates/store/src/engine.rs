@@ -13,6 +13,10 @@ const ENGINE_DDL: &[&str] = &[
      objects TEXT NOT NULL, staged TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, \
      next_at_ms INTEGER NOT NULL DEFAULT 0, error TEXT, created_ms INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_blob_due ON _ts_blob (state, next_at_ms)",
+    // When each window record was last in a window the server sent, so records no window lists are evicted later.
+    "CREATE TABLE IF NOT EXISTS _ts_listed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_listed_at ON _ts_listed (at_ms)",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // Per space: the device's last device_seq, the cursor, and the highest server seq applied.
     "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \

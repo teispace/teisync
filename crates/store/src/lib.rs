@@ -25,7 +25,7 @@ pub use error::StoreError;
 pub use files::{FileObject, NewUpload, Upload, UploadState, staged_name};
 pub use keys::{KeyringRows, KeyringUpdate};
 pub use read::Row;
-pub use store::{Quarantined, Store};
+pub use store::{Quarantined, Store, WINDOW_TTL_MS};
 pub use tags::ChangeTags;
 pub use windows::{Subscription, Window};
 pub use write::Writer;
