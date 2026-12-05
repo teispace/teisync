@@ -1,7 +1,7 @@
 # Benchmarks
 
 Numbers for the parts of teisync that run on every write and every sync: the device store, merge, the frame codec
-and the server core on SQLite, plus a load test of the real server binary. They are here to catch regressions and to
+and the server core on SQLite, plus load tests of the real server binary (up to 10,000 devices). They are here to catch regressions and to
 show where time goes, not to compare with other engines.
 
 ## Machine
@@ -120,6 +120,38 @@ change to every device's store) shares the 10 cores with the server.
 
 Deliveries (a change applied on one device) stay around 35,000 to 50,000 a second; with 100 devices the 500,000
 deliveries the test needs take most of its time, and the receiving clients' stores are a large part of that work.
+
+### R1 load test: 10,000 devices on one node (`server/bin/tests/load_r1.rs`)
+
+The R1 target (#45): about 10,000 devices on one server node. Each device has its own account and is in a ride
+group of ten (1,000 readable spaces). Every device holds an open WebSocket and pings every 30 s, as the SDK does;
+1,000 of them (one per group) write a note every 5 s, which is 200 pushes a second, each delivered to the group's
+other connections. The devices speak the protocol directly (`teisync-wire` frames, no local store), so the client side
+stays light; they run in the test process on the same Mac as the server. Server memory and CPU come from `ps` on the
+server process.
+
+```sh
+ulimit -n 61440
+cargo test -p teisync-server --release --test load_r1 -- --ignored --nocapture
+TEISYNC_DATABASE_URL=postgres://… TEISYNC_R1_POOL=64 cargo test -p teisync-server --release --test load_r1 -- --ignored --nocapture
+```
+
+| Storage | Connect 10k | Memory per idle connection | CPU idle (10k) | CPU at 200 pushes/s | Push round trip p50 / p95 / p99 | Deliveries |
+|---|---|---|---|---|---|---|
+| SQLite | 15.7 s | 20 KiB settled (70 KiB just after connecting) | 0.7% of a core | 14.5% of a core | 1.2 / 44.5 / 94.9 ms | 2,000/s, none missed |
+| Postgres 17 (Docker), pool 16 | 10.8 s | 24 KiB settled | 0.9% of a core | 15.1% of a core | 6.8 / 976 / 1,379 ms | 2,000/s, none missed |
+| Postgres 17 (Docker), pool 64 | 23.1 s | 12 KiB settled | 0.2% of a core | 16.1% of a core | 7.6 / 91 / 144 ms | 2,000/s, none missed |
+
+- **Per connection:** an idle connection costs the server about 20 KiB once the connect burst has been returned to the
+  allocator, and nothing measurable in CPU between pings (under 1 ms of CPU a second per 1,000 connections). Before
+  this test each connection held a 128 KiB WebSocket read buffer allocated up front (axum's default), which made an
+  idle connection about 200 KiB; the gateway now starts it at 8 KiB and lets a large frame grow it.
+- **Push tail on Postgres:** with the default pool of 16, writes waited for a connection (`begin_write` averaged
+  220 ms in `teisync_storage_seconds`) because each round trip to Postgres in Docker Desktop costs about a
+  millisecond. A pool of 64 brings p95 to 91 ms. Size the pool for the write rate: roughly pushes per second × commit
+  time × 3, and put PgBouncer in front when several nodes share one database.
+- The Mac is shared with other work (load average 13–20 during these runs), and the devices run on it too, so a real
+  server node does better. Every connection stayed open in every run and no delivery was missed.
 
 ## Profiling
 
