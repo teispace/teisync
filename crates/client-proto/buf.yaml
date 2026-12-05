@@ -1,0 +1,11 @@
+# buf lint and buf breaking for the client API (design §11.1). Run from crates/client-proto.
+version: v2
+modules:
+  - path: proto
+  - path: ../proto/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

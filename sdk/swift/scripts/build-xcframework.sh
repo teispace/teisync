@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Builds build/CTeisync.xcframework from the teisync-capi static library: iOS device (arm64), iOS simulator
+# (arm64) and macOS (arm64). Installs the rustup targets when missing.
+#
+#   scripts/build-xcframework.sh                 # all three
+#   PLATFORMS="macos" scripts/build-xcframework.sh  # macOS only (for `swift test`)
+#   PROFILE=release-small scripts/build-xcframework.sh  # smallest binaries (fat LTO, slower build)
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+profile="${PROFILE:-release}"
+platforms="${PLATFORMS:-ios ios-sim macos}"
+target_dir="${CARGO_TARGET_DIR:-$repo/target}"
+out="$here/build"
+
+target_for() {
+  case "$1" in
+    ios) echo aarch64-apple-ios ;;
+    ios-sim) echo aarch64-apple-ios-sim ;;
+    macos) echo aarch64-apple-darwin ;;
+    *) echo "unknown platform $1" >&2; exit 1 ;;
+  esac
+}
+
+installed="$(rustup target list --installed)"
+args=()
+for p in $platforms; do
+  t="$(target_for "$p")"
+  grep -qx "$t" <<<"$installed" || rustup target add "$t"
+  # One build at a time (they are heavy).
+  case "$p" in
+    ios|ios-sim) export IPHONEOS_DEPLOYMENT_TARGET=15.0 ;;
+    macos) export MACOSX_DEPLOYMENT_TARGET=12.0 ;;
+  esac
+  cargo build --manifest-path "$repo/Cargo.toml" -p teisync-capi --profile "$profile" --target "$t" --lib
+  dir="$profile"; [[ "$profile" == "dev" ]] && dir=debug
+  args+=(-library "$target_dir/$t/$dir/libteisync_capi.a" -headers "$out/headers")
+done
+
+rm -rf "$out/headers" "$out/CTeisync.xcframework"
+mkdir -p "$out/headers"
+cp "$repo/crates/capi/include/teisync.h" "$out/headers/"
+cat >"$out/headers/module.modulemap" <<'MAP'
+module CTeisync {
+    header "teisync.h"
+    export *
+}
+MAP
+xcodebuild -create-xcframework "${args[@]}" -output "$out/CTeisync.xcframework"
+echo "built $out/CTeisync.xcframework ($platforms, $profile)"

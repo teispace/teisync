@@ -40,6 +40,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  # The C ABI: its tests (open, write, read, streams, two engines syncing through the gateway) and a check that the
+  # committed include/teisync.h matches cbindgen's output. The Swift package (sdk/swift) needs a macOS runner and
+  # is built locally for now.
+  capi:
+    runs-on: ubuntu-latest
+    env:
+      TEISYNC_REQUIRE_CBINDGEN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen@0.29.4
+      - run: cargo test -p teisync-capi -p teisync-client-proto
+
   # The storage conformance suite against a real Postgres (the `test` job skips it without TEISYNC_TEST_PG).
   postgres:
     runs-on: ubuntu-latest

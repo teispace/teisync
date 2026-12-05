@@ -1,0 +1,20 @@
+[package]
+name = "teisync-client-proto"
+description = "teisync's client API: the teisync.client.v1 protobuf messages every language SDK sends over the C ABI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost.workspace = true
+teisync-foundation.workspace = true
+teisync-proto.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+
+[lints]
+workspace = true

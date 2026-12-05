@@ -1,0 +1,431 @@
+//! Drives the C ABI through its own `extern "C"` functions, the way a language SDK does: open, write, read,
+//! streams with credit, cancellation, errors, and two engines syncing through the real gateway over WebSockets.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used, clippy::undocumented_unsafe_blocks)]
+
+use std::ffi::{CStr, c_void};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use jsonwebtoken::{EncodingKey, Header, encode};
+use prost::Message;
+use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, account_id};
+use teisync_bus::MemoryBus;
+use teisync_capi::{
+    TSYNC_ABI_VERSION, TsyncBytes, TsyncHandle, TsyncStatus, tsync_v1_abi_version, tsync_v1_call, tsync_v1_cancel,
+    tsync_v1_close, tsync_v1_free_bytes, tsync_v1_open, tsync_v1_stream_credit, tsync_v1_stream_open, tsync_v1_version,
+};
+use teisync_client_proto::pb::{self, ErrorCode, Method, write_op};
+use teisync_foundation::{Clock, SpaceId, SystemClock, TenantId, Value};
+use teisync_gateway::{Gateway, router};
+use teisync_schema::Schema;
+use teisync_server_core::{ROLE_ADMIN, Server};
+use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
+use teisync_storage_sqlite::SqliteStore;
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+[collections.prefs]
+id = 2
+kind = "kv"
+"#;
+const WAIT: Duration = Duration::from_secs(10);
+
+type Event = (TsyncStatus, Vec<u8>);
+
+/// The callback every test uses: copies the bytes and sends them to the test thread.
+unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *const u8, len: usize) {
+    let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
+    let tx = unsafe { &*ctx.cast::<Sender<Event>>() };
+    let _ = tx.send((status, bytes));
+}
+
+/// A callback context that lives until dropped.
+struct Ctx {
+    ptr: *mut Sender<Event>,
+    rx: Receiver<Event>,
+}
+
+impl Ctx {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { ptr: Box::into_raw(Box::new(tx)), rx }
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.ptr.cast()
+    }
+
+    fn next(&self) -> Event {
+        self.rx.recv_timeout(WAIT).expect("a callback")
+    }
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        drop(unsafe { Box::from_raw(self.ptr) });
+    }
+}
+
+/// An open engine, closed on drop.
+struct Engine(*mut TsyncHandle);
+
+impl Engine {
+    fn open(req: &pb::OpenRequest) -> Result<(Self, pb::OpenReply), pb::Error> {
+        let bytes = req.encode_to_vec();
+        let mut handle = std::ptr::null_mut();
+        let mut reply = TsyncBytes { data: std::ptr::null_mut(), len: 0, cap: 0 };
+        let status = unsafe { tsync_v1_open(bytes.as_ptr(), bytes.len(), &raw mut handle, &raw mut reply) };
+        let out = if reply.len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(reply.data, reply.len) } };
+        let result = match status {
+            TsyncStatus::Ok => Ok((Self(handle), pb::OpenReply::decode(out).unwrap())),
+            TsyncStatus::Error => {
+                assert!(handle.is_null());
+                Err(pb::Error::decode(out).unwrap())
+            }
+            s => panic!("open returned {s:?}"),
+        };
+        unsafe { tsync_v1_free_bytes(&raw mut reply) };
+        unsafe { tsync_v1_free_bytes(&raw mut reply) }; // a second free is a no-op
+        result
+    }
+
+    fn local() -> Self {
+        Self::open(&pb::OpenRequest { schema: SCHEMA.into(), ..Default::default() }).unwrap().0
+    }
+
+    /// A unary call, waited for.
+    fn call<R: Message + Default>(&self, method: Method, req: &impl Message) -> Result<R, pb::Error> {
+        let ctx = Ctx::new();
+        let bytes = req.encode_to_vec();
+        let id =
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.raw()) };
+        assert_ne!(id, 0);
+        let (status, out) = ctx.next();
+        assert!(ctx.rx.recv_timeout(Duration::from_millis(50)).is_err(), "a call completes exactly once");
+        match status {
+            TsyncStatus::Ok => Ok(R::decode(out.as_slice()).unwrap()),
+            TsyncStatus::Error => Err(pb::Error::decode(out.as_slice()).unwrap()),
+            s => panic!("call ended with {s:?}"),
+        }
+    }
+
+    fn stream(&self, method: Method, ctx: &Ctx) -> u64 {
+        let id = unsafe { tsync_v1_stream_open(self.0, method as u32, std::ptr::null(), 0, Some(on_event), ctx.raw()) };
+        assert_ne!(id, 0);
+        id
+    }
+
+    fn credit(&self, stream: u64, n: u32) {
+        unsafe { tsync_v1_stream_credit(self.0, stream, n) };
+    }
+
+    fn create(&self, space: SpaceId, body: &str) -> Vec<u8> {
+        let op = write_op::Op::Create(write_op::Create {
+            collection: "note".into(),
+            id: vec![],
+            fields: [("body".to_owned(), Value::from(body).into())].into(),
+        });
+        let req = pb::WriteRequest {
+            space: space.as_bytes().to_vec(),
+            ops: vec![pb::WriteOp { op: Some(op) }],
+            mutation: None,
+        };
+        let reply: pb::WriteReply = self.call(Method::Write, &req).unwrap();
+        assert_eq!(reply.change_id.len(), 16);
+        reply.created.into_iter().next().unwrap()
+    }
+
+    fn get(&self, space: SpaceId, id: &[u8]) -> Option<pb::Row> {
+        let req = pb::GetRequest { space: space.as_bytes().to_vec(), collection: "note".into(), id: id.to_vec() };
+        self.call::<pb::GetReply>(Method::Get, &req).unwrap().row
+    }
+
+    fn wait_for_status(&self, want: pb::SyncStatus) {
+        let ctx = Ctx::new();
+        let s = self.stream(Method::Status, &ctx);
+        loop {
+            self.credit(s, 1);
+            let (status, bytes) = ctx.next();
+            assert_eq!(status, TsyncStatus::Item);
+            if pb::StatusItem::decode(bytes.as_slice()).unwrap().status() == want {
+                break;
+            }
+        }
+        unsafe { tsync_v1_cancel(self.0, s) };
+        assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { tsync_v1_close(self.0) };
+    }
+}
+
+fn text(row: &pb::Row, field: &str) -> Value {
+    Value::try_from(row.fields.get(field).cloned().unwrap()).unwrap()
+}
+
+#[test]
+fn versions() {
+    assert_eq!(tsync_v1_abi_version(), TSYNC_ABI_VERSION);
+    let v = unsafe { CStr::from_ptr(tsync_v1_version()) };
+    assert_eq!(v.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn write_then_read_locally() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let row = e.get(space, &id).expect("the note");
+    assert_eq!(text(&row, "body"), Value::from("hi"));
+    assert!(!row.deleted);
+
+    // More ops in one write: counter, kv, delete.
+    let w = |op| pb::WriteOp { op: Some(op) };
+    let req = pb::WriteRequest {
+        space: space.as_bytes().to_vec(),
+        ops: vec![
+            w(write_op::Op::Add(write_op::Add {
+                collection: "note".into(),
+                id: id.clone(),
+                field: "likes".into(),
+                delta: 3,
+            })),
+            w(write_op::Op::KvPut(write_op::KvPut {
+                collection: "prefs".into(),
+                key: b"theme".to_vec(),
+                value: Some(Value::from("dark").into()),
+                expires_at_ms: None,
+            })),
+        ],
+        mutation: None,
+    };
+    let _: pb::WriteReply = e.call(Method::Write, &req).unwrap();
+    assert_eq!(text(&e.get(space, &id).unwrap(), "likes"), Value::I64(3));
+    let kv: pb::KvGetReply = e
+        .call(
+            Method::KvGet,
+            &pb::KvGetRequest { space: space.as_bytes().to_vec(), collection: "prefs".into(), key: b"theme".to_vec() },
+        )
+        .unwrap();
+    assert_eq!(Value::try_from(kv.value.unwrap()).unwrap(), Value::from("dark"));
+
+    let list: pb::ListReply = e
+        .call(
+            Method::List,
+            &pb::ListRequest { space: space.as_bytes().to_vec(), collection: "note".into(), trash: false },
+        )
+        .unwrap();
+    assert_eq!(list.rows.len(), 1);
+
+    let q: pb::QueryReply = e
+        .call(
+            Method::Query,
+            &pb::QueryRequest {
+                sql: "SELECT body FROM c_note WHERE likes = ?1".into(),
+                args: vec![Value::I64(3).into()],
+            },
+        )
+        .unwrap();
+    assert_eq!(q.rows.len(), 1);
+    assert_eq!(Value::try_from(q.rows[0].values[0].clone()).unwrap(), Value::from("hi"));
+
+    let del = pb::WriteRequest {
+        space: space.as_bytes().to_vec(),
+        ops: vec![w(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }))],
+        mutation: None,
+    };
+    let _: pb::WriteReply = e.call(Method::Write, &del).unwrap();
+    assert!(e.get(space, &id).unwrap().deleted);
+}
+
+#[test]
+fn errors_come_back_as_codes() {
+    let e = Engine::local();
+    let bad = e.call::<pb::GetReply>(
+        Method::Get,
+        &pb::GetRequest { space: vec![1, 2], collection: "note".into(), id: vec![0; 16] },
+    );
+    assert_eq!(bad.unwrap_err().code(), ErrorCode::Invalid);
+    let missing = e.call::<pb::ListReply>(
+        Method::List,
+        &pb::ListRequest { space: vec![0; 16], collection: "nope".into(), trash: false },
+    );
+    assert_eq!(missing.unwrap_err().code(), ErrorCode::NotFound);
+    let writes =
+        e.call::<pb::QueryReply>(Method::Query, &pb::QueryRequest { sql: "DELETE FROM c_note".into(), args: vec![] });
+    assert_eq!(writes.unwrap_err().code(), ErrorCode::Invalid);
+
+    let ctx = Ctx::new();
+    let id = unsafe { tsync_v1_call(e.0, 999, std::ptr::null(), 0, Some(on_event), ctx.raw()) };
+    assert_ne!(id, 0);
+    let (status, bytes) = ctx.next();
+    assert_eq!(status, TsyncStatus::Error);
+    assert_eq!(pb::Error::decode(bytes.as_slice()).unwrap().code(), ErrorCode::Unsupported);
+
+    // Calls that can't start return 0 and never call back.
+    assert_eq!(unsafe { tsync_v1_call(std::ptr::null(), 6, std::ptr::null(), 0, Some(on_event), ctx.raw()) }, 0);
+    assert_eq!(unsafe { tsync_v1_call(e.0, 6, std::ptr::null(), 3, Some(on_event), ctx.raw()) }, 0);
+    assert_eq!(unsafe { tsync_v1_call(e.0, 6, std::ptr::null(), 0, None, ctx.raw()) }, 0);
+    assert!(ctx.rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+    let bad_schema = Engine::open(&pb::OpenRequest { schema: "not = [valid".into(), ..Default::default() });
+    assert_eq!(bad_schema.err().unwrap().code(), ErrorCode::Invalid);
+    unsafe { tsync_v1_close(std::ptr::null_mut()) };
+    unsafe { tsync_v1_free_bytes(std::ptr::null_mut()) };
+}
+
+#[test]
+fn changes_stream_with_credit_and_cancel() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let ctx = Ctx::new();
+    let s = e.stream(Method::Changes, &ctx);
+
+    // No credit, no items.
+    let id = e.create(space, "one");
+    assert!(ctx.rx.recv_timeout(Duration::from_millis(100)).is_err(), "no item before credit");
+    e.credit(s, 1);
+    let (status, bytes) = ctx.next();
+    assert_eq!(status, TsyncStatus::Item);
+    let item = pb::ChangesItem::decode(bytes.as_slice()).unwrap();
+    assert_eq!(item.records[0].collection, "note");
+    assert_eq!(item.records[0].space, space.as_bytes());
+    assert_eq!(item.records[0].ids, vec![id]);
+
+    e.credit(s, 5);
+    e.create(space, "two");
+    assert_eq!(ctx.next().0, TsyncStatus::Item);
+
+    unsafe { tsync_v1_cancel(e.0, s) };
+    assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
+    e.create(space, "three");
+    assert!(ctx.rx.recv_timeout(Duration::from_millis(100)).is_err(), "nothing after the last callback");
+
+    // A stream still open at close ends with CANCELLED.
+    let ctx2 = Ctx::new();
+    let _ = e.stream(Method::Status, &ctx2);
+    drop(e);
+    assert_eq!(ctx2.next().0, TsyncStatus::Cancelled);
+}
+
+#[test]
+fn status_stream_reports_stopped_then_offline() {
+    let e = Engine::local();
+    let ctx = Ctx::new();
+    let s = e.stream(Method::Status, &ctx);
+    e.credit(s, 1);
+    let (status, bytes) = ctx.next();
+    assert_eq!(status, TsyncStatus::Item);
+    assert_eq!(pb::StatusItem::decode(bytes.as_slice()).unwrap().status(), pb::SyncStatus::Stopped);
+    let _: pb::StartReply = e.call(Method::Start, &pb::StartRequest {}).unwrap();
+    e.credit(s, 1);
+    let next = pb::StatusItem::decode(ctx.next().1.as_slice()).unwrap().status();
+    assert_ne!(next, pb::SyncStatus::Stopped);
+    assert_ne!(next, pb::SyncStatus::Live, "no server configured");
+    drop(e); // before `ctx`: closing fires the stream's last callback
+    assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
+}
+
+// ---- two engines through the real gateway ----
+
+const SECRET: &[u8] = b"a dev-only secret of at least thirty-two bytes";
+const ISS: &str = "https://auth.test";
+
+fn token(sub: &str, exp_s: u64) -> String {
+    let claims = serde_json::json!({ "iss": ISS, "sub": sub, "aud": "teisync", "exp": exp_s, "iat": exp_s - 3600 });
+    encode(&Header::default(), &claims, &EncodingKey::from_secret(SECRET).unwrap()).unwrap()
+}
+
+#[test]
+fn two_engines_sync_through_the_gateway() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let path = std::env::temp_dir().join(format!("teisync-capi-{}.db", uuid::Uuid::new_v4()));
+    let space = SpaceId::new_v7(1);
+    let url = rt.block_on(async {
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.migrate().await.unwrap();
+        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let server = Arc::new(Server::new(Arc::new(store), Some(schema), clock.clone()));
+        let tenant = TenantId::new_random();
+        let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
+        let auth =
+            TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
+        let account = account_id(tenant, ISS, "rider-1");
+        let ns = NewSpace {
+            id: space,
+            kind: "notes".into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
+        };
+        server.store().create_space(tenant, ns).await.unwrap();
+        let gw = Arc::new(Gateway { server, auth: Arc::new(auth), bus: Arc::new(MemoryBus::new()), clock });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(gw)).await });
+        url
+    });
+
+    let exp = SystemClock.now_ms() / 1000 + 3600;
+    let open = || {
+        let req = pb::OpenRequest {
+            schema: SCHEMA.into(),
+            token: token("rider-1", exp),
+            build: "capi-test/1".into(),
+            server_url: url.clone(),
+            ..Default::default()
+        };
+        Engine::open(&req).unwrap().0
+    };
+    let (a, b) = (open(), open());
+    let changes = Ctx::new();
+    let s = b.stream(Method::Changes, &changes);
+    b.credit(s, 100);
+    for e in [&a, &b] {
+        let _: pb::StartReply = e.call(Method::Start, &pb::StartRequest {}).unwrap();
+        e.wait_for_status(pb::SyncStatus::Live);
+    }
+
+    let id = a.create(space, "over the C ABI");
+    let (status, bytes) = changes.next();
+    assert_eq!(status, TsyncStatus::Item, "b hears about a's write");
+    assert_eq!(pb::ChangesItem::decode(bytes.as_slice()).unwrap().records[0].ids, vec![id.clone()]);
+    assert_eq!(text(&b.get(space, &id).unwrap(), "body"), Value::from("over the C ABI"));
+
+    // And back, with a token refresh and a stop/start on the way.
+    let _: pb::SetTokenReply = b.call(Method::SetToken, &pb::SetTokenRequest { token: token("rider-1", exp) }).unwrap();
+    let _: pb::StopReply = b.call(Method::Stop, &pb::StopRequest {}).unwrap();
+    let set = write_op::Op::Set(write_op::Set {
+        collection: "note".into(),
+        id: id.clone(),
+        field: "body".into(),
+        value: Some(Value::from("and back").into()),
+    });
+    let req =
+        pb::WriteRequest { space: space.as_bytes().to_vec(), ops: vec![pb::WriteOp { op: Some(set) }], mutation: None };
+    let _: pb::WriteReply = b.call(Method::Write, &req).unwrap();
+    let _: pb::StartReply = b.call(Method::Start, &pb::StartRequest {}).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while text(&a.get(space, &id).unwrap(), "body") != Value::from("and back") {
+        assert!(std::time::Instant::now() < deadline, "a never saw b's edit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop((a, b));
+    assert_eq!(changes.rx.try_iter().last().map(|e| e.0), Some(TsyncStatus::Cancelled));
+    drop(rt);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
