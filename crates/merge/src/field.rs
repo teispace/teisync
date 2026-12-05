@@ -82,10 +82,11 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// Counts `delta` from `change` once.
-    pub fn add(&mut self, change: ChangeId, delta: i64) {
+    /// Counts `delta` from `change` once. Returns whether it counted: `false` if the change is still recent, so
+    /// already counted.
+    pub fn add(&mut self, change: ChangeId, delta: i64) -> bool {
         if self.recent.contains_key(&change) {
-            return;
+            return false;
         }
         self.recent.insert(change, delta);
         while self.recent.len() > COUNTER_RECENT {
@@ -93,10 +94,11 @@ impl Tally {
                 self.total = self.total.saturating_add(d);
             }
         }
+        true
     }
 
-    /// Adds `delta` more to `change`, which this counter already counted (a second `add` to the field in the same
-    /// local transaction). Whether that change is still recent or already folded, the state ends as if the change
+    /// Adds `delta` more to `change`, which this counter already counted (a later contribution of the same change:
+    /// an `add` after the create that gave the field a value). Whether that change is still recent or already folded, the state ends as if the change
     /// had carried the sum from the start.
     pub fn bump(&mut self, change: ChangeId, delta: i64) {
         match self.recent.get_mut(&change) {

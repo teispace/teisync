@@ -113,7 +113,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
 | `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
-| `counter` | `add(delta)` | Sum of deltas, each applied once (by change id) |
+| `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
@@ -1037,5 +1037,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |
+| 2026-12-05 | §4.2: a change counts once per counter field as the sum of all its contributions (a create's value, a second create, adds), whether it arrives recent or already folded | The simulator found devices holding different totals (#99) |
 | 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

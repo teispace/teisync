@@ -219,6 +219,30 @@ fn adds_in_one_transaction_sum_on_the_writer_too() {
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }
 
+/// Regression (#99): a transaction that created a record twice and then added to its counter showed the create's
+/// value plus the add on the writing device, but the add joined the second create, which other devices skipped
+/// (the change had already counted), so they held a different total. Now every contribution of a change to a
+/// counter counts, as one sum, on every device.
+#[test]
+fn a_second_create_and_an_add_in_one_transaction_converge() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(1_000);
+    let id = teisync_foundation::RecordId::derived(space, teisync_foundation::CollectionId(1), &[3]);
+    a.write(space, |w| {
+        w.create_with_id("task", id, [("name", "x".into()), ("views", 1i64.into())])?;
+        w.create_with_id("task", id, [("name", "y".into()), ("views", 1i64.into())])?;
+        w.add("task", id, "views", 3)
+    })
+    .unwrap();
+    assert_eq!(a.get(space, "task", id).unwrap().unwrap().get("views"), Value::I64(5));
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    assert_eq!(b.get(space, "task", id).unwrap().unwrap().get("views"), Value::I64(5));
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
+}
+
 /// Regression: a record holding only a restore (it arrived before the record's create) lost its row, and with it
 /// the restore's stamp, so an older delete arriving next deleted it on this device but not on others.
 #[test]

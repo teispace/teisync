@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
 
-use crate::change::Op;
+use crate::change::{ChangeSet, Op};
 use crate::field::{FieldState, MergeKind, SetElement, Tally};
 
 /// What happens when an edit and a delete are concurrent.
@@ -34,6 +34,30 @@ pub enum ApplyError {
     /// Not built into this version (collaborative text without the `text` feature).
     #[error("op not supported by this build")]
     Unsupported,
+}
+
+/// The counter fields one change has already counted on one record while its ops apply one at a time
+/// ([`Record::apply_op`]).
+///
+/// A change counts once per counter field, as the sum of everything it gave the field: a create's value, a second
+/// create, `add`s. The first contribution counts the change ([`Tally::add`]); later ones join it ([`Tally::bump`]),
+/// so the state is the same whether the change is still recent or already folded (issue #99). If the first finds the
+/// change already counted (applied again), the later ones are skipped too.
+#[derive(Clone, Debug, Default)]
+pub struct Counted(BTreeMap<FieldTag, bool>);
+
+impl Counted {
+    /// Counts `delta` from `change` in `t`, the first contribution of the change or a later one.
+    fn count(&mut self, t: &mut Tally, tag: FieldTag, change: ChangeId, delta: i64) {
+        match self.0.get(&tag) {
+            None => {
+                let counted = t.add(change, delta);
+                self.0.insert(tag, counted);
+            }
+            Some(true) => t.bump(change, delta),
+            Some(false) => {}
+        }
+    }
 }
 
 /// A record's merged state.
@@ -79,16 +103,10 @@ impl Record {
         self.fields.get(&tag).map(FieldState::value)
     }
 
-    /// Adds `delta` more to counter field `tag` for `change`, which this record already counted ([`Tally::bump`]):
-    /// a second `add` to the field in the same local transaction. Does nothing to a field that isn't a counter.
-    pub fn bump_counter(&mut self, tag: FieldTag, change: ChangeId, delta: i64) {
-        if let Some(FieldState::Counter(t)) = self.fields.get_mut(&tag) {
-            t.bump(change, delta);
-        }
-    }
-
-    /// Applies one op written at `stamp` by change `change`. `kind_of` gives each field's merge kind from the
-    /// schema; a tag it doesn't know is merged last-writer-wins and kept.
+    /// Applies one op written at `stamp` by change `change`, a change with no other op on this record. `kind_of`
+    /// gives each field's merge kind from the schema; a tag it doesn't know is merged last-writer-wins and kept.
+    /// A change with several ops here goes through [`Record::apply_change`] or [`Record::apply_op`], so a counter
+    /// counts it once.
     pub fn apply(
         &mut self,
         op: &Op,
@@ -96,6 +114,36 @@ impl Record {
         change: ChangeId,
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
+    ) -> Result<(), ApplyError> {
+        self.apply_op(op, stamp, change, kind_of, policy, &mut Counted::default())
+    }
+
+    /// Applies every op of `cs` that is for this record, in order. An op that can't apply is skipped, the same way
+    /// on every device.
+    pub fn apply_change(
+        &mut self,
+        cs: &ChangeSet,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+    ) {
+        let stamp = Stamp::new(cs.hlc, cs.device_id);
+        let mut counted = Counted::default();
+        let (coll, id) = (self.coll, self.id);
+        for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
+            let _ = self.apply_op(op, stamp, cs.change_id, kind_of, policy, &mut counted);
+        }
+    }
+
+    /// Applies one op of a change whose ops on this record apply one at a time; `counted` is the same for all of
+    /// them, from the first to the last ([`Counted`]).
+    pub fn apply_op(
+        &mut self,
+        op: &Op,
+        stamp: Stamp,
+        change: ChangeId,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+        counted: &mut Counted,
     ) -> Result<(), ApplyError> {
         if op.collection() != self.coll || op.record() != Some(self.id) {
             return Err(ApplyError::WrongRecord);
@@ -106,23 +154,23 @@ impl Record {
             Op::Create { fields, .. } => {
                 self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));
                 for (tag, value) in fields {
-                    self.write(*tag, kind(*tag), value.clone(), stamp, change)?;
+                    self.write(*tag, kind(*tag), value.clone(), stamp, change, counted)?;
                 }
                 self.touch(stamp, policy);
             }
             Op::Append { items, .. } => {
                 self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));
-                self.write(FieldTag(0), MergeKind::Immutable, Value::List(items.clone()), stamp, change)?;
+                self.write(FieldTag(0), MergeKind::Immutable, Value::List(items.clone()), stamp, change, counted)?;
             }
             Op::Set { tag, value, .. } => {
-                self.write(*tag, kind(*tag), value.clone(), stamp, change)?;
+                self.write(*tag, kind(*tag), value.clone(), stamp, change, counted)?;
                 self.touch(stamp, policy);
             }
             Op::Resolve { tag, value, .. } => {
                 if kind(*tag) != MergeKind::Review {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 }
-                self.write(*tag, MergeKind::Review, value.clone(), stamp, change)?;
+                self.write(*tag, MergeKind::Review, value.clone(), stamp, change, counted)?;
                 if let Some(f) = self.fields.get_mut(tag) {
                     f.resolve(stamp);
                 }
@@ -133,7 +181,7 @@ impl Record {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 }
                 match self.fields.entry(*tag).or_insert_with(|| FieldState::Counter(Tally::default())) {
-                    FieldState::Counter(t) => t.add(change, *delta),
+                    FieldState::Counter(t) => counted.count(t, *tag, change, *delta),
                     _ => return Err(ApplyError::KindMismatch { tag: *tag }),
                 }
                 self.touch(stamp, policy);
@@ -189,6 +237,7 @@ impl Record {
         value: Value,
         stamp: Stamp,
         change: ChangeId,
+        counted: &mut Counted,
     ) -> Result<(), ApplyError> {
         match kind {
             MergeKind::Counter => {
@@ -200,7 +249,7 @@ impl Record {
                 if let FieldState::Counter(t) =
                     self.fields.entry(tag).or_insert_with(|| FieldState::Counter(Tally::default()))
                 {
-                    t.add(change, delta);
+                    counted.count(t, tag, change, delta);
                 }
             }
             MergeKind::Set | MergeKind::Map => {
@@ -296,9 +345,7 @@ mod tests {
     fn apply_all(rec: RecordId, changes: &[&ChangeSet], policy: DeletePolicy) -> Record {
         let mut r = Record::new(C, rec);
         for c in changes {
-            for op in &c.ops {
-                let _ = r.apply(op, Stamp::new(c.hlc, c.device_id), c.change_id, &kinds, policy);
-            }
+            r.apply_change(c, &kinds, policy);
         }
         r
     }
@@ -436,6 +483,63 @@ mod tests {
             a.bump(bumped, by);
             assert_eq!(a, b);
         }
+    }
+
+    /// Regression (#99): a change that gives a counter field more than one contribution (a create's value, a
+    /// second create, an add) counted the later ones only if the change was already folded when it arrived, so two
+    /// replicas that applied the same changes in different orders held different totals. Now every contribution
+    /// counts, as one sum for the change, in any order, and applying the change again still counts it once.
+    #[test]
+    fn a_change_counts_its_counter_contributions_once_as_a_sum() {
+        use crate::field::COUNTER_RECENT;
+        let rec = RecordId::new_v7(1);
+        let create = |stars: i64| Op::Create { coll: C, rec, fields: vec![(LIKES, Value::I64(stars))] };
+        // The smallest change id, so it folds as soon as the counter is full.
+        let mut multi = change(1, 10, vec![create(1), create(1), Op::Add { coll: C, rec, tag: LIKES, delta: 3 }]);
+        multi.change_id = ChangeId::from_bytes([0; 16]);
+        let others: Vec<ChangeSet> = (0..COUNTER_RECENT as u8)
+            .map(|i| {
+                let mut c = change(2, 20 + u64::from(i), vec![Op::Add { coll: C, rec, tag: LIKES, delta: 1 }]);
+                c.change_id = ChangeId::from_bytes([i + 1; 16]);
+                c
+            })
+            .collect();
+        let want = 1 + 1 + 3 + COUNTER_RECENT as i64;
+        let apply = |order: &[&ChangeSet]| {
+            let mut r = Record::new(C, rec);
+            for c in order {
+                r.apply_change(c, &kinds, DeletePolicy::DeleteWins);
+            }
+            r
+        };
+        let first: Vec<&ChangeSet> = std::iter::once(&multi).chain(&others).collect();
+        let last: Vec<&ChangeSet> = others.iter().chain(std::iter::once(&multi)).collect();
+        let (early, late) = (apply(&first), apply(&last));
+        assert_eq!(early.get(LIKES), Some(want.into()));
+        assert_eq!(late.get(LIKES), Some(want.into()));
+        assert_eq!(early, late);
+
+        // Applied again while still recent, it counts once.
+        let mut again = Record::new(C, rec);
+        again.apply_change(&multi, &kinds, DeletePolicy::DeleteWins);
+        again.apply_change(&multi, &kinds, DeletePolicy::DeleteWins);
+        assert_eq!(again.get(LIKES), Some(5i64.into()));
+        // Op by op with one `Counted` is the same as the whole change.
+        let mut steps = Record::new(C, rec);
+        let mut counted = Counted::default();
+        for op in &multi.ops {
+            steps
+                .apply_op(
+                    op,
+                    Stamp::new(multi.hlc, multi.device_id),
+                    multi.change_id,
+                    &kinds,
+                    DeletePolicy::DeleteWins,
+                    &mut counted,
+                )
+                .unwrap();
+        }
+        assert_eq!(steps.get(LIKES), Some(5i64.into()));
     }
 
     /// Regression: a remove applied before the add it observed (the add waited in quarantine for its key) let the
