@@ -1,5 +1,6 @@
 //! Two accounts share an end-to-end encrypted space through the real binary: keys travel through the server,
-//! which only ever holds ciphertext, and a removed member can't read what comes after.
+//! which only ever holds ciphertext, a removed member can't read what comes after, and a recovery code brings
+//! the account back.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::path::Path;
@@ -197,6 +198,20 @@ hs256_dev_secret = "{SECRET}"
     let a = client("alice", Arc::new(AccountKeys::from_root(teisync::keys::Secret::from_bytes(alice_root))));
     assert!(a.has_key(space).unwrap());
     assert_eq!(body(&a, space, after), Some(Value::from("new plan: the north road")));
+
+    // Alice saves a recovery code; a new device gets her account back with it, and only with it.
+    let code = teisync::keys::RecoveryCode::generate().unwrap();
+    a.save_recovery(&code).await.unwrap();
+    let url = format!("http://{addr}");
+    let back = teisync::recover(&url, &token("alice"), &teisync::keys::RecoveryCode::parse(&code.display()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(*back.root().expose(), alice_root, "the same account");
+    let wrong = teisync::recover(&url, &token("alice"), &teisync::keys::RecoveryCode::generate().unwrap()).await;
+    assert!(matches!(wrong, Err(teisync::Error::Keys(_))), "a wrong code opens nothing: {wrong:?}");
+    let unsaved = teisync::recover(&url, &token("bob"), &code).await;
+    assert!(matches!(unsaved, Err(teisync::Error::Server { status: 404, .. })), "bob saved none: {unsaved:?}");
+    assert!(!contains(&db_bytes(&server_db), &alice_root), "the server holds the root key sealed only");
 
     drop((a, b));
     child.kill().await.unwrap();

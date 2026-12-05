@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0003_devices.sql"),
     include_str!("0004_windows.sql"),
     include_str!("0005_keys.sql"),
+    include_str!("0006_recovery.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -558,6 +559,54 @@ impl SyncStore for SqliteStore {
                 })
             })
             .transpose()
+        })
+        .await
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let method = method.to_owned();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let pinned: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+                params![t.as_bytes(), a.as_bytes(), method, envelope],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let method = method.to_owned();
+        call(&self.reader, move |conn| {
+            conn.query_row(
+                "SELECT envelope FROM account_recovery WHERE tenant_id = ?1 AND account_id = ?2 AND method = ?3",
+                params![t.as_bytes(), a.as_bytes(), method],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()
         })
         .await
     }

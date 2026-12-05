@@ -28,7 +28,7 @@ use teisync_storage::{
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql"), include_str!("migrations/0002_recovery.sql")];
 
 /// The named lock that serialises `migrate` across nodes.
 const MIGRATE_LOCK: &str = "teisync_migrate";
@@ -594,6 +594,47 @@ impl SyncStore for MyStore {
         };
         tx.commit().await.my()?;
         Ok(out)
+    }
+
+    async fn recovery_set(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+        let pinned: Option<Vec<u8>> = tx
+            .exec_first(
+                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? LOCK IN SHARE MODE",
+                (tb.clone(), ab.clone()),
+            )
+            .await
+            .my()?;
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE envelope = new.envelope",
+            (tb, ab, method, Value::Bytes(envelope)),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
+    async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_first(
+            "SELECT envelope FROM account_recovery WHERE tenant_id = ? AND account_id = ? AND method = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), method),
+        )
+        .await
+        .my()
     }
 
     async fn account_card_set(

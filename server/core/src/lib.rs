@@ -36,7 +36,7 @@ pub use devices::check_cert;
 pub use error::CoreError;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json};
-pub use keys::{KeyPosted, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
+pub use keys::{KeyPosted, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
