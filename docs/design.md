@@ -664,6 +664,23 @@ Change capture from an app's existing database (Postgres logical replication, My
 - **Tokens:** any OIDC or JWT issuer. Keys are fetched from its JWKS and cached. Each tenant configures its
   issuers (one or more, say Apple and Google), audiences and claim mapping (`sub` → account). The same subject at
   two issuers is two accounts.
+  - **External access tokens** (an app's own identity service, `[[tenants]]`): checked in this order, every
+    refusal before a key is looked up when it can be: size (16 KiB); `iss` picks the tenant (and `tenant_claim`,
+    when set, must name it); header rules: `alg` in `algorithms` (pin it, say `EdDSA`; `none` and HMAC against a
+    JWKS never pass), `kid` present when `require_kid`, `typ` in `token_types` (`at+jwt`, RFC 9068, so an ID token
+    can't stand in for an access token); the signature with the key the `kid` names; `iss`, `aud` (one of the
+    tenant's), `exp`, `nbf` and `iat` against the server's clock with `leeway_secs` (60 s); `sub` and every
+    `required_claims` entry present; the device claim, when mapped, a UUID that must match `Hello`. `sub` maps to
+    the account by the frozen derivation, or is the account id itself (`subject_is_account`, allowed only for a
+    tenant's sole issuer, so one issuer can't name another's accounts).
+  - **JWKS cache:** per issuer, keys by `kid`. Fresh: answered from memory. Stale (past `max-age`, clamped to
+    60 s–24 h, or `jwks_refresh_secs`): still answered from memory while one background refresh runs, so no
+    request waits on the issuer for a routine refresh. An unknown `kid` (rotation) waits for a refetch, at most
+    one per issuer every 30 s, so forged key ids can't hammer the issuer. When refreshes fail the last good set
+    serves for `jwks_max_stale_secs` (24 h) past its cache time, then tokens are refused as `retry`: fail closed.
+    Bounded: 256 KiB and 64 keys per document, 10 s per fetch, no redirects, `https` only (loopback `http` for
+    tests); a broken response never replaces a good set. Nothing here runs on devices: token checks cost a
+    device no wakeup.
 - **Sessions** (optional, `[sessions]`): so an app needs no auth backend, a device exchanges an issuer's ID token
   once (`POST /v1/auth/exchange`) for a server-signed access token (EdDSA, about 15 minutes, `sub` = the account) and
   an opaque refresh token (about 60 days). Refreshing (`/v1/auth/refresh`) rotates it; a rotated token used again
@@ -1176,4 +1193,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §4.2: a change counts once per counter field as the sum of all its contributions (a create's value, a second create, adds), whether it arrives recent or already folded | The simulator found devices holding different totals (#99) |
 | 2026-12-05 | §6.3.1: sync rules: server-side streams compile into buckets; positions, resume, reset, pruning; `Subscribe.positions` (8), `StreamStatus.since_*` (4, 5), `SnapshotPage.subscription_id/removed/reset` (8–10) | Partial replication (#45, T2) |
 | 2026-12-05 | §7.4: link from a trusted device: commitment, six-digit code, ARK sealed to the new device and signed by the AIK; `/v1/links`; at most three open, five minutes, audited | Recovery from a trusted device (#45) |
+| 2026-12-05 | §8.3: external access tokens: pinned algorithms, required `kid`, `typ`, required claims, account-as-subject for a sole issuer; JWKS served stale while refreshing in the background, fail closed past a bound, 64 keys at most | Trust an app's own identity service in production (#45) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

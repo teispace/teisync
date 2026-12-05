@@ -24,8 +24,8 @@ use std::future::Future;
 use teisync_foundation::{AccountId, DeviceId, TenantId};
 
 pub use config::{
-    DEFAULT_LEEWAY_SECS, JWKS_MAX_CACHE_SECS, JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS, KeySource, StaticKey,
-    TenantConfig,
+    Algorithm, DEFAULT_LEEWAY_SECS, JWKS_DEFAULT_MAX_STALE_SECS, JWKS_MAX_CACHE_SECS, JWKS_MAX_KEYS,
+    JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS, KeySource, StaticKey, TenantConfig,
 };
 pub use error::AuthError;
 pub use sessions::{AccessToken, RefreshToken, SESSION_DEVICE_CLAIM, SESSION_TENANT_CLAIM, Sessions};
