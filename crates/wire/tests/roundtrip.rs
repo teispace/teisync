@@ -51,7 +51,7 @@ fn every_message_survives_the_wire() {
         other @ ClientFrame::Msg(_) => panic!("{other:?}"),
     }
     // Every grant field travels: mode, status, role, kind and parent.
-    let grant = |space, mode, status, parent| SpaceGrant { space, kind: "ride".into(), mode, status, role: 3, parent };
+    let grant = |space, mode, status, parent| SpaceGrant { space, kind: "team".into(), mode, status, role: 3, parent };
     let welcome = Incoming::Welcome {
         server_ms: 77,
         account: AccountId::new_random(),

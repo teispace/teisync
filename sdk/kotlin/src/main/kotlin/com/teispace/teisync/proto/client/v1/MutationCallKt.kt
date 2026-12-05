@@ -12,7 +12,7 @@ public inline fun mutationCall(block: com.teispace.teisync.proto.client.v1.Mutat
   com.teispace.teisync.proto.client.v1.MutationCallKt.Dsl._create(com.teispace.teisync.proto.client.v1.MutationCall.newBuilder()).apply { block() }._build()
 /**
  * ```
- * A named mutation (`ride.finish@2`).
+ * A named mutation (`task.finish@2`).
  * ```
  *
  * Protobuf type `teisync.client.v1.MutationCall`

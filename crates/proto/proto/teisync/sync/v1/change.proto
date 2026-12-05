@@ -17,7 +17,7 @@ message StampMsg {
   bytes device_id = 2;
 }
 
-// A named, versioned intent (ride.finish@2) that a server re-runs in readable and server spaces.
+// A named, versioned intent (task.finish@2) that a server re-runs in readable and server spaces.
 message MutationCallMsg {
   // The mutation's name.
   string name = 1;

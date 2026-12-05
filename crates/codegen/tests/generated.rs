@@ -42,12 +42,12 @@ fn records_are_shaped_by_merge_kinds() {
     let schema = schema(&std::fs::read_to_string(dir.join("tests/records.toml")).unwrap());
     let swift = teisync_codegen::swift(&schema).unwrap();
     for want in [
-        "public struct Ride: Sendable, Equatable {",
-        "public var distanceKm: Double?",
-        "public var legs: [[Int64]]?",
+        "public struct Todo: Sendable, Equatable {",
+        "public var estimateHours: Double?",
+        "public var grid: [[Int64]]?",
         "public var `func`: String?",
         "public static func resolveTitle(_ id: Foundation.Data, _ value: String?) -> Teisync.WriteOp {",
-        "public static func addLaps(_ id: Foundation.Data, _ delta: Int64) -> Teisync.WriteOp {",
+        "public static func addVotes(_ id: Foundation.Data, _ delta: Int64) -> Teisync.WriteOp {",
         "public static func removeTags(_ id: Foundation.Data, _ element: String) -> Teisync.WriteOp {",
         "public static func delNotes(_ id: Foundation.Data, key: String) -> Teisync.WriteOp {",
         "Teisync.Value.uuid(e0)",
@@ -55,16 +55,16 @@ fn records_are_shaped_by_merge_kinds() {
         assert!(swift.contains(want), "swift lacks {want:?}");
     }
     assert!(!swift.contains("struct Prefs"), "kv collections have no record type");
-    assert!(!swift.contains("setLaps"), "a counter is added to, not set");
+    assert!(!swift.contains("setVotes"), "a counter is added to, not set");
 
     let kotlin = teisync_codegen::kotlin(&schema, "com.example").unwrap();
     for want in [
         "package com.example",
-        "public data class RiderProfile(",
+        "public data class UserProfile(",
         "public val `val`: Long?,",
         "public val notes: Map<String, String>?,",
         "public fun putNotes(id: ByteString, key: String, value: String): TeisyncWriteOp =",
-        "public fun setRouteId(id: ByteString, value: ByteString?): TeisyncWriteOp =",
+        "public fun setProjectId(id: ByteString, value: ByteString?): TeisyncWriteOp =",
     ] {
         assert!(kotlin.contains(want), "kotlin lacks {want:?}");
     }

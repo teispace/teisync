@@ -66,7 +66,7 @@ async fn a_refresh_sends_only_what_changed() {
     let posts: Vec<RecordId> = (1..=3).map(RecordId::new_v7).collect();
     let ops = posts
         .iter()
-        .map(|&rec| Op::Create { coll: POST, rec, fields: vec![(FieldTag(1), Value::from("a ride"))] })
+        .map(|&rec| Op::Create { coll: POST, rec, fields: vec![(FieldTag(1), Value::from("a post"))] })
         .collect();
     server.write_as_server(tenant, space, ops).await.unwrap();
     let keys: Vec<RecordKey> = posts.iter().map(|&rec| RecordKey { coll: POST, rec }).collect();
@@ -93,7 +93,7 @@ async fn a_refresh_sends_only_what_changed() {
         .await
         .unwrap();
     let fresh = RecordId::new_v7(4);
-    let create = Op::Create { coll: POST, rec: fresh, fields: vec![(FieldTag(1), Value::from("new ride"))] };
+    let create = Op::Create { coll: POST, rec: fresh, fields: vec![(FieldTag(1), Value::from("new post"))] };
     server.write_as_server(tenant, space, vec![create]).await.unwrap();
     let mut keys = keys;
     keys.insert(0, RecordKey { coll: POST, rec: fresh });

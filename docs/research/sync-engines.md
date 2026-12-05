@@ -308,7 +308,7 @@ spaces where the server can't read, let alone decide.
   their codebase has dedicated hard-deletion sweepers and size accounting, the unglamorous parts any production
   sync service needs.
 
-### 2.15 Ours: Tithipatra's accepted design
+### 2.15 Ours: the earlier in-house design
 
 Named mutations applied locally, pushed in order, a gap-free sequence per space assigned by the server, rebase of
 pending mutations on accepted ones, HLC, deterministic simulation. Readable only. design.md already makes it the base
@@ -367,7 +367,7 @@ account ─┬─ device (keys, device_id)
 - **Space** is the unit of everything that must agree: membership and roles, encryption epoch, the server sequence,
   the history window, quotas, and the mode. Modes:
   - `private`: E2EE; server stores and orders ciphertext; devices merge (Jazz Classic, LiveStore, Automerge).
-  - `readable`: server can read, validate and re-run named mutations (Replicache/Zero, Tithipatra).
+  - `readable`: server can read, validate and re-run named mutations (Replicache/Zero, our earlier design).
   - `server`: **server-owned**: the server (or the app backend through teisync's server API) is the only writer of
     record state; devices cache and send **intents** (§4.8). Social feed, posts, comments, like counts, Shop orders.
 - **Collection**: declared once in the schema (design.md §3) with a numeric collection id, field list, load strategy,
@@ -393,7 +393,7 @@ simulation's convergence property checkable.
 | Kind | State | Op | Rule | Source |
 |---|---|---|---|---|
 | `lww` (default) | `(value, stamp)` | `set(value)` | Highest `stamp = (hlc, device_id)` wins | cr-sqlite, Triplit, Ditto REGISTER |
-| `max` / `min` | value | `set` | Keep max/min (odometer, last-seen) | Grow-only register |
+| `max` / `min` | value | `set` | Keep max/min (high score, last-seen) | Grow-only register |
 | `counter` | per-device `(inc, dec)` | `add(delta)` | Sum of all applied deltas; apply-once guaranteed by change id | PN-counter; Jazz counter deltas |
 | `set` | OR-set: element → add-tags, remove-tags | `add(elem)`, `remove(elem, observed_tags)` | Add wins over concurrent remove | Ditto MAP add-wins; OR-set |
 | `map` | per-key `lww` | `put(key, v)`, `del(key)` | Per key LWW | Automerge map key |
@@ -407,7 +407,7 @@ simulation's convergence property checkable.
 - **Deletes are a separate layer** (Jazz `INV-HIST-11`): the header's `deleted` is its own `lww` register; field ops
   never change it. Default **delete wins** (an edit concurrent with a delete leaves the record deleted, and in Trash);
   per collection `edit_restores` flips it. Restoring is an explicit `restore` op with a newer stamp.
-- **Large-scale appends** (ride points, OBD samples, messages) are records in `append` collections batched into
+- **Large-scale appends** (location points, sensor samples, messages) are records in `append` collections batched into
   **chunk records** (e.g. 1 chunk = up to 1,000 points, written once, `immutable`), not one record per point. That keeps
   per-record overhead off high-volume data.
 - **Money, stock, uniqueness** are not merge kinds: they belong in `readable` or `server` spaces as named mutations
@@ -421,7 +421,7 @@ Two orders, each for one job:
    the 64-bit `device_id` (so a stamp is 16 bytes). Drift bound as in design.md §9 (server time in every response; a
    change stamped > 5 min ahead of the server is refused and re-stamped by the device). Used only inside `lww`,
    `order`, `map` and the delete register.
-2. **Delivery order: a gap-free `u64` sequence per space, assigned by the server** at acceptance (Tithipatra,
+2. **Delivery order: a gap-free `u64` sequence per space, assigned by the server** at acceptance (our earlier design,
    LiveStore, Jazz Core seq, PowerSync `op_id`). It is the cursor, the unit of acknowledgement, the basis of
    checksums and compaction. Never used to decide a field value.
 
@@ -461,7 +461,7 @@ Op = Create{coll, rec} | Set{rec, tag, value} | Add{rec, tag, delta} | SetAdd{..
 
 - **Both generic ops and named mutations, in one envelope.** The **ops are the truth** for merging (deterministic,
   encryptable, replayable without app code: PowerSync's CRUD queue, cr-sqlite). The **named mutation is the intent**
-  (Replicache, Zero, Tithipatra): in `readable` and `server` spaces the server may re-run it and replace the ops
+  (Replicache, Zero, our earlier design): in `readable` and `server` spaces the server may re-run it and replace the ops
   with its own result; in `private` spaces it is carried inside the ciphertext for audit and for member-side
   validation, and the ops stand.
 - **Encoding:** Protocol Buffers (design.md `proto`), canonical encoding for signatures (sorted, no unknown-field

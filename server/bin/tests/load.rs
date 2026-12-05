@@ -57,9 +57,9 @@ async fn devices_push_and_pull_under_load() {
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
 
-    // One rider per device, all members of one space.
-    let riders: Vec<String> = (0..n_devices).map(|i| format!("load-{i}-{}", uuid::Uuid::new_v4())).collect();
-    let members: Vec<String> = riders.iter().map(|r| format!(r#"{{"subject":"{r}","role":1}}"#)).collect();
+    // One user per device, all members of one space.
+    let users: Vec<String> = (0..n_devices).map(|i| format!("load-{i}-{}", uuid::Uuid::new_v4())).collect();
+    let members: Vec<String> = users.iter().map(|r| format!(r#"{{"subject":"{r}","role":1}}"#)).collect();
     let body = format!(r#"{{"tenant":"{TENANT}","kind":"notes","mode":"readable","members":[{}]}}"#, members.join(","));
     let (status, reply) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
     assert_eq!(status, 201, "{reply}");
@@ -69,7 +69,7 @@ async fn devices_push_and_pull_under_load() {
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let url = format!("ws://{addr}/v1/sync");
     let started = Instant::now();
-    let devices: Vec<Client> = riders
+    let devices: Vec<Client> = users
         .iter()
         .map(|r| Client::open(Config::new(schema.clone()).token(token(r)), WsTransport::new(&url)).unwrap())
         .collect();

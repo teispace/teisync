@@ -12,7 +12,7 @@ pub enum MergeKind {
     /// Highest stamp wins.
     #[default]
     Lww,
-    /// The larger value wins (odometers, last seen).
+    /// The larger value wins (high scores, last seen).
     Max,
     /// The smaller value wins.
     Min,

@@ -87,10 +87,10 @@ mod tests {
     fn tables_columns_and_indexes() {
         let s = Schema::from_toml(
             r#"version = 1
-[collections.ride]
+[collections.note]
 id = 1
-fields = { title = { tag = 1, type = "text" }, km = { tag = 2, type = "f64" }, tags = { tag = 3, type = "set<text>" }, gone = { tag = 4, type = "text", retired = true } }
-indexes = { by_km = ["km"] }
+fields = { title = { tag = 1, type = "text" }, words = { tag = 2, type = "f64" }, tags = { tag = 3, type = "set<text>" }, gone = { tag = 4, type = "text", retired = true } }
+indexes = { by_km = ["words"] }
 [collections.points]
 id = 2
 kind = "append"
@@ -102,11 +102,11 @@ kind = "kv"
         .unwrap();
         let ddl = schema_ddl(&s);
         assert_eq!(ddl.len(), 5);
-        assert!(ddl.iter().any(|d| d.contains("c_ride__id ON c_ride(id)")));
-        let ride = ddl.iter().find(|d| d.contains("TABLE IF NOT EXISTS c_ride")).unwrap();
-        assert!(ride.contains("\"title\" TEXT") && ride.contains("\"km\" REAL") && ride.contains("\"tags\" TEXT"));
-        assert!(!ride.contains("gone"));
-        assert!(ddl.iter().any(|d| d.contains("\"c_ride_by_km\" ON c_ride(_space, \"km\")")));
+        assert!(ddl.iter().any(|d| d.contains("c_note__id ON c_note(id)")));
+        let note = ddl.iter().find(|d| d.contains("TABLE IF NOT EXISTS c_note")).unwrap();
+        assert!(note.contains("\"title\" TEXT") && note.contains("\"words\" REAL") && note.contains("\"tags\" TEXT"));
+        assert!(!note.contains("gone"));
+        assert!(ddl.iter().any(|d| d.contains("\"c_note_by_km\" ON c_note(_space, \"words\")")));
         assert!(ddl.iter().any(|d| d.contains("c_points (") && d.contains("items BLOB")));
     }
 

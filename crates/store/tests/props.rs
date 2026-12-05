@@ -18,13 +18,13 @@ use teisync_store::{Store, StoreError, Writer};
 
 const SCHEMA: &str = r#"
 version = 1
-[collections.bike]
+[collections.task]
 id = 1
-[collections.bike.fields]
+[collections.task.fields]
 name  = { tag = 1, type = "text" }
-odo   = { tag = 2, type = "f64", merge = "max" }
+high  = { tag = 2, type = "f64", merge = "max" }
 low   = { tag = 3, type = "f64", merge = "min" }
-rides = { tag = 4, type = "i64", merge = "counter" }
+views = { tag = 4, type = "i64", merge = "counter" }
 tags  = { tag = 5, type = "set<text>" }
 meta  = { tag = 6, type = "map<any>" }
 code  = { tag = 7, type = "text", merge = "immutable" }
@@ -81,9 +81,9 @@ fn mixed() -> impl Strategy<Value = Value> {
 enum W {
     Create(u8, &'static str, Value),
     Name(u8, &'static str),
-    Odo(u8, Value),
+    High(u8, Value),
     Low(u8, Value),
-    Ride(u8, i64),
+    View(u8, i64),
     Tag(u8, &'static str),
     Untag(u8, &'static str),
     Put(u8, &'static str, Value),
@@ -102,9 +102,9 @@ fn w() -> impl Strategy<Value = W> {
     prop_oneof![
         (r.clone(), word(), mixed()).prop_map(|(r, n, o)| W::Create(r, n, o)),
         (r.clone(), word()).prop_map(|(r, n)| W::Name(r, n)),
-        (r.clone(), mixed()).prop_map(|(r, v)| W::Odo(r, v)),
+        (r.clone(), mixed()).prop_map(|(r, v)| W::High(r, v)),
         (r.clone(), mixed()).prop_map(|(r, v)| W::Low(r, v)),
-        (r.clone(), -3i64..4).prop_map(|(r, d)| W::Ride(r, d)),
+        (r.clone(), -3i64..4).prop_map(|(r, d)| W::View(r, d)),
         (r.clone(), word()).prop_map(|(r, t)| W::Tag(r, t)),
         (r.clone(), word()).prop_map(|(r, t)| W::Untag(r, t)),
         (r.clone(), word(), mixed()).prop_map(|(r, k, v)| W::Put(r, k, v)),
@@ -122,23 +122,23 @@ fn w() -> impl Strategy<Value = W> {
 fn write_one(w: &mut Writer<'_>, op: &W) -> Result<(), StoreError> {
     match op.clone() {
         W::Create(r, n, o) => w.create_with_id(
-            "bike",
+            "task",
             rec(r),
-            [("name", n.into()), ("odo", o), ("code", n.into()), ("rides", 1i64.into())],
+            [("name", n.into()), ("high", o), ("code", n.into()), ("views", 1i64.into())],
         ),
-        W::Name(r, n) => w.set("bike", rec(r), "name", n),
-        W::Odo(r, v) => w.set("bike", rec(r), "odo", v),
-        W::Low(r, v) => w.set("bike", rec(r), "low", v),
-        W::Ride(r, d) => w.add("bike", rec(r), "rides", d),
-        W::Tag(r, t) => w.set_add("bike", rec(r), "tags", t),
-        W::Untag(r, t) => w.set_remove("bike", rec(r), "tags", t),
-        W::Put(r, k, v) => w.put("bike", rec(r), "meta", k, v),
-        W::DelKey(r, k) => w.del_key("bike", rec(r), "meta", k),
-        W::Code(r, c) => w.set("bike", rec(r), "code", c),
-        W::Pick(r, p) => w.set("bike", rec(r), "pick", p),
-        W::Resolve(r, p) => w.resolve("bike", rec(r), "pick", p),
-        W::Delete(r) => w.delete("bike", rec(r)),
-        W::Restore(r) => w.restore("bike", rec(r)),
+        W::Name(r, n) => w.set("task", rec(r), "name", n),
+        W::High(r, v) => w.set("task", rec(r), "high", v),
+        W::Low(r, v) => w.set("task", rec(r), "low", v),
+        W::View(r, d) => w.add("task", rec(r), "views", d),
+        W::Tag(r, t) => w.set_add("task", rec(r), "tags", t),
+        W::Untag(r, t) => w.set_remove("task", rec(r), "tags", t),
+        W::Put(r, k, v) => w.put("task", rec(r), "meta", k, v),
+        W::DelKey(r, k) => w.del_key("task", rec(r), "meta", k),
+        W::Code(r, c) => w.set("task", rec(r), "code", c),
+        W::Pick(r, p) => w.set("task", rec(r), "pick", p),
+        W::Resolve(r, p) => w.resolve("task", rec(r), "pick", p),
+        W::Delete(r) => w.delete("task", rec(r)),
+        W::Restore(r) => w.restore("task", rec(r)),
         W::KvPut(k, v) => w.kv_put("prefs", k.as_bytes(), v, None),
         W::KvDel(k) => w.kv_del("prefs", k.as_bytes()),
     }
@@ -222,7 +222,7 @@ fn device(start: u64) -> Store {
 fn state(s: &Store) -> Vec<Vec<Value>> {
     let mut rows = s
         .query(
-            "SELECT id, _space, _deleted, name, odo, low, rides, tags, meta, code, pick, _meta FROM c_bike ORDER BY id",
+            "SELECT id, _space, _deleted, name, high, low, views, tags, meta, code, pick, _meta FROM c_task ORDER BY id",
             &[],
         )
         .unwrap();
