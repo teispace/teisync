@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
+use crate::rules::{SpaceKind, Stream, SyncMode};
+
 /// A whole app schema.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Schema {
@@ -14,6 +16,10 @@ pub struct Schema {
     pub collections: BTreeMap<String, Collection>,
     /// Ephemeral channels by name (presence, typing, live location): never stored.
     pub channels: BTreeMap<String, Channel>,
+    /// Sync rules by name (design §6.3): what part of a collection a subscribing device holds.
+    pub streams: BTreeMap<String, Stream>,
+    /// Space kinds that declare how they sync (kinds not listed sync in full).
+    pub spaces: BTreeMap<String, SpaceKind>,
 }
 
 /// An ephemeral channel (design §6.6): messages fan out to the space's connected members and are never stored.
@@ -38,6 +44,16 @@ impl Schema {
     /// A collection by id.
     pub fn by_id(&self, id: CollectionId) -> Option<&Collection> {
         self.collections.values().find(|c| c.id == id)
+    }
+
+    /// How spaces of `kind` sync.
+    pub fn sync_mode(&self, kind: &str) -> SyncMode {
+        self.spaces.get(kind).map_or(SyncMode::Full, |k| k.sync)
+    }
+
+    /// The streams that read collection `coll`.
+    pub fn streams_on(&self, coll: CollectionId) -> impl Iterator<Item = &Stream> {
+        self.streams.values().filter(move |s| s.collection == coll)
     }
 }
 

@@ -50,6 +50,8 @@ pub struct Subscription {
     pub params: BTreeMap<String, Value>,
     /// Fingerprints of the window records this device holds, so the server sends only what changed.
     pub held: Vec<u64>,
+    /// For a sync-rule stream: how far it has read each bucket.
+    pub positions: Vec<(SpaceId, teisync_foundation::BucketId, teisync_foundation::BucketPos)>,
 }
 
 impl Subscription {
@@ -88,7 +90,20 @@ impl Store {
 
     /// Ends a subscription and forgets its list. Its records stay for the window TTL, then go.
     pub fn unsubscribe(&mut self, id: u64) -> Result<(), StoreError> {
-        self.conn.exec("DELETE FROM _ts_sub WHERE id = ?1", params![i64::try_from(id).unwrap_or(-1)])?;
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        let sub = i64::try_from(id).unwrap_or(-1);
+        let tx = self.conn.transaction()?;
+        tx.exec("DELETE FROM _ts_sub WHERE id = ?1", params![sub])?;
+        // What a sync-rule subscription held stays for the same TTL, as if a window had listed it.
+        tx.exec(
+            "INSERT INTO _ts_listed (space, coll, id, at_ms) SELECT space, coll, id, ?2 FROM _ts_held WHERE sub = ?1 \
+             ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+            params![sub, now],
+        )?;
+        tx.exec("DELETE FROM _ts_held WHERE sub = ?1", params![sub])?;
+        tx.exec("DELETE FROM _ts_rule_pos WHERE sub = ?1", params![sub])?;
+        tx.exec("DELETE FROM _ts_rule_sub WHERE sub = ?1", params![sub])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -102,17 +117,20 @@ impl Store {
     /// window; returns what went, so views showing one of them refresh.
     pub fn evict_windows(&mut self) -> Result<ChangeTags, StoreError> {
         let cutoff = self.now_ms().saturating_sub(self.window_ttl_ms);
+        let own = self.evict_own(cutoff)?;
         let tx = self.conn.transaction()?;
         let expired: Vec<(Vec<u8>, u32, Vec<u8>)> = {
             let mut st = tx.prepare_cached(
                 "SELECT l.space, l.coll, l.id FROM _ts_listed l WHERE l.at_ms < ?1 AND NOT EXISTS \
-                 (SELECT 1 FROM _ts_space s WHERE s.space = l.space AND s.cursor IS NOT NULL)",
+                 (SELECT 1 FROM _ts_space s WHERE s.space = l.space AND s.cursor IS NOT NULL) AND NOT EXISTS \
+                 (SELECT 1 FROM _ts_held h WHERE h.space = l.space AND h.coll = l.coll AND h.id = l.id)",
             )?;
             st.query_map(params![i64::try_from(cutoff).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?
         };
         if expired.is_empty() {
-            return Ok(ChangeTags::default());
+            tx.commit()?;
+            return Ok(own);
         }
         // Still listed by a window that hasn't refreshed (offline for a week): kept.
         let mut listed = std::collections::BTreeSet::new();
@@ -126,7 +144,7 @@ impl Store {
                 }
             }
         }
-        let mut tags = ChangeTags::default();
+        let mut tags = own;
         let mut pending: BTreeMap<Vec<u8>, BTreeSet<(u32, RecordId)>> = BTreeMap::new();
         for (space_b, coll, id_b) in expired {
             let (Some(space), Some(id)) = (SpaceId::from_slice(&space_b), RecordId::from_slice(&id_b)) else {
@@ -135,6 +153,7 @@ impl Store {
             if listed.contains(&(space_b.clone(), coll, id_b.clone())) {
                 continue;
             }
+
             if !pending.contains_key(&space_b) {
                 let touched = pending_of(&tx, space)?
                     .iter()
@@ -181,7 +200,8 @@ impl Store {
                     held.extend(state.map(|b| teisync_foundation::fingerprint(&b)));
                 }
             }
-            out.push(Subscription { id: u64::try_from(id).unwrap_or_default(), stream, params: dec(&params)?, held });
+            let id = u64::try_from(id).unwrap_or_default();
+            out.push(Subscription { id, stream, params: dec(&params)?, held, positions: self.rule_positions(id)? });
         }
         Ok(out)
     }

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceGrant, SpaceId, Value,
+    AccountId, BucketId, BucketPos, ChangeId, CollectionId, DeviceId, ErrorKind, FieldTag, RecordId, Seq, SpaceGrant,
+    SpaceId, Value,
 };
 use teisync_merge::{Op, Record};
 
@@ -116,6 +117,9 @@ pub enum Outgoing {
         /// The same as a Bloom filter ([`teisync_foundation::Bloom`] bytes; empty: none), for long lists: about 10
         /// bits a record instead of 64. A false positive is caught by [`Incoming::Window`]'s checksum.
         have_filter: Vec<u8>,
+        /// For a sync-rule stream: how far the device has read each bucket it holds, so the server sends only what
+        /// changed since (empty: from the start).
+        positions: Vec<(SpaceId, BucketId, BucketPos)>,
     },
     /// Ends a subscription.
     Unsubscribe {
@@ -226,6 +230,40 @@ pub enum Incoming {
         /// device whose own sum differs holds a stale or missing record (a filter's false positive) and asks again
         /// with exact fingerprints.
         checksum: u64,
+    },
+    /// A page of one bucket of a sync-rule stream (design §6.3): records that are in it now, with their state,
+    /// and records that left it since `after`, which the device drops unless something else holds them.
+    Rows {
+        /// The subscription.
+        id: u64,
+        /// The space.
+        space: SpaceId,
+        /// The bucket.
+        bucket: BucketId,
+        /// The position the page follows; the device takes it only from there or from before (a page read again).
+        after: BucketPos,
+        /// The device's position once it took the page.
+        upto: BucketPos,
+        /// Records in the bucket.
+        records: Vec<Record>,
+        /// Records that left it.
+        removed: Vec<(CollectionId, RecordId)>,
+        /// The device's position was too old (its removals were pruned): it drops what it holds of the bucket and
+        /// reads it again from the start, beginning with this page.
+        reset: bool,
+        /// More pages follow; the device subscribes again from `upto` after the [`Incoming::StreamStatus`].
+        more: bool,
+    },
+    /// What a sync-rule subscription resolved to, after its pages: the buckets the device now holds for it (others it
+    /// held for the subscription it drops: a space it left, access it lost), and its time window.
+    StreamStatus {
+        /// The subscription.
+        id: u64,
+        /// The buckets, one per space.
+        buckets: Vec<(SpaceId, BucketId)>,
+        /// The stream's time window: the field (Unix ms) and how far back it reaches. Records older than that leave
+        /// as time passes, without a write.
+        since: Option<(FieldTag, u64)>,
     },
     /// A session-level error.
     Error {

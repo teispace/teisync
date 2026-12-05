@@ -11,10 +11,10 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration,
-    FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, MemberState, NewSession, NewSpace, OutboxEvent,
-    OutboxPos, RecordKey, RecordRow, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus,
-    StoreCaps, StoredDevice, StoredWindow,
+    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage,
+    CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member,
+    MemberState, NewSession, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, ScannedRecord, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -402,8 +402,49 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Removes handled events from `feed`; returns how many were removed.
     fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos]) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// One page of a sync rule's bucket (design §6.3): its rows after `read.after` in `(seq, coll, rec)` order, each
+    /// with the record's state while it is in the bucket. The head and floor are read before the rows, in the
+    /// same snapshot or an earlier one, so a page that ends the bucket is complete up to the head.
+    fn bucket_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        bucket: BucketId,
+        read: BucketRead,
+    ) -> impl Future<Output = Result<BucketPage, StoreError>> + Send;
+
+    /// Writes bucket rows outside a commit (building a new rule's buckets from existing records), each at its own
+    /// seq unless the bucket already holds the record at a later one (a commit got there first).
+    fn bucket_index(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        rows: &[(BucketUpsert, Seq)],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// A page of every tenant's materialised records of collection `coll`, in `(tenant, space, rec)` order after
+    /// `after` (building a new rule's buckets).
+    fn records_scan(
+        &self,
+        coll: CollectionId,
+        after: Option<(TenantId, SpaceId, RecordId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ScannedRecord>, StoreError>> + Send;
+
+    /// The rules (stream definitions) whose buckets are built.
+    fn rules_built(&self) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;
+
+    /// Marks a rule's buckets as built.
+    fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Drops the bucket rows and marks of every rule not in `keep` (changed or removed definitions). Returns how
+    /// many rows went.
+    fn rules_retire(&self, keep: &[[u8; 16]]) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Drops changes (and their dedupe rows) below `before`, once a snapshot covers them, and raises the floor.
-    /// Device sequences stay, so an old retry is still refused. Returns how many changes were dropped.
+    /// Bucket rows of records that left their bucket below it go too (a device behind the floor starts its
+    /// buckets over). Device sequences stay, so an old retry is still refused. Returns how many changes were
+    /// dropped.
     fn prune(
         &self,
         tenant: TenantId,

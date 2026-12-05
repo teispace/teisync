@@ -25,7 +25,7 @@ use teisync_storage_mysql::MyStore;
 use teisync_storage_postgres::PgStore;
 use teisync_storage_sqlite::SqliteStore;
 use teisync_telemetry::MeteredStore;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::Config;
 
@@ -105,6 +105,18 @@ async fn with_bus<S: SyncStore>(config: Config, schema: Option<Arc<Schema>>, sto
     }
 }
 
+/// Builds the buckets of sync rules added since the last start (design §6.3.1) and logs what it did.
+async fn build_rules<S: SyncStore>(server: &Server<S>) -> Result<(), BoxError> {
+    let built = server.build_rules().await?;
+    if built.streams > 0 {
+        info!(streams = built.streams, rows = built.rows, "sync rules built");
+    }
+    if built.skipped > 0 {
+        warn!(records = built.skipped, "sync rules: stored records that don't decode were left out of every bucket");
+    }
+    Ok(())
+}
+
 async fn serve<S: SyncStore, B: Bus>(
     config: Config,
     schema: Option<Arc<Schema>>,
@@ -128,6 +140,8 @@ async fn serve<S: SyncStore, B: Bus>(
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core));
+    // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
+    build_rules(&server).await?;
     let timeouts = config.timeouts.core();
     let gw = Arc::new(
         Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),
