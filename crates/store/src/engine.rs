@@ -75,7 +75,14 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
             .collect::<Result<_, _>>()?;
         for f in c.live_fields() {
             if !existing.iter().any(|e| e == &f.name) {
-                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {} {}", f.name, sqlite::column_type(&f.ty)), [])?;
+                tx.execute(
+                    &format!(
+                        "ALTER TABLE {table} ADD COLUMN {} {}",
+                        sqlite::quote(&f.name),
+                        sqlite::column_type(&f.ty)
+                    ),
+                    [],
+                )?;
             }
         }
     }
