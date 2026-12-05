@@ -190,3 +190,51 @@ fn outbox_and_device_survive_a_restart() {
         let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
     }
 }
+
+/// Regression: two `add`s to one counter in one transaction showed only the last delta on the writing device
+/// (each wrote the change's one delta slot), while the server summed them. The same with a create's initial value.
+#[test]
+fn adds_in_one_transaction_sum_on_the_writer_too() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(1_000);
+    let (bike, _) = a
+        .write(space, |w| {
+            let id = w.create("bike", [("name", "x".into()), ("rides", 5i64.into())])?;
+            w.add("bike", id, "rides", 2)?;
+            w.add("bike", id, "rides", -1)?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(a.get(space, "bike", bike).unwrap().unwrap().get("rides"), Value::I64(6));
+    a.write(space, |w| {
+        w.add("bike", bike, "rides", 3)?;
+        w.add("bike", bike, "rides", 4)
+    })
+    .unwrap();
+    assert_eq!(a.get(space, "bike", bike).unwrap().unwrap().get("rides"), Value::I64(13));
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    assert_eq!(b.get(space, "bike", bike).unwrap().unwrap().get("rides"), Value::I64(13));
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
+}
+
+/// Regression: a record holding only a restore (it arrived before the record's create) lost its row, and with it
+/// the restore's stamp, so an older delete arriving next deleted it on this device but not on others.
+#[test]
+fn a_restore_before_the_create_keeps_its_stamp() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(5_000);
+    let bike = teisync_foundation::RecordId::from_bytes([3; 16]);
+    // a deletes early; b restores later (a newer stamp); b hears of the delete only afterwards.
+    a.write(space, |w| w.delete("bike", bike)).unwrap();
+    b.write(space, |w| w.restore("bike", bike)).unwrap();
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    server.sync(&mut a, space);
+    assert!(!b.get(space, "bike", bike).unwrap().unwrap().deleted, "the newer restore wins");
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
+}

@@ -70,6 +70,32 @@ impl<'a> Writer<'a> {
     }
 
     fn push(&mut self, op: Op) -> Result<(), StoreError> {
+        // A counter holds one delta per change (so a change counts once), so a second `add` to the same field in
+        // this transaction joins the latest earlier write to it (an `add`, or the value a create gave it). The
+        // visible state gets the sum, as every other device will.
+        if let Op::Add { coll, rec, tag, delta } = op {
+            let earlier = self.ops.iter_mut().rev().find_map(|o| match o {
+                Op::Add { coll: c, rec: r, tag: t, delta: d } if *c == coll && *r == rec && *t == tag => Some(d),
+                Op::Create { coll: c, rec: r, fields } if *c == coll && *r == rec => fields
+                    .iter_mut()
+                    .find(|(t, v)| *t == tag && matches!(v, Value::I64(_)))
+                    .and_then(|(_, v)| if let Value::I64(d) = v { Some(d) } else { None }),
+                _ => None,
+            });
+            if let Some(d) = earlier {
+                *d = d.saturating_add(delta);
+                let summed = Op::Add { coll, rec, tag, delta: *d };
+                return apply_visible(
+                    self.conn,
+                    self.schema,
+                    self.space,
+                    &summed,
+                    self.stamp,
+                    self.change,
+                    &mut self.tags,
+                );
+            }
+        }
         apply_visible(self.conn, self.schema, self.space, &op, self.stamp, self.change, &mut self.tags)?;
         self.ops.push(op);
         Ok(())
@@ -159,7 +185,7 @@ impl<'a> Writer<'a> {
             .and_then(|r| r.fields.get(&tag).cloned())
         {
             Some(FieldState::Set(m)) => {
-                m.get(&elem.canonical()).map(|(_, adds)| adds.iter().copied().collect()).unwrap_or_default()
+                m.get(&elem.canonical()).map(|e| e.adds.iter().copied().collect()).unwrap_or_default()
             }
             _ => Vec::new(),
         };
