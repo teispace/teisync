@@ -1,7 +1,7 @@
 //! Device tables for a schema (design §8b).
 //!
-//! Each `table` collection becomes a real SQLite table `c_<name>`: an `id` key, the header columns, `_meta` (field
-//! stamps and merge state), `_unknown` (fields from newer schemas), and one typed column per live field so apps
+//! Each `table` collection becomes a real SQLite table `c_<name>`: an `id` key, the header columns, `_meta` (the full merge
+//! state, including fields from newer schemas), and one typed column per live field so apps
 //! can index and query them. Lists, sets, maps and `any` are stored as JSON text so SQLite's JSON functions work
 //! on them. `append` collections become `c_<name>` with one row per chunk. `kv` collections share the store's
 //! `_ts_kv` table and need no DDL here.
@@ -28,22 +28,25 @@ pub fn column_type(ty: &FieldType) -> &'static str {
 /// `CREATE TABLE` and `CREATE INDEX` statements for one collection. Idempotent (`IF NOT EXISTS`).
 pub fn collection_ddl(c: &Collection) -> Vec<String> {
     let t = table_name(c);
-    let header = "id BLOB PRIMARY KEY NOT NULL, _space BLOB NOT NULL, _deleted INTEGER NOT NULL DEFAULT 0, \
-                  _created_hlc INTEGER, _meta BLOB, _unknown BLOB";
+    let header = "id BLOB NOT NULL, _space BLOB NOT NULL, _deleted INTEGER NOT NULL DEFAULT 0, \
+                  _created_hlc INTEGER, _updated_hlc INTEGER, _meta BLOB";
+    // A record that moves keeps its id, so the key is (space, id); `__id` finds a record by id alone.
+    let key = "PRIMARY KEY (_space, id)";
     match c.kind {
         CollectionKind::Kv => Vec::new(),
         CollectionKind::Append => vec![
-            format!("CREATE TABLE IF NOT EXISTS {t} ({header}, items BLOB NOT NULL) WITHOUT ROWID"),
-            format!("CREATE INDEX IF NOT EXISTS {t}__space ON {t}(_space, _created_hlc)"),
+            format!("CREATE TABLE IF NOT EXISTS {t} ({header}, items BLOB NOT NULL, {key}) WITHOUT ROWID"),
+            format!("CREATE INDEX IF NOT EXISTS {t}__time ON {t}(_space, _created_hlc)"),
         ],
         CollectionKind::Table => {
             let cols: String = std::iter::once(header.to_owned())
                 .chain(c.live_fields().into_iter().map(|f| format!("{} {}", f.name, column_type(&f.ty))))
+                .chain(std::iter::once(key.to_owned()))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut out = vec![
                 format!("CREATE TABLE IF NOT EXISTS {t} ({cols}) WITHOUT ROWID"),
-                format!("CREATE INDEX IF NOT EXISTS {t}__space ON {t}(_space, _deleted)"),
+                format!("CREATE INDEX IF NOT EXISTS {t}__id ON {t}(id)"),
             ];
             for (name, fields) in &c.indexes {
                 out.push(format!("CREATE INDEX IF NOT EXISTS {t}_{name} ON {t}(_space, {})", fields.join(", ")));
@@ -92,6 +95,7 @@ kind = "kv"
         .unwrap();
         let ddl = schema_ddl(&s);
         assert_eq!(ddl.len(), 5);
+        assert!(ddl.iter().any(|d| d.contains("c_ride__id ON c_ride(id)")));
         let ride = ddl.iter().find(|d| d.contains("TABLE IF NOT EXISTS c_ride")).unwrap();
         assert!(ride.contains("title TEXT") && ride.contains("km REAL") && ride.contains("tags TEXT"));
         assert!(!ride.contains("gone"));

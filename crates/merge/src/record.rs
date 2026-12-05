@@ -9,7 +9,7 @@ use crate::change::Op;
 use crate::field::{FieldState, MergeKind};
 
 /// What happens when an edit and a delete are concurrent.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum DeletePolicy {
     /// The record stays deleted (in Trash); the edit is kept underneath.
     #[default]
@@ -37,14 +37,16 @@ pub enum ApplyError {
 }
 
 /// A record's merged state.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     /// Its collection.
     pub coll: CollectionId,
     /// Its id.
     pub id: RecordId,
-    /// The stamp of its create, once seen.
+    /// The stamp of its create, once seen (its device is the author).
     pub created: Option<Stamp>,
+    /// The newest stamp of any write to it (its device is the last writer).
+    pub updated: Stamp,
     /// Whether it's deleted, and the stamp that decided.
     pub deleted: (bool, Stamp),
     /// Where it moved, if a move deleted it.
@@ -56,7 +58,15 @@ pub struct Record {
 impl Record {
     /// An empty record that nothing has written yet.
     pub fn new(coll: CollectionId, id: RecordId) -> Self {
-        Self { coll, id, created: None, deleted: (false, Stamp::default()), moved_to: None, fields: BTreeMap::new() }
+        Self {
+            coll,
+            id,
+            created: None,
+            updated: Stamp::default(),
+            deleted: (false, Stamp::default()),
+            moved_to: None,
+            fields: BTreeMap::new(),
+        }
     }
 
     /// Whether it's deleted.
@@ -83,6 +93,7 @@ impl Record {
             return Err(ApplyError::WrongRecord);
         }
         let kind = |t: FieldTag| kind_of(t).unwrap_or(MergeKind::Lww);
+        self.updated = self.updated.max(stamp);
         match op {
             Op::Create { fields, .. } => {
                 self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));

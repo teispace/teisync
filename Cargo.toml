@@ -15,9 +15,13 @@ repository = "https://github.com/teispace/teisync"
 # Internal crates are added as their first dependent lands (cargo warns about unused ones).
 teisync-foundation = { path = "crates/foundation", version = "0.1.0" }
 teisync-merge = { path = "crates/merge", version = "0.1.0" }
+teisync-schema = { path = "crates/schema", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.0"
 thiserror = "2.0.21"
 toml = "1.2.3"
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
@@ -43,6 +47,7 @@ doc_markdown = "allow"            # UUIDv7, SQLite, WebSocket… read fine witho
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 cast_precision_loss = "allow"
+cast_possible_wrap = "allow"        # u64 ids and stamps are stored as SQLite i64; all are below 2^63
 
 [profile.release]
 opt-level = 3

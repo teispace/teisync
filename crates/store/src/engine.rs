@@ -1,0 +1,58 @@
+//! The engine's own tables (design §8b) and opening a database for a schema.
+
+use rusqlite::Connection;
+use teisync_schema::{CollectionKind, Schema, sqlite};
+
+use crate::StoreError;
+
+const ENGINE_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
+    // Per space: the device's last device_seq, the cursor, and the highest server seq applied.
+    "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \
+     cursor BLOB, applied_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
+    // Change sets waiting for upload, FIFO per space.
+    "CREATE TABLE IF NOT EXISTS _ts_outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, change_id BLOB UNIQUE NOT NULL, \
+     space BLOB NOT NULL, body BLOB NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS _ts_outbox_space ON _ts_outbox(space, n)",
+    // Confirmed merge state of each record (only for records the server has confirmed changes to).
+    "CREATE TABLE IF NOT EXISTS _ts_base (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     state BLOB NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // kv entries: visible and confirmed state.
+    "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
+     entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",
+    // Changes already applied (dedupe), with their server seq.
+    "CREATE TABLE IF NOT EXISTS _ts_applied (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
+     seq INTEGER NOT NULL) WITHOUT ROWID",
+    // Changes the server refused, with the reason, shown to the user.
+    "CREATE TABLE IF NOT EXISTS _ts_couldnt_sync (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
+     code TEXT NOT NULL, message TEXT NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",
+];
+
+/// Prepares a connection: pragmas, engine tables, collection tables, and columns a newer schema added.
+pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; \
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    let tx = conn.unchecked_transaction()?;
+    for s in ENGINE_DDL {
+        tx.execute(s, [])?;
+    }
+    for s in sqlite::schema_ddl(schema) {
+        tx.execute(&s, [])?;
+    }
+    for c in schema.collections.values().filter(|c| c.kind == CollectionKind::Table) {
+        let table = sqlite::table_name(c);
+        let existing: Vec<String> = tx
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for f in c.live_fields() {
+            if !existing.iter().any(|e| e == &f.name) {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {} {}", f.name, sqlite::column_type(&f.ty)), [])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}

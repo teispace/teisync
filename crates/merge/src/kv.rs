@@ -3,7 +3,7 @@
 use teisync_foundation::{Stamp, Value};
 
 /// One key's merged state. A deletion is kept (as `None`) so an older write can't bring the key back.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KvEntry {
     /// The value, or `None` once deleted.
     pub value: Option<Value>,

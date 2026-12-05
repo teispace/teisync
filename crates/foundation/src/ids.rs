@@ -11,7 +11,7 @@ pub struct IdParseError(String);
 macro_rules! id16 {
     ($(#[$doc:meta])* $name:ident, $new:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
         pub struct $name([u8; 16]);
 
         impl $name {
@@ -90,10 +90,29 @@ id16!(
     v4
 );
 id16!(
-    /// A record, globally unique (UUIDv7), made on the device.
+    /// A record. Opaque 16 bytes: UUIDv7 by default, [`RecordId::derived`] for rows that must exist once,
+    /// and any unique 16 bytes for imported data.
     RecordId,
     v7
 );
+
+impl RecordId {
+    /// The id of the one record for `key` in a collection of a space (settings rows, one metric per ride, one-to-one
+    /// chats): the first 16 bytes of `SHA-256("teisync/v1/rid" ‖ space ‖ collection ‖ key)`. Every device derives
+    /// the same id, so concurrent creates merge into one record. Design §14.1.
+    pub fn derived(space: SpaceId, coll: CollectionId, key: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"teisync/v1/rid");
+        h.update(space.as_bytes());
+        h.update(coll.0.to_be_bytes());
+        h.update(key);
+        let d = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d[..16]);
+        Self(out)
+    }
+}
 id16!(
     /// One install of an app (random).
     DeviceId,
@@ -106,11 +125,11 @@ id16!(
 );
 
 /// A collection's number in the schema. Never reused.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CollectionId(pub u32);
 
 /// A field's number in its collection. Never reused or renumbered; a retired tag stays retired.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FieldTag(pub u32);
 
 impl fmt::Display for CollectionId {
@@ -144,6 +163,9 @@ mod tests {
     fn random_ids_differ_and_reject_garbage() {
         assert_ne!(ChangeId::new_random(), ChangeId::new_random());
         assert!("nope".parse::<DeviceId>().is_err());
+        let s = SpaceId::from_bytes([1; 16]);
+        assert_eq!(RecordId::derived(s, CollectionId(1), b"k"), RecordId::derived(s, CollectionId(1), b"k"));
+        assert_ne!(RecordId::derived(s, CollectionId(1), b"k"), RecordId::derived(s, CollectionId(2), b"k"));
         assert_eq!(format!("{:?}", SpaceId::nil()), "SpaceId(00000000-0000-0000-0000-000000000000)");
     }
 }

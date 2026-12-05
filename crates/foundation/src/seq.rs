@@ -5,11 +5,11 @@ use std::fmt;
 /// A space's delivery order: gap-free and commit-ordered, assigned by the server, starting at 1 (0 = nothing yet).
 /// It is the cursor, the unit of acknowledgement, the checksum basis and the compaction floor. It never decides a
 /// field value; stamps do.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct Seq(pub u64);
 
 /// A device's own count of change sets in one space: 1, 2, 3… The server refuses gaps and answers duplicates.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct DeviceSeq(pub u64);
 
 macro_rules! counter {
