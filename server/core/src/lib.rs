@@ -38,7 +38,7 @@ use std::sync::Arc;
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::check_cert;
 pub use error::CoreError;
-pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, OnFull};
+pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, OnFull, SpaceRef};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json, value_json};
 pub use keys::{KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};

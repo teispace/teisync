@@ -26,6 +26,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 uuid.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

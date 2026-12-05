@@ -168,29 +168,15 @@ async fn serve<S: SyncStore, B: Bus>(
     match &config.files {
         Some(config::Files::Fs { dir, public_url, secret }) => {
             let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
-            let files = Files {
-                store: store.clone(),
-                auth: auth.clone(),
-                blobs: fs.clone(),
-                clock: clock.clone(),
-                limiter: gw.server.limiter().clone(),
-            };
-            app = app.merge(files_router(Arc::new(files)));
+            app = app.merge(files_api(&store, &auth, &fs, &clock, &gw, &config.file_policy)?);
             objects = Some(fs_routes(fs.clone()));
             blob_store = Some(fs);
             info!(dir = %dir.display(), "files on the local disk");
         }
         Some(config::Files::S3 { bucket }) => {
             let s3 = Arc::new(S3BlobStore::from_env(bucket)?);
-            let files = Files {
-                store: store.clone(),
-                auth: auth.clone(),
-                blobs: s3.clone(),
-                clock: clock.clone(),
-                limiter: gw.server.limiter().clone(),
-            };
+            app = app.merge(files_api(&store, &auth, &s3, &clock, &gw, &config.file_policy)?);
             blob_store = Some(s3);
-            app = app.merge(files_router(Arc::new(files)));
             info!(bucket, "files in S3");
         }
         None => info!("files API off (no [files])"),
@@ -227,6 +213,29 @@ async fn serve<S: SyncStore, B: Bus>(
     let listener = IdleListener::new(tokio::net::TcpListener::bind(config.listen).await?, timeouts.connection_idle);
     info!(addr = %listener.local_addr()?, "teisync-server listening");
     serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// The files API over `blobs`, with its garbage collection running in the background.
+fn files_api<S: SyncStore, A: teisync_auth::Authenticator, B: Bus, BS: teisync_blobstore::BlobStore>(
+    store: &Arc<S>,
+    auth: &Arc<A>,
+    blobs: &Arc<BS>,
+    clock: &Arc<dyn Clock>,
+    gw: &Gateway<S, A, B>,
+    policy: &config::FilePolicyConfig,
+) -> Result<axum::Router, BoxError> {
+    let (policy, gc_every) = policy.core()?;
+    let files = Arc::new(Files {
+        store: store.clone(),
+        auth: auth.clone(),
+        blobs: blobs.clone(),
+        clock: clock.clone(),
+        limiter: gw.server.limiter().clone(),
+        events: gw.server.events().clone(),
+        policy,
+    });
+    tokio::spawn(files.clone().run_gc(gc_every));
+    Ok(files_router(files))
 }
 
 /// The sync endpoint and the device, key and device-link APIs.

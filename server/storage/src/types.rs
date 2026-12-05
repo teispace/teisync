@@ -906,3 +906,28 @@ pub enum SessionRotation {
     /// No such token, or it expired.
     Unknown,
 }
+
+/// A space's hold on a file (design §9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlobHolder {
+    /// The space.
+    pub space: SpaceId,
+    /// The file's size in bytes.
+    pub size: u64,
+    /// The account that committed it to this space (its quota pays), when known.
+    pub account: Option<AccountId>,
+    /// When the space released it (Unix ms); `None` while held. A released file still counts for reads until its
+    /// grace period ends, and no longer counts for quotas.
+    pub released_ms: Option<i64>,
+}
+
+/// A file whose objects may need deleting: uploaded and never committed, or released by its last space.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlobGcDue {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The file.
+    pub blob: [u8; 16],
+    /// The due time this lease set; pass it to [`crate::SyncStore::blob_gc_done`].
+    pub leased_until_ms: i64,
+}

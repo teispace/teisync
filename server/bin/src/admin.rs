@@ -89,6 +89,14 @@ pub(crate) struct PurgeIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct QuotaIn {
+    tenant: String,
+    /// The account's file quota in bytes; `null` falls back to `[limits] max_account_file_bytes`.
+    file_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MemberIn {
     /// The subject (`sub`) the account signs in with.
     subject: String,
@@ -138,6 +146,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
+        .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin))
@@ -586,7 +595,9 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
             match store.delete_prefix(&prefix).await {
                 Ok(n) => objects += n,
                 Err(e) => {
-                    tracing::warn!(prefix, error = %e, "a deleted space's file wasn't removed");
+                    // Garbage collection deletes it later.
+                    tracing::warn!(prefix, error = %e, "a deleted space's file wasn't removed; collected later");
+                    let _ = a.store.blob_gc_schedule(tenant, *blob, now_ms() as i64).await;
                     failed.push(prefix);
                 }
             }
@@ -625,6 +636,58 @@ async fn purge_trash<S: SyncStore, A: Authenticator, B: Bus>(
             a.audit(rid, Some(tenant), "trash.purge", tenant, detail).await;
             Json(serde_json::json!({ "purged": n })).into_response()
         }
+        Err(e) => store_fail(&e),
+    }
+}
+
+/// `PUT /v1/admin/accounts/{account}/quota`: sets an account's own file quota (the plan the app's backend sold it);
+/// `file_bytes: null` falls back to the server's default. Files already stored stay; new commits past it wait.
+async fn set_quota<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(account): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(body): Json<QuotaIn>,
+) -> Response {
+    let parsed = (|| {
+        a.guard(&headers)?;
+        Ok::<_, Response>((parse::<TenantId>("tenant", &body.tenant)?, parse::<AccountId>("account", &account)?))
+    })();
+    let (tenant, account) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match a.store.set_account_file_quota(tenant, account, body.file_bytes).await {
+        Ok(()) => {
+            let detail = serde_json::json!({ "file_bytes": body.file_bytes });
+            a.audit(rid, Some(tenant), "account.quota", account, detail).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => store_fail(&e),
+    }
+}
+
+/// `GET /v1/admin/accounts/{account}/quota?tenant=…`: the account's file bytes and quota (its own, if set).
+async fn get_quota<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(account): Path<String>,
+    Query(q): Query<TenantQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let parsed = (|| {
+        a.guard(&headers)?;
+        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<AccountId>("account", &account)?))
+    })();
+    let (tenant, account) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let own = match a.store.account_file_quota(tenant, account).await {
+        Ok(q) => q,
+        Err(e) => return store_fail(&e),
+    };
+    match a.store.account_blob_bytes(tenant, account).await {
+        Ok(bytes) => Json(serde_json::json!({ "file_bytes": bytes, "own_quota": own })).into_response(),
         Err(e) => store_fail(&e),
     }
 }

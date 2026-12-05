@@ -111,3 +111,60 @@ async fn large_objects_stream_back_whole_with_their_length() {
     http_task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A GET with a `Range` header: status, `Content-Range`, body.
+async fn get_range(addr: &str, url: &str, range: &str) -> (u16, String, Vec<u8>) {
+    let path = url.split_once(addr).unwrap().1;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nRange: {range}\r\nConnection: close\r\n\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let status = std::str::from_utf8(&out[9..12]).unwrap().parse().unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&out[..at]).to_ascii_lowercase();
+    let cr = head.lines().find_map(|l| l.strip_prefix("content-range: ")).unwrap_or("").trim().to_owned();
+    (status, cr, out[at..].to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunks_must_match_their_address_and_downloads_resume() {
+    use sha2::Digest;
+    let dir = std::env::temp_dir().join(format!("teisync-fs-{}", uuid::Uuid::new_v4()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let store = Arc::new(FsBlobStore::new(&dir, format!("http://{addr}"), [3; 32]));
+    let http_task = tokio::spawn(axum::serve(listener, fs_routes(store.clone())).into_future());
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let hex = |b: &[u8]| {
+        b.iter().fold(String::new(), |mut out, x| {
+            use std::fmt::Write;
+            let _ = write!(out, "{x:02x}");
+            out
+        })
+    };
+    let key = format!("00ff/b/0011/c/{}", hex(&sha2::Sha256::digest(&body)));
+    let ttl = Duration::from_secs(60);
+
+    // Bytes that don't hash to the address are refused and leave nothing behind.
+    let wrong = format!("00ff/b/0011/m/{}", hex(&[7; 32]));
+    let put = store.presign_put(&wrong, 10, ttl).await.unwrap();
+    assert_eq!(http(&addr, "PUT", &put.url, b"not those").await.0, 400);
+    assert_eq!(store.head(&wrong).await.unwrap(), None);
+    let put = store.presign_put(&key, body.len() as u64, ttl).await.unwrap();
+    assert_eq!(http(&addr, "PUT", &put.url, &body).await.0, 200);
+
+    // A download resumes where it stopped.
+    let get = store.presign_get(&key, ttl).await.unwrap();
+    let (st, cr, rest) = get_range(&addr, &get.url, "bytes=150000-").await;
+    assert_eq!((st, cr.as_str()), (206, "bytes 150000-199999/200000"));
+    assert_eq!(rest, &body[150_000..]);
+    let (st, _, part) = get_range(&addr, &get.url, "bytes=10-19").await;
+    assert_eq!((st, part.as_slice()), (206, &body[10..20]));
+    let (st, _, tail) = get_range(&addr, &get.url, "bytes=-5").await;
+    assert_eq!((st, tail.as_slice()), (206, &body[199_995..]));
+    let (st, cr, _) = get_range(&addr, &get.url, "bytes=200000-").await;
+    assert_eq!((st, cr.as_str()), (416, "bytes */200000"));
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
