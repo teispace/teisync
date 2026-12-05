@@ -7,7 +7,7 @@ use teisync_foundation::{ErrorKind, Seq, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_store::{Quarantined, Store, StoreError};
 
-use crate::msg::{Incoming, Outgoing, PushOutcome};
+use crate::msg::{About, Incoming, Outgoing, PushOutcome};
 use crate::seal::{Envelope, Keyring, NoKeys, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
@@ -258,6 +258,37 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// The server refused one request for good (not a member any more, the space is gone, a malformed change):
+    /// that request fails and everything else keeps syncing on this connection.
+    fn refused(
+        &mut self,
+        store: &mut Store,
+        about: About,
+        kind: ErrorKind,
+        message: &str,
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        match about {
+            About::Push(space) => {
+                // The batch in flight goes to "Couldn't sync" with the reason; later changes follow their own fate.
+                let n = self.in_flight.remove(&space).unwrap_or(0);
+                for cs in store.pending(space, n)? {
+                    store.reject(cs.change_id, kind.code(), message)?;
+                }
+                self.push_next(store, space, out)?;
+            }
+            About::Pull(space) => {
+                // Stop following the space on this connection; the next handshake says whether it's ours again.
+                self.pulling.remove(&space);
+                self.spaces.remove(&space);
+            }
+            About::PullKeys(space) => {
+                self.key_pulls.remove(&space);
+            }
+        }
+        Ok(())
+    }
+
     fn lost(&mut self, out: &mut Vec<Action>) {
         if matches!(self.conn, Conn::Stopped | Conn::Waiting) {
             return;
@@ -369,6 +400,11 @@ impl SyncEngine {
                 if seq > have {
                     self.pull(space, have, out);
                 }
+            }
+            Incoming::Error { kind, message, about: Some(about) }
+                if !kind.is_retryable() && !matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) =>
+            {
+                self.refused(store, about, kind, &message, out)?;
             }
             Incoming::Error { kind, .. } => {
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {

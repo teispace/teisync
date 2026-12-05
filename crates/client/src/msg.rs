@@ -27,6 +27,29 @@ pub enum PushOutcome {
     },
 }
 
+/// The request an error answers. A refusal of one request leaves the connection and every other space syncing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum About {
+    /// A push into the space.
+    Push(SpaceId),
+    /// A pull of the space's changes.
+    Pull(SpaceId),
+    /// A pull of the space's key events.
+    PullKeys(SpaceId),
+}
+
+impl Outgoing {
+    /// The request this message is, for an error about it.
+    pub fn about(&self) -> Option<About> {
+        match self {
+            Self::Push { space, .. } => Some(About::Push(*space)),
+            Self::Pull { space, .. } => Some(About::Pull(*space)),
+            Self::PullKeys { space, .. } => Some(About::PullKeys(*space)),
+            _ => None,
+        }
+    }
+}
+
 /// Client to server.
 #[derive(Clone, PartialEq, Debug)]
 #[non_exhaustive]
@@ -167,5 +190,7 @@ pub enum Incoming {
         kind: ErrorKind,
         /// Details.
         message: String,
+        /// The request it answers; `None` for the connection as a whole.
+        about: Option<About>,
     },
 }
