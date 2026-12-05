@@ -1,0 +1,19 @@
+[package]
+name = "teisync-client"
+description = "teisync's client sync state machine: events in, actions out, no I/O of its own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-store.workspace = true
+
+[dev-dependencies]
+teisync-schema.workspace = true
+
+[lints]
+workspace = true

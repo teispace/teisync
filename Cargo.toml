@@ -16,6 +16,7 @@ repository = "https://github.com/teispace/teisync"
 teisync-foundation = { path = "crates/foundation", version = "0.1.0" }
 teisync-merge = { path = "crates/merge", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
+teisync-store = { path = "crates/store", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
