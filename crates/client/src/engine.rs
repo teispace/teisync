@@ -14,6 +14,8 @@ const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
 const BACKOFF_MIN_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
+/// How early a reconnect tick may come and still count as on time.
+const RECONNECT_SLACK_MS: u64 = 50;
 const PUSH_BATCH: usize = 100;
 const RETRY_MIN_MS: u64 = 2_000;
 const RETRY_MAX_MS: u64 = 60_000;
@@ -122,6 +124,8 @@ pub struct SyncEngine {
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
     failures: u32,
+    /// While waiting to reconnect: not before this time (ms), whoever ticks the engine.
+    reconnect_at_ms: u64,
     jitter_seed: u64,
     last_heard_ms: u64,
     last_ping_ms: u64,
@@ -142,6 +146,7 @@ impl SyncEngine {
             key_wanted: BTreeMap::new(),
             retry: BTreeMap::new(),
             failures: 0,
+            reconnect_at_ms: 0,
             jitter_seed,
             last_heard_ms: 0,
             last_ping_ms: 0,
@@ -196,6 +201,9 @@ impl SyncEngine {
                         schema: store.schema().version,
                         cursors,
                     }));
+                } else {
+                    // A link nobody asked for (a stale timer, a stop meanwhile): it never says hello, so close it.
+                    out.push(Action::Close);
                 }
             }
             Event::Disconnected => self.lost(&mut out),
@@ -356,7 +364,9 @@ impl SyncEngine {
         self.reset_session();
         self.failures = self.failures.saturating_add(1);
         self.conn = Conn::Waiting;
-        out.push(Action::ConnectAfter(self.backoff_ms().max(at_least_ms)));
+        let wait = self.backoff_ms().max(at_least_ms);
+        self.reconnect_at_ms = self.now_ms.saturating_add(wait);
+        out.push(Action::ConnectAfter(wait));
     }
 
     /// 1 s, 2 s, 4 s … up to 60 s, each with up to 25 % jitter so many devices don't reconnect at once.
@@ -382,8 +392,9 @@ impl SyncEngine {
             }
         }
         match self.conn {
-            Conn::Waiting => {
-                // The host fires Tick at the ConnectAfter deadline.
+            // The host ticks at the ConnectAfter deadline, and may tick more often: never reconnect before it (a
+            // server's retry_after is a promise). The slack covers a host timer and clock a few ms apart.
+            Conn::Waiting if self.now_ms.saturating_add(RECONNECT_SLACK_MS) >= self.reconnect_at_ms => {
                 self.conn = Conn::Connecting;
                 out.push(Action::Connect);
             }
@@ -396,7 +407,7 @@ impl SyncEngine {
                     out.push(Action::Send(Outgoing::Ping));
                 }
             }
-            Conn::Stopped | Conn::Connecting => {}
+            Conn::Waiting | Conn::Stopped | Conn::Connecting => {}
         }
         Ok(())
     }
