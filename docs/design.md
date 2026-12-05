@@ -565,7 +565,7 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError>;
     async fn snapshot_page(&self, t: TenantId, s: SpaceId, page: PageToken) -> Result<SnapshotPage, StoreError>;
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError>;
-    async fn outbox_claim(&self, feed: FeedId, after: OutboxPos, limit: u32) -> Result<Vec<OutboxEvent>, StoreError>;
+    async fn outbox_lease(&self, feed: &FeedId, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<OutboxEvent>, StoreError>;
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
 }
@@ -649,6 +649,45 @@ On the device (the engine and the Rust SDK; the bindings sit on top of them):
 | `Client::changes()` and `Client::ephemeral()` | 256 events per receiver | A receiver further behind gets `Lagged` and goes on from the oldest kept; with no receivers nothing is kept |
 | Presence | the latest unexpired message per device, space and channel | Expired messages are dropped as new ones arrive |
 | A file chunk or manifest being downloaded | 8 MiB | Refused (no stored object is larger); direct files stream to disk and stop past their size |
+
+### 8.5 Events for the app's backend
+
+Apps run teisync beside their own backend (accounts, business logic). The backend learns what happened in teisync
+from **events**, so it can notify, index, moderate, count and audit.
+
+- **Durable outbox.** Every accepted change, membership change (role and state, from the admin API or a private
+  space's key log), device registered or removed, and space created or deleted writes its events to the `outbox`
+  table **in the same transaction** as the write. An event is never lost and never written for a write that rolled
+  back (a refused change, a failed commit, a full `block` feed). A retried push that was already accepted emits
+  nothing new.
+- **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
+  storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
+  space kinds and collections. Each feed gets its own row per event it takes, with its own delivery state
+  (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
+- **Content.** Each event is JSON: a unique `id` (UUIDv7, the same across feeds; consumers de-duplicate by it),
+  `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
+  `collection`, `record` (or a kv entry's `key`), `change`, the actor's `account` and `device`, and `seq` (the
+  change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
+  `change.accepted`, `member.changed`, `space.created`, `space.deleted`, `device.registered`, `device.revoked`.
+  Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
+  limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
+  seq), since the server can't read them.
+- **Order and leases.** Within a space, outbox positions follow the commit order (the space lock is held while they
+  are allocated). A consumer *leases* due events of a feed in position order; a lease skips every event that has an
+  earlier pending event of its space that is not due (leased elsewhere, or waiting for a retry). So any number of
+  nodes or consumers deliver one space's events in order, never two at once. Leases of one feed are serialised by
+  its `event_feeds` row.
+- **Bounded storage.** Each feed holds at most `max_pending` undelivered events (a server default, or per feed).
+  The server reads the backlog every few seconds; a full feed either misses new events (`on_full = "drop"`, the
+  default: counted, logged and exported as a metric) or makes the writes that would emit to it fail with `retry`
+  until it drains (`"block"`: nothing missed, devices wait). Delivered events are kept for a retention period, then
+  purged; dead ones longer. Deleting a space deletes its pending events with it (deletion is total) and writes
+  `space.deleted`.
+- **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, key appends and
+  commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
+  `outbox_requeue`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
+  `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
 
 ---
 
@@ -994,6 +1033,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.4: bounds and back-pressure: per-connection queues in frames and bytes, slow readers closed, subscriptions capped, bus capacity configurable; push and page sizes and the JSON body limit configurable, file downloads streamed; device outbox batches bounded in bytes, app messages coalesced, stalled sends dropped | Bound memory everywhere (#45, T1) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |
+| 2026-12-05 | §8.5: events for the app's backend: a durable outbox per feed, written with each write | The backend must learn reliably what happened (#45, T4) |
 | 2026-12-05 | §8.1: membership and device changes take effect on open connections (account topic signals) | Removed members and devices lose access at once (#45, T4) |
 | 2026-12-05 | §8.3: removing a device ends its sessions; a 30 s refresh grace window; a removed member's presence clears | Ending access promptly (#45, T1) |
 | 2026-12-05 | §6.4: windows: the device's held versions travel as a Bloom filter; windows carry a checksum | Smaller subscriptions for long feeds (#45, T2) |

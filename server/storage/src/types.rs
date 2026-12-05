@@ -314,12 +314,13 @@ pub struct ScannedRecord {
     pub row: RecordRow,
 }
 
-/// A named outbox feed (webhooks, the app's backend, the notify worker).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+/// A named outbox feed: one consumer of events (a webhook endpoint, or a backend that pulls). Each feed has its own
+/// copy of every event it takes, with its own delivery state.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct FeedId(pub String);
 
-/// A position in the outbox. Positions grow but may become visible out of order across spaces; see
-/// [`crate::SyncStore::outbox_claim`].
+/// A position in the outbox: grows with every event written. Positions are allocated before commit, so across
+/// spaces a lower one can become visible after a higher one; within one space they follow the commit order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct OutboxPos(pub u64);
 
@@ -328,13 +329,52 @@ impl OutboxPos {
     pub const ZERO: Self = Self(0);
 }
 
-/// An event to write to the outbox with a commit.
+/// An event to write to the outbox in the same transaction as the change it reports, so it is never lost and never
+/// written for a change that rolled back.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NewOutboxEvent {
     /// The feed it goes to.
     pub feed: FeedId,
+    /// In a commit: the batch entry (an index into [`CommitBatch::entries`]) whose seq the event carries. Otherwise,
+    /// or `None`, the event carries the space's head after the write (0 for events about no space).
+    pub entry: Option<u32>,
+    /// Server time in Unix milliseconds; the event is due for delivery from then on.
+    pub at_ms: i64,
     /// Opaque payload.
     pub payload: Vec<u8>,
+}
+
+/// Where an outbox event is in its delivery.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum OutboxState {
+    /// Waiting to be delivered (or leased to a consumer that hasn't answered yet).
+    Pending,
+    /// Delivered (or acknowledged); kept until the feed's retention ends.
+    Delivered,
+    /// Given up on after too many failed attempts (the dead-letter state); can be queued again.
+    Dead,
+}
+
+impl OutboxState {
+    /// The stored number.
+    pub const fn code(self) -> i16 {
+        match self {
+            Self::Pending => 0,
+            Self::Delivered => 1,
+            Self::Dead => 2,
+        }
+    }
+
+    /// The state for a stored number.
+    pub const fn from_code(code: i16) -> Option<Self> {
+        match code {
+            0 => Some(Self::Pending),
+            1 => Some(Self::Delivered),
+            2 => Some(Self::Dead),
+            _ => None,
+        }
+    }
 }
 
 /// A stored outbox event.
@@ -344,14 +384,80 @@ pub struct OutboxEvent {
     pub pos: OutboxPos,
     /// The feed.
     pub feed: FeedId,
-    /// The tenant of the commit that wrote it.
+    /// The tenant of the write that made it.
     pub tenant: TenantId,
-    /// The space of the commit that wrote it.
+    /// The space it is about; all zero for events about no space (devices).
     pub space: SpaceId,
-    /// The space's head after that commit.
+    /// The seq it carries (see [`NewOutboxEvent::entry`]).
     pub seq: Seq,
+    /// When it was written (Unix milliseconds).
+    pub created_ms: i64,
+    /// Its delivery state.
+    pub state: OutboxState,
+    /// How many times it was leased for delivery.
+    pub attempts: u32,
+    /// Why the last attempt failed.
+    pub last_error: Option<String>,
     /// Opaque payload.
     pub payload: Vec<u8>,
+}
+
+/// Folds `(feed, state code, count, oldest created_ms)` rows (a `GROUP BY feed, state`) into stats per feed, by
+/// name. Unknown states are ignored.
+pub fn feed_stats(rows: impl IntoIterator<Item = (String, i16, u64, Option<i64>)>) -> Vec<FeedStats> {
+    let mut by_feed: std::collections::BTreeMap<String, FeedStats> = std::collections::BTreeMap::new();
+    for (feed, state, n, oldest) in rows {
+        let st =
+            by_feed.entry(feed.clone()).or_insert_with(|| FeedStats { feed: FeedId(feed), ..FeedStats::default() });
+        match OutboxState::from_code(state) {
+            Some(OutboxState::Pending) => {
+                st.pending += n;
+                st.oldest_pending_ms = oldest;
+            }
+            Some(OutboxState::Delivered) => st.delivered += n,
+            Some(OutboxState::Dead) => st.dead += n,
+            _ => {}
+        }
+    }
+    by_feed.into_values().collect()
+}
+
+/// The most bytes of an error an outbox event keeps.
+pub const MAX_OUTBOX_ERROR: usize = 1000;
+
+/// `error` cut to [`MAX_OUTBOX_ERROR`] bytes on a character boundary.
+pub fn outbox_error(error: &str) -> &str {
+    let mut end = error.len().min(MAX_OUTBOX_ERROR);
+    while !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    &error[..end]
+}
+
+/// A registered feed: its name and its definition, which the store keeps as opaque text (the server's JSON).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredFeed {
+    /// Its name.
+    pub feed: FeedId,
+    /// Its definition.
+    pub spec: String,
+    /// When it was last written (Unix milliseconds).
+    pub updated_ms: i64,
+}
+
+/// How many events a feed holds in each state.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct FeedStats {
+    /// The feed.
+    pub feed: FeedId,
+    /// Events waiting for delivery.
+    pub pending: u64,
+    /// Delivered events still kept.
+    pub delivered: u64,
+    /// Events given up on.
+    pub dead: u64,
+    /// When the oldest pending event was written (Unix milliseconds).
+    pub oldest_pending_ms: Option<i64>,
 }
 
 /// Everything one space write commits, in one transaction.
@@ -363,7 +469,7 @@ pub struct CommitBatch {
     pub records: Vec<RecordUpsert>,
     /// Membership changes, applied after the entries.
     pub members: Vec<Member>,
-    /// Outbox events.
+    /// Outbox events, written in the same transaction.
     pub outbox: Vec<NewOutboxEvent>,
     /// Sync rule bucket rows (design §6.3), stamped with the commit's head.
     pub buckets: Vec<BucketUpsert>,
@@ -609,6 +715,8 @@ pub struct KeyBatch {
     pub events: Vec<NewKeyEvent>,
     /// Membership changes, applied in the same transaction.
     pub members: Vec<Member>,
+    /// Outbox events, written in the same transaction when the events are appended.
+    pub outbox: Vec<NewOutboxEvent>,
 }
 
 /// What appending key events did.

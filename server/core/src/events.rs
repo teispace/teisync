@@ -1,0 +1,703 @@
+//! Events for the app's backend (design §8.5): what happened in teisync, written to a durable outbox in the same
+//! transaction as the write it reports, so an event is never lost and never sent for a write that rolled back.
+//!
+//! A *feed* is one consumer: a webhook endpoint the server posts to, or a backend that pulls. Each feed is
+//! registered in storage with its definition ([`FeedSpec`]) and has its own copy of the events it takes, with its
+//! own delivery state. [`Events`] holds the registered feeds in memory (the server reloads them now and then) and
+//! turns what happened into outbox rows for the feeds whose filters take it.
+//!
+//! An event is a JSON object:
+//!
+//! ```json
+//! {"id": "0193…", "kind": "record.changed", "at_ms": 1765000000000, "source": "device",
+//!  "tenant": "…", "space": "…", "space_kind": "team", "space_mode": "readable",
+//!  "collection": "task", "record": "…", "change": "…", "account": "…", "device": "…",
+//!  "fields": {"title": "Buy milk", "done": false}}
+//! ```
+//!
+//! plus `seq` (and `pos` in the pull API) when it is delivered. Kinds: `record.changed`, `record.deleted`,
+//! `entry.changed`, `entry.deleted` (key-value collections; `key` or `key_hex`), `change.accepted` (private spaces:
+//! metadata only), `member.changed` (`member`: account, role, state), `space.created`, `space.deleted`,
+//! `device.registered`, `device.revoked`. `fields` is the record as of the commit, only in readable and server
+//! spaces, only for collections the feed lists in `values`, never for collections marked private.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json, json};
+use teisync_client::Envelope;
+use teisync_foundation::{AccountId, DeviceId, ErrorKind, RecordId, SpaceId, TenantId};
+use teisync_merge::{Op, Record};
+use teisync_schema::{Privacy, Schema};
+use teisync_storage::{
+    FeedId, FeedStats, Member, MemberState, NewOutboxEvent, NewSpace, OutboxEvent, RecordKey, RecordUpsert, SpaceInfo,
+    SpaceMode, StoredFeed,
+};
+
+use crate::CoreError;
+use crate::json::{hex, value_json};
+
+/// How a feed is consumed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedKind {
+    /// The server posts its events to a URL, signed.
+    #[default]
+    Webhook,
+    /// The backend pulls its events and acknowledges them.
+    Pull,
+}
+
+/// What happens to new events while a feed holds `max_pending` undelivered ones (its consumer is down).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnFull {
+    /// The feed misses them (counted, and logged by the worker); writes go on.
+    #[default]
+    Drop,
+    /// Writes that would emit to it are refused with `retry` until it drains: nothing is missed, but devices wait.
+    Block,
+}
+
+/// Where a feed was defined.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// The admin API; changed there.
+    #[default]
+    Admin,
+    /// The server's configuration file; changed there (the server writes it at start).
+    Config,
+}
+
+/// A feed's definition, stored as JSON with the feed.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedSpec {
+    /// Webhook or pull.
+    #[serde(default)]
+    pub kind: FeedKind,
+    /// Webhooks: where to post (`https://…`; `http://` only for local development).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Webhooks: the HMAC-SHA256 signing key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Only this tenant's events (UUID text); absent: every tenant's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Only these kinds (`record.changed`, or `record.*` for every kind that starts so); empty: all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
+    /// Only events about spaces of these kinds; empty: all (and events about no space, such as devices').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub space_kinds: Vec<String>,
+    /// Only record and entry events of these collections (other kinds pass); empty: all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
+    /// Collections whose field values the events carry (`*`: every one); readable and server spaces only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// The most undelivered events the feed holds before [`FeedSpec::on_full`] applies; absent: the server's
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pending: Option<u64>,
+    /// What happens when it is full.
+    #[serde(default)]
+    pub on_full: OnFull,
+    /// Where it was defined.
+    #[serde(default)]
+    pub origin: Origin,
+}
+
+/// The most bytes of a feed name.
+pub const MAX_FEED_NAME: usize = 64;
+
+impl FeedSpec {
+    /// Checks the definition: a webhook has an `http(s)` URL and a secret of at least 16 bytes, a pull feed neither;
+    /// the tenant is an id; filters are short.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.kind {
+            FeedKind::Webhook => {
+                let url = self.url.as_deref().unwrap_or_default();
+                if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 {
+                    return Err("a webhook needs an http(s) url".into());
+                }
+                if self.secret.as_deref().is_none_or(|s| s.len() < 16 || s.len() > 256) {
+                    return Err("a webhook needs a secret of 16 to 256 bytes".into());
+                }
+            }
+            FeedKind::Pull => {
+                if self.url.is_some() || self.secret.is_some() {
+                    return Err("a pull feed has no url or secret".into());
+                }
+            }
+        }
+        if let Some(t) = &self.tenant {
+            t.parse::<TenantId>().map_err(|_| "tenant is not a valid id".to_owned())?;
+        }
+        let lists = [&self.kinds, &self.space_kinds, &self.collections, &self.values];
+        if lists.iter().any(|l| l.len() > 100 || l.iter().any(|x| x.is_empty() || x.len() > 128)) {
+            return Err("filters hold at most 100 names of 1 to 128 bytes".into());
+        }
+        if self.max_pending == Some(0) {
+            return Err("max_pending must be at least 1".into());
+        }
+        Ok(())
+    }
+}
+
+/// Checks a feed name: 1 to 64 letters, digits, `-`, `_` or `.`.
+pub fn valid_feed_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_FEED_NAME
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Server-wide event settings.
+#[derive(Clone, Debug)]
+pub struct EventLimits {
+    /// The most undelivered events a feed holds before its `on_full` applies, unless it sets its own.
+    pub max_pending: u64,
+    /// The most bytes of field values one event carries; larger ones carry `"fields_omitted": true` instead.
+    pub max_values_bytes: usize,
+}
+
+impl Default for EventLimits {
+    fn default() -> Self {
+        Self { max_pending: 1_000_000, max_values_bytes: 64 * 1024 }
+    }
+}
+
+/// A registered feed, parsed.
+#[derive(Debug)]
+pub struct Feed {
+    /// Its name.
+    pub id: FeedId,
+    /// Its definition.
+    pub spec: FeedSpec,
+    tenant: Option<TenantId>,
+    full: AtomicBool,
+    dropped: AtomicU64,
+}
+
+impl Feed {
+    /// Whether it holds its most undelivered events (as of the last [`Events::set_backlog`]).
+    pub fn is_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+
+    /// Events it missed because it was full, since this server started.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn takes(&self, ev: &Draft<'_>) -> bool {
+        if self.tenant.is_some_and(|t| t != ev.tenant) {
+            return false;
+        }
+        let s = &self.spec;
+        if !s.kinds.is_empty() && !s.kinds.iter().any(|k| kind_matches(k, ev.kind)) {
+            return false;
+        }
+        if !s.space_kinds.is_empty() && !ev.space.is_some_and(|sp| s.space_kinds.contains(&sp.kind)) {
+            return false;
+        }
+        match ev.collection.as_deref() {
+            Some(c) if !s.collections.is_empty() => s.collections.iter().any(|x| x == c),
+            _ => true,
+        }
+    }
+
+    fn wants_values(&self, collection: &str) -> bool {
+        self.spec.values.iter().any(|v| v == "*" || v == collection)
+    }
+}
+
+/// `record.*` matches every kind that starts with `record.`; anything else matches itself.
+fn kind_matches(pattern: &str, kind: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => kind.starts_with(prefix),
+        None => pattern == kind,
+    }
+}
+
+/// Who made a change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Actor {
+    /// `device`, `admin` (the admin API) or `server` (the server writing on its own).
+    pub source: &'static str,
+    /// The signed-in account, for devices.
+    pub account: Option<AccountId>,
+    /// The device.
+    pub device: Option<DeviceId>,
+}
+
+impl Actor {
+    /// A device of an account.
+    pub const fn device(account: AccountId, device: DeviceId) -> Self {
+        Self { source: "device", account: Some(account), device: Some(device) }
+    }
+
+    /// The admin API.
+    pub const fn admin() -> Self {
+        Self { source: "admin", account: None, device: None }
+    }
+
+    /// The server writing as `device` (its server device).
+    pub const fn server(device: DeviceId) -> Self {
+        Self { source: "server", account: None, device: Some(device) }
+    }
+}
+
+/// The space an event is about.
+#[derive(Clone, Debug)]
+pub struct SpaceRef {
+    /// Its id.
+    pub id: SpaceId,
+    /// Its kind.
+    pub kind: String,
+    /// Its mode.
+    pub mode: SpaceMode,
+}
+
+impl From<&SpaceInfo> for SpaceRef {
+    fn from(s: &SpaceInfo) -> Self {
+        Self { id: s.id, kind: s.kind.clone(), mode: s.mode }
+    }
+}
+
+impl From<&NewSpace> for SpaceRef {
+    fn from(s: &NewSpace) -> Self {
+        Self { id: s.id, kind: s.kind.clone(), mode: s.mode }
+    }
+}
+
+/// An event before it goes to feeds.
+struct Draft<'a> {
+    kind: &'static str,
+    tenant: TenantId,
+    space: Option<&'a SpaceRef>,
+    actor: Actor,
+    collection: Option<String>,
+    extra: Map<String, Json>,
+    /// The fields, when some feed wants them: (collection's privacy allows it, the values).
+    values: Option<Json>,
+}
+
+/// The feeds this server writes events for, and the turning of what happened into their outbox rows.
+#[derive(Debug, Default)]
+pub struct Events {
+    feeds: RwLock<Arc<[Arc<Feed>]>>,
+    limits: EventLimits,
+}
+
+impl Events {
+    /// No feeds yet.
+    pub fn new(limits: EventLimits) -> Self {
+        Self { feeds: RwLock::default(), limits }
+    }
+
+    /// The settings.
+    pub const fn limits(&self) -> &EventLimits {
+        &self.limits
+    }
+
+    /// The registered feeds.
+    pub fn feeds(&self) -> Arc<[Arc<Feed>]> {
+        self.feeds.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The feed named `id`.
+    pub fn feed(&self, id: &FeedId) -> Option<Arc<Feed>> {
+        self.feeds().iter().find(|f| f.id == *id).cloned()
+    }
+
+    /// Whether no feed is registered (then nothing is written).
+    pub fn is_empty(&self) -> bool {
+        self.feeds().is_empty()
+    }
+
+    /// Replaces the feeds with the stored ones. A feed whose definition doesn't parse is left out and returned
+    /// with the reason. Feeds that stay keep their counters.
+    pub fn set_feeds(&self, stored: &[StoredFeed]) -> Vec<(FeedId, String)> {
+        let old = self.feeds();
+        let mut bad = Vec::new();
+        let mut next = Vec::with_capacity(stored.len());
+        for f in stored {
+            let spec = match serde_json::from_str::<FeedSpec>(&f.spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    bad.push((f.feed.clone(), e.to_string()));
+                    continue;
+                }
+            };
+            let prev = old.iter().find(|o| o.id == f.feed);
+            next.push(Arc::new(Feed {
+                id: f.feed.clone(),
+                tenant: spec.tenant.as_deref().and_then(|t| t.parse().ok()),
+                spec,
+                full: AtomicBool::new(prev.is_some_and(|p| p.is_full())),
+                dropped: AtomicU64::new(prev.map_or(0, |p| p.dropped())),
+            }));
+        }
+        *self.feeds.write().unwrap_or_else(PoisonError::into_inner) = next.into();
+        bad
+    }
+
+    /// Records how many undelivered events each feed holds, which decides whether it is full.
+    pub fn set_backlog(&self, stats: &[FeedStats]) {
+        for f in self.feeds().iter() {
+            let pending = stats.iter().find(|s| s.feed == f.id).map_or(0, |s| s.pending);
+            let max = f.spec.max_pending.unwrap_or(self.limits.max_pending);
+            f.full.store(pending >= max, Ordering::Relaxed);
+        }
+    }
+
+    /// The outbox rows for one event: one per feed that takes it. A full feed misses it, or refuses the write.
+    fn emit(&self, draft: &Draft<'_>, entry: Option<u32>, now_ms: u64) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let feeds = self.feeds();
+        let mut out = Vec::new();
+        let id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            now_ms / 1000,
+            ((now_ms % 1000) * 1_000_000) as u32,
+        ));
+        let (mut plain, mut full) = (None, None);
+        for f in feeds.iter().filter(|f| f.takes(draft)) {
+            if f.is_full() {
+                match f.spec.on_full {
+                    OnFull::Drop => {
+                        f.dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    OnFull::Block => {
+                        return Err(CoreError::Refused(
+                            ErrorKind::Retry,
+                            format!("the event feed {} is full; try again later", f.id.0),
+                        ));
+                    }
+                }
+            }
+            let with_values = draft.values.is_some() && draft.collection.as_deref().is_some_and(|c| f.wants_values(c));
+            let slot = if with_values { &mut full } else { &mut plain };
+            let payload = slot.get_or_insert_with(|| self.payload(draft, &id, now_ms, with_values)).clone();
+            out.push(NewOutboxEvent {
+                feed: f.id.clone(),
+                entry,
+                at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+                payload,
+            });
+        }
+        Ok(out)
+    }
+
+    fn payload(&self, d: &Draft<'_>, id: &uuid::Uuid, now_ms: u64, with_values: bool) -> Vec<u8> {
+        let mut o = Map::new();
+        o.insert("id".into(), id.hyphenated().to_string().into());
+        o.insert("kind".into(), d.kind.into());
+        o.insert("at_ms".into(), now_ms.into());
+        o.insert("source".into(), d.actor.source.into());
+        o.insert("tenant".into(), d.tenant.to_string().into());
+        if let Some(s) = d.space {
+            o.insert("space".into(), s.id.to_string().into());
+            o.insert("space_kind".into(), s.kind.clone().into());
+            o.insert("space_mode".into(), mode_name(s.mode).into());
+        }
+        if let Some(c) = &d.collection {
+            o.insert("collection".into(), c.clone().into());
+        }
+        if let Some(a) = d.actor.account {
+            o.insert("account".into(), a.to_string().into());
+        }
+        if let Some(dev) = d.actor.device {
+            o.insert("device".into(), dev.to_string().into());
+        }
+        for (k, v) in &d.extra {
+            o.insert(k.clone(), v.clone());
+        }
+        if with_values && let Some(values) = &d.values {
+            let size = serde_json::to_vec(values).map_or(usize::MAX, |v| v.len());
+            if size <= self.limits.max_values_bytes {
+                o.insert("fields".into(), values.clone());
+            } else {
+                o.insert("fields_omitted".into(), true.into());
+            }
+        }
+        // Serialising a map of JSON values can't fail.
+        serde_json::to_vec(&Json::Object(o)).unwrap_or_default()
+    }
+
+    /// Whether any feed would take field values of `collection`.
+    fn any_wants_values(&self, collection: &str) -> bool {
+        self.feeds().iter().any(|f| f.wants_values(collection))
+    }
+
+    /// Events for accepted changes of one space: `changes` pairs each with its batch entry. In private spaces one
+    /// `change.accepted` each (the server can't read more); otherwise one per record or entry a change touches,
+    /// with field values from `records` (the materialised records the commit writes) for feeds that want them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn changes(
+        &self,
+        schema: Option<&Schema>,
+        tenant: TenantId,
+        space: &SpaceRef,
+        actor: Actor,
+        changes: &[(u32, &Envelope)],
+        records: &[RecordUpsert],
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for &(entry, e) in changes {
+            let actor = Actor { device: Some(e.device()), ..actor };
+            let mut extra = Map::new();
+            extra.insert("change".into(), e.change_id().to_string().into());
+            let Envelope::Plain(cs) = e else {
+                let d = Draft {
+                    kind: "change.accepted",
+                    tenant,
+                    space: Some(space),
+                    actor,
+                    collection: None,
+                    extra,
+                    values: None,
+                };
+                out.extend(self.emit(&d, Some(entry), now_ms)?);
+                continue;
+            };
+            for target in touched(&cs.ops) {
+                let coll = schema.and_then(|s| s.by_id(target.coll()));
+                let name = coll.map_or_else(|| target.coll().0.to_string(), |c| c.name.clone());
+                let mut extra = extra.clone();
+                let (kind, values) = match &target {
+                    Target::Record { coll: c, rec, deleted } => {
+                        extra.insert("record".into(), rec.to_string().into());
+                        let readable = coll.is_some_and(|c| c.privacy != Privacy::Private);
+                        let values = (readable && !deleted && self.any_wants_values(&name))
+                            .then(|| record_values(schema, records, RecordKey { coll: *c, rec: *rec }))
+                            .flatten();
+                        (if *deleted { "record.deleted" } else { "record.changed" }, values)
+                    }
+                    Target::Entry { key, value, .. } => {
+                        match std::str::from_utf8(key) {
+                            Ok(k) => extra.insert("key".into(), k.into()),
+                            Err(_) => extra.insert("key_hex".into(), hex(key).into()),
+                        };
+                        let readable = coll.is_some_and(|c| c.privacy != Privacy::Private);
+                        let values = value.filter(|_| readable).map(|v| json!({ "value": value_json(v) }));
+                        (if value.is_some() { "entry.changed" } else { "entry.deleted" }, values)
+                    }
+                };
+                let d = Draft { kind, tenant, space: Some(space), actor, collection: Some(name), extra, values };
+                out.extend(self.emit(&d, Some(entry), now_ms)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Events for membership changes: one `member.changed` per member.
+    pub fn members(
+        &self,
+        tenant: TenantId,
+        space: &SpaceRef,
+        actor: Actor,
+        members: &[Member],
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let mut out = Vec::new();
+        if self.is_empty() {
+            return Ok(out);
+        }
+        for m in members {
+            let mut extra = Map::new();
+            extra.insert(
+                "member".into(),
+                json!({ "account": m.account.to_string(), "role": m.role, "state": state_name(m.state) }),
+            );
+            let d = Draft {
+                kind: "member.changed",
+                tenant,
+                space: Some(space),
+                actor,
+                collection: None,
+                extra,
+                values: None,
+            };
+            out.extend(self.emit(&d, None, now_ms)?);
+        }
+        Ok(out)
+    }
+
+    /// Events for a new space: `space.created`, then its first members.
+    pub fn space_created(
+        &self,
+        tenant: TenantId,
+        space: &NewSpace,
+        actor: Actor,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let r = SpaceRef::from(space);
+        let mut extra = Map::new();
+        if let Some(p) = space.parent {
+            extra.insert("parent".into(), p.to_string().into());
+        }
+        let d = Draft { kind: "space.created", tenant, space: Some(&r), actor, collection: None, extra, values: None };
+        let mut out = self.emit(&d, None, now_ms)?;
+        out.extend(self.members(tenant, &r, actor, &space.members, now_ms)?);
+        Ok(out)
+    }
+
+    /// The event for a deleted space.
+    pub fn space_deleted(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        actor: Actor,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let r = SpaceRef::from(space);
+        let d = Draft {
+            kind: "space.deleted",
+            tenant,
+            space: Some(&r),
+            actor,
+            collection: None,
+            extra: Map::new(),
+            values: None,
+        };
+        self.emit(&d, None, now_ms)
+    }
+
+    /// The event for a device registered (`device.registered`) or removed (`device.revoked`).
+    pub fn device(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        revoked: bool,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let d = Draft {
+            kind: if revoked { "device.revoked" } else { "device.registered" },
+            tenant,
+            space: None,
+            actor: Actor::device(account, device),
+            collection: None,
+            extra: Map::new(),
+            values: None,
+        };
+        self.emit(&d, None, now_ms)
+    }
+}
+
+/// What one change touched, in the order it first did.
+enum Target<'a> {
+    Record { coll: teisync_foundation::CollectionId, rec: RecordId, deleted: bool },
+    Entry { coll: teisync_foundation::CollectionId, key: &'a [u8], value: Option<&'a teisync_foundation::Value> },
+}
+
+impl Target<'_> {
+    const fn coll(&self) -> teisync_foundation::CollectionId {
+        match self {
+            Self::Record { coll, .. } | Self::Entry { coll, .. } => *coll,
+        }
+    }
+}
+
+fn touched(ops: &[Op]) -> Vec<Target<'_>> {
+    let mut out: Vec<Target<'_>> = Vec::new();
+    let mut seen = HashSet::new();
+    for op in ops {
+        match op {
+            Op::KvPut { coll, key, value, .. } => {
+                out.retain(
+                    |t| !matches!(t, Target::Entry { coll: c, key: k, .. } if c == coll && *k == key.as_slice()),
+                );
+                out.push(Target::Entry { coll: *coll, key, value: Some(value) });
+            }
+            Op::KvDel { coll, key } => {
+                out.retain(
+                    |t| !matches!(t, Target::Entry { coll: c, key: k, .. } if c == coll && *k == key.as_slice()),
+                );
+                out.push(Target::Entry { coll: *coll, key, value: None });
+            }
+            op => {
+                let Some(rec) = op.record() else { continue };
+                let coll = op.collection();
+                let deleted = match op {
+                    Op::Delete { .. } | Op::Move { .. } => Some(true),
+                    Op::Restore { .. } | Op::Create { .. } => Some(false),
+                    _ => None,
+                };
+                if seen.insert((coll, rec)) {
+                    out.push(Target::Record { coll, rec, deleted: deleted.unwrap_or(false) });
+                } else if let Some(del) = deleted
+                    && let Some(Target::Record { deleted: d, .. }) = out
+                        .iter_mut()
+                        .find(|t| matches!(t, Target::Record { coll: c, rec: r, .. } if *c == coll && *r == rec))
+                {
+                    *d = del;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A record's live fields by name, from the commit's materialised records.
+fn record_values(schema: Option<&Schema>, records: &[RecordUpsert], key: RecordKey) -> Option<Json> {
+    let coll = schema?.by_id(key.coll)?;
+    let row = records.iter().find(|r| r.key == key)?;
+    let rec: Record = postcard::from_bytes(&row.body).ok()?;
+    let fields: Map<String, Json> = coll
+        .live_fields()
+        .into_iter()
+        .map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v))))
+        .collect();
+    Some(Json::Object(fields))
+}
+
+/// An outbox event as delivered: its payload with `seq` (and `pos`, for pulls) added.
+pub fn render(ev: &OutboxEvent, with_pos: bool) -> Json {
+    let mut o = match serde_json::from_slice::<Json>(&ev.payload) {
+        Ok(Json::Object(o)) => o,
+        // Written by this server as an object; anything else is passed on as it is.
+        Ok(other) => return other,
+        Err(_) => return Json::Null,
+    };
+    o.insert("seq".into(), ev.seq.0.into());
+    if with_pos {
+        o.insert("pos".into(), ev.pos.0.into());
+        o.insert("attempts".into(), ev.attempts.into());
+    }
+    Json::Object(o)
+}
+
+/// The JSON name of a space mode.
+pub const fn mode_name(m: SpaceMode) -> &'static str {
+    match m {
+        SpaceMode::Private => "private",
+        SpaceMode::Readable => "readable",
+        SpaceMode::Server => "server",
+        _ => "other",
+    }
+}
+
+/// The JSON name of a member state.
+pub const fn state_name(s: MemberState) -> &'static str {
+    match s {
+        MemberState::Invited => "invited",
+        MemberState::Active => "active",
+        MemberState::Left => "left",
+        MemberState::Removed => "removed",
+        _ => "other",
+    }
+}
