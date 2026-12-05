@@ -1,0 +1,47 @@
+[package]
+name = "teisync-bench"
+description = "Criterion benchmarks for teisync: the device store, merge, the frame codec and the server core on SQLite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+teisync-client.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-proto.workspace = true
+teisync-schema.workspace = true
+teisync-server-core.workspace = true
+teisync-storage.workspace = true
+teisync-storage-sqlite.workspace = true
+teisync-store.workspace = true
+teisync-wire.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "store"
+harness = false
+
+[[bench]]
+name = "merge"
+harness = false
+
+[[bench]]
+name = "codec"
+harness = false
+
+[[bench]]
+name = "server"
+harness = false
+
+[lints]
+workspace = true
