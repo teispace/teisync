@@ -406,6 +406,10 @@ Every method is an envelope around the ARK, signed by the AIK. Apps choose which
 - escrow (optional plug-in);
 - emergency access after a waiting period the owner can veto.
 
+The server keeps one envelope per account and method (`PUT`/`GET /v1/recovery/{method}`, bearer token). It checks
+that the account's pinned identity signed the envelope, and can't open it. The SDK ships the recovery code:
+`Client::save_recovery(&code)` on a signed-in device and `teisync::recover(url, token, &code)` on a new one.
+
 ### 7.5 At rest and in transit
 
 - **Device database:** SQLite3 Multiple Ciphers (sqlite3mc) in SQLCipher-v4-compatible mode, with a raw 32-byte key

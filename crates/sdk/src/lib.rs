@@ -65,10 +65,20 @@ pub mod keys {
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
+    pub use teisync_crypto::recovery::RecoveryCode;
     /// Reads and writes.
     pub const ROLE_WRITER: u16 = 2;
     /// Reads only.
     pub const ROLE_READER: u16 = 3;
+}
+
+/// Gets an account back on a new device: fetches the signed-in account's recovery envelope from `url` (the
+/// server [`Config::server`] names) with the app's `token`, and opens it with the code the user typed. Pass the
+/// keys to [`Config::account`]; the host keeps the root key in its key store. Fails with a decrypt error on a
+/// wrong code, and with a 404 [`Error::Server`] when the account saved none.
+#[cfg(feature = "private")]
+pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Result<keys::AccountKeys, Error> {
+    private::recover(url, token, code).await
 }
 
 /// What went wrong.
@@ -531,6 +541,14 @@ impl Client {
     }
 
     #[cfg(feature = "private")]
+    /// Stores this account's root key on the server sealed under `code` (design §7.4), so a new device can get
+    /// the account back with [`recover`]. Show the code once ([`keys::RecoveryCode::display`]) and never keep it;
+    /// the server can't open the envelope. Saving again with a new code replaces the old one. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn save_recovery(&self, code: &keys::RecoveryCode) -> Result<(), Error> {
+        self.keys()?.save_recovery(code).await
+    }
+
     fn keys(&self) -> Result<&private::Keys, Error> {
         self.keys.as_deref().ok_or(Error::NotConfigured("private spaces need Config::account and Config::server"))
     }

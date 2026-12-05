@@ -24,6 +24,7 @@ use std::time::Duration;
 use serde_json::json;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::AccountCard;
+use teisync_crypto::recovery::{Envelope, RecoveryCode};
 use teisync_foundation::{AccountId, Clock, Seq, SpaceId};
 use teisync_store::Store;
 use tokio::sync::{Notify, mpsc};
@@ -195,6 +196,17 @@ impl Keys {
         self.post(space, events).await
     }
 
+    /// Seals the account's root key under `code` and stores the envelope as the account's `code` recovery
+    /// (after registering this device, which pins the account's identity).
+    pub(crate) async fn save_recovery(&self, code: &RecoveryCode) -> Result<(), Error> {
+        self.ensure_registered().await?;
+        let env = Envelope::seal(self.ring.account(), code).map_err(keys_err)?.to_bytes().map_err(keys_err)?;
+        let url = format!("{}/v1/recovery/{RECOVERY_CODE}", self.url);
+        let body = json!({ "envelope": hex(&env) });
+        json(self.http.put(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        Ok(())
+    }
+
     /// An account's card, checked.
     pub(crate) async fn card_of(&self, account: AccountId) -> Result<AccountCard, Error> {
         let url = format!("{}/v1/accounts/{account}/card", self.url);
@@ -210,4 +222,24 @@ impl Keys {
 
 fn keys_err(e: teisync_crypto::CryptoError) -> Error {
     Error::Keys(teisync_client::KeysError::Crypto(e))
+}
+
+/// The recovery method name of a recovery code.
+const RECOVERY_CODE: &str = "code";
+
+/// Fetches the signed-in account's recovery envelope and opens it with `code` (see [`crate::recover`]).
+pub(crate) async fn recover(
+    url: &str,
+    token: &str,
+    code: &RecoveryCode,
+) -> Result<teisync_crypto::keys::AccountKeys, Error> {
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/recovery/{RECOVERY_CODE}", url.trim_end_matches('/'));
+    let out = json(http.get(url).bearer_auth(token).send().await).await?;
+    let bytes = out
+        .get("envelope")
+        .and_then(|c| c.as_str())
+        .and_then(unhex)
+        .ok_or_else(|| Error::Server { status: 502, message: "the server sent no envelope".into() })?;
+    Envelope::from_bytes(&bytes).and_then(|e| e.open(code)).map_err(keys_err)
 }
