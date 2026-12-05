@@ -164,8 +164,13 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         next: [u8; 32],
         next_expires_at_ms: u64,
         now_ms: u64,
+        grace_ms: u64,
     ) -> Result<SessionRotation, StoreError> {
-        timed("session_rotate", self.0.session_rotate(t, old, next, next_expires_at_ms, now_ms)).await
+        timed("session_rotate", self.0.session_rotate(t, old, next, next_expires_at_ms, now_ms, grace_ms)).await
+    }
+
+    async fn session_end_device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<u64, StoreError> {
+        timed("session_end_device", self.0.session_end_device(t, a, d)).await
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
