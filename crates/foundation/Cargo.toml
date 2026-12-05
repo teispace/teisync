@@ -1,6 +1,6 @@
 [package]
 name = "teisync-foundation"
-description = "Identifiers, clocks, errors and bytes shared by every teisync crate."
+description = "Identifiers, clocks, sequence numbers, cursors, values and error kinds shared by every teisync crate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+thiserror.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
