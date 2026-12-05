@@ -34,7 +34,7 @@ pub use files::{Files, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn,
 pub use http::router;
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
-pub use ops::{READY_TIMEOUT, REQUEST_ID, observe, ops_router};
+pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
 use std::collections::{BTreeMap, HashMap};
 
 use teisync_auth::Authenticator;

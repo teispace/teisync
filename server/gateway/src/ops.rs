@@ -64,13 +64,17 @@ async fn ready<S: SyncStore, A: Authenticator, B: Bus>(State(gw): State<Arc<Gate
     (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
 }
 
+/// The request's id, in the request's extensions for handlers that record it (the admin audit log).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestId(pub String);
+
 /// A sane client request id: 1 to 64 characters of `[A-Za-z0-9._-]`.
 fn sane(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// The middleware for every HTTP route; add it with `Router::layer(axum::middleware::from_fn(observe))`.
-pub async fn observe(req: Request, next: Next) -> Response {
+pub async fn observe(mut req: Request, next: Next) -> Response {
     let id = req
         .headers()
         .get(REQUEST_ID)
@@ -82,6 +86,7 @@ pub async fn observe(req: Request, next: Next) -> Response {
     let method = method_name(req.method());
     let span = tracing::info_span!("http", request_id = %id, method, route = %route);
     let start = Instant::now();
+    req.extensions_mut().insert(RequestId(id.clone()));
     let mut res = next.run(req).instrument(span.clone()).await;
     let status = res.status();
     metrics().http(route, method, status.as_u16(), start.elapsed());

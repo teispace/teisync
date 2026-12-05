@@ -451,6 +451,13 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   SIGTERM the server reports not ready, optionally waits for load balancers, stops accepting, sends every device
   `Error { kind: retry, retry_after_ms }` (spread over 0.5 to 3 s) and WebSocket close code 1012, and waits up to
   25 s for connections and requests to finish. All of it is configurable (`[timeouts]`, `[shutdown]`).
+- **Admin API** (`/v1/admin`, bearer token): create spaces, set members, write as the server, publish windows,
+  plus list spaces and members a page at a time, export a space as JSON lines (space, members, changes up to the
+  head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
+  table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
+  whose deleting change is older than N days and still in the log). Every change and every export goes to the
+  audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
+  what was done and where, never record values.
 
 ### 8.2 Storage trait
 
@@ -840,6 +847,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
 | 2026-12-05 | §7.3: key delivery: key logs, signed wraps, account cards, device keyring; `KeyEvent.prev_seq` (proto field 5) | Private spaces usable from the SDK (#7) |
 | 2026-12-05 | §7.2: the sealed header carries the change's `hlc` (proto field 13) | The server checks clock drift and stores the stamp without the body |
+| 2026-12-05 | §8.1: admin API lists, exports and deletes spaces, empties Trash, keeps an audit log | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: timeouts and graceful shutdown | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.3: rate limits and quotas in place; errors carry a retry-after | Run the server in production (#45, T4) |
 | 2026-12-05 | §8.1: observability in place: metrics listener, probes, spans with ids, JSON logs | Run the server in production (#45, T4) |

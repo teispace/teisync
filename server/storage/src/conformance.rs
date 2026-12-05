@@ -20,9 +20,9 @@ use teisync_foundation::{
 };
 
 use crate::{
-    BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, Member,
-    MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSpace, OutboxPos, RecordKey, RecordUpsert, Rejection,
-    SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    AuditEntry, BatchEntry, CommitBatch, CommitOutcome, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit,
+    Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSpace, OutboxPos, RecordKey, RecordUpsert,
+    Rejection, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -97,6 +97,10 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     key_events_append_and_deliver(&*store).await;
+    spaces_and_members_page(&*store).await;
+    space_delete_removes_everything(&*store).await;
+    purge_trash_empties_old_tombstones(&*store).await;
+    audit_log_appends_and_pages(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -654,4 +658,137 @@ pub async fn backend_epoch_is_stable<S: SyncStore>(first: &S, reopened: &S) {
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
     reopened.migrate().await.unwrap();
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
+}
+
+/// Spaces and members list in id order, a page at a time, per tenant.
+pub async fn spaces_and_members_page<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let mut members: Vec<Member> =
+        (0..5).map(|_| Member { account: AccountId::new_random(), role: 2, state: MemberState::Active }).collect();
+    members.sort_by_key(|m| m.account);
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let ns = new_space(SpaceMode::Readable, members.clone());
+        ids.push(ns.id);
+        store.create_space(t, ns).await.unwrap();
+    }
+    ids.sort_unstable();
+    let p1 = store.spaces_page(t, None, 2).await.unwrap();
+    assert_eq!(p1.iter().map(|s| s.id).collect::<Vec<_>>(), ids[..2]);
+    assert_eq!((p1[0].kind.as_str(), p1[0].mode, p1[0].created_ms), ("test", SpaceMode::Readable, NOW_MS));
+    let p2 = store.spaces_page(t, Some(p1[1].id), 10).await.unwrap();
+    assert_eq!(p2.iter().map(|s| s.id).collect::<Vec<_>>(), ids[2..]);
+    assert_eq!(store.spaces_page(TenantId::new_random(), None, 10).await.unwrap(), vec![]);
+
+    let m1 = store.members_page(t, ids[0], None, 3).await.unwrap();
+    assert_eq!(m1, members[..3]);
+    let m2 = store.members_page(t, ids[0], Some(m1[2].account), 3).await.unwrap();
+    assert_eq!(m2, members[3..]);
+    assert_eq!(store.members_page(t, SpaceId::new_v7(1), None, 3).await.unwrap(), vec![]);
+}
+
+/// Deleting a space removes all of it, and names the files no other space holds.
+pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let owner = Member { account: AccountId::new_random(), role: 1, state: MemberState::Active };
+    let (doomed, kept) = (new_space(SpaceMode::Readable, vec![owner]), new_space(SpaceMode::Readable, vec![owner]));
+    let (s, k) = (doomed.id, kept.id);
+    store.create_space(t, doomed).await.unwrap();
+    store.create_space(t, kept).await.unwrap();
+    let feed = FeedId(format!("delete-{}", SpaceId::new_v7(1)));
+    let rec = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) };
+    for space in [s, k] {
+        let batch = CommitBatch {
+            entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![1]))],
+            records: vec![RecordUpsert { key: rec, deleted: false, body: vec![2] }],
+            outbox: vec![NewOutboxEvent { feed: feed.clone(), payload: vec![3] }],
+            ..CommitBatch::default()
+        };
+        commit(store, t, space, batch).await.unwrap();
+    }
+    let (shared, own) = ([1u8; 16], [2u8; 16]);
+    store.blob_attach(t, s, shared, 10, NOW_MS).await.unwrap();
+    store.blob_attach(t, k, shared, 10, NOW_MS).await.unwrap();
+    store.blob_attach(t, s, own, 20, NOW_MS).await.unwrap();
+    store.window_put(t, "feed", "", s, &[rec], NOW_MS).await.unwrap();
+    let batch =
+        KeyBatch { events: vec![key_event(KeyEventKind::Device, None, None, owner.account, 1)], members: vec![] };
+    store.key_append(t, s, batch).await.unwrap();
+
+    assert_eq!(store.space_delete(t, s).await.unwrap(), vec![own], "only the file no other space holds");
+    assert_eq!(store.space(t, s).await.unwrap(), None);
+    assert_eq!(store.members(t, s).await.unwrap(), vec![]);
+    assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), vec![(k, owner)]);
+    // Backends differ on a missing space here (SQLite: empty, Postgres: not found); neither has records.
+    assert!(store.snapshot_page(t, s, rec.coll, None, 10).await.map_or(true, |p| p.records.is_empty()));
+    assert_eq!(store.key_head(t, s).await.unwrap(), Seq::ZERO);
+    assert_eq!(store.blob_spaces(t, shared).await.unwrap(), vec![k]);
+    assert_eq!(store.blob_spaces(t, own).await.unwrap(), vec![]);
+    assert_eq!(store.window_get(t, "feed", "").await.unwrap(), None);
+    let pending = store.outbox_claim(&feed, OutboxPos(0), 10).await.unwrap();
+    assert_eq!(pending.iter().map(|e| e.space).collect::<Vec<_>>(), vec![k]);
+    assert!(
+        store
+            .changes_after(t, s, Seq::ZERO, Limit { rows: 10, bytes: 1 << 20 })
+            .await
+            .map_or(true, |p| p.changes.is_empty())
+    );
+    assert!(matches!(store.begin_write(t, s).await, Err(StoreError::SpaceNotFound)));
+    assert!(matches!(store.space_delete(t, s).await, Err(StoreError::SpaceNotFound)));
+    // The other space is whole, and the id can be used again.
+    assert_eq!(
+        store.changes_after(t, k, Seq::ZERO, Limit { rows: 10, bytes: 1 << 20 }).await.unwrap().changes.len(),
+        1
+    );
+    assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
+    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().seq, Seq::ZERO);
+}
+
+/// Emptying Trash removes tombstones whose deleting change is older than the cutoff, and nothing else.
+pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let coll = CollectionId(4);
+    let (old, new, live) = (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3));
+    let d = DeviceId::new_random();
+    let at = |ms: u64, n: u64| NewChange { hlc: Hlc::new(ms, 0), ..change(d, n, vec![]) };
+    let up = |rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1] };
+    let steps = [(1_000, vec![up(old, true), up(live, false)]), (5_000, vec![up(new, true)])];
+    for (n, (ms, records)) in steps.into_iter().enumerate() {
+        let batch =
+            CommitBatch { entries: vec![BatchEntry::Accept(at(ms, n as u64 + 1))], records, ..CommitBatch::default() };
+        commit(store, t, s, batch).await.unwrap();
+    }
+    assert_eq!(store.purge_trash(TenantId::new_random(), Hlc::new(10_000, 0)).await.unwrap(), 0);
+    assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 1);
+    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![new, live]);
+    assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
+}
+
+/// The audit log keeps entries in order, per tenant or all together.
+pub async fn audit_log_appends_and_pages<S: SyncStore>(store: &S) {
+    let (a, b) = (TenantId::new_random(), TenantId::new_random());
+    let entry = |tenant, action: &str| AuditEntry {
+        at_ms: NOW_MS,
+        tenant,
+        action: action.into(),
+        target: "space".into(),
+        request_id: Some("req-1".into()),
+        detail: "{}".into(),
+    };
+    let first = store.audit_append(entry(Some(a), "space.create")).await.unwrap();
+    let second = store.audit_append(entry(Some(b), "space.create")).await.unwrap();
+    let third = store.audit_append(entry(Some(a), "space.delete")).await.unwrap();
+    let fourth = store.audit_append(AuditEntry { request_id: None, ..entry(None, "trash.purge") }).await.unwrap();
+    assert!(first < second && second < third && third < fourth);
+    let mine = store.audit_page(Some(a), 0, 10).await.unwrap();
+    assert_eq!(mine.iter().map(|r| r.id).collect::<Vec<_>>(), vec![first, third]);
+    assert_eq!(mine[1].entry, entry(Some(a), "space.delete"));
+    assert_eq!(store.audit_page(Some(a), first, 10).await.unwrap().len(), 1);
+    let all = store.audit_page(None, first - 1, 3).await.unwrap();
+    assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), vec![first, second, third]);
+    let last = store.audit_page(None, third, 10).await.unwrap();
+    assert_eq!(last[0].id, fourth);
+    assert_eq!((last[0].entry.tenant, last[0].entry.request_id.as_ref()), (None, None));
 }

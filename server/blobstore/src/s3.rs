@@ -68,4 +68,22 @@ impl BlobStore for S3BlobStore {
             Err(e) => Err(backend(e)),
         }
     }
+
+    async fn delete_prefix(&self, prefix: &str) -> Result<u64, BlobStoreError> {
+        use futures_util::StreamExt;
+        use object_store::ObjectStore;
+        check_key(prefix)?;
+        let listed = self.s3.list(Some(&Path::from(prefix))).map(|m| m.map(|m| m.location)).boxed();
+        let mut deleted = self.s3.delete_stream(listed);
+        let mut n = 0u64;
+        while let Some(r) = deleted.next().await {
+            match r {
+                Ok(_) => n += 1,
+                // Gone already, by another delete.
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(backend(e)),
+            }
+        }
+        Ok(n)
+    }
 }

@@ -66,3 +66,20 @@ async fn upload_and_download_through_signed_urls() {
     http_task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn delete_prefix_removes_whole_segments() {
+    let dir = std::env::temp_dir().join(format!("teisync-fs-{}", uuid::Uuid::new_v4()));
+    let store = FsBlobStore::new(&dir, "http://unused", [3; 32]);
+    for key in ["t/b/1/c/aa", "t/b/1/m/bb", "t/b/1/d", "t/b/10/d", "t/b/2/d"] {
+        let path = dir.join(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+    assert_eq!(store.delete_prefix("t/b/1").await.unwrap(), 3);
+    assert_eq!(store.head("t/b/1/d").await.unwrap(), None);
+    assert_eq!(store.head("t/b/10/d").await.unwrap(), Some(1), "a longer name is another object");
+    assert_eq!(store.delete_prefix("t/b/1").await.unwrap(), 0, "nothing left");
+    assert!(store.delete_prefix("../x").await.is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}

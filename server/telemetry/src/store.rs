@@ -3,11 +3,14 @@
 use std::future::Future;
 use std::time::Instant;
 
-use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, RecordId, Seq, SpaceId, TenantId};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
 use teisync_storage::{
-    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredWindow, SyncStore,
+    AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredWindow,
+    SyncStore,
 };
 
 use crate::metrics;
@@ -237,6 +240,36 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn tenant_blob_bytes(&self, t: TenantId) -> Result<u64, StoreError> {
         timed("tenant_blob_bytes", self.0.tenant_blob_bytes(t)).await
+    }
+
+    async fn spaces_page(&self, t: TenantId, after: Option<SpaceId>, limit: u32) -> Result<Vec<SpaceInfo>, StoreError> {
+        timed("spaces_page", self.0.spaces_page(t, after, limit)).await
+    }
+
+    async fn members_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<Member>, StoreError> {
+        timed("members_page", self.0.members_page(t, s, after, limit)).await
+    }
+
+    async fn space_delete(&self, t: TenantId, s: SpaceId) -> Result<Vec<[u8; 16]>, StoreError> {
+        timed("space_delete", self.0.space_delete(t, s)).await
+    }
+
+    async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
+        timed("purge_trash", self.0.purge_trash(t, before)).await
+    }
+
+    async fn audit_append(&self, entry: AuditEntry) -> Result<u64, StoreError> {
+        timed("audit_append", self.0.audit_append(entry)).await
+    }
+
+    async fn audit_page(&self, t: Option<TenantId>, after: u64, limit: u32) -> Result<Vec<AuditRecord>, StoreError> {
+        timed("audit_page", self.0.audit_page(t, after, limit)).await
     }
 
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {

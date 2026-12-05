@@ -2,6 +2,7 @@
 
 mod admin;
 mod config;
+mod export;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -123,6 +124,8 @@ async fn serve<S: SyncStore, B: Bus>(
     // File bytes go up and down outside the request timeout (a large file takes a while); the idle timeout
     // still applies.
     let mut objects = None;
+    // Where a deleted space's files go from.
+    let mut blob_store: Option<Arc<dyn admin::Objects>> = None;
     match &config.files {
         Some(config::Files::Fs { dir, public_url, secret }) => {
             let fs = Arc::new(FsBlobStore::new(dir, public_url, config::Files::fs_secret(secret)?));
@@ -134,7 +137,8 @@ async fn serve<S: SyncStore, B: Bus>(
                 limiter: gw.server.limiter().clone(),
             };
             app = app.merge(files_router(Arc::new(files)));
-            objects = Some(fs_routes(fs));
+            objects = Some(fs_routes(fs.clone()));
+            blob_store = Some(fs);
             info!(dir = %dir.display(), "files on the local disk");
         }
         Some(config::Files::S3 { bucket }) => {
@@ -142,17 +146,24 @@ async fn serve<S: SyncStore, B: Bus>(
             let files = Files {
                 store: store.clone(),
                 auth: auth.clone(),
-                blobs: s3,
+                blobs: s3.clone(),
                 clock: clock.clone(),
                 limiter: gw.server.limiter().clone(),
             };
+            blob_store = Some(s3);
             app = app.merge(files_router(Arc::new(files)));
             info!(bucket, "files in S3");
         }
         None => info!("files API off (no [files])"),
     }
     if let Some(token) = config.admin.token.clone() {
-        app = app.merge(admin::routes(Arc::new(admin::Admin { store, gw: gw.clone(), token, issuers })));
+        app = app.merge(admin::routes(Arc::new(admin::Admin {
+            store,
+            gw: gw.clone(),
+            token,
+            issuers,
+            objects: blob_store,
+        })));
     } else {
         info!("admin API off (no admin token)");
     }

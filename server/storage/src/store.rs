@@ -5,13 +5,15 @@
 
 use std::future::Future;
 
-use teisync_foundation::{AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, RecordId, Seq, SpaceId, TenantId};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+};
 
 use crate::error::StoreError;
 use crate::types::{
-    BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
+    AuditEntry, AuditRecord, BackendEpoch, ChangePage, CommitBatch, CommitOutcome, DeviceRegistration, FeedId,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, Member, NewSpace, OutboxEvent, OutboxPos, RecordKey, RecordRow,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceStatus, StoreCaps, StoredDevice, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -251,6 +253,47 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// The bytes of files a tenant holds, each file counted once however many spaces it is in (for quotas).
     fn tenant_blob_bytes(&self, tenant: TenantId) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// A page of a tenant's spaces in id order, after `after` (`None`: from the start).
+    fn spaces_page(
+        &self,
+        tenant: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SpaceInfo>, StoreError>> + Send;
+
+    /// A page of a space's members in account id order, after `after` (`None`: from the start).
+    fn members_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
+
+    /// Deletes a space and everything in it, in one transaction: its changes, dedupe and device rows, members,
+    /// records, key log, windows, pending outbox events and file references. Returns the files no other space of
+    /// the tenant holds, for the caller to delete from object storage. [`StoreError::SpaceNotFound`] when absent.
+    fn space_delete(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;
+
+    /// Empties Trash: deletes the tenant's tombstones (deleted records) whose deleting change is still in the log
+    /// and is stamped before `before`. Returns how many went.
+    fn purge_trash(&self, tenant: TenantId, before: Hlc) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Appends to the admin audit log; returns the entry's id (ids grow).
+    fn audit_append(&self, entry: AuditEntry) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// A page of the audit log after id `after`, oldest first; one tenant's entries when `tenant` is given.
+    fn audit_page(
+        &self,
+        tenant: Option<TenantId>,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<AuditRecord>, StoreError>> + Send;
 
     /// Every member of a space, by account id.
     fn members(&self, tenant: TenantId, space: SpaceId)

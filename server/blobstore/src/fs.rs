@@ -132,6 +132,31 @@ impl BlobStore for FsBlobStore {
             _ => Ok(()),
         }
     }
+
+    async fn delete_prefix(&self, prefix: &str) -> Result<u64, BlobStoreError> {
+        check_key(prefix)?;
+        let dir = self.path(prefix);
+        let mut n = 0u64;
+        let mut todo = vec![dir.clone()];
+        while let Some(d) = todo.pop() {
+            let mut entries = match tokio::fs::read_dir(&d).await {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(&e)),
+            };
+            while let Some(e) = entries.next_entry().await.map_err(|e| io(&e))? {
+                if e.file_type().await.map_err(|e| io(&e))?.is_dir() {
+                    todo.push(e.path());
+                } else {
+                    n += 1;
+                }
+            }
+        }
+        match tokio::fs::remove_dir_all(&dir).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(&e)),
+            _ => Ok(n),
+        }
+    }
 }
 
 /// The routes the store's URLs point at: `GET` and `PUT /v1/fs/{key}`.

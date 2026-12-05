@@ -560,3 +560,29 @@ pub struct KeyPage {
     /// Whether more events follow.
     pub has_more: bool,
 }
+
+/// An admin action, for the audit log.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AuditEntry {
+    /// When (Unix milliseconds).
+    pub at_ms: i64,
+    /// The tenant it touched, if one.
+    pub tenant: Option<TenantId>,
+    /// What was done: `space.create`, `space.delete`, `members.set`…
+    pub action: String,
+    /// What it was done to (a space id, a stream name).
+    pub target: String,
+    /// The HTTP request's id, to match it with the logs.
+    pub request_id: Option<String>,
+    /// More about it, as JSON (never record values).
+    pub detail: String,
+}
+
+/// A stored audit entry.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AuditRecord {
+    /// Its id; ids grow.
+    pub id: u64,
+    /// The entry.
+    pub entry: AuditEntry,
+}

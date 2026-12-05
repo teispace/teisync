@@ -61,7 +61,8 @@ listen = "0.0.0.0:9464"
 # drain_secs = 25
 
 [admin]
-# Bearer token for /v1/admin (create spaces, set members); at least 32 characters. Leave out to disable.
+# Bearer token for /v1/admin (spaces, members, export, delete, Trash, audit log); at least 32 characters.
+# Leave out to disable.
 # token = "..."
 
 [files]
