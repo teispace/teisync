@@ -206,17 +206,26 @@ impl<I: Iterator<Item = i64>> Iterator for Residuals<I> {
     }
 }
 
-/// The order (0, 1 or 2) whose residuals take the fewest bytes; ties go to the lower order.
-fn best_order(column: impl Iterator<Item = i64> + Clone) -> u8 {
-    let size = |order| Residuals::new(column.clone(), order).map(|v| varint_len(zigzag(v))).sum::<usize>();
-    let (mut best, mut best_size) = (0u8, size(0));
-    for order in 1..=2 {
-        let s = size(order);
-        if s < best_size {
-            (best, best_size) = (order, s);
+/// The order (0, 1 or 2) whose residuals take the fewest bytes, worked out in one pass; ties go to the lower order.
+fn best_order(column: impl Iterator<Item = i64>) -> u8 {
+    let mut sizes = [0usize; 3];
+    let (mut prev, mut step) = (0i64, 0i64);
+    for (i, v) in column.enumerate() {
+        let d = v.wrapping_sub(prev);
+        let first = if i == 0 { v } else { d };
+        let second = if i < 2 { first } else { d.wrapping_sub(step) };
+        for (size, r) in sizes.iter_mut().zip([v, first, second]) {
+            *size += varint_len(zigzag(r));
+        }
+        (prev, step) = (v, d);
+    }
+    let mut best = 0;
+    for order in 1..3 {
+        if sizes[order] < sizes[best] {
+            best = order;
         }
     }
-    best
+    best as u8
 }
 
 fn zigzag(v: i64) -> u64 {

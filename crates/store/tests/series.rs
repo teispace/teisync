@@ -95,10 +95,10 @@ fn chunks_number_themselves_and_read_by_range() {
     let all = s.read_series(space, "track", ride, SeriesRange { limit: 180, ..SeriesRange::default() }).unwrap();
     assert_eq!((all.len(), all.more), (180, false));
     // Empty and inverted ranges; another parent; another space.
-    assert!(keys(&s, space, ride, SeriesRange { from: Some(500_000), ..SeriesRange::default() }).is_empty());
-    assert!(keys(&s, space, ride, SeriesRange { from: Some(9), to: Some(9), limit: 0 }).is_empty());
-    assert!(keys(&s, space, RecordId::from_bytes([7; 16]), SeriesRange::default()).is_empty());
-    assert!(keys(&s, SpaceId::new_v7(1), ride, SeriesRange::default()).is_empty());
+    assert_eq!(keys(&s, space, ride, SeriesRange { from: Some(500_000), ..SeriesRange::default() }), Vec::<i64>::new());
+    assert_eq!(keys(&s, space, ride, SeriesRange { from: Some(9), to: Some(9), limit: 0 }), Vec::<i64>::new());
+    assert_eq!(keys(&s, space, RecordId::from_bytes([7; 16]), SeriesRange::default()), Vec::<i64>::new());
+    assert_eq!(keys(&s, SpaceId::new_v7(1), ride, SeriesRange::default()), Vec::<i64>::new());
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn a_chunk_is_its_own_write() {
     });
     assert!(matches!(two_series, Err(StoreError::Invalid(_))));
     // Nothing of the refused writes stayed.
-    assert!(keys(&s, space, ride, SeriesRange::default()).is_empty());
+    assert_eq!(keys(&s, space, ride, SeriesRange::default()), Vec::<i64>::new());
     // Two chunks of one series in one write are fine.
     s.write(space, |w| {
         w.append_series("track", ride, &points(0, 5))?;
@@ -156,14 +156,14 @@ fn series_sync_and_go_with_their_parent() {
     let pending = b.pending(space, 10).unwrap();
     let ops = &pending.last().unwrap().ops;
     assert!(ops.iter().any(|op| matches!(op, Op::DeleteSeries { parent, .. } if *parent == ride)));
-    assert!(keys(&b, space, ride, SeriesRange::default()).is_empty());
+    assert_eq!(keys(&b, space, ride, SeriesRange::default()), Vec::<i64>::new());
     assert_eq!(b.read_series(space, "obd", ride, SeriesRange::default()).unwrap().len(), 10);
     sync(&mut b, &mut a, space, &mut log);
-    assert!(keys(&a, space, ride, SeriesRange::default()).is_empty());
+    assert_eq!(keys(&a, space, ride, SeriesRange::default()), Vec::<i64>::new());
     assert_eq!(a.read_series(space, "obd", ride, SeriesRange::default()).unwrap().len(), 10);
     // Restoring the ride doesn't bring the track back.
     a.write(space, |w| w.restore("ride", ride)).unwrap();
-    assert!(keys(&a, space, ride, SeriesRange::default()).is_empty());
+    assert_eq!(keys(&a, space, ride, SeriesRange::default()), Vec::<i64>::new());
     // An explicit delete removes the kept series.
     a.write(space, |w| w.delete_series("obd", ride)).unwrap();
     assert!(a.read_series(space, "obd", ride, SeriesRange::default()).unwrap().is_empty());
@@ -200,5 +200,5 @@ fn damaged_points_from_elsewhere_are_skipped() {
         log.push((Seq(log.len() as u64 + 1), cs));
     }
     b.apply_remote(space, &log).unwrap();
-    assert!(keys(&b, space, ride, SeriesRange::default()).is_empty());
+    assert_eq!(keys(&b, space, ride, SeriesRange::default()), Vec::<i64>::new());
 }

@@ -2320,21 +2320,7 @@ fn commit_batch(
                 ])
                 .db()?;
                 if let Some((key, first)) = c.series {
-                    tx.prepare_cached(
-                        "INSERT INTO series (tenant_id, space_id, coll, parent, seq, change_seq, bytes)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    )
-                    .db()?
-                    .execute(params![
-                        tb,
-                        sb,
-                        key.coll.0,
-                        key.parent.as_bytes(),
-                        sql_u64(first),
-                        seq.0 as i64,
-                        c.body.len() as i64
-                    ])
-                    .db()?;
+                    index_series(&tx, t, s, key, first, *seq, c.body.len())?;
                 }
                 None
             }
@@ -2399,6 +2385,34 @@ fn commit_batch(
 /// A chunk number as SQLite stores it (numbers past `i64::MAX` are clamped; devices count from 1).
 fn sql_u64(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Indexes a change that holds only chunks of series `key`, from chunk number `first`.
+fn index_series(
+    tx: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    key: SeriesKey,
+    first: u64,
+    change: Seq,
+    bytes: usize,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT INTO series (tenant_id, space_id, coll, parent, seq, change_seq, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .db()?
+    .execute(params![
+        t.as_bytes(),
+        s.as_bytes(),
+        key.coll.0,
+        key.parent.as_bytes(),
+        sql_u64(first),
+        change.0 as i64,
+        bytes as i64
+    ])
+    .db()?;
+    Ok(())
 }
 
 /// Drops a series' indexed changes from the log and remembers the series as deleted (at `head`). Returns the

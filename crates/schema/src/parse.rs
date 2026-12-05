@@ -139,6 +139,36 @@ fn is_ident(s: &str) -> bool {
         && s.len() <= 48
 }
 
+/// An append collection's parent (`parent`, `on_delete`): a table collection of the same schema.
+fn series_parent(
+    raw: &RawSchema,
+    name: &str,
+    rc: &RawCollection,
+    kind: CollectionKind,
+) -> Result<Option<SeriesParent>, SchemaError> {
+    Ok(match (&rc.parent, rc.on_delete.as_deref()) {
+        (None, None) => None,
+        (None, Some(_)) => return Err(bad(format!("collection `{name}`: on_delete needs a parent"))),
+        (Some(_), _) if kind != CollectionKind::Append => {
+            return Err(bad(format!("collection `{name}`: only append collections have a parent")));
+        }
+        (Some(p), on_delete) => {
+            match raw.collections.get(p) {
+                Some(pc) if pc.kind == "table" => {}
+                _ => return Err(bad(format!("collection `{name}`: parent `{p}` is not a table collection"))),
+            }
+            let on_delete = match on_delete {
+                None | Some("cascade") => OnDelete::Cascade,
+                Some("keep") => OnDelete::Keep,
+                Some(o) => {
+                    return Err(bad(format!("collection `{name}`: unknown on_delete `{o}` (cascade, keep)")));
+                }
+            };
+            Some(SeriesParent { collection: p.clone(), on_delete })
+        }
+    })
+}
+
 impl Schema {
     /// Loads a schema from TOML.
     pub fn from_toml(text: &str) -> Result<Self, SchemaError> {
@@ -185,27 +215,7 @@ impl Schema {
                 Some("private") => Privacy::Private,
                 Some(p) => return Err(bad(format!("collection `{name}`: unknown privacy `{p}`"))),
             };
-            let parent = match (&rc.parent, rc.on_delete.as_deref()) {
-                (None, None) => None,
-                (None, Some(_)) => return Err(bad(format!("collection `{name}`: on_delete needs a parent"))),
-                (Some(_), _) if kind != CollectionKind::Append => {
-                    return Err(bad(format!("collection `{name}`: only append collections have a parent")));
-                }
-                (Some(p), on_delete) => {
-                    match raw.collections.get(p) {
-                        Some(pc) if pc.kind == "table" => {}
-                        _ => return Err(bad(format!("collection `{name}`: parent `{p}` is not a table collection"))),
-                    }
-                    let on_delete = match on_delete {
-                        None | Some("cascade") => OnDelete::Cascade,
-                        Some("keep") => OnDelete::Keep,
-                        Some(o) => {
-                            return Err(bad(format!("collection `{name}`: unknown on_delete `{o}` (cascade, keep)")));
-                        }
-                    };
-                    Some(SeriesParent { collection: p.clone(), on_delete })
-                }
-            };
+            let parent = series_parent(raw, name, rc, kind)?;
             let mut tags = BTreeSet::new();
             let mut fields = BTreeMap::new();
             for (fname, rf) in &rc.fields {

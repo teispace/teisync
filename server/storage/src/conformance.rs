@@ -341,11 +341,11 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
     );
     let page = store.series_chunks(t, s, track, Some((1, Seq(2))), 1).await.unwrap();
     assert_eq!(page.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![2]);
-    assert!(store.series_chunks(t, s, ride(9), None, 10).await.unwrap().is_empty());
-    assert!(store.series_chunks(TenantId::new_random(), s, track, None, 10).await.unwrap().is_empty());
+    assert_eq!(store.series_chunks(t, s, ride(9), None, 10).await.unwrap(), []);
+    assert_eq!(store.series_chunks(TenantId::new_random(), s, track, None, 10).await.unwrap(), []);
 
     let mut w = store.begin_write(t, s).await.unwrap();
-    assert!(w.series_deleted(&[track, other]).await.unwrap().is_empty());
+    assert_eq!(w.series_deleted(&[track, other]).await.unwrap(), []);
     drop(w);
 
     // seq 7 deletes the track (and a series that never had chunks).
@@ -359,7 +359,7 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
     // Paging past the holes still reaches the head.
     let p = store.changes_after(t, s, Seq(1), Limit::rows(1)).await.unwrap();
     assert_eq!((p.changes[0].seq, p.has_more), (Seq(5), true));
-    assert!(store.series_chunks(t, s, track, None, 10).await.unwrap().is_empty());
+    assert_eq!(store.series_chunks(t, s, track, None, 10).await.unwrap(), []);
     assert_eq!(store.series_chunks(t, s, other, None, 10).await.unwrap().len(), 1);
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap().len(), 1);
 
@@ -379,13 +379,13 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
 
     // Pruning drops index rows below the floor; deleting the space drops everything.
     store.prune(t, s, Seq(6)).await.unwrap();
-    assert!(store.series_chunks(t, s, other, None, 10).await.unwrap().is_empty());
+    assert_eq!(store.series_chunks(t, s, other, None, 10).await.unwrap(), []);
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap().len(), 1);
     store.space_delete(t, s, vec![]).await.unwrap();
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
-    assert!(store.series_chunks(t, s, log, None, 10).await.unwrap().is_empty());
+    assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap(), []);
     let mut w = store.begin_write(t, s).await.unwrap();
-    assert!(w.series_deleted(&[track]).await.unwrap().is_empty());
+    assert_eq!(w.series_deleted(&[track]).await.unwrap(), []);
 }
 
 /// Pruning drops old changes, raises the floor, sends old cursors to bootstrap, and still refuses old retries.
