@@ -1,0 +1,176 @@
+//! The validated schema model.
+
+use std::collections::BTreeMap;
+
+use teisync_foundation::{CollectionId, FieldTag};
+use teisync_merge::{DeletePolicy, MergeKind};
+
+/// A whole app schema.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Schema {
+    /// The schema version, raised with every change; sent in change sets and the handshake.
+    pub version: u32,
+    /// Collections by name.
+    pub collections: BTreeMap<String, Collection>,
+}
+
+impl Schema {
+    /// A collection by name.
+    pub fn collection(&self, name: &str) -> Option<&Collection> {
+        self.collections.get(name)
+    }
+
+    /// A collection by id.
+    pub fn by_id(&self, id: CollectionId) -> Option<&Collection> {
+        self.collections.values().find(|c| c.id == id)
+    }
+}
+
+/// How a collection stores its data.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CollectionKind {
+    /// Records with typed fields, indexes and queries.
+    Table,
+    /// A key-value map, last writer wins per key.
+    Kv,
+    /// High-volume append-only items, stored as immutable chunks.
+    Append,
+}
+
+/// When a collection's data comes to a device.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Load {
+    /// With the first sync of its space.
+    #[default]
+    Instant,
+    /// In the background, after instant data.
+    Lazy,
+    /// Only when asked for (opening a screen, a query).
+    OnDemand,
+    /// Instant and never evicted.
+    Pinned,
+    /// Server data kept as an evictable cache (feeds).
+    Cache,
+}
+
+/// Whether a collection may be readable by the server.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Privacy {
+    /// Follows its space's mode.
+    #[default]
+    Inherit,
+    /// Always end-to-end encrypted, even inside a readable space.
+    Private,
+}
+
+/// How a blob field's bytes are stored (design §9).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum UploadMode {
+    /// Inside the record (16 KiB or less).
+    Inline,
+    /// Readable by the server; presigned upload; processing hooks and a CDN.
+    Direct,
+    /// End-to-end encrypted fixed-size chunks.
+    #[default]
+    Sealed,
+    /// End-to-end encrypted content-defined chunks, deduplicated per space.
+    SealedCdc,
+    /// A URL the app manages.
+    External,
+}
+
+/// A field's type.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum FieldType {
+    /// True or false.
+    Bool,
+    /// 64-bit integer.
+    I64,
+    /// 64-bit float.
+    F64,
+    /// UTF-8 text.
+    Text,
+    /// Raw bytes.
+    Bytes,
+    /// A 16-byte id.
+    Uuid,
+    /// A reference to a record of the named collection.
+    Ref(String),
+    /// A file.
+    Blob,
+    /// An ordered list.
+    List(Box<FieldType>),
+    /// A set of elements.
+    Set(Box<FieldType>),
+    /// A map from text keys to values.
+    Map(Box<FieldType>),
+    /// Any value.
+    Any,
+}
+
+/// One field.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Field {
+    /// Its name.
+    pub name: String,
+    /// Its tag; never reused.
+    pub tag: FieldTag,
+    /// Its type.
+    pub ty: FieldType,
+    /// How concurrent writes combine.
+    pub merge: MergeKind,
+    /// The largest length (text, bytes) or element count (list, set, map), if limited.
+    pub max: Option<u32>,
+    /// Opt-in metadata a private space exposes to the server (`day_bucket`…), listed in the privacy manifest.
+    pub exposed: Option<String>,
+    /// Blob fields: how the bytes are stored.
+    pub upload: Option<UploadMode>,
+    /// Blob fields: variants made from the file (`thumb_256`…).
+    pub variants: Vec<String>,
+    /// Retired: no longer written or shown; its tag stays taken.
+    pub retired: bool,
+}
+
+/// One collection.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Collection {
+    /// Its name.
+    pub name: String,
+    /// Its id; never reused.
+    pub id: CollectionId,
+    /// How it stores data.
+    pub kind: CollectionKind,
+    /// When its data comes to a device.
+    pub load: Load,
+    /// Whether the server may read it.
+    pub privacy: Privacy,
+    /// The write rule's name (resolved by the rules engine).
+    pub write: String,
+    /// Days to keep records; 0 keeps them for ever.
+    pub retention_days: u32,
+    /// Edit-versus-delete policy.
+    pub delete: DeletePolicy,
+    /// Fields by name.
+    pub fields: BTreeMap<String, Field>,
+    /// Indexes by name: field names in order.
+    pub indexes: BTreeMap<String, Vec<String>>,
+}
+
+impl Collection {
+    /// A field by tag.
+    pub fn field_by_tag(&self, tag: FieldTag) -> Option<&Field> {
+        self.fields.values().find(|f| f.tag == tag)
+    }
+
+    /// The merge kind of a tag; `None` for tags this schema doesn't know.
+    pub fn merge_kind(&self, tag: FieldTag) -> Option<MergeKind> {
+        self.field_by_tag(tag).map(|f| f.merge)
+    }
+
+    /// Live (not retired) fields in tag order.
+    pub fn live_fields(&self) -> Vec<&Field> {
+        let mut v: Vec<&Field> = self.fields.values().filter(|f| !f.retired).collect();
+        v.sort_by_key(|f| f.tag);
+        v
+    }
+}

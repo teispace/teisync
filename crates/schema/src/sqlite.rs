@@ -1,0 +1,114 @@
+//! Device tables for a schema (design §8b).
+//!
+//! Each `table` collection becomes a real SQLite table `c_<name>`: an `id` key, the header columns, `_meta` (field
+//! stamps and merge state), `_unknown` (fields from newer schemas), and one typed column per live field so apps
+//! can index and query them. Lists, sets, maps and `any` are stored as JSON text so SQLite's JSON functions work
+//! on them. `append` collections become `c_<name>` with one row per chunk. `kv` collections share the store's
+//! `_ts_kv` table and need no DDL here.
+//!
+//! Names come from the validated schema (lower_snake_case), so they are safe to put in SQL.
+
+use crate::model::{Collection, CollectionKind, FieldType, Schema};
+
+/// The table name of a collection.
+pub fn table_name(c: &Collection) -> String {
+    format!("c_{}", c.name)
+}
+
+/// The SQLite column type of a field type.
+pub fn column_type(ty: &FieldType) -> &'static str {
+    match ty {
+        FieldType::Bool | FieldType::I64 => "INTEGER",
+        FieldType::F64 => "REAL",
+        FieldType::Text | FieldType::List(_) | FieldType::Set(_) | FieldType::Map(_) | FieldType::Any => "TEXT",
+        FieldType::Bytes | FieldType::Uuid | FieldType::Ref(_) | FieldType::Blob => "BLOB",
+    }
+}
+
+/// `CREATE TABLE` and `CREATE INDEX` statements for one collection. Idempotent (`IF NOT EXISTS`).
+pub fn collection_ddl(c: &Collection) -> Vec<String> {
+    let t = table_name(c);
+    let header = "id BLOB PRIMARY KEY NOT NULL, _space BLOB NOT NULL, _deleted INTEGER NOT NULL DEFAULT 0, \
+                  _created_hlc INTEGER, _meta BLOB, _unknown BLOB";
+    match c.kind {
+        CollectionKind::Kv => Vec::new(),
+        CollectionKind::Append => vec![
+            format!("CREATE TABLE IF NOT EXISTS {t} ({header}, items BLOB NOT NULL) WITHOUT ROWID"),
+            format!("CREATE INDEX IF NOT EXISTS {t}__space ON {t}(_space, _created_hlc)"),
+        ],
+        CollectionKind::Table => {
+            let cols: String = std::iter::once(header.to_owned())
+                .chain(c.live_fields().into_iter().map(|f| format!("{} {}", f.name, column_type(&f.ty))))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut out = vec![
+                format!("CREATE TABLE IF NOT EXISTS {t} ({cols}) WITHOUT ROWID"),
+                format!("CREATE INDEX IF NOT EXISTS {t}__space ON {t}(_space, _deleted)"),
+            ];
+            for (name, fields) in &c.indexes {
+                out.push(format!("CREATE INDEX IF NOT EXISTS {t}_{name} ON {t}(_space, {})", fields.join(", ")));
+            }
+            out
+        }
+    }
+}
+
+/// Columns a newer schema adds to an existing table (`ALTER TABLE … ADD COLUMN`). Columns are never dropped or
+/// retyped: a retired field's column stays and is no longer written.
+pub fn added_columns(old: &Collection, new: &Collection) -> Vec<String> {
+    let t = table_name(new);
+    new.live_fields()
+        .into_iter()
+        .filter(|f| !old.fields.contains_key(&f.name))
+        .map(|f| format!("ALTER TABLE {t} ADD COLUMN {} {}", f.name, column_type(&f.ty)))
+        .collect()
+}
+
+/// Every statement for a schema, in collection order.
+pub fn schema_ddl(s: &Schema) -> Vec<String> {
+    s.collections.values().flat_map(collection_ddl).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_columns_and_indexes() {
+        let s = Schema::from_toml(
+            r#"version = 1
+[collections.ride]
+id = 1
+fields = { title = { tag = 1, type = "text" }, km = { tag = 2, type = "f64" }, tags = { tag = 3, type = "set<text>" }, gone = { tag = 4, type = "text", retired = true } }
+indexes = { by_km = ["km"] }
+[collections.points]
+id = 2
+kind = "append"
+[collections.prefs]
+id = 3
+kind = "kv"
+"#,
+        )
+        .unwrap();
+        let ddl = schema_ddl(&s);
+        assert_eq!(ddl.len(), 5);
+        let ride = ddl.iter().find(|d| d.contains("TABLE IF NOT EXISTS c_ride")).unwrap();
+        assert!(ride.contains("title TEXT") && ride.contains("km REAL") && ride.contains("tags TEXT"));
+        assert!(!ride.contains("gone"));
+        assert!(ddl.iter().any(|d| d.contains("c_ride_by_km ON c_ride(_space, km)")));
+        assert!(ddl.iter().any(|d| d.contains("c_points (") && d.contains("items BLOB")));
+    }
+
+    #[test]
+    fn newer_schema_adds_columns_only() {
+        let a = Schema::from_toml("version=1\n[collections.n]\nid=1\nfields={a={tag=1,type=\"text\"}}").unwrap();
+        let b = Schema::from_toml(
+            "version=2\n[collections.n]\nid=1\nfields={a={tag=1,type=\"text\"},b={tag=2,type=\"i64\"}}",
+        )
+        .unwrap();
+        assert_eq!(
+            added_columns(&a.collections["n"], &b.collections["n"]),
+            vec!["ALTER TABLE c_n ADD COLUMN b INTEGER"]
+        );
+    }
+}

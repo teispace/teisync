@@ -1,0 +1,19 @@
+[package]
+name = "teisync-schema"
+description = "teisync's schema: collections, fields, merge kinds and load rules, loaded from TOML or JSON, validated, and turned into device tables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
