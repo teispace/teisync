@@ -52,7 +52,7 @@ hmac = "0.13.0"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
-mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 object_store = { version = "0.14.2", default-features = false }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 prometheus-client = "0.26.0"
@@ -62,7 +62,8 @@ prost-build = { version = "0.14.6", default-features = false }
 protoc-bin-vendored = "3.3.0"
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.13.5", default-features = false }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1.0.12"
 rusqlite = "0.43.0"
 serde = { version = "1.0.229", features = ["derive"] }

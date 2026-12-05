@@ -1,0 +1,10 @@
+/Users/iamkrishnaa/Projects/Teispace/teisync-b2/target-b3/debug/build/icu_normalizer/efce250626bfd06f/out/icu_normalizer-efce250626bfd06f.d: /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/lib.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/properties.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/provider.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/uts46.rs
+
+/Users/iamkrishnaa/Projects/Teispace/teisync-b2/target-b3/debug/build/icu_normalizer/efce250626bfd06f/out/libicu_normalizer-efce250626bfd06f.rlib: /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/lib.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/properties.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/provider.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/uts46.rs
+
+/Users/iamkrishnaa/Projects/Teispace/teisync-b2/target-b3/debug/build/icu_normalizer/efce250626bfd06f/out/libicu_normalizer-efce250626bfd06f.rmeta: /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/lib.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/properties.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/provider.rs /Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/uts46.rs
+
+/Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/lib.rs:
+/Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/properties.rs:
+/Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/provider.rs:
+/Users/iamkrishnaa/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/icu_normalizer-2.4.0/src/uts46.rs:
