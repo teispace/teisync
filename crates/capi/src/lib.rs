@@ -30,7 +30,7 @@ use teisync_client_proto::pb;
 use teisync_foundation::ErrorKind;
 
 use crate::engine::Engine;
-use crate::sink::{Completer, StreamSink};
+use crate::sink::{Callback, Completer, StreamSink};
 
 /// The C ABI version. It changes only when a `tsync_*` signature or struct layout changes.
 pub const TSYNC_ABI_VERSION: u32 = 1;
@@ -89,6 +89,22 @@ pub struct TsyncHandle {
 /// Runs `f`, turning a panic into `fallback`.
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// Starts call or stream `id`: `f` takes the callback out of its slot when it hands it to the engine. Returns `id`
+/// once the engine holds the callback (it then fires exactly once, even if `f` panicked afterwards), or 0 when it
+/// never got it, in which case the callback is let go unfired: the header promises a host that frees its context
+/// on 0 that nothing calls back.
+fn start<T: Callback>(id: u64, callback: T, f: impl FnOnce(u64, &mut Option<T>)) -> u64 {
+    let mut slot = Some(callback);
+    guard((), || f(id, &mut slot));
+    match slot {
+        Some(unused) => {
+            unused.disarm();
+            0
+        }
+        None => id,
+    }
 }
 
 /// The bytes at `ptr`, or `None` when `ptr` is null and `len` isn't 0.
@@ -180,10 +196,8 @@ pub unsafe extern "C" fn tsync_v1_call(
     let Some(h) = (unsafe { handle.as_ref() }) else { return 0 };
     // SAFETY: caller contract on `req` and `len`.
     let Some(req) = (unsafe { slice(req, len) }) else { return 0 };
-    guard(0, || match Completer::new(cb, ctx) {
-        Some(done) => h.engine.call(method, req.to_vec(), done),
-        None => 0,
-    })
+    let Some(done) = Completer::new(cb, ctx) else { return 0 };
+    start(h.engine.id(), done, |id, done| h.engine.call(id, method, req.to_vec(), done))
 }
 
 /// Opens a stream (`METHOD_STATUS`, `METHOD_CHANGES`). Returns the stream id, or 0 when it couldn't open (then
@@ -204,10 +218,8 @@ pub unsafe extern "C" fn tsync_v1_stream_open(
     let Some(h) = (unsafe { handle.as_ref() }) else { return 0 };
     // SAFETY: caller contract on `req` and `len`.
     let Some(req) = (unsafe { slice(req, len) }) else { return 0 };
-    guard(0, || match StreamSink::new(cb, ctx) {
-        Some(sink) => h.engine.stream(method, req, sink),
-        None => 0,
-    })
+    let Some(sink) = StreamSink::new(cb, ctx) else { return 0 };
+    start(h.engine.id(), sink, |id, sink| h.engine.stream(id, method, req, sink))
 }
 
 /// Lets stream `stream` deliver `n` more items (credit-based backpressure). Unknown or finished ids are ignored.
@@ -264,4 +276,51 @@ pub unsafe extern "C" fn tsync_v1_free_bytes(bytes: *mut TsyncBytes) {
         guard((), || drop(unsafe { Vec::from_raw_parts(data, len, cap) }));
     }
     *b = TsyncBytes { data: std::ptr::null_mut(), len: 0, cap: 0 };
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::undocumented_unsafe_blocks)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    unsafe extern "C" fn count(ctx: *mut c_void, _: TsyncStatus, _: *const u8, _: usize) {
+        unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn completer(fired: &AtomicUsize) -> Completer {
+        let ctx = std::ptr::from_ref(fired).cast_mut().cast();
+        Completer::new(Some(count), ctx).unwrap_or_else(|| panic!("a callback"))
+    }
+
+    #[test]
+    fn a_panic_before_the_engine_takes_the_callback_returns_0_and_never_fires() {
+        let fired = AtomicUsize::new(0);
+        let id = start(7, completer(&fired), |_, _: &mut Option<Completer>| panic!("before"));
+        assert_eq!(id, 0);
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_panic_after_the_engine_took_the_callback_returns_the_id_and_fires_once() {
+        let fired = AtomicUsize::new(0);
+        let id = start(7, completer(&fired), |_, slot| {
+            let _held = slot.take();
+            panic!("after");
+        });
+        assert_eq!(id, 7, "the callback fired, so the call must not report 0");
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_callback_the_engine_never_took_is_not_fired() {
+        let fired = AtomicUsize::new(0);
+        assert_eq!(start(7, completer(&fired), |_, _| {}), 0);
+        let mut kept = None;
+        assert_eq!(start(8, completer(&fired), |_, slot| kept = slot.take()), 8);
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        drop(kept);
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "dropped unfinished: CANCELLED");
+    }
 }

@@ -69,4 +69,31 @@ final class TeisyncTests: XCTestCase {
             XCTFail("a closed client ends its streams")
         } catch is CancellationError {}
     }
+
+    func testCloseWhileCallsAreInFlight() async throws {
+        // close() on one thread while others call in: every call either completes, sees the client closed, or is
+        // cancelled by the close; none touches a freed handle.
+        for _ in 0..<20 {
+            let client = try TeisyncClient(schema: schema)
+            let space = newSpace()
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for i in 0..<16 {
+                    group.addTask {
+                        do {
+                            if i % 2 == 0 {
+                                _ = try await client.list(space: space, collection: "note")
+                            } else {
+                                var it = try client.status().makeAsyncIterator()
+                                _ = try await it.next()
+                            }
+                        } catch let e as TeisyncError {
+                            XCTAssertEqual(e.code, .invalid, "only 'the client is closed': \(e)")
+                        } catch is CancellationError {}
+                    }
+                }
+                group.addTask { client.close() }
+                try await group.waitForAll()
+            }
+        }
+    }
 }
