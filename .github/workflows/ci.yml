@@ -56,7 +56,8 @@ jobs:
       - name: Run each target for 20 s
         run: |
           for t in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run -O "$t" -- -max_total_time=20 || exit 1
+            # The prebuilt cargo-fuzz is a musl binary and defaults to its own target, which sanitizers refuse.
+            cargo +nightly fuzz run -O --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=20 || exit 1
           done
 
   # The C ABI: its tests (open, write, read, streams, two engines syncing through the gateway) and a check that the
