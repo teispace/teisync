@@ -61,12 +61,14 @@ async fn a_feed_reads_offline() {
         c.window(id)
     );
 
+    let first = c.window(id).unwrap().unwrap().list_version;
+
     // The backend reorders; the connected rider gets it live, and pull to refresh asks again.
     assert_eq!(http(&addr, "PUT", "/v1/admin/windows/feed", ADMIN, &window(P1, P2)).await.0, 200);
     assert!(eventually(|| bodies(&c) == vec![Value::from("first ride"), Value::from("second ride")]).await);
     c.refresh(id);
     let w = c.window(id).unwrap().unwrap();
-    assert_eq!(w.list_version, 2);
+    assert_eq!(w.list_version, first + 1, "one publish later");
     assert!(w.updated_ms > 0);
 
     // Restarted without a connection, the feed is still there.

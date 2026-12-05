@@ -115,6 +115,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p teisync-storage-postgres --all-features
 
+  # The storage conformance suite against a real MySQL (the `test` job skips it without TEISYNC_TEST_MYSQL).
+  mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: my
+          MYSQL_DATABASE: teisync
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pmy"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+    env:
+      TEISYNC_TEST_MYSQL: mysql://root:my@127.0.0.1:3306/teisync
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p teisync-storage-mysql --all-features
+      # The server binary's end-to-end suite, on MySQL instead of SQLite.
+      - run: cargo test -p teisync-server
+        env:
+          TEISYNC_DATABASE_URL: mysql://root:my@127.0.0.1:3306/teisync
+
   # The ValkeyBus tests against a real Valkey (the `test` job skips them without TEISYNC_TEST_VALKEY).
   valkey:
     runs-on: ubuntu-latest

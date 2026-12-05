@@ -24,7 +24,10 @@ public  final class OpenRequest extends
     token_ = "";
     build_ = "";
     serverUrl_ = "";
+    apiUrl_ = "";
+    accountRoot_ = com.google.protobuf.ByteString.EMPTY;
   }
+  private int bitField0_;
   public static final int SCHEMA_FIELD_NUMBER = 1;
   private java.lang.String schema_;
   /**
@@ -421,6 +424,187 @@ public  final class OpenRequest extends
     checkByteStringIsUtf8(value);
     serverUrl_ = value.toStringUtf8();
 
+  }
+
+  public static final int API_URL_FIELD_NUMBER = 7;
+  private java.lang.String apiUrl_;
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   * @return The apiUrl.
+   */
+  @java.lang.Override
+  public java.lang.String getApiUrl() {
+    return apiUrl_;
+  }
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   * @return The bytes for apiUrl.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getApiUrlBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(apiUrl_);
+  }
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   * @param value The apiUrl to set.
+   */
+  private void setApiUrl(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    apiUrl_ = value;
+  }
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   */
+  private void clearApiUrl() {
+
+    apiUrl_ = getDefaultInstance().getApiUrl();
+  }
+  /**
+   * <pre>
+   * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+   * of private spaces, and files unless `files.url` is set.
+   * </pre>
+   *
+   * <code>string api_url = 7;</code>
+   * @param value The bytes for apiUrl to set.
+   */
+  private void setApiUrlBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    apiUrl_ = value.toStringUtf8();
+
+  }
+
+  public static final int FILES_FIELD_NUMBER = 8;
+  private com.teispace.teisync.proto.client.v1.FilesConfig files_;
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   */
+  @java.lang.Override
+  public boolean hasFiles() {
+    return ((bitField0_ & 0x00000001) != 0);
+  }
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.FilesConfig getFiles() {
+    return files_ == null ? com.teispace.teisync.proto.client.v1.FilesConfig.getDefaultInstance() : files_;
+  }
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   */
+  private void setFiles(com.teispace.teisync.proto.client.v1.FilesConfig value) {
+    java.util.Objects.requireNonNull(value);
+    files_ = value;
+    bitField0_ |= 0x00000001;
+  }
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   */
+  @java.lang.SuppressWarnings("ReferenceEquality")
+  private void mergeFiles(com.teispace.teisync.proto.client.v1.FilesConfig value) {
+    java.util.Objects.requireNonNull(value);
+    if (files_ != null &&
+        files_ != com.teispace.teisync.proto.client.v1.FilesConfig.getDefaultInstance()) {
+      files_ =
+        com.teispace.teisync.proto.client.v1.FilesConfig.newBuilder(files_).mergeFrom(value).buildPartial();
+    } else {
+      files_ = value;
+    }
+    bitField0_ |= 0x00000001;
+  }
+  /**
+   * <pre>
+   * Turns on files (attach, fetch, background uploads); absent to leave them off.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+   */
+  private void clearFiles() {
+    files_ = null;
+    bitField0_ = (bitField0_ & ~0x00000001);
+  }
+
+  public static final int ACCOUNT_ROOT_FIELD_NUMBER = 9;
+  private com.google.protobuf.ByteString accountRoot_;
+  /**
+   * <pre>
+   * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+   * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+   * </pre>
+   *
+   * <code>bytes account_root = 9;</code>
+   * @return The accountRoot.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getAccountRoot() {
+    return accountRoot_;
+  }
+  /**
+   * <pre>
+   * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+   * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+   * </pre>
+   *
+   * <code>bytes account_root = 9;</code>
+   * @param value The accountRoot to set.
+   */
+  private void setAccountRoot(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    accountRoot_ = value;
+  }
+  /**
+   * <pre>
+   * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+   * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+   * </pre>
+   *
+   * <code>bytes account_root = 9;</code>
+   */
+  private void clearAccountRoot() {
+
+    accountRoot_ = getDefaultInstance().getAccountRoot();
   }
 
   public static com.teispace.teisync.proto.client.v1.OpenRequest parseFrom(
@@ -936,6 +1120,194 @@ public  final class OpenRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * </pre>
+     *
+     * <code>string api_url = 7;</code>
+     * @return The apiUrl.
+     */
+    @java.lang.Override
+    public java.lang.String getApiUrl() {
+      return instance.getApiUrl();
+    }
+    /**
+     * <pre>
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * </pre>
+     *
+     * <code>string api_url = 7;</code>
+     * @return The bytes for apiUrl.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getApiUrlBytes() {
+      return instance.getApiUrlBytes();
+    }
+    /**
+     * <pre>
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * </pre>
+     *
+     * <code>string api_url = 7;</code>
+     * @param value The apiUrl to set.
+     * @return This builder for chaining.
+     */
+    public Builder setApiUrl(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setApiUrl(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * </pre>
+     *
+     * <code>string api_url = 7;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearApiUrl() {
+      copyOnWrite();
+      instance.clearApiUrl();
+      return this;
+    }
+    /**
+     * <pre>
+     * The server's base URL for its HTTP API, such as `https://sync.example.com`: device registration and the keys
+     * of private spaces, and files unless `files.url` is set.
+     * </pre>
+     *
+     * <code>string api_url = 7;</code>
+     * @param value The bytes for apiUrl to set.
+     * @return This builder for chaining.
+     */
+    public Builder setApiUrlBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setApiUrlBytes(value);
+      return this;
+    }
+
+    /**
+     * <pre>
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+     */
+    @java.lang.Override
+    public boolean hasFiles() {
+      return instance.hasFiles();
+    }
+    /**
+     * <pre>
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.FilesConfig getFiles() {
+      return instance.getFiles();
+    }
+    /**
+     * <pre>
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+     */
+    public Builder setFiles(com.teispace.teisync.proto.client.v1.FilesConfig value) {
+      copyOnWrite();
+      instance.setFiles(value);
+      return this;
+      }
+    /**
+     * <pre>
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+     */
+    public Builder setFiles(
+        com.teispace.teisync.proto.client.v1.FilesConfig.Builder builderForValue) {
+      copyOnWrite();
+      instance.setFiles(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+     */
+    public Builder mergeFiles(com.teispace.teisync.proto.client.v1.FilesConfig value) {
+      copyOnWrite();
+      instance.mergeFiles(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Turns on files (attach, fetch, background uploads); absent to leave them off.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.FilesConfig files = 8;</code>
+     */
+    public Builder clearFiles() {  copyOnWrite();
+      instance.clearFiles();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+     * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+     * </pre>
+     *
+     * <code>bytes account_root = 9;</code>
+     * @return The accountRoot.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getAccountRoot() {
+      return instance.getAccountRoot();
+    }
+    /**
+     * <pre>
+     * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+     * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+     * </pre>
+     *
+     * <code>bytes account_root = 9;</code>
+     * @param value The accountRoot to set.
+     * @return This builder for chaining.
+     */
+    public Builder setAccountRoot(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setAccountRoot(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The signed-in account's root key (32 bytes), for private spaces; empty to leave them off. Keep it in the
+     * platform's key store (Keychain, Keystore) and pass it at every open: the engine keeps it in memory only.
+     * </pre>
+     *
+     * <code>bytes account_root = 9;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearAccountRoot() {
+      copyOnWrite();
+      instance.clearAccountRoot();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.OpenRequest)
   }
   @java.lang.Override
@@ -952,16 +1324,20 @@ public  final class OpenRequest extends
       }
       case BUILD_MESSAGE_INFO: {
           java.lang.Object[] objects = new java.lang.Object[] {
+            "bitField0_",
             "schema_",
             "schemaFormat_",
             "path_",
             "token_",
             "build_",
             "serverUrl_",
+            "apiUrl_",
+            "files_",
+            "accountRoot_",
           };
           java.lang.String info =
-              "\u0000\u0006\u0000\u0000\u0001\u0006\u0006\u0000\u0000\u0000\u0001\u0208\u0002\f" +
-              "\u0003\u0208\u0004\u0208\u0005\u0208\u0006\u0208";
+              "\u0000\t\u0000\u0001\u0001\t\t\u0000\u0000\u0000\u0001\u0208\u0002\f\u0003\u0208" +
+              "\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

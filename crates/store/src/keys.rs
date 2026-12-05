@@ -38,6 +38,10 @@ pub struct KeyringUpdate {
     pub device: Option<(DeviceId, [u8; 32])>,
 }
 
+/// The meta key prefix of a space's key hold, and the first key after every such key.
+const HOLD: &str = "keyhold:";
+const HOLD_END: &str = "keyhold;";
+
 fn space_of(b: &[u8]) -> Result<SpaceId, StoreError> {
     SpaceId::from_slice(b).ok_or_else(|| StoreError::Corrupt("space id".into()))
 }
@@ -114,6 +118,32 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Holds `space`'s sealing until its key cursor reaches `upto` (a removal this device posted but hasn't
+    /// applied yet). Survives a restart.
+    pub fn set_key_hold(&mut self, space: SpaceId, upto: Seq) -> Result<(), StoreError> {
+        set_meta(&self.conn, &format!("{HOLD}{space}"), &upto.0.to_le_bytes())
+    }
+
+    /// Lifts `space`'s hold.
+    pub fn clear_key_hold(&mut self, space: SpaceId) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM _ts_meta WHERE k = ?1", [format!("{HOLD}{space}")])?;
+        Ok(())
+    }
+
+    /// Every held space and the seq it waits for.
+    pub fn key_holds(&self) -> Result<Vec<(SpaceId, Seq)>, StoreError> {
+        self.conn
+            .prepare("SELECT k, v FROM _ts_meta WHERE k >= ?1 AND k < ?2 ORDER BY k")?
+            .query_map([HOLD, HOLD_END], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+            .map(|r| {
+                let (k, v) = r?;
+                let space = k[HOLD.len()..].parse().map_err(|_| StoreError::Corrupt("key hold".into()))?;
+                let upto = <[u8; 8]>::try_from(v.as_slice()).map_err(|_| StoreError::Corrupt("key hold".into()))?;
+                Ok((space, Seq(u64::from_le_bytes(upto))))
+            })
+            .collect()
     }
 
     /// A sealed keyring secret by name (this device's key seeds).

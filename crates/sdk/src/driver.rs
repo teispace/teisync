@@ -8,10 +8,11 @@ use teisync_client::{Action, Event, SyncEngine, SyncStatus};
 use teisync_foundation::Clock;
 use teisync_store::Store;
 use teisync_wire::{ClientCodec, decode_frame, encode_frame};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::Cmd;
+use crate::ephemeral::{Ephemeral, Presence, decode};
 use crate::transport::{Link, Transport};
 
 /// How long a connect may take before it counts as offline.
@@ -26,6 +27,8 @@ pub(crate) struct Driver {
     link: Option<Link>,
     connect_at: Option<Instant>,
     status: watch::Sender<SyncStatus>,
+    ephemeral: broadcast::Sender<Ephemeral>,
+    presence: Presence,
 }
 
 async fn recv(link: &mut Option<Link>) -> Option<Vec<u8>> {
@@ -52,6 +55,7 @@ impl Driver {
         token: &str,
         build: &str,
         status: watch::Sender<SyncStatus>,
+        (ephemeral, presence): (broadcast::Sender<Ephemeral>, Presence),
     ) -> Self {
         Self {
             store,
@@ -62,6 +66,8 @@ impl Driver {
             link: None,
             connect_at: None,
             status,
+            ephemeral,
+            presence,
         }
     }
 
@@ -72,6 +78,9 @@ impl Driver {
             let ev = tokio::select! {
                 c = cmds.recv() => match c {
                     None => break,
+                    Some(Cmd::Ephemeral { space, channel, payload, ttl_ms }) => {
+                        Event::Ephemeral { space, channel, payload, ttl_ms }
+                    }
                     Some(Cmd::Start) => Event::Start,
                     Some(Cmd::Stop) => Event::Stop,
                     Some(Cmd::Wrote(space)) => Event::LocalWrite(space),
@@ -140,7 +149,15 @@ impl Driver {
                         }
                     }
                     Action::Status(s) => {
+                        if s != SyncStatus::Live {
+                            self.presence.clear();
+                        }
                         self.status.send_replace(s);
+                    }
+                    Action::Ephemeral { space, channel, device, account, payload, expires_at_ms } => {
+                        let e = Ephemeral { space, channel, device, account, value: decode(&payload), expires_at_ms };
+                        self.presence.note(&e);
+                        let _ = self.ephemeral.send(e);
                     }
                     _ => {}
                 }

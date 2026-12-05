@@ -1,0 +1,21 @@
+[package]
+name = "teisync-storage-mysql"
+description = "teisync server storage on MySQL 8.0.19+: mysql_async with its pool and hand-written SQL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mysql_async.workspace = true
+teisync-foundation.workspace = true
+teisync-storage.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+teisync-storage = { workspace = true, features = ["conformance"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -21,5 +21,5 @@ mod seal;
 
 pub use engine::{Action, Event, SyncEngine, SyncStatus};
 pub use keys::{KeysError, StoreKeyring};
-pub use msg::{Incoming, Outgoing, PushOutcome};
+pub use msg::{About, Incoming, Outgoing, PushOutcome};
 pub use seal::{Envelope, Keyring, MemoryKeyring, NoKeys, SealError, open, seal};

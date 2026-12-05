@@ -32,7 +32,14 @@ fn key_events_apply_in_order_and_gaps_pull() {
     let mut step = |store: &mut Store, ev| engine.handle(store, 0, ev).unwrap();
     step(&mut store, Event::Start);
     step(&mut store, Event::Connected);
-    step(&mut store, Event::Received(Incoming::Welcome { server_ms: 0, spaces: vec![] }));
+    step(
+        &mut store,
+        Event::Received(Incoming::Welcome {
+            server_ms: 0,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            spaces: vec![],
+        }),
+    );
 
     // The head is ahead: pull from 0.
     let a = step(&mut store, Event::Received(Incoming::KeyPoke { space, seq: Seq(4) }));

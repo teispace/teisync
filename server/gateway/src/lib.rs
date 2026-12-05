@@ -13,6 +13,7 @@
 //! 5. closes with `Unauthorized` when the token expires.
 
 mod devices;
+mod ephemeral;
 mod files;
 mod http;
 mod keys;
@@ -31,8 +32,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::{Incoming, Outgoing};
-use teisync_foundation::{Clock, ErrorKind, SpaceId, Value};
+use teisync_client::{About, Incoming, Outgoing};
+use teisync_foundation::{Clock, ErrorKind, SpaceId, Value, fingerprint};
 use teisync_server_core::{KeyPosted, Pushed, Server, Session};
 use teisync_storage::SyncStore;
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -74,12 +75,13 @@ fn window_topic(tenant: teisync_foundation::TenantId, space: SpaceId, stream: &s
 #[derive(Default)]
 struct LiveWindows(HashMap<u64, LiveWindow>);
 
-/// A subscription's stream, its parameters, and the task forwarding its announcements.
-type LiveWindow = (String, BTreeMap<String, Value>, JoinHandle<()>);
+/// A subscription's stream, its parameters, the task forwarding its announcements, and the fingerprints of the
+/// records the device holds for it (so a new list sends only what changed).
+type LiveWindow = (String, BTreeMap<String, Value>, JoinHandle<()>, HashSet<u64>);
 
 impl Drop for LiveWindows {
     fn drop(&mut self) {
-        for (_, _, h) in self.0.values() {
+        for (_, _, h, _) in self.0.values() {
             h.abort();
         }
     }
@@ -120,7 +122,12 @@ impl Conn {
     }
 
     async fn error(&mut self, kind: ErrorKind, message: impl Into<String>) {
-        self.send(vec![Incoming::Error { kind, message: message.into() }]).await;
+        self.send(vec![Incoming::Error { kind, message: message.into(), about: None }]).await;
+    }
+
+    /// An error about one request; the connection stays open.
+    async fn error_about(&mut self, kind: ErrorKind, message: impl Into<String>, about: Option<About>) {
+        self.send(vec![Incoming::Error { kind, message: message.into(), about }]).await;
     }
 }
 
@@ -170,6 +177,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(SEND_QUEUE);
         let mut windows = LiveWindows::default();
+        let mut eph =
+            ephemeral::Ephemerals::new(self.bus.clone(), session.tenant, session.device, session.account, conn.epoch);
 
         // 3–5.
         let expires = tokio::time::Instant::now()
@@ -178,14 +187,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
-                    if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx).await {
+                    if !self.on_frame(&mut conn, &session, &bytes, &mut windows, &win_tx, &mut eph).await {
                         return;
                     }
                 }
                 Some(id) = win_rx.recv() => {
                     // The window was published again: send the new list.
-                    let Some((stream, params, _)) = windows.0.get(&id) else { continue };
-                    let Ok(reply) = self.server.subscribe(&session, id, stream, params).await else { continue };
+                    let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
+                    let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, have).await else {
+                        continue;
+                    };
+                    *have = listed.into_iter().collect();
                     if !conn.send(vec![reply]).await {
                         return;
                     }
@@ -258,6 +270,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         bytes: &[u8],
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
+        eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
         let msg = match decode_frame(bytes).map_err(|_| ()).and_then(|f| conn.codec.decode(f).map_err(|_| ())) {
             Ok(Some(ClientFrame::Msg(m))) => m,
@@ -271,20 +284,38 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return false;
             }
         };
+        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
+            return match self.server.ephemeral(session, space, &channel, payload, ttl_ms).await {
+                Ok((out, declared)) => {
+                    // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
+                    if eph.allow(space, &channel, declared.per_second) {
+                        eph.fan_out(space, out).await;
+                    }
+                    true
+                }
+                Err(e) => {
+                    conn.error_about(e.kind(), e.to_string(), Some(About::Ephemeral(space))).await;
+                    true
+                }
+            };
+        }
         let wanted = match &msg {
-            Outgoing::Subscribe { id, stream, params } => Some((*id, stream.clone(), params.clone())),
+            Outgoing::Subscribe { id, stream, params, have } => {
+                Some((*id, stream.clone(), params.clone(), have.iter().copied().collect::<HashSet<u64>>()))
+            }
             Outgoing::Unsubscribe { id } => {
-                if let Some((_, _, h)) = windows.0.remove(id) {
+                if let Some((_, _, h, _)) = windows.0.remove(id) {
                     h.abort();
                 }
                 None
             }
             _ => None,
         };
+        let about = msg.about();
         match self.server.handle(session, msg).await {
             Ok((replies, pushed)) => {
-                if let Some((id, stream, params)) = wanted
-                    && let Some(Incoming::Window { space, .. }) = replies.first()
+                if let Some((id, stream, params, mut have)) = wanted
+                    && let Some(Incoming::Window { space, records, .. }) = replies.first()
                     && !windows.0.contains_key(&id)
                     && let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, *space, &stream)).await
                 {
@@ -296,7 +327,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                             }
                         }
                     });
-                    windows.0.insert(id, (stream, params, h));
+                    // What it held plus what it just got: a superset of the list, replaced by the exact set later.
+                    have.extend(records.iter().filter_map(|r| postcard::to_allocvec(r).ok()).map(|b| fingerprint(&b)));
+                    windows.0.insert(id, (stream, params, h, have));
                 }
                 let ok = conn.send(replies).await;
                 if let Some(p) = pushed {
@@ -305,7 +338,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 ok
             }
             Err(e) => {
-                conn.error(e.kind(), e.to_string()).await;
+                conn.error_about(e.kind(), e.to_string(), about).await;
                 true
             }
         }
