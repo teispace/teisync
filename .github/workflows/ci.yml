@@ -33,7 +33,7 @@ jobs:
         run: |
           for f in "" ws files private ws,files ws,private files,private; do
             echo "::group::teisync features [$f]"
-            cargo clippy -p teisync --no-default-features ${f:+--features "$f"} -- -D warnings
+            cargo clippy -p teisync --no-default-features --features "bundled-sqlite${f:+,$f}" -- -D warnings
             echo "::endgroup::"
           done
 
