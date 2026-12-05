@@ -1,0 +1,28 @@
+# The schema the SDKs' record tests use: every field type and merge kind, and field names that are keywords in
+# Swift (`func`) and Kotlin (`val`).
+version = 3
+
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text", merge = "review" }
+distance_km = { tag = 2, type = "f64", merge = "max" }
+laps = { tag = 3, type = "i64", merge = "counter" }
+done = { tag = 4, type = "bool" }
+raw = { tag = 5, type = "bytes" }
+route_id = { tag = 6, type = "uuid" }
+rider = { tag = 7, type = "ref<rider_profile>" }
+photo = { tag = 8, type = "blob" }
+tags = { tag = 9, type = "set<text>" }
+splits = { tag = 10, type = "list<f64>" }
+notes = { tag = 11, type = "map<text>" }
+extra = { tag = 12, type = "any" }
+legs = { tag = 13, type = "list<list<i64>>" }
+
+[collections.rider_profile]
+id = 2
+fields = { func = { tag = 1, type = "text" }, val = { tag = 2, type = "i64" } }
+
+[collections.prefs]
+id = 3
+kind = "kv"
