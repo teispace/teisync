@@ -8,7 +8,7 @@ use teisync_foundation::{
     BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
     Value,
 };
-use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement, Tally};
 
 use crate::error::ProtoError;
 use crate::pb::{
@@ -303,8 +303,10 @@ impl From<FieldState> for FieldStateMsg {
                     .collect(),
                 resolved: Some(resolved.into()),
             }),
-            FieldState::Counter(deltas) => State::Counter(fs::Counter {
-                deltas: deltas
+            FieldState::Counter(t) => State::Counter(fs::Counter {
+                total: t.total,
+                deltas: t
+                    .recent
                     .into_iter()
                     .map(|(c, delta)| fs::Delta { change_id: c.as_bytes().to_vec(), delta })
                     .collect(),
@@ -350,12 +352,14 @@ impl TryFrom<FieldStateMsg> for FieldState {
                 // Absent from older writers: nothing resolved yet.
                 resolved: r.resolved.map(Stamp::try_from).transpose()?.unwrap_or_default(),
             },
-            State::Counter(c) => Self::Counter(
-                c.deltas
-                    .into_iter()
-                    .map(|d| Ok((change_id("Delta.change_id", &d.change_id)?, d.delta)))
-                    .collect::<Result<_, ProtoError>>()?,
-            ),
+            State::Counter(c) => {
+                // Through `add`, so a peer's oversized list folds the same way ours would.
+                let mut t = Tally { total: c.total, recent: BTreeMap::new() };
+                for d in c.deltas {
+                    t.add(change_id("Delta.change_id", &d.change_id)?, d.delta);
+                }
+                Self::Counter(t)
+            }
             State::Set(s) => {
                 let mut out = BTreeMap::new();
                 for e in s.elements {

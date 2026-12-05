@@ -8,7 +8,7 @@ use teisync_foundation::{
     BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp,
     Value,
 };
-use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement};
+use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SetElement, Tally};
 use teisync_proto::pb::{self, ChangeSetMsg, ErrorCode, Frame, OpMsg, RecordMsg, frame::Body};
 use teisync_proto::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ProtoError, decode_frame, encode_frame};
 
@@ -113,7 +113,7 @@ fn record_state_round_trips() {
             resolved: st(1, 3),
         },
     );
-    fields.insert(FieldTag(3), FieldState::Counter(BTreeMap::from([(c1, 4), (c2, -1)])));
+    fields.insert(FieldTag(3), FieldState::Counter(Tally { total: 7, recent: BTreeMap::from([(c1, 4), (c2, -1)]) }));
     let mut el = SetElement::new(&x);
     el.adds = BTreeSet::from([c1, c2]);
     el.removed = BTreeSet::from([ChangeId::from_bytes([3; 16])]);

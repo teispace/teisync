@@ -55,12 +55,60 @@ pub enum FieldState {
         /// whatever order they arrive.
         resolved: Stamp,
     },
-    /// `counter`: each change's delta, so a re-applied change counts once.
-    Counter(BTreeMap<ChangeId, i64>),
+    /// `counter`: a running total and the latest changes' deltas.
+    Counter(Tally),
     /// `set`: each element, keyed by its canonical encoding.
     Set(BTreeMap<Vec<u8>, SetElement>),
     /// `map`: each key's value (or deletion) and stamp.
     Map(BTreeMap<String, (Stamp, Option<Value>)>),
+}
+
+/// How many of a counter's latest changes keep their own delta. Older ones fold into the total, so a counter's
+/// state stays small however many adds it has seen (issue #83).
+pub const COUNTER_RECENT: usize = 64;
+
+/// A counter's state: the sum of folded deltas, plus the [`COUNTER_RECENT`] largest change ids with their deltas.
+///
+/// Every replica keeps the same largest ids, so states converge whatever order changes arrive in. A change that is
+/// still recent counts once if applied again; stores and the server apply each change once anyway (they dedupe by
+/// change id), so a folded change never comes back. A change older than every recent one (an offline device's,
+/// delivered late) is new and counts.
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Tally {
+    /// The sum of every folded delta.
+    pub total: i64,
+    /// The latest changes' deltas, by change id.
+    pub recent: BTreeMap<ChangeId, i64>,
+}
+
+impl Tally {
+    /// Counts `delta` from `change` once.
+    pub fn add(&mut self, change: ChangeId, delta: i64) {
+        if self.recent.contains_key(&change) {
+            return;
+        }
+        self.recent.insert(change, delta);
+        while self.recent.len() > COUNTER_RECENT {
+            if let Some((_, d)) = self.recent.pop_first() {
+                self.total = self.total.saturating_add(d);
+            }
+        }
+    }
+
+    /// Adds `delta` more to `change`, which this counter already counted (a second `add` to the field in the same
+    /// local transaction). Whether that change is still recent or already folded, the state ends as if the change
+    /// had carried the sum from the start.
+    pub fn bump(&mut self, change: ChangeId, delta: i64) {
+        match self.recent.get_mut(&change) {
+            Some(d) => *d = d.saturating_add(delta),
+            None => self.total = self.total.saturating_add(delta),
+        }
+    }
+
+    /// The counter's value.
+    pub fn value(&self) -> i64 {
+        self.recent.values().fold(self.total, |a, b| a.saturating_add(*b))
+    }
 }
 
 /// One element of a `set` field (observed-remove set).
@@ -151,7 +199,7 @@ impl FieldState {
     pub fn value(&self) -> Value {
         match self {
             Self::Register { value, .. } | Self::Review { value, .. } => value.clone(),
-            Self::Counter(d) => Value::I64(d.values().fold(0i64, |a, b| a.saturating_add(*b))),
+            Self::Counter(t) => Value::I64(t.value()),
             Self::Set(m) => Value::List(m.values().filter(|e| e.present()).map(|e| e.value.clone()).collect()),
             Self::Map(m) => Value::Map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()),
         }

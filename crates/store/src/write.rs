@@ -6,7 +6,7 @@ use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, St
 use teisync_merge::{FieldState, MutationCall, Op};
 use teisync_schema::{Collection, CollectionKind, Schema};
 
-use crate::store::{apply_visible, load_visible};
+use crate::store::{apply_visible, flush_visible, load_visible};
 use crate::{ChangeTags, StoreError};
 
 /// Writes in one transaction of one space. Made by [`crate::Store::write`].
@@ -70,9 +70,9 @@ impl<'a> Writer<'a> {
     }
 
     fn push(&mut self, op: Op) -> Result<(), StoreError> {
-        // A counter holds one delta per change (so a change counts once), so a second `add` to the same field in
-        // this transaction joins the latest earlier write to it (an `add`, or the value a create gave it). The
-        // visible state gets the sum, as every other device will.
+        // A counter counts each change once, so a second `add` to the same field in this transaction joins the
+        // latest earlier write to it (an `add`, or the value a create gave it). The visible state ends as every
+        // other device's will: as if the change had carried the sum.
         if let Op::Add { coll, rec, tag, delta } = op {
             let earlier = self.ops.iter_mut().rev().find_map(|o| match o {
                 Op::Add { coll: c, rec: r, tag: t, delta: d } if *c == coll && *r == rec && *t == tag => Some(d),
@@ -84,16 +84,12 @@ impl<'a> Writer<'a> {
             });
             if let Some(d) = earlier {
                 *d = d.saturating_add(delta);
-                let summed = Op::Add { coll, rec, tag, delta: *d };
-                return apply_visible(
-                    self.conn,
-                    self.schema,
-                    self.space,
-                    &summed,
-                    self.stamp,
-                    self.change,
-                    &mut self.tags,
-                );
+                if let Some(mut r) = load_visible(self.conn, self.schema, self.space, coll, rec)? {
+                    r.bump_counter(tag, self.change, delta);
+                    flush_visible(self.conn, self.schema, self.space, &r)?;
+                }
+                self.tags.record(self.space, coll, rec);
+                return Ok(());
             }
         }
         apply_visible(self.conn, self.schema, self.space, &op, self.stamp, self.change, &mut self.tags)?;
