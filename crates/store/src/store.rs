@@ -584,7 +584,10 @@ pub(crate) fn flush_visible(
     }
     let marks = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
     conn.execute(
-        &format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})", cols.join(", ")),
+        &format!(
+            "INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})",
+            cols.iter().map(|c| sqlite::quote(c)).collect::<Vec<_>>().join(", ")
+        ),
         rusqlite::params_from_iter(vals),
     )?;
     Ok(())
