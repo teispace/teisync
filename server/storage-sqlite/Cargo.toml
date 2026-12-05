@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
 teisync-foundation.workspace = true
 teisync-storage.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
