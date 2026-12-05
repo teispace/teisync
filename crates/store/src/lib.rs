@@ -20,6 +20,6 @@ mod write;
 
 pub use error::StoreError;
 pub use read::Row;
-pub use store::Store;
+pub use store::{Quarantined, Store};
 pub use tags::ChangeTags;
 pub use write::Writer;
