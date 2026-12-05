@@ -30,6 +30,22 @@ fn method_ids_are_frozen() {
         (Method::Status, 10),
         (Method::Changes, 11),
         (Method::Close, 12),
+        (Method::Subscribe, 13),
+        (Method::Refresh, 14),
+        (Method::Unsubscribe, 15),
+        (Method::Window, 16),
+        (Method::Attach, 17),
+        (Method::Fetch, 18),
+        (Method::UploadState, 19),
+        (Method::AccountCard, 20),
+        (Method::Members, 21),
+        (Method::HasKey, 22),
+        (Method::CreatePrivateSpace, 23),
+        (Method::StartPrivateSpace, 24),
+        (Method::AddMember, 25),
+        (Method::RemoveMember, 26),
+        (Method::DeriveId, 27),
+        (Method::KvEntries, 28),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");
@@ -53,4 +69,11 @@ fn a_write_round_trips() {
     assert_eq!(back, req);
     let err = pb::Error::new(ErrorKind::NotFound, "no such note");
     assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+#[test]
+fn roles_are_the_membership_logs() {
+    assert_eq!(pb::Role::Admin as i32, 1);
+    assert_eq!(pb::Role::Writer as i32, 2);
+    assert_eq!(pb::Role::Reader as i32, 3);
 }

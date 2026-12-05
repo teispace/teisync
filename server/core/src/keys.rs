@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountCard, KeyPayload};
 use teisync_crypto::membership::{Action, Log};
+use teisync_crypto::recovery::Envelope;
 use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_storage::{
     KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, SpaceMode, StoreError, SyncStore,
@@ -45,6 +46,17 @@ pub struct KeyPosted {
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
     CoreError::Refused(kind, why.into())
+}
+
+/// The largest recovery envelope a server keeps (a code envelope is about 170 bytes).
+pub const MAX_ENVELOPE_BYTES: usize = 1024;
+
+/// A recovery method's name: 1 to 32 of `a-z`, `0-9` and `-` (`code`, `passkey`, …).
+fn check_method(method: &str) -> Result<(), CoreError> {
+    let ok = !method.is_empty()
+        && method.len() <= 32
+        && method.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok { Ok(()) } else { Err(invalid("a recovery method is 1 to 32 of a-z, 0-9 and -")) }
 }
 
 fn invalid(why: impl Into<String>) -> CoreError {
@@ -76,6 +88,39 @@ impl<S: SyncStore> Server<S> {
         } else {
             Err(refused(ErrorKind::Forbidden, "register a device first: the card must match the account's identity"))
         }
+    }
+
+    /// Stores `account`'s recovery envelope for `method` (postcard bytes of a signed `Envelope`, design §7.4). The
+    /// envelope must be signed by the account's pinned identity; the server can't open it.
+    pub async fn set_recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
+        envelope: &[u8],
+    ) -> Result<(), CoreError> {
+        check_method(method)?;
+        if envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "a recovery envelope is at most 1 KiB"));
+        }
+        let env =
+            Envelope::from_bytes(envelope).map_err(|_| invalid("recovery envelope: the signature doesn't verify"))?;
+        if self.store.recovery_set(tenant, account, env.account().0, method, envelope.to_vec()).await? {
+            Ok(())
+        } else {
+            Err(refused(ErrorKind::Forbidden, "the envelope must be signed by the account's identity"))
+        }
+    }
+
+    /// `account`'s recovery envelope for `method`, if it stored one.
+    pub async fn recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        check_method(method)?;
+        Ok(self.store.recovery(tenant, account, method).await?)
     }
 
     /// An account's card, if it published one.

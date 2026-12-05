@@ -116,6 +116,134 @@ public enum Method
    * <code>METHOD_CLOSE = 12;</code>
    */
   METHOD_CLOSE(12),
+  /**
+   * <pre>
+   * SubscribeRequest -&gt; SubscribeReply. Windows (design §6.4).
+   * </pre>
+   *
+   * <code>METHOD_SUBSCRIBE = 13;</code>
+   */
+  METHOD_SUBSCRIBE(13),
+  /**
+   * <pre>
+   * RefreshRequest -&gt; RefreshReply.
+   * </pre>
+   *
+   * <code>METHOD_REFRESH = 14;</code>
+   */
+  METHOD_REFRESH(14),
+  /**
+   * <pre>
+   * UnsubscribeRequest -&gt; UnsubscribeReply.
+   * </pre>
+   *
+   * <code>METHOD_UNSUBSCRIBE = 15;</code>
+   */
+  METHOD_UNSUBSCRIBE(15),
+  /**
+   * <pre>
+   * WindowRequest -&gt; WindowReply.
+   * </pre>
+   *
+   * <code>METHOD_WINDOW = 16;</code>
+   */
+  METHOD_WINDOW(16),
+  /**
+   * <pre>
+   * AttachRequest -&gt; AttachReply. Files (design §9); needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH = 17;</code>
+   */
+  METHOD_ATTACH(17),
+  /**
+   * <pre>
+   * FetchRequest -&gt; FetchReply. May download.
+   * </pre>
+   *
+   * <code>METHOD_FETCH = 18;</code>
+   */
+  METHOD_FETCH(18),
+  /**
+   * <pre>
+   * UploadStateRequest -&gt; UploadStateReply.
+   * </pre>
+   *
+   * <code>METHOD_UPLOAD_STATE = 19;</code>
+   */
+  METHOD_UPLOAD_STATE(19),
+  /**
+   * <pre>
+   * AccountCardRequest -&gt; AccountCardReply. Private spaces (design §7); need OpenRequest.account_root.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_CARD = 20;</code>
+   */
+  METHOD_ACCOUNT_CARD(20),
+  /**
+   * <pre>
+   * MembersRequest -&gt; MembersReply.
+   * </pre>
+   *
+   * <code>METHOD_MEMBERS = 21;</code>
+   */
+  METHOD_MEMBERS(21),
+  /**
+   * <pre>
+   * HasKeyRequest -&gt; HasKeyReply.
+   * </pre>
+   *
+   * <code>METHOD_HAS_KEY = 22;</code>
+   */
+  METHOD_HAS_KEY(22),
+  /**
+   * <pre>
+   * CreatePrivateSpaceRequest -&gt; CreatePrivateSpaceReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_PRIVATE_SPACE = 23;</code>
+   */
+  METHOD_CREATE_PRIVATE_SPACE(23),
+  /**
+   * <pre>
+   * StartPrivateSpaceRequest -&gt; StartPrivateSpaceReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_START_PRIVATE_SPACE = 24;</code>
+   */
+  METHOD_START_PRIVATE_SPACE(24),
+  /**
+   * <pre>
+   * AddMemberRequest -&gt; AddMemberReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ADD_MEMBER = 25;</code>
+   */
+  METHOD_ADD_MEMBER(25),
+  /**
+   * <pre>
+   * RemoveMemberRequest -&gt; RemoveMemberReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_REMOVE_MEMBER = 26;</code>
+   */
+  METHOD_REMOVE_MEMBER(26),
+  /**
+   * <pre>
+   * DeriveIdRequest -&gt; DeriveIdReply. Ids every device derives the same way.
+   * </pre>
+   *
+   * <code>METHOD_DERIVE_ID = 27;</code>
+   */
+  METHOD_DERIVE_ID(27),
+  /**
+   * <pre>
+   * KvEntriesRequest -&gt; KvEntriesReply.
+   * </pre>
+   *
+   * <code>METHOD_KV_ENTRIES = 28;</code>
+   */
+  METHOD_KV_ENTRIES(28),
   UNRECOGNIZED(-1),
   ;
 
@@ -219,6 +347,134 @@ public enum Method
    * <code>METHOD_CLOSE = 12;</code>
    */
   public static final int METHOD_CLOSE_VALUE = 12;
+  /**
+   * <pre>
+   * SubscribeRequest -&gt; SubscribeReply. Windows (design §6.4).
+   * </pre>
+   *
+   * <code>METHOD_SUBSCRIBE = 13;</code>
+   */
+  public static final int METHOD_SUBSCRIBE_VALUE = 13;
+  /**
+   * <pre>
+   * RefreshRequest -&gt; RefreshReply.
+   * </pre>
+   *
+   * <code>METHOD_REFRESH = 14;</code>
+   */
+  public static final int METHOD_REFRESH_VALUE = 14;
+  /**
+   * <pre>
+   * UnsubscribeRequest -&gt; UnsubscribeReply.
+   * </pre>
+   *
+   * <code>METHOD_UNSUBSCRIBE = 15;</code>
+   */
+  public static final int METHOD_UNSUBSCRIBE_VALUE = 15;
+  /**
+   * <pre>
+   * WindowRequest -&gt; WindowReply.
+   * </pre>
+   *
+   * <code>METHOD_WINDOW = 16;</code>
+   */
+  public static final int METHOD_WINDOW_VALUE = 16;
+  /**
+   * <pre>
+   * AttachRequest -&gt; AttachReply. Files (design §9); needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH = 17;</code>
+   */
+  public static final int METHOD_ATTACH_VALUE = 17;
+  /**
+   * <pre>
+   * FetchRequest -&gt; FetchReply. May download.
+   * </pre>
+   *
+   * <code>METHOD_FETCH = 18;</code>
+   */
+  public static final int METHOD_FETCH_VALUE = 18;
+  /**
+   * <pre>
+   * UploadStateRequest -&gt; UploadStateReply.
+   * </pre>
+   *
+   * <code>METHOD_UPLOAD_STATE = 19;</code>
+   */
+  public static final int METHOD_UPLOAD_STATE_VALUE = 19;
+  /**
+   * <pre>
+   * AccountCardRequest -&gt; AccountCardReply. Private spaces (design §7); need OpenRequest.account_root.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_CARD = 20;</code>
+   */
+  public static final int METHOD_ACCOUNT_CARD_VALUE = 20;
+  /**
+   * <pre>
+   * MembersRequest -&gt; MembersReply.
+   * </pre>
+   *
+   * <code>METHOD_MEMBERS = 21;</code>
+   */
+  public static final int METHOD_MEMBERS_VALUE = 21;
+  /**
+   * <pre>
+   * HasKeyRequest -&gt; HasKeyReply.
+   * </pre>
+   *
+   * <code>METHOD_HAS_KEY = 22;</code>
+   */
+  public static final int METHOD_HAS_KEY_VALUE = 22;
+  /**
+   * <pre>
+   * CreatePrivateSpaceRequest -&gt; CreatePrivateSpaceReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_PRIVATE_SPACE = 23;</code>
+   */
+  public static final int METHOD_CREATE_PRIVATE_SPACE_VALUE = 23;
+  /**
+   * <pre>
+   * StartPrivateSpaceRequest -&gt; StartPrivateSpaceReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_START_PRIVATE_SPACE = 24;</code>
+   */
+  public static final int METHOD_START_PRIVATE_SPACE_VALUE = 24;
+  /**
+   * <pre>
+   * AddMemberRequest -&gt; AddMemberReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ADD_MEMBER = 25;</code>
+   */
+  public static final int METHOD_ADD_MEMBER_VALUE = 25;
+  /**
+   * <pre>
+   * RemoveMemberRequest -&gt; RemoveMemberReply. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_REMOVE_MEMBER = 26;</code>
+   */
+  public static final int METHOD_REMOVE_MEMBER_VALUE = 26;
+  /**
+   * <pre>
+   * DeriveIdRequest -&gt; DeriveIdReply. Ids every device derives the same way.
+   * </pre>
+   *
+   * <code>METHOD_DERIVE_ID = 27;</code>
+   */
+  public static final int METHOD_DERIVE_ID_VALUE = 27;
+  /**
+   * <pre>
+   * KvEntriesRequest -&gt; KvEntriesReply.
+   * </pre>
+   *
+   * <code>METHOD_KV_ENTRIES = 28;</code>
+   */
+  public static final int METHOD_KV_ENTRIES_VALUE = 28;
 
 
   @java.lang.Override
@@ -254,6 +510,22 @@ public enum Method
       case 10: return METHOD_STATUS;
       case 11: return METHOD_CHANGES;
       case 12: return METHOD_CLOSE;
+      case 13: return METHOD_SUBSCRIBE;
+      case 14: return METHOD_REFRESH;
+      case 15: return METHOD_UNSUBSCRIBE;
+      case 16: return METHOD_WINDOW;
+      case 17: return METHOD_ATTACH;
+      case 18: return METHOD_FETCH;
+      case 19: return METHOD_UPLOAD_STATE;
+      case 20: return METHOD_ACCOUNT_CARD;
+      case 21: return METHOD_MEMBERS;
+      case 22: return METHOD_HAS_KEY;
+      case 23: return METHOD_CREATE_PRIVATE_SPACE;
+      case 24: return METHOD_START_PRIVATE_SPACE;
+      case 25: return METHOD_ADD_MEMBER;
+      case 26: return METHOD_REMOVE_MEMBER;
+      case 27: return METHOD_DERIVE_ID;
+      case 28: return METHOD_KV_ENTRIES;
       default: return null;
     }
   }

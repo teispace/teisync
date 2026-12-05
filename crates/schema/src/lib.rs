@@ -10,5 +10,5 @@ mod model;
 mod parse;
 pub mod sqlite;
 
-pub use model::{Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
+pub use model::{Channel, Collection, CollectionKind, Field, FieldType, Load, Privacy, Schema, UploadMode};
 pub use parse::SchemaError;

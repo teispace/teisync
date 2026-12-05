@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{ADMIN, TENANT, eventually, http, token};
-use teisync::{Client, Config, Schema, SpaceId, SyncStatus, Value, WsTransport};
+use teisync::{Client, Config, Schema, SpaceId, SpaceMode, SyncStatus, Value, WsTransport};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -40,6 +40,14 @@ async fn a_refusal_fails_one_request_not_the_connection() {
     .unwrap();
     c.start();
     c.status().wait_for(|s| *s == SyncStatus::Live).await.unwrap();
+
+    // The handshake told the device its account and its spaces, readable offline.
+    let mut granted: Vec<_> = c.spaces().unwrap().into_iter().map(|g| (g.space, g.kind, g.mode, g.role)).collect();
+    granted.sort_by_key(|g| g.0);
+    let mut want = vec![(kept, "club".into(), SpaceMode::Readable, 2), (left, "club".into(), SpaceMode::Readable, 2)];
+    want.sort_by_key(|g| g.0);
+    assert_eq!(granted, want);
+    assert!(c.account().unwrap().is_some());
 
     // Removed from one space while connected.
     let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"rider-1","role":2,"removed":true}}]}}"#);

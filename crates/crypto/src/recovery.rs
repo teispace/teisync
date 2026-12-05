@@ -100,9 +100,27 @@ impl Envelope {
         Ok(Self { sig: keys.sign("recovery", &bytes), body })
     }
 
+    /// The envelope's bytes, to store on a server.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("envelope"))
+    }
+
+    /// An envelope from its bytes, its signature checked.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let env: Self = postcard::from_bytes(bytes).map_err(|_| CryptoError::Malformed("envelope"))?;
+        env.verify()?;
+        Ok(env)
+    }
+
     /// The account this envelope recovers.
     pub fn account(&self) -> SignPublic {
         self.body.account
+    }
+
+    /// Checks the envelope is signed by the account it names (what a server can check without the secret).
+    pub fn verify(&self) -> Result<(), CryptoError> {
+        let bytes = postcard::to_stdvec(&self.body).map_err(|_| CryptoError::Malformed("envelope"))?;
+        verify(&self.body.account, "recovery", &bytes, &self.sig)
     }
 
     /// Opens with the code and returns the account keys, checking they match the signed account.
@@ -138,6 +156,11 @@ mod tests {
         let back = env.open(&RecoveryCode::parse(&shown).unwrap()).unwrap();
         assert_eq!(back.identity_public(), keys.identity_public());
         assert_eq!(env.open(&RecoveryCode::generate().unwrap()).unwrap_err(), CryptoError::Decrypt);
+        env.verify().unwrap();
+        assert_eq!(Envelope::from_bytes(&env.to_bytes().unwrap()).unwrap(), env);
+        let mut forged = env.clone();
+        forged.body.account = AccountKeys::generate().unwrap().identity_public();
+        assert!(forged.verify().is_err(), "another account's name on it");
         assert!(!format!("{code:?}").contains(&shown));
     }
 }

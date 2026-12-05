@@ -1,6 +1,8 @@
 //! Conversions between `teisync.client.v1` messages and the engine's types. Pure and safe.
 
-use teisync::{ChangeTags, RecordId, Row, Schema, SpaceId, SyncStatus, Value};
+use std::collections::BTreeMap;
+
+use teisync::{AccountId, ChangeTags, RecordId, Row, Schema, SpaceId, SyncStatus, UploadState, Value, Window, keys};
 use teisync_client_proto::ValueMsg;
 use teisync_client_proto::pb::{self, write_op};
 use teisync_foundation::ErrorKind;
@@ -21,6 +23,31 @@ pub(crate) fn space(bytes: &[u8]) -> Result<SpaceId, Fail> {
 /// A 16-byte record id.
 pub(crate) fn record(bytes: &[u8]) -> Result<RecordId, Fail> {
     RecordId::from_slice(bytes).ok_or_else(|| invalid(format!("record id has {} bytes, expected 16", bytes.len())))
+}
+
+/// A 16-byte account id.
+pub(crate) fn account(bytes: &[u8]) -> Result<AccountId, Fail> {
+    AccountId::from_slice(bytes).ok_or_else(|| invalid(format!("account has {} bytes, expected 16", bytes.len())))
+}
+
+/// Exactly `N` bytes, such as a 32-byte key.
+pub(crate) fn array<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], Fail> {
+    bytes.try_into().map_err(|_| invalid(format!("{what} has {} bytes, expected {N}", bytes.len())))
+}
+
+/// A member role for the membership log.
+pub(crate) fn role(role: i32) -> Result<u16, Fail> {
+    match pb::Role::try_from(role) {
+        Ok(pb::Role::Admin) => Ok(keys::ROLE_ADMIN),
+        Ok(pb::Role::Writer) => Ok(keys::ROLE_WRITER),
+        Ok(pb::Role::Reader) => Ok(keys::ROLE_READER),
+        Ok(pb::Role::Unspecified) | Err(_) => Err(invalid(format!("role {role} is not admin, writer or reader"))),
+    }
+}
+
+/// Values by name, such as a subscription's parameters.
+pub(crate) fn params(map: BTreeMap<String, ValueMsg>) -> Result<BTreeMap<String, Value>, Fail> {
+    map.into_iter().map(|(k, v)| Ok((k, value(Some(v))?))).collect()
 }
 
 /// A value; an absent message is `Null`.
@@ -96,6 +123,41 @@ pub(crate) fn row(r: Row) -> pb::Row {
         created_hlc: r.created.map_or(0, |s| s.hlc.as_u64()),
         updated_hlc: r.updated.hlc.as_u64(),
     }
+}
+
+/// A window for the wire.
+pub(crate) fn window(w: Window) -> pb::Window {
+    pb::Window {
+        id: w.id,
+        stream: w.stream,
+        params: w.params.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        space: w.space.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+        list_version: w.list_version,
+        updated_ms: w.updated_ms,
+        error: w.error,
+        rows: w.rows.into_iter().map(row).collect(),
+    }
+}
+
+/// An upload's state for the wire.
+pub(crate) fn upload_state(s: UploadState) -> pb::UploadState {
+    let (phase, attempts, error) = match s {
+        UploadState::Queued { attempts, error } => (pb::UploadPhase::Queued, attempts, error),
+        UploadState::Done => (pb::UploadPhase::Done, 0, None),
+        UploadState::Failed(why) => (pb::UploadPhase::Failed, 0, Some(why)),
+    };
+    pb::UploadState { phase: phase.into(), attempts, error }
+}
+
+/// A member of a private space for the wire. Roles keep their number, known to this library or not.
+pub(crate) fn member(identity: keys::SignPublic, m: keys::Member) -> pb::Member {
+    pb::Member { identity: identity.0.to_vec(), box_key: m.boxk.0.to_vec(), role: i32::from(m.role) }
+}
+
+/// An account card for the wire.
+pub(crate) fn card(card: &keys::AccountCard) -> Result<pb::AccountCardReply, Fail> {
+    let bytes = card.to_bytes().map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
+    Ok(pb::AccountCardReply { card: bytes, identity: card.identity().0.to_vec() })
 }
 
 /// The sync status for the wire.
