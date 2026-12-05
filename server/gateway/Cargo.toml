@@ -22,6 +22,7 @@ teisync-proto.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
 teisync-wire.workspace = true
+postcard.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net"] }
 
 [dev-dependencies]

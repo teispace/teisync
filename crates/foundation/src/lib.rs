@@ -5,15 +5,19 @@
 //! cursor is opaque versioned bytes. Changing any of them needs a new format version and a migration.
 
 mod cursor;
+mod digest;
 mod error;
 mod hlc;
 mod ids;
 mod seq;
+mod space;
 mod value;
 
 pub use cursor::{Cursor, CursorError};
+pub use digest::fingerprint;
 pub use error::ErrorKind;
 pub use hlc::{Clock, Hlc, HlcClock, HlcError, MAX_DRIFT_MS, Stamp, SystemClock, within_drift};
 pub use ids::{AccountId, ChangeId, CollectionId, DeviceId, FieldTag, IdParseError, RecordId, SpaceId, TenantId};
 pub use seq::{DeviceSeq, Seq};
+pub use space::{SpaceGrant, SpaceMode, SpaceStatus};
 pub use value::{BlobRefBytes, Value};
