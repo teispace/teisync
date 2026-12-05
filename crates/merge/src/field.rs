@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use teisync_foundation::{ChangeId, Stamp, Value};
 
 /// How concurrent writes to a field combine. Declared per field in the schema; never changed in place.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum MergeKind {
     /// Highest stamp wins.
@@ -32,7 +32,7 @@ pub enum MergeKind {
 }
 
 /// A field's merged state: enough to merge any later write without the history.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum FieldState {
     /// `lww`, `max`, `min`, `order`, `ref`, `immutable`: one value and the stamp that set it.
     Register {

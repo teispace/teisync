@@ -1,0 +1,37 @@
+//! What a commit changed, for live queries.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use teisync_foundation::{CollectionId, RecordId, SpaceId};
+
+/// The records and kv collections one commit changed.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct ChangeTags {
+    /// Changed records by space and collection.
+    pub records: BTreeMap<(SpaceId, CollectionId), BTreeSet<RecordId>>,
+    /// kv collections with changed entries, by space.
+    pub kv: BTreeSet<(SpaceId, CollectionId)>,
+}
+
+impl ChangeTags {
+    /// Whether nothing changed.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.kv.is_empty()
+    }
+
+    /// Whether a collection of a space changed (a watched list re-runs when this is true).
+    pub fn touches(&self, space: SpaceId, coll: CollectionId) -> bool {
+        self.records.contains_key(&(space, coll)) || self.kv.contains(&(space, coll))
+    }
+
+    pub(crate) fn record(&mut self, space: SpaceId, coll: CollectionId, rec: RecordId) {
+        self.records.entry((space, coll)).or_default().insert(rec);
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        for (k, v) in other.records {
+            self.records.entry(k).or_default().extend(v);
+        }
+        self.kv.extend(other.kv);
+    }
+}

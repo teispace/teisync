@@ -4,7 +4,7 @@
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SpaceId, Value};
 
 /// A named, versioned intent (`ride.finish@2`) that a server re-runs in readable and server spaces.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MutationCall {
     /// The mutation's name, such as `ride.finish`.
     pub name: String,
@@ -21,7 +21,7 @@ pub struct MutationCall {
 ///
 /// Fields: `coll` is the collection, `rec` the record, `tag` the field, `value`/`elem`/`delta`/`key` the
 /// argument, and `observed` the add changes a remove had seen.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 #[allow(missing_docs)] // the fields are described once above
 pub enum Op {
@@ -101,7 +101,7 @@ impl Op {
 }
 
 /// One local transaction's changes to one space.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChangeSet {
     /// Random; the idempotency key.
     pub change_id: ChangeId,

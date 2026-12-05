@@ -1,0 +1,21 @@
+[package]
+name = "teisync-store"
+description = "teisync's device store: typed SQLite tables, the durable outbox, confirmed base plus pending overlay, kv collections and change tags for live queries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+postcard.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teisync-foundation.workspace = true
+teisync-merge.workspace = true
+teisync-schema.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

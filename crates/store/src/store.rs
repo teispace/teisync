@@ -1,0 +1,595 @@
+//! The store: opening, the write path, applying server results, and rebuilding records.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use teisync_foundation::{ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, Stamp};
+use teisync_merge::{ChangeSet, KvEntry, Op, Record};
+use teisync_schema::{CollectionKind, Schema, sqlite};
+
+use crate::codec::{dec, enc, to_column};
+use crate::tags::ChangeTags;
+use crate::write::Writer;
+use crate::{StoreError, engine};
+
+type Listener = Box<dyn Fn(&ChangeTags) + Send>;
+
+/// One account's local database.
+pub struct Store {
+    pub(crate) conn: Connection,
+    pub(crate) schema: Arc<Schema>,
+    device: DeviceId,
+    clock: HlcClock,
+    wall: Arc<dyn Clock>,
+    listeners: Vec<Listener>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").field("device", &self.device).finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Opens (or creates) the database at `path` for `schema`.
+    pub fn open(path: impl AsRef<Path>, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
+        Self::with_connection(Connection::open(path)?, schema, wall)
+    }
+
+    /// An in-memory database (tests, the simulator).
+    pub fn open_in_memory(schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
+        Self::with_connection(Connection::open_in_memory()?, schema, wall)
+    }
+
+    fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
+        engine::prepare(&conn, &schema)?;
+        let device = if let Some(b) = meta(&conn, "device_id")? {
+            DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
+        } else {
+            let d = DeviceId::new_random();
+            set_meta(&conn, "device_id", d.as_bytes())?;
+            d
+        };
+        let clock = match meta(&conn, "hlc")? {
+            Some(b) => dec::<(u64, i64)>(&b).map(|(h, o)| HlcClock::resume(teisync_foundation::Hlc::from_u64(h), o))?,
+            None => HlcClock::new(),
+        };
+        Ok(Self { conn, schema, device, clock, wall, listeners: Vec::new() })
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.wall.now_ms()
+    }
+
+    /// This install's device id.
+    pub fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The schema.
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Calls `f` after every commit that changed data.
+    pub fn on_change(&mut self, f: impl Fn(&ChangeTags) + Send + 'static) {
+        self.listeners.push(Box::new(f));
+    }
+
+    /// Learns the server's time (sent with every server response) so local stamps stay within the drift bound.
+    pub fn set_server_time(&mut self, server_ms: u64) {
+        self.clock.set_server_time(server_ms, self.wall.now_ms());
+    }
+
+    fn notify(&self, tags: &ChangeTags) {
+        if !tags.is_empty() {
+            for l in &self.listeners {
+                l(tags);
+            }
+        }
+    }
+
+    /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit.
+    /// Returns `f`'s result and the change id (`None` when `f` changed nothing).
+    pub fn write<R>(
+        &mut self,
+        space: SpaceId,
+        f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
+    ) -> Result<(R, Option<ChangeId>), StoreError> {
+        let hlc = self.clock.now(self.wall.now_ms());
+        let stamp = Stamp::new(hlc, self.device);
+        let change = ChangeId::new_random();
+        let tx = self.conn.transaction()?;
+        let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
+        let out = f(&mut w)?;
+        let (mut ops, mutation, tags) = w.finish();
+        if ops.is_empty() && mutation.is_none() {
+            return Ok((out, None));
+        }
+        tx.execute("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
+        let (device_seq, applied): (i64, i64) = tx.query_row(
+            "UPDATE _ts_space SET device_seq = device_seq + 1 WHERE space = ?1 RETURNING device_seq, applied_seq",
+            [space.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut cs = ChangeSet {
+            change_id: change,
+            space_id: space,
+            device_id: self.device,
+            device_seq: DeviceSeq(device_seq as u64),
+            base_seq: Seq(applied as u64),
+            hlc,
+            schema: self.schema.version,
+            mutation,
+            ops: std::mem::take(&mut ops),
+        };
+        cs.squash_adds();
+        tx.execute(
+            "INSERT INTO _ts_outbox (change_id, space, body) VALUES (?1, ?2, ?3)",
+            params![change.as_bytes(), space.as_bytes(), enc(&cs)?],
+        )?;
+        save_clock(&tx, &self.clock)?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok((out, Some(change)))
+    }
+
+    /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the
+    /// base; others apply to both base and visible state. Already-applied changes are skipped.
+    pub fn apply_remote(&mut self, space: SpaceId, changes: &[(Seq, ChangeSet)]) -> Result<ChangeTags, StoreError> {
+        self.apply_changes(space, changes, true)
+    }
+
+    /// `advance`: the changes come from the ordered stream, so the applied seq moves. An ack doesn't move it: the
+    /// stream may still hold earlier changes from other devices.
+    fn apply_changes(
+        &mut self,
+        space: SpaceId,
+        changes: &[(Seq, ChangeSet)],
+        advance: bool,
+    ) -> Result<ChangeTags, StoreError> {
+        let wall = self.wall.now_ms();
+        let tx = self.conn.transaction()?;
+        let mut tags = ChangeTags::default();
+        for (seq, cs) in changes {
+            // The server already checked drift; a far-ahead stamp just doesn't move our clock.
+            let _ = self.clock.observe(cs.hlc, wall);
+            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance)?);
+        }
+        save_clock(&tx, &self.clock)?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(tags)
+    }
+
+    /// The server accepted one of our changes at `seq` (from `PushResult`).
+    pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
+        let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
+        self.apply_changes(space, &[(seq, cs)], false).map(|_| ())
+    }
+
+    /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
+    pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
+        let tx = self.conn.transaction()?;
+        let Some((space, cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
+        tx.execute("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
+        )?;
+        let tags = rebuild(&tx, &self.schema, space, &cs.ops)?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(tags)
+    }
+
+    /// The server accepted one of our changes at `seq` but replaced its ops with its own (a re-run mutation).
+    pub fn rewritten(&mut self, change: ChangeId, seq: Seq, ops: Vec<Op>) -> Result<ChangeTags, StoreError> {
+        let tx = self.conn.transaction()?;
+        let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
+        tx.execute("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        let mut touched = std::mem::replace(&mut cs.ops, ops);
+        let stamp = Stamp::new(cs.hlc, cs.device_id);
+        for op in &cs.ops {
+            apply_base(&tx, &self.schema, space, op, stamp, cs.change_id)?;
+        }
+        mark_applied(&tx, space, change, seq, false)?;
+        touched.extend(cs.ops);
+        let tags = rebuild(&tx, &self.schema, space, &touched)?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(tags)
+    }
+
+    /// Up to `limit` pending change sets of `space`, oldest first (upload is FIFO per space).
+    pub fn pending(&self, space: SpaceId, limit: usize) -> Result<Vec<ChangeSet>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n LIMIT ?2")?;
+        let rows = st.query_map(params![space.as_bytes(), limit as i64], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| dec(&b?)).collect()
+    }
+
+    /// Spaces with pending changes.
+    pub fn pending_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT DISTINCT space FROM _ts_outbox")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
+    }
+
+    /// Changes the server refused: (change, code, message).
+    pub fn couldnt_sync(&self) -> Result<Vec<(ChangeSet, String, String)>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT body, code, message FROM _ts_couldnt_sync")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.map(|r| {
+            let (b, c, m) = r?;
+            Ok((dec(&b)?, c, m))
+        })
+        .collect()
+    }
+
+    /// The highest server seq applied in `space`.
+    pub fn applied_seq(&self, space: SpaceId) -> Result<Seq, StoreError> {
+        let v: Option<i64> = self
+            .conn
+            .query_row("SELECT applied_seq FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .optional()?;
+        Ok(Seq(v.unwrap_or(0) as u64))
+    }
+
+    /// The stored cursor of `space` (opaque).
+    pub fn cursor(&self, space: SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT cursor FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Stores the cursor of `space`.
+    pub fn set_cursor(&mut self, space: SpaceId, cursor: &[u8]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO _ts_space (space, cursor) VALUES (?1, ?2) ON CONFLICT(space) DO UPDATE SET cursor = ?2",
+            params![space.as_bytes(), cursor],
+        )?;
+        Ok(())
+    }
+}
+
+fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
+    set_meta(conn, "hlc", &enc(&(clock.last().as_u64(), clock.offset_ms()))?)
+}
+
+fn meta(conn: &Connection, k: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn.query_row("SELECT v FROM _ts_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
+}
+
+fn set_meta(conn: &Connection, k: &str, v: &[u8]) -> Result<(), StoreError> {
+    conn.execute("INSERT OR REPLACE INTO _ts_meta (k, v) VALUES (?1, ?2)", params![k, v])?;
+    Ok(())
+}
+
+fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
+    let body: Option<Vec<u8>> = conn
+        .query_row("SELECT body FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0))
+        .optional()?;
+    body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
+}
+
+fn mark_applied(
+    conn: &Connection,
+    space: SpaceId,
+    change: ChangeId,
+    seq: Seq,
+    advance: bool,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO _ts_applied (change_id, space, seq) VALUES (?1, ?2, ?3)",
+        params![change.as_bytes(), space.as_bytes(), seq.0 as i64],
+    )?;
+    if advance {
+        advance_seq(conn, space, seq)?;
+    }
+    Ok(())
+}
+
+fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO _ts_space (space, applied_seq) VALUES (?1, ?2) \
+         ON CONFLICT(space) DO UPDATE SET applied_seq = max(applied_seq, ?2)",
+        params![space.as_bytes(), seq.0 as i64],
+    )?;
+    Ok(())
+}
+
+fn apply_one(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    seq: Seq,
+    cs: &ChangeSet,
+    advance: bool,
+) -> Result<ChangeTags, StoreError> {
+    let mut tags = ChangeTags::default();
+    let seen: bool = conn
+        .query_row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if seen {
+        if advance {
+            advance_seq(conn, space, seq)?;
+        }
+        return Ok(tags);
+    }
+    let own = conn.execute("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    let stamp = Stamp::new(cs.hlc, cs.device_id);
+    for op in &cs.ops {
+        apply_base(conn, schema, space, op, stamp, cs.change_id)?;
+        if !own {
+            apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags)?;
+        }
+    }
+    mark_applied(conn, space, cs.change_id, seq, advance)?;
+    Ok(tags)
+}
+
+/// Every device skips an op that can't apply in the same way, so a refused op isn't an error here.
+fn apply_base(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    op: &Op,
+    stamp: Stamp,
+    change: ChangeId,
+) -> Result<(), StoreError> {
+    match op {
+        Op::KvPut { coll, key, value, expires_at } => {
+            kv_merge(conn, space, *coll, key, Some(value.clone()), stamp, *expires_at, true)
+        }
+        Op::KvDel { coll, key } => kv_merge(conn, space, *coll, key, None, stamp, None, true),
+        _ => {
+            let Some(id) = op.record() else { return Ok(()) };
+            let coll = op.collection();
+            let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+            let (kind_of, policy) = kinds(schema, coll);
+            let _ = rec.apply(op, stamp, change, &kind_of, policy);
+            save_base(conn, space, &rec)
+        }
+    }
+}
+
+pub(crate) fn apply_visible(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    op: &Op,
+    stamp: Stamp,
+    change: ChangeId,
+    tags: &mut ChangeTags,
+) -> Result<(), StoreError> {
+    match op {
+        Op::KvPut { coll, key, value, expires_at } => {
+            kv_merge(conn, space, *coll, key, Some(value.clone()), stamp, *expires_at, false)?;
+            tags.kv.insert((space, *coll));
+        }
+        Op::KvDel { coll, key } => {
+            kv_merge(conn, space, *coll, key, None, stamp, None, false)?;
+            tags.kv.insert((space, *coll));
+        }
+        _ => {
+            let Some(id) = op.record() else { return Ok(()) };
+            let coll = op.collection();
+            let mut rec = load_visible(conn, schema, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+            let (kind_of, policy) = kinds(schema, coll);
+            let _ = rec.apply(op, stamp, change, &kind_of, policy);
+            flush_visible(conn, schema, space, &rec)?;
+            tags.record(space, coll, id);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn kinds(
+    schema: &Schema,
+    coll: CollectionId,
+) -> (impl Fn(teisync_foundation::FieldTag) -> Option<teisync_merge::MergeKind> + '_, teisync_merge::DeletePolicy) {
+    let c = schema.by_id(coll);
+    (move |t| c.and_then(|c| c.merge_kind(t)), c.map(|c| c.delete).unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_merge(
+    conn: &Connection,
+    space: SpaceId,
+    coll: CollectionId,
+    key: &[u8],
+    value: Option<teisync_foundation::Value>,
+    stamp: Stamp,
+    expires_at: Option<u64>,
+    base: bool,
+) -> Result<(), StoreError> {
+    let (entry, base_entry): (Option<Vec<u8>>, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT entry, base FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
+            params![space.as_bytes(), coll.0, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None));
+    let mut visible: Option<KvEntry> = entry.map(|b| dec(&b)).transpose()?;
+    let mut confirmed: Option<KvEntry> = base_entry.map(|b| dec(&b)).transpose()?;
+    if base {
+        KvEntry::merge(&mut confirmed, value, stamp, expires_at);
+    } else {
+        KvEntry::merge(&mut visible, value, stamp, expires_at);
+    }
+    // A base write with no visible entry yet makes it visible too (it's the first we've heard of the key).
+    let visible = visible.or_else(|| confirmed.clone());
+    let Some(v) = visible else { return Ok(()) };
+    conn.execute(
+        "INSERT OR REPLACE INTO _ts_kv (space, coll, key, entry, base) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![space.as_bytes(), coll.0, key, enc(&v)?, confirmed.map(|c| enc(&c)).transpose()?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_base(
+    conn: &Connection,
+    space: SpaceId,
+    coll: CollectionId,
+    id: RecordId,
+) -> Result<Option<Record>, StoreError> {
+    let b: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT state FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
+            params![space.as_bytes(), coll.0, id.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    b.map(|b| dec(&b)).transpose()
+}
+
+fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4)",
+        params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?],
+    )?;
+    Ok(())
+}
+
+/// The visible state of a record. Records of collections this schema doesn't know live only in the base.
+pub(crate) fn load_visible(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    coll: CollectionId,
+    id: RecordId,
+) -> Result<Option<Record>, StoreError> {
+    let Some(c) = schema.by_id(coll).filter(|c| c.kind != CollectionKind::Kv) else {
+        return load_base(conn, space, coll, id);
+    };
+    let b: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            &format!("SELECT _meta FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)),
+            params![space.as_bytes(), id.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    b.flatten().map(|b| dec(&b)).transpose()
+}
+
+/// Writes a record's visible state to its typed table (or removes the row when nothing is left of it).
+pub(crate) fn flush_visible(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    rec: &Record,
+) -> Result<(), StoreError> {
+    let Some(c) = schema.by_id(rec.coll).filter(|c| c.kind != CollectionKind::Kv) else {
+        return save_base(conn, space, rec);
+    };
+    let table = sqlite::table_name(c);
+    if rec.created.is_none() && rec.fields.is_empty() && !rec.is_deleted() {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"),
+            params![space.as_bytes(), rec.id.as_bytes()],
+        )?;
+        return Ok(());
+    }
+    let mut cols = vec!["id", "_space", "_deleted", "_created_hlc", "_updated_hlc", "_meta"];
+    let mut vals: Vec<rusqlite::types::Value> = vec![
+        rec.id.as_bytes().to_vec().into(),
+        space.as_bytes().to_vec().into(),
+        i64::from(rec.is_deleted()).into(),
+        rec.created.map(|s| s.hlc.as_u64() as i64).into(),
+        (rec.updated.hlc.as_u64() as i64).into(),
+        enc(rec)?.into(),
+    ];
+    if c.kind == CollectionKind::Append {
+        cols.push("items");
+        let items = rec.get(teisync_foundation::FieldTag(0)).unwrap_or(teisync_foundation::Value::List(Vec::new()));
+        vals.push(enc(&items)?.into());
+    } else {
+        for f in c.live_fields() {
+            cols.push(&f.name);
+            vals.push(rec.get(f.tag).map_or(rusqlite::types::Value::Null, |v| to_column(&v, &f.ty)));
+        }
+    }
+    let marks = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+    conn.execute(
+        &format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})", cols.join(", ")),
+        rusqlite::params_from_iter(vals),
+    )?;
+    Ok(())
+}
+
+/// Rebuilds the visible state of every record and kv entry `ops` touch: base plus the remaining pending ops.
+fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Result<ChangeTags, StoreError> {
+    let mut recs: BTreeSet<(CollectionId, RecordId)> = BTreeSet::new();
+    let mut keys: BTreeSet<(CollectionId, Vec<u8>)> = BTreeSet::new();
+    for op in ops {
+        match op {
+            Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } => {
+                keys.insert((*coll, key.clone()));
+            }
+            _ => {
+                if let Some(id) = op.record() {
+                    recs.insert((op.collection(), id));
+                }
+            }
+        }
+    }
+    let pending: Vec<ChangeSet> = {
+        let mut st = conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n")?;
+        let rows = st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| dec(&b?)).collect::<Result<_, _>>()?
+    };
+    let mut tags = ChangeTags::default();
+    for (coll, id) in recs {
+        let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+        let (kind_of, policy) = kinds(schema, coll);
+        for cs in &pending {
+            for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
+                let _ = rec.apply(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, &kind_of, policy);
+            }
+        }
+        flush_visible(conn, schema, space, &rec)?;
+        tags.record(space, coll, id);
+    }
+    for (coll, key) in keys {
+        let base: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT base FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
+                params![space.as_bytes(), coll.0, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut entry: Option<KvEntry> = base.flatten().map(|b| dec(&b)).transpose()?;
+        for cs in &pending {
+            let stamp = Stamp::new(cs.hlc, cs.device_id);
+            for op in &cs.ops {
+                match op {
+                    Op::KvPut { coll: c, key: k, value, expires_at } if *c == coll && *k == key => {
+                        KvEntry::merge(&mut entry, Some(value.clone()), stamp, *expires_at);
+                    }
+                    Op::KvDel { coll: c, key: k } if *c == coll && *k == key => {
+                        KvEntry::merge(&mut entry, None, stamp, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match entry {
+            Some(e) => conn.execute(
+                "UPDATE _ts_kv SET entry = ?4 WHERE space = ?1 AND coll = ?2 AND key = ?3",
+                params![space.as_bytes(), coll.0, key, enc(&e)?],
+            )?,
+            None => conn.execute(
+                "DELETE FROM _ts_kv WHERE space = ?1 AND coll = ?2 AND key = ?3",
+                params![space.as_bytes(), coll.0, key],
+            )?,
+        };
+        tags.kv.insert((space, coll));
+    }
+    Ok(tags)
+}

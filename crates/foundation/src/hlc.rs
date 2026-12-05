@@ -14,7 +14,7 @@ const COUNTER_MASK: u64 = (1 << COUNTER_BITS) - 1;
 const MAX_MS: u64 = (1 << 48) - 1;
 
 /// A hybrid logical clock reading.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct Hlc(u64);
 
 impl Hlc {
@@ -57,7 +57,7 @@ impl fmt::Debug for Hlc {
 }
 
 /// A field's last-writer-wins stamp: the clock reading, then the writing device to break ties.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     /// When the write happened, by the writer's hybrid clock.
     pub hlc: Hlc,
