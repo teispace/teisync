@@ -139,6 +139,44 @@ async fn clients_sync_through_the_server() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_space_takes_writes_before_the_first_connection() {
+    let path = std::env::temp_dir().join(format!("teisync-sdk-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let core = teisync_server_core::Config {
+        personal_space: Some(teisync_server_core::PersonalSpace { kind: "personal".into(), mode: SpaceMode::Readable }),
+        ..teisync_server_core::Config::default()
+    };
+    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)).with_config(core));
+    let tenant = TenantId::new_random();
+    let account = AccountId::derived(tenant, "https://auth.example", "rider-1");
+    let (pokes, _) = broadcast::channel(64);
+    let transport = || Loopback { server: server.clone(), tenant, account, pokes: pokes.clone() };
+
+    // A new install writes before it has ever reached the server.
+    let mine = SpaceId::personal(tenant, account);
+    let a = Client::open(Config::new(schema.clone()).token("t"), transport()).unwrap();
+    let (note, _) = a.write(mine, |w| w.create("note", [("body", "offline first".into())])).unwrap();
+
+    // The first handshake creates the space; the write lands, and a second device reads it.
+    a.start();
+    eventually(|| a.read(|s| s.pending(mine, 10)).unwrap().is_empty()).await;
+    let b = Client::open(Config::new(schema.clone()).token("t"), transport()).unwrap();
+    b.start();
+    eventually(|| b.read(|s| s.get(mine, "note", note)).unwrap().is_some()).await;
+    let spaces = server.store().account_spaces(tenant, account).await.unwrap();
+    assert_eq!(spaces.len(), 1, "one personal space, however many devices: {spaces:?}");
+
+    drop((a, b));
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// `wss://` needs a TLS crypto provider; connecting to a closed local port must fail as a network error, not a
 /// provider panic or "no process-level CryptoProvider".
 #[tokio::test]

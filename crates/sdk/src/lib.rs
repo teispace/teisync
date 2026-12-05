@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub use files::{FileMode, FilesConfig};
 pub use teisync_client::SyncStatus;
 pub use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, Value,
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{ChangeTags, Row, Store, StoreError, UploadState, Window, Writer};

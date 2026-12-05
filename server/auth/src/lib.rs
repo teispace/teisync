@@ -20,7 +20,6 @@ mod tenant;
 
 use std::future::Future;
 
-use sha2::{Digest, Sha256};
 use teisync_foundation::{AccountId, DeviceId, TenantId};
 
 pub use config::{
@@ -66,16 +65,7 @@ pub trait Authenticator: Send + Sync + 'static {
 /// **Frozen.** Stored data is keyed by this id; changing the derivation would orphan every account. The same subject
 /// at another issuer or in another tenant is a different account.
 pub fn account_id(tenant: TenantId, issuer: &str, subject: &str) -> AccountId {
-    let mut h = Sha256::new();
-    h.update(b"teisync/v1/account");
-    h.update(tenant.as_bytes());
-    h.update(issuer.as_bytes());
-    h.update([0u8]);
-    h.update(subject.as_bytes());
-    let d = h.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d[..16]);
-    AccountId::from_bytes(out)
+    AccountId::derived(tenant, issuer, subject)
 }
 
 #[cfg(test)]
