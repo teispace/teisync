@@ -94,7 +94,10 @@ pub mod keys {
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
-    pub use teisync_crypto::notice::{DEFAULT_SIGN_LABEL, MAX_CONTEXT, MAX_PLAINTEXT, OVERHEAD, SealPurpose};
+    pub use teisync_crypto::notice::{
+        DEFAULT_SIGN_LABEL, MAX_CONTEXT, MAX_PLAINTEXT, NoticeHeader, NoticeKey, OVERHEAD, SealPurpose, notice_header,
+        open_notice_with,
+    };
     pub use teisync_crypto::recovery::RecoveryCode;
     /// Reads and writes.
     pub const ROLE_WRITER: u16 = 2;
@@ -657,6 +660,16 @@ impl Client {
         sealed: &[u8],
     ) -> Result<keys::Unsealed, Error> {
         Ok(self.ring()?.open_sealed(space, purpose, context, sealed)?)
+    }
+
+    /// The notice keys of the newest `max_epochs` epochs of `space` this device holds, newest first, for a host
+    /// that opens [`Client::seal_for_space`] payloads where the client doesn't run (a notification extension):
+    /// [`keys::open_notice_with`] opens them with the sender's identity from [`Client::members`]. A notice key opens
+    /// notices of its space and epoch and nothing else (design §6.7). Export again after the space's keys change,
+    /// keep them only where the app and its extensions read them, and delete them when the account leaves the space.
+    /// Empty while this device holds no key for the space.
+    pub fn notice_keys(&self, space: SpaceId, max_epochs: usize) -> Result<Vec<keys::NoticeKey>, Error> {
+        Ok(self.ring()?.notice_keys(space, max_epochs))
     }
 
     #[cfg(feature = "private")]

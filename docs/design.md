@@ -460,6 +460,13 @@ sig = Ed25519(sender's AIK, "teisync/v1/sig/" ‖ sign label ‖ 0 ‖ aad ‖ n
   (`FORBIDDEN` otherwise): an account removed from the space can't send with an old epoch's key, and the
   signature keeps one member from speaking for another. Any other change fails to open (`CORRUPT`).
 - **Limits:** 64 KiB of plaintext, 1 KiB of context, 124 bytes of overhead.
+- **Notice keys:** a notice needs only the epoch's `notify` subkey. `Client::notice_keys(space, max_epochs)` exports
+  it for the newest epochs the device holds (`NoticeKey`: space ‖ epoch ‖ subkey, 52 bytes), and
+  `keys::open_notice_with(notice_key, sender, purpose, context, sealed)` opens with it, offline and without the
+  client: for an app's notification extension, which runs apart from the app's database. A notice key opens notices
+  of its space and epoch and nothing else (records, files and key wraps use other subkeys, and HKDF doesn't run
+  backwards). The app exports again when the space's keys or members change, passes the sender's identity from
+  `Client::members`, and deletes the keys when the account leaves.
 
 ---
 
@@ -1489,4 +1496,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §7.3, §8.3: invite codes for private spaces (`POST /v1/spaces/{id}/invites`, `POST /v1/invites/{id}/claim`): single use, expiring, revocable, no account id shown; the claim goes through the key log to an admin device, which invites with a signed entry; `[limits.invite]` | Invite people to a private space without exchanging account ids (#127) |
 | 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
+| 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
