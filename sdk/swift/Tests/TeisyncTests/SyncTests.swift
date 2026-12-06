@@ -48,7 +48,11 @@ final class SyncTests: XCTestCase {
 
         // Written before either device connects.
         let ride = try await phone.write(space: space, [.create("ride", ["name": .text("Hills")])]).created[0]
-        let points: [Int64] = (0..<200).flatMap { t in [Int64(t) * 1000, 277_000_000 + Int64(t) * 95] }
+        var points: [Int64] = []
+        for t in Int64(0)..<200 {
+            let lat: Int64 = 277_000_000 + t * 95
+            points += [t * 1000, lat]
+        }
         let chunk = try await phone.appendSeries(space: space, collection: "track", parent: ride, columns: 2, values: points)
         XCTAssertEqual(chunk, 1)
         try await phone.start()
