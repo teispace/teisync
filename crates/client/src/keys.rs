@@ -33,7 +33,7 @@ use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, 
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Log, Member, ROLE_ADMIN};
-use teisync_crypto::notice::{SealPurpose, notice_header, open_notice, seal_notice};
+use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice, seal_notice};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 use teisync_store::{KeyringUpdate, Store, StoreError};
 
@@ -841,6 +841,16 @@ impl StoreKeyring {
         Ok(Unsealed { plaintext, sender, epoch: header.epoch })
     }
 
+    /// The notice keys ([`NoticeKey`]) of the newest `max_epochs` epochs of `space` this device holds, newest
+    /// first: what a host that opens notices without the keyring (a notification extension) needs, and nothing
+    /// else of the space. Empty when this device holds no key for it.
+    pub fn notice_keys(&self, space: SpaceId, max_epochs: usize) -> Vec<NoticeKey> {
+        self.read(|s| {
+            s.epochs.range((space, 0)..=(space, u32::MAX)).rev().take(max_epochs).map(|(_, k)| k.notice_key()).collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// Checks one key event against the state; returns what to store, or `None` to skip it.
     fn check(&self, st: &State, space: SpaceId, p: KeyPayload) -> Option<Applied> {
         match p {
@@ -1424,6 +1434,19 @@ mod tests {
         assert!(matches!(alice.open_sealed(space, &alert, b"", &old), Err(KeysError::NotMember)));
         // Alice still opens her own notices from before, under the epoch she keeps.
         assert_eq!(alice.open_sealed(space, &alert, b"sos\0r1", &s).unwrap().epoch, 0);
+        // Her notice keys: the newest epochs first, as many as asked; they open what the space sealed.
+        let nks = alice.notice_keys(space, 4);
+        assert_eq!(nks.iter().map(|k| (k.space, k.epoch)).collect::<Vec<_>>(), [(space, 1), (space, 0)]);
+        assert_eq!(alice.notice_keys(space, 1).len(), 1);
+        let me = alice.account().identity_public();
+        let opened = teisync_crypto::notice::open_notice_with(&nks[0], &me, &alert, b"", &after).unwrap();
+        assert_eq!(opened, b"new place");
+        assert_eq!(
+            teisync_crypto::notice::open_notice_with(&nks[1], &me, &alert, b"sos\0r1", &s).unwrap(),
+            b"27.7,85.3"
+        );
+        assert_eq!(bob.notice_keys(space, 4).iter().map(|k| k.epoch).collect::<Vec<_>>(), [0], "never epoch 1");
+        assert_eq!(carol.notice_keys(space, 4).iter().map(|k| k.epoch).collect::<Vec<_>>(), [0u32; 0]);
 
         // While a posted rotation waits to be applied, nothing is sealed under the epoch it replaces.
         alice.hold(&mut sa, space, Seq(seq + 2)).unwrap();

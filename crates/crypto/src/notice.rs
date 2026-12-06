@@ -21,9 +21,18 @@
 //! The app picks the label (`myapp/v1/alert`) and builds the context; [`SealPurpose`] names both labels. The
 //! context goes into the associated data as it is, so an app that puts several fields in it must encode them
 //! unambiguously (fixed lengths, or a separator the fields can't contain).
+//!
+//! **Notice keys.** A notice needs only the epoch's `notify` subkey, a [`NoticeKey`] ([`EpochKey::notice_key`]).
+//! An app that opens notices where it shouldn't hold the space's keys (a phone's notification extension, which
+//! runs without the app's database) exports the notice keys of the epochs it needs and opens with
+//! [`open_notice_with`]. A notice key opens notices of its space and epoch and nothing else: records, files and
+//! key wraps use other subkeys, and the epoch key can't be recovered from it.
+
+use teisync_foundation::SpaceId;
+use zeroize::Zeroizing;
 
 use crate::CryptoError;
-use crate::keys::{AccountKeys, EpochKey, SignPublic, verify};
+use crate::keys::{AccountKeys, EpochKey, Secret, SignPublic, verify};
 use crate::prim::{open, random, seal};
 
 /// Bytes a sealed notice adds to its plaintext: epoch 4, sender 16, nonce 24, tag 16, signature 64.
@@ -99,7 +108,69 @@ pub struct NoticeHeader {
     pub sender: [u8; 16],
 }
 
-fn aad(purpose: &SealPurpose<'_>, key: &EpochKey, sender: &[u8; 16], context: &[u8]) -> Vec<u8> {
+/// An epoch's notice subkey: all a notice needs to seal or open, and nothing else of the space. Zeroised on drop,
+/// never printed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NoticeKey {
+    /// The space.
+    pub space: SpaceId,
+    /// The epoch.
+    pub epoch: u32,
+    key: Secret,
+}
+
+impl NoticeKey {
+    /// Bytes of [`NoticeKey::to_bytes`]: space 16, epoch 4, key 32.
+    pub const LEN: usize = 16 + 4 + 32;
+
+    /// A notice key from its parts (a host's own export format).
+    pub fn from_secret(space: SpaceId, epoch: u32, key: Secret) -> Self {
+        Self { space, epoch, key }
+    }
+
+    /// The subkey, for the host's key store only.
+    pub fn secret(&self) -> &Secret {
+        &self.key
+    }
+
+    /// `space (16) ‖ epoch (4, big-endian) ‖ key (32)`, zeroised on drop: keep it only where the app and its
+    /// extensions read it.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; Self::LEN]> {
+        let mut out = Zeroizing::new([0u8; Self::LEN]);
+        out[..16].copy_from_slice(self.space.as_bytes());
+        out[16..20].copy_from_slice(&self.epoch.to_be_bytes());
+        out[20..].copy_from_slice(self.key.expose());
+        out
+    }
+
+    /// Reads [`NoticeKey::to_bytes`].
+    ///
+    /// # Errors
+    /// [`CryptoError::Malformed`] for any other length.
+    pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
+        let b: &[u8; Self::LEN] = b.try_into().map_err(|_| CryptoError::Malformed("notice key"))?;
+        let (space, rest) = b.split_first_chunk::<16>().ok_or(CryptoError::Malformed("notice key"))?;
+        let (epoch, key) = rest.split_first_chunk::<4>().ok_or(CryptoError::Malformed("notice key"))?;
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(key);
+        Ok(Self { space: SpaceId::from_bytes(*space), epoch: u32::from_be_bytes(*epoch), key: Secret::from_bytes(*k) })
+    }
+}
+
+impl EpochKey {
+    /// This epoch's notice key: opens and seals notices of the space in this epoch, nothing else.
+    pub fn notice_key(&self) -> NoticeKey {
+        NoticeKey { space: self.space, epoch: self.epoch, key: self.subkey(SUBKEY) }
+    }
+}
+
+impl From<&EpochKey> for NoticeKey {
+    fn from(key: &EpochKey) -> Self {
+        key.notice_key()
+    }
+}
+
+fn aad(purpose: &SealPurpose<'_>, key: &NoticeKey, sender: &[u8; 16], context: &[u8]) -> Vec<u8> {
     let mut a = Vec::with_capacity(purpose.label.len() + 16 + 4 + 16 + context.len());
     a.extend_from_slice(purpose.label.as_bytes());
     a.extend_from_slice(key.space.as_bytes());
@@ -128,10 +199,11 @@ pub fn seal_notice(
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(CryptoError::Malformed("notice plaintext"));
     }
+    let key = key.notice_key();
     let sender = me.identity_public().kid();
     let nonce: [u8; 24] = random()?;
-    let ad = aad(purpose, key, &sender, context);
-    let ct = seal(&key.subkey(SUBKEY), &nonce, &ad, plaintext)?;
+    let ad = aad(purpose, &key, &sender, context);
+    let ct = seal(&key.key, &nonce, &ad, plaintext)?;
     let sig = me.sign(purpose.sign, &[ad.as_slice(), &nonce, &ct].concat());
     let mut out = Vec::with_capacity(OVERHEAD + plaintext.len());
     out.extend_from_slice(&key.epoch.to_be_bytes());
@@ -157,14 +229,30 @@ pub fn notice_header(sealed: &[u8]) -> Result<NoticeHeader, CryptoError> {
 }
 
 /// Opens a notice with the key of the epoch it names and the identity of the member it names
-/// ([`notice_header`]); `purpose` and `context` must be the sender's.
+/// ([`notice_header`]); `purpose` and `context` must be the sender's. The same as [`open_notice_with`] with the
+/// epoch's [`NoticeKey`].
+///
+/// # Errors
+/// As [`open_notice_with`].
+pub fn open_notice(
+    key: &EpochKey,
+    sender: &SignPublic,
+    purpose: &SealPurpose<'_>,
+    context: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    open_notice_with(&key.notice_key(), sender, purpose, context, sealed)
+}
+
+/// Opens a notice with the notice key of the epoch it names and the identity of the member it names
+/// ([`notice_header`]); `purpose` and `context` must be the sender's. For a host that holds notice keys only.
 ///
 /// # Errors
 /// [`CryptoError::Malformed`] for a bad purpose or notice, or a key or sender other than the ones it names;
 /// [`CryptoError::Signature`] or [`CryptoError::Decrypt`] when it doesn't open (another purpose, context, space or
 /// key, or changed on the way).
-pub fn open_notice(
-    key: &EpochKey,
+pub fn open_notice_with(
+    key: &NoticeKey,
     sender: &SignPublic,
     purpose: &SealPurpose<'_>,
     context: &[u8],
@@ -181,7 +269,7 @@ pub fn open_notice(
     let ct = &body[44..];
     let ad = aad(purpose, key, &header.sender, context);
     verify(sender, purpose.sign, &[ad.as_slice(), &nonce, ct].concat(), &sig)?;
-    open(&key.subkey(SUBKEY), &nonce, &ad, ct)
+    open(&key.key, &nonce, &ad, ct)
 }
 
 #[cfg(test)]
@@ -190,10 +278,9 @@ mod tests {
 
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-    use teisync_foundation::SpaceId;
 
     use super::*;
-    use crate::keys::Secret;
+    use crate::sealed;
 
     const ALERT: SealPurpose<'static> = SealPurpose::new("myapp/v1/alert");
 
@@ -288,6 +375,81 @@ mod tests {
             open_notice(&k, &a.identity_public(), &ALERT, &[1; MAX_CONTEXT], &full).unwrap().len(),
             MAX_PLAINTEXT
         );
+    }
+
+    #[test]
+    fn a_notice_key_opens_what_the_epoch_sealed() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let me = alice.identity_public();
+        let k = key(space, 3);
+        let nk = NoticeKey::from(&k);
+        assert_eq!((nk.space, nk.epoch), (space, 3));
+        assert_eq!(nk, k.notice_key());
+        let s = seal_notice(&k, &alice, &ALERT, b"ctx", b"place").unwrap();
+        assert_eq!(open_notice_with(&nk, &me, &ALERT, b"ctx", &s).unwrap(), b"place");
+        // Exported and read back, it opens the same; any other length is refused.
+        let bytes = nk.to_bytes();
+        let back = NoticeKey::from_bytes(bytes.as_slice()).unwrap();
+        assert_eq!(back, nk);
+        assert_eq!(open_notice_with(&back, &me, &ALERT, b"ctx", &s).unwrap(), b"place");
+        assert!(NoticeKey::from_bytes(&bytes[..NoticeKey::LEN - 1]).is_err());
+        assert!(NoticeKey::from_bytes(&[bytes.as_slice(), b"x"].concat()).is_err());
+        assert_eq!(NoticeKey::from_secret(space, 3, nk.secret().clone()), nk);
+        // Never printed.
+        assert!(!format!("{nk:?}").contains(&format!("{:?}", nk.secret().expose())));
+
+        // Another epoch, space, sender, context or purpose: refused, as with the epoch key.
+        let other_epoch = key(space, 4).notice_key();
+        assert!(matches!(open_notice_with(&other_epoch, &me, &ALERT, b"ctx", &s), Err(CryptoError::Malformed(_))));
+        let same_secret_epoch = NoticeKey::from_secret(space, 4, nk.secret().clone());
+        assert!(open_notice_with(&same_secret_epoch, &me, &ALERT, b"ctx", &s).is_err(), "epoch");
+        let other_space = key(SpaceId::new_v7(2), 3).notice_key();
+        assert_eq!(open_notice_with(&other_space, &me, &ALERT, b"ctx", &s), Err(CryptoError::Signature), "space");
+        let moved = NoticeKey::from_secret(SpaceId::new_v7(2), 3, nk.secret().clone());
+        assert_eq!(open_notice_with(&moved, &me, &ALERT, b"ctx", &s), Err(CryptoError::Signature), "moved");
+        let not_named = open_notice_with(&nk, &bob.identity_public(), &ALERT, b"ctx", &s);
+        assert!(matches!(not_named, Err(CryptoError::Malformed(_))), "sender");
+        assert_eq!(open_notice_with(&nk, &me, &ALERT, b"ctx2", &s), Err(CryptoError::Signature), "context");
+        let other = SealPurpose::new("myapp/v1/alerts");
+        assert_eq!(open_notice_with(&nk, &me, &other, b"ctx", &s), Err(CryptoError::Signature), "purpose");
+        let wrong_key = EpochKey::from_bytes(space, 3, Secret::from_bytes([8; 32])).notice_key();
+        assert_eq!(open_notice_with(&wrong_key, &me, &ALERT, b"ctx", &s), Err(CryptoError::Decrypt), "key");
+    }
+
+    #[test]
+    fn a_notice_key_opens_nothing_else_of_the_space() {
+        use std::collections::BTreeMap;
+
+        use teisync_foundation::{ChangeId, DeviceId, Hlc};
+
+        use crate::keys::DeviceKeys;
+
+        let space = SpaceId::new_v7(1);
+        let k = EpochKey::generate(space, 2).unwrap();
+        let nk = k.notice_key();
+        // Not the epoch key, and none of its other subkeys.
+        assert_ne!(nk.secret(), k.secret());
+        for purpose in ["change", "snapshot", "ephemeral", "wrap", "prev", "push", "link", "cdc", "blind"] {
+            assert_ne!(nk.secret(), &k.subkey(purpose), "{purpose}");
+        }
+        // A record sealed in the epoch doesn't open with the notice key in the epoch key's place.
+        let device = DeviceKeys::generate().unwrap();
+        let input = sealed::SealInput {
+            change_id: ChangeId::new_random(),
+            device: DeviceId::new_random(),
+            device_seq: 1,
+            hlc: Hlc::from_u64(1 << 20),
+            collection: "note",
+            prev_hash: [0; 32],
+            exposed: BTreeMap::new(),
+            ext: BTreeMap::new(),
+            body: b"a private note",
+        };
+        let change = sealed::SealedChange::seal(&k, &device, &input).unwrap();
+        assert_eq!(change.open(&k, &device.public().sign).unwrap(), b"a private note");
+        let posing = EpochKey::from_bytes(space, 2, nk.secret().clone());
+        assert_eq!(change.open(&posing, &device.public().sign), Err(CryptoError::Decrypt));
     }
 
     /// A notice built by hand from the layout in the module docs opens, and a sealed one splits into it: apps that
