@@ -26,6 +26,7 @@ mod error;
 pub mod events;
 mod franking;
 mod intents;
+mod invites;
 mod json;
 mod keys;
 pub mod limits;
@@ -44,6 +45,9 @@ pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, OnFull, SpaceRef};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
+pub use invites::{
+    InviteClaimed, MAX_INVITE_PART_BYTES, MAX_INVITE_TTL_MS, MAX_OPEN_INVITES, MIN_INVITE_TTL_MS, NewInvite,
+};
 pub use json::{ops_from_json, value as value_from_json, value_json};
 pub use keys::{
     KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, SpaceErased,

@@ -30,6 +30,7 @@ use std::sync::{Arc, RwLock};
 
 use teisync_crypto::CryptoError;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
+use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Log, Member, ROLE_ADMIN};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
@@ -73,6 +74,23 @@ struct State {
     top_up: bool,
     /// A box key made here that the server doesn't have yet.
     box_pending: bool,
+    /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet.
+    claims: Vec<(SpaceId, Vec<u8>)>,
+}
+
+/// A new invitation by code, ready to post: the code to hand out and what the server files.
+#[derive(Debug)]
+pub struct NewInvite {
+    /// The code (shown once, to the admin, to pass on).
+    pub code: InviteCode,
+    /// The id the server files it under.
+    pub id: InviteId,
+    /// The offer, sealed under the invite key.
+    pub offer: Vec<u8>,
+    /// The invite key, sealed under the epoch key of `epoch`.
+    pub escrow: Vec<u8>,
+    /// The epoch.
+    pub epoch: u32,
 }
 
 /// An invitation to a private space this account hasn't answered.
@@ -104,8 +122,11 @@ const DEVICE_SECRET: &str = "device";
 const BOXES: &str = "boxes";
 const PARKED: &str = "parked";
 const BOX_PENDING: &str = "box-pending";
+const CLAIMS: &str = "claims";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
+/// The most invite claims kept waiting for this device to act on them.
+const MAX_CLAIMS: usize = 256;
 
 fn parked_bytes(parked: &[(SpaceId, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -193,6 +214,9 @@ impl StoreKeyring {
         }
         if let Some(b) = store.keyring_secret(PARKED)? {
             st.parked = parked_from(&b)?;
+        }
+        if let Some(b) = store.keyring_secret(CLAIMS)? {
+            st.claims = parked_from(&b)?;
         }
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.top_up = !st.boxes.is_empty();
@@ -649,6 +673,57 @@ impl StoreKeyring {
         Ok(KeyPayload::Member(log.sign(&self.account, Action::Delete)?).to_bytes()?)
     }
 
+    /// A new invitation to `space` by code, offering `role` (with `history`, every epoch key this device holds;
+    /// without, a new epoch starts when the invitee is invited). Admins only. The escrow is sealed under the
+    /// newest epoch key this device holds, so any admin device of the space can act on a claim.
+    pub fn new_invite(&self, space: SpaceId, role: u16, history: bool) -> Result<NewInvite, KeysError> {
+        self.admin_log(space)?;
+        let key = self
+            .read(|s| current_epoch(s, space).and_then(|e| s.epochs.get(&(space, e)).cloned()))
+            .flatten()
+            .ok_or(KeysError::Membership("this device has no key for the space yet"))?;
+        let code = InviteCode::generate()?;
+        let (id, ik) = (code.id(), code.key());
+        let offer = ik.seal_offer(&id, &Offer { space, role, history })?;
+        let escrow = ik.escrow(&id, &key)?;
+        Ok(NewInvite { code, id, offer, escrow, epoch: key.epoch })
+    }
+
+    /// Checks a claim from the key log of `space`: this account is an admin there, this device holds the epoch
+    /// key of its escrow, it verifies, and the card isn't in the space already.
+    fn checked_claim(&self, space: SpaceId, claim: &InviteClaim) -> Option<(Offer, AccountCard)> {
+        let log = self.admin_log(space).ok()?;
+        let key = self.epoch(space, claim.epoch)?;
+        let (offer, card) = claim.check(space, &key).ok()?;
+        card.verify().ok()?;
+        let who = card.identity();
+        (log.member(&who).is_none() && log.invitation(&who).is_none()).then_some((offer, card))
+    }
+
+    /// The claims of invite codes this device holds and hasn't acted on, oldest first.
+    pub fn claims(&self) -> Vec<(SpaceId, InviteClaim)> {
+        self.read(|s| {
+            s.claims.iter().filter_map(|(space, b)| Some((*space, InviteClaim::from_bytes(b)?))).collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The events that invite the claimant of `claim` as its offer says, or `None` when there is nothing to do
+    /// (it is in the space already, or the claim no longer checks out here).
+    pub fn claim_events(&self, space: SpaceId, claim: &InviteClaim) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        let Some((offer, card)) = self.checked_claim(space, claim) else { return Ok(None) };
+        self.invite_events(space, &card, offer.role, offer.history).map(Some)
+    }
+
+    /// Forgets a claim this device acted on (or that needs nothing more).
+    pub fn drop_claim(&self, store: &mut Store, space: SpaceId, id: InviteId) -> Result<(), KeysError> {
+        let mut claims = self.read(|s| s.claims.clone()).unwrap_or_default();
+        claims.retain(|(s, b)| !(*s == space && InviteClaim::from_bytes(b).is_some_and(|c| c.id == id)));
+        store.set_keyring_secret(CLAIMS, &parked_bytes(&claims))?;
+        self.write(|s| s.claims = claims);
+        Ok(())
+    }
+
     /// The spaces where a member left (or was removed) and no new epoch started yet, and this account is a member:
     /// post [`Self::rotate_events`] to each. Until one lands, nothing new is sealed there.
     pub fn pending_rotations(&self) -> Vec<SpaceId> {
@@ -754,6 +829,7 @@ enum Applied {
     Device(DeviceId, SignPublic),
     Epoch(EpochKey, Vec<u8>),
     Parked(KeyPayload),
+    Claim(Vec<u8>),
 }
 
 fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
@@ -802,6 +878,10 @@ impl Keyring for StoreKeyring {
     fn receive(&self, store: &mut Store, space: SpaceId, seq: Seq, payload: &[u8]) -> Result<bool, StoreError> {
         let applied = if payload.is_empty() {
             None
+        } else if let Some(claim) = InviteClaim::from_bytes(payload) {
+            // An invite code's claim, put in the log by the server: an admin device checks it and acts on it.
+            let room = self.read(|s| s.claims.len() < MAX_CLAIMS).unwrap_or(false);
+            (room && self.checked_claim(space, &claim).is_some()).then(|| Applied::Claim(payload.to_vec()))
         } else {
             match KeyPayload::from_bytes(payload) {
                 Ok(p) => self.read(|s| self.check(s, space, p)).flatten(),
@@ -818,6 +898,11 @@ impl Keyring for StoreKeyring {
             Some(Applied::Epoch(k, sealed)) => {
                 u.private = true;
                 u.epoch = Some((k.epoch, sealed.clone()));
+            }
+            Some(Applied::Claim(b)) => {
+                let mut claims = self.read(|s| s.claims.clone()).unwrap_or_default();
+                claims.push((space, b.clone()));
+                store.set_keyring_secret(CLAIMS, &parked_bytes(&claims))?;
             }
             Some(Applied::Parked(p)) => {
                 let mut parked = self.read(|s| s.parked.clone()).unwrap_or_default();
@@ -859,6 +944,7 @@ impl Keyring for StoreKeyring {
                         s.parked.push((space, b));
                     }
                 }
+                Some(Applied::Claim(b)) => s.claims.push((space, b)),
                 None => {}
             }
         });
@@ -963,6 +1049,84 @@ mod tests {
         assert_eq!(again.current(space).unwrap().epoch, 2);
         let reopened = StoreKeyring::open(&mut s3, alice).unwrap();
         assert!(reopened.wants_box(), "the parked wraps are stored");
+    }
+
+    #[test]
+    fn an_admin_device_invites_whoever_claims_a_code() {
+        let (mut sa, mut sa2, mut sb, mut sc, mut sd) = (store(), store(), store(), store(), store());
+        let alice_keys = Arc::new(AccountKeys::generate().unwrap());
+        let alice = StoreKeyring::open(&mut sa, alice_keys.clone()).unwrap();
+        let alice2 = StoreKeyring::open(&mut sa2, alice_keys.clone()).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let dave = StoreKeyring::open(&mut sd, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        log.extend(alice.add_events(space, &carol.card().unwrap(), 2).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        // A rotation first: a code works in any epoch.
+        let someone = AccountCard::new(&AccountKeys::generate().unwrap()).unwrap();
+        log.extend(alice.invite_events(space, &someone, 2, false).unwrap());
+        for (k, st) in [(&alice, &mut sa), (&alice2, &mut sa2), (&carol, &mut sc)] {
+            catch_up(k, st, space, &log);
+        }
+        assert!(carol.new_invite(space, 2, false).is_err(), "admins only");
+        let inv = alice.new_invite(space, 2, false).unwrap();
+        assert_eq!(inv.epoch, alice.current(space).unwrap().epoch);
+
+        // Bob types the code: he claims with his card and the MAC; the server puts the claim in the log.
+        let typed = InviteCode::parse(&inv.code.display()).unwrap();
+        assert_eq!(typed.id(), inv.id);
+        let card = bob.card().unwrap().to_bytes().unwrap();
+        let mac = typed.key().mac(&inv.id, &card);
+        let offer = typed.key().open_offer(&inv.id, &inv.offer).unwrap();
+        assert_eq!((offer.space, offer.role, offer.history), (space, 2, false));
+        let claim = |card: Vec<u8>, mac: [u8; 16]| InviteClaim {
+            id: inv.id,
+            offer: inv.offer.clone(),
+            escrow: inv.escrow.clone(),
+            epoch: inv.epoch,
+            card,
+            mac,
+        };
+        // A server that swaps in another card (Dave's) under Bob's MAC gets nowhere.
+        log.push(claim(dave.card().unwrap().to_bytes().unwrap(), mac).to_bytes().unwrap());
+        log.push(claim(card, mac).to_bytes().unwrap());
+        for (k, st) in [(&alice, &mut sa), (&alice2, &mut sa2), (&carol, &mut sc)] {
+            catch_up(k, st, space, &log);
+        }
+        assert!(carol.claims().is_empty(), "not an admin: nothing to act on");
+        assert_eq!(alice2.claims().len(), 1, "the swapped card failed the MAC");
+        // Kept across a restart.
+        let alice = StoreKeyring::open(&mut sa, alice_keys.clone()).unwrap();
+        let claims = alice.claims();
+        assert_eq!(claims.len(), 1);
+        let (at, c) = &claims[0];
+        assert_eq!(*at, space);
+
+        // Both of Alice's devices would invite Bob; the first post wins, the other finds nothing left to do.
+        let first = alice.claim_events(space, c).unwrap().unwrap();
+        assert!(alice2.claim_events(space, c).unwrap().is_some());
+        log.extend(first);
+        for (k, st) in [(&alice, &mut sa), (&alice2, &mut sa2), (&bob, &mut sb)] {
+            catch_up(k, st, space, &log);
+        }
+        assert!(alice2.claim_events(space, c).unwrap().is_none(), "Bob is invited already");
+        alice2.drop_claim(&mut sa2, space, c.id).unwrap();
+        assert_eq!(alice2.claims().len(), 0, "dropped");
+        alice.drop_claim(&mut sa, space, c.id).unwrap();
+        assert_eq!(StoreKeyring::open(&mut sa, alice_keys).unwrap().claims().len(), 0, "dropped for good");
+
+        // Bob sees the invitation and accepts it; he reads the new epoch only (no history).
+        assert_eq!(bob.invitations().iter().map(|i| (i.space, i.role)).collect::<Vec<_>>(), vec![(space, 2)]);
+        log.extend(bob.answer_events(space, true, 2).unwrap());
+        catch_up(&bob, &mut sb, space, &log);
+        let me = bob.account().identity_public();
+        assert!(bob.members(space).iter().any(|(id, _)| *id == me));
+        let epoch = bob.current(space).unwrap().epoch;
+        assert_eq!(epoch, inv.epoch + 1);
+        assert!(bob.epoch(space, inv.epoch).is_none(), "nothing from before the invitation");
     }
 
     #[test]

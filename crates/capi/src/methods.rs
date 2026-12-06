@@ -45,6 +45,10 @@ macro_rules! remote_methods {
             | Method::Leave
             | Method::SetRole
             | Method::DeletePrivateSpace
+            | Method::CreateInvite
+            | Method::Invites
+            | Method::RevokeInvite
+            | Method::RedeemInvite
             | Method::LinkRequest
             | Method::LinkCode
             | Method::LinkFinish
@@ -326,6 +330,45 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let space = convert::space(&decode::<pb::DeletePrivateSpaceRequest>(req)?.space)?;
             client.delete_private_space(space).await.map_err(sdk)?;
             pb::DeletePrivateSpaceReply {}.encode_to_vec()
+        }
+        Method::CreateInvite => {
+            let r: pb::CreateInviteRequest = decode(req)?;
+            let (space, role) = (convert::space(&r.space)?, convert::role(r.role)?);
+            let ttl = std::time::Duration::from_millis(r.ttl_ms);
+            let made = client.create_invite(space, role, r.history, ttl).await.map_err(sdk)?;
+            pb::CreateInviteReply { code: made.code, id: made.id.to_vec(), expires_ms: made.expires_ms }.encode_to_vec()
+        }
+        Method::Invites => {
+            let space = convert::space(&decode::<pb::InvitesRequest>(req)?.space)?;
+            let invites = client.invites(space).await.map_err(sdk)?;
+            let invites = invites
+                .into_iter()
+                .map(|i| pb::OpenInvite {
+                    id: i.id.to_vec(),
+                    created_ms: i.created_ms,
+                    expires_ms: i.expires_ms,
+                    claimed: i.claimed,
+                })
+                .collect();
+            pb::InvitesReply { invites }.encode_to_vec()
+        }
+        Method::RevokeInvite => {
+            let r: pb::RevokeInviteRequest = decode(req)?;
+            let id: [u8; 16] = convert::array(&r.id, "id")?;
+            client.revoke_invite(convert::space(&r.space)?, id).await.map_err(sdk)?;
+            pb::RevokeInviteReply {}.encode_to_vec()
+        }
+        Method::RedeemInvite => {
+            let r: pb::RedeemInviteRequest = decode(req)?;
+            let got = client.redeem_invite(&r.code).await.map_err(sdk)?;
+            let role = match got.role {
+                keys::ROLE_ADMIN => pb::Role::Admin,
+                keys::ROLE_WRITER => pb::Role::Writer,
+                keys::ROLE_READER => pb::Role::Reader,
+                _ => pb::Role::Unspecified,
+            };
+            pb::RedeemInviteReply { space: got.space.as_bytes().to_vec(), role: role.into(), history: got.history }
+                .encode_to_vec()
         }
         m => return Err(pb::Error::new(ErrorKind::Internal, format!("{m:?} is not a remote method"))),
     })
