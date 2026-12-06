@@ -531,6 +531,22 @@ signed.
   and gets no data and can't write until it accepts. With history the invitee gets every epoch key; without, the
   invitation starts a new epoch, and the invitee gets only that key. A rotation also wraps the new key to open
   invitees.
+- **Leaving, roles and deleting** (#127). A member leaves with a `Leave` it signs itself; the server mirrors it as
+  left and stops serving the account at once. The leaver can't start the next epoch (it would know the key), so
+  the log waits: until a `Rotate` follows, any remaining member, admin or not, may post one and wrap its key to
+  the members and open invitees (it becomes that epoch's rotator), and no device seals anything new with the
+  current key, which the leaver still holds. Every remaining member's device does this on its own; the first post
+  wins and the others' stale index is a `409` they drop. This is MLS's split (a member proposes its own removal,
+  another commits it) without MLS: the log entry is the proposal, the rotation the commit. An admin's `Remove`
+  leaves the same wait until its rotation, which the admin posts in the same batch. A space keeps an admin: an
+  admin hands the role over with `SetRole`, the last admin can't leave or step down while others remain, and the
+  last member deletes the space instead of leaving. **Deleting** is an admin's `Delete`, the log's last entry
+  (nothing applies after it), posted to `POST /v1/spaces/{id}/delete`: the server replays the log, appends the
+  entry and sends it to the members' connections, then erases the space (records, changes, key log, members,
+  windows, file references; files go to garbage collection) and has open connections leave it. A retry with the
+  same entry finishes an erase that failed part way. The server can't forge any of these (each is signed by an
+  account the log allows), but it can always drop a space it stores: members offline at the delete see only that
+  the space is gone, without the signed entry.
 - **Delivery (phase 1).** Each private space has a **key log** with its own seq, separate from changes. Its events
   are `KeyPayload`s, each signed by an account identity: a membership entry (public: the server replays it and
   mirrors it into the space's members, so it enforces the log without writing it), a member device's certificate,
@@ -656,7 +672,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   whose deleting change is older than N days and still in the log). It also reads a series by range
   (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b). Every change, every
   export and every series read goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
-  what was done and where, never record values.
+  what was done and where, never record values. A member's delete of a private space (§7.3) is recorded too, as
+  `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event as the admin API.
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
   2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
   so a member added by subject there pointed at an account nobody signs in as. The command reads each such
@@ -1384,4 +1401,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
+| 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

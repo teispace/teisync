@@ -55,6 +55,7 @@ import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
+import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
@@ -69,6 +70,7 @@ import com.teispace.teisync.proto.client.v1.invitationsRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
+import com.teispace.teisync.proto.client.v1.leaveRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
 import com.teispace.teisync.proto.client.v1.linkCancelRequest
@@ -95,6 +97,7 @@ import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
+import com.teispace.teisync.proto.client.v1.setRoleRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
 import com.teispace.teisync.proto.client.v1.setTransferConditionsRequest
 import com.teispace.teisync.proto.client.v1.setTransferPolicyRequest
@@ -891,6 +894,43 @@ public class TeisyncClient(
     /** Declines the invitation to [space]. Needs the network. */
     public suspend fun decline(space: ByteString) {
         call(Method.METHOD_DECLINE, declineRequest { this.space = space })
+    }
+
+    /**
+     * Leaves the private space [space]. This account stops receiving it at once and keeps what it could already read;
+     * a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The space
+     * keeps an admin: its last admin hands the role over first ([setRole]), and its last member deletes it instead
+     * ([deletePrivateSpace]). Fails with CONFLICT when the members changed first. Needs the network.
+     */
+    public suspend fun leave(space: ByteString) {
+        call(Method.METHOD_LEAVE, leaveRequest { this.space = space })
+    }
+
+    /**
+     * Gives a member, by its [identity] key or its [account] id (exactly one), a new [role]: hands the admin role
+     * over, or makes a writer a reader. Only an admin can, and the space must keep an admin. Needs the network.
+     */
+    public suspend fun setRole(
+        space: ByteString,
+        role: Role,
+        identity: ByteString? = null,
+        account: ByteString? = null,
+    ) {
+        require((identity == null) != (account == null)) { "pass an identity or an account" }
+        val request = setRoleRequest {
+            this.space = space
+            this.role = role
+            if (identity != null) this.identity = identity else if (account != null) this.account = account
+        }
+        call(Method.METHOD_SET_ROLE, request)
+    }
+
+    /**
+     * Deletes the private space [space] for everyone: the server erases it and everything in it (records, history,
+     * keys, files). Only an admin can; members' devices see the admin's signed delete first. Needs the network.
+     */
+    public suspend fun deletePrivateSpace(space: ByteString) {
+        call(Method.METHOD_DELETE_PRIVATE_SPACE, deletePrivateSpaceRequest { this.space = space })
     }
 
     // Derived ids

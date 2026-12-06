@@ -71,6 +71,9 @@ fn method_ids_are_frozen() {
         (Method::AppendSeries, 61),
         (Method::ReadSeries, 62),
         (Method::DeleteSeries, 63),
+        (Method::Leave, 66),
+        (Method::SetRole, 67),
+        (Method::DeletePrivateSpace, 68),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

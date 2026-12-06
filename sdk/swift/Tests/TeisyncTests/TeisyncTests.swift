@@ -318,11 +318,14 @@ final class TeisyncTests: XCTestCase {
         let invitations = try await client.invitations()
         XCTAssertTrue(invitations.isEmpty)
         let card = try await client.accountCard()
-        for attempt in 0..<3 {
+        for attempt in 0..<6 {
             do {
                 switch attempt {
                 case 0: try await client.invite(space: space, card: card.card, role: .reader, history: false)
                 case 1: try await client.accept(space: space)
+                case 2: try await client.leave(space: space)
+                case 3: try await client.setRole(space: space, identity: card.identity, role: .admin)
+                case 4: try await client.deletePrivateSpace(space: space)
                 default: try await client.decline(space: space)
                 }
                 XCTFail("no server")

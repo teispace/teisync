@@ -18,6 +18,11 @@
 //! box key made here, rekeys spaces whose log names an older box, fetches the account box when wraps wait for
 //! it, and grants the box to a device of the account that joined later.
 //!
+//! **Leaving** posts the account's own signed `Leave`. It can't start the next epoch (it would know the key), so
+//! the background task of every remaining member's device does: the first rotation the server takes wins, and the
+//! others' conflicts are dropped. Until it lands no device seals anything new in the space. **Deleting** posts an
+//! admin's signed `Delete` to `POST /v1/spaces/{id}/delete`, and the server erases the space.
+//!
 //! **Who may create:** any signed-in account can create a private space through `POST /v1/spaces`; it starts as
 //! the space's only member and admin. Members are then managed only through the signed membership log, which the
 //! server mirrors into its member table. The admin API still creates readable and server spaces, and can create a
@@ -365,6 +370,15 @@ impl Keys {
             self.ring.want_top_up();
             return Err(e);
         }
+        // Someone left (or was removed without a rotation): start the next epoch, so they get nothing new. Another
+        // member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
+        for space in self.ring.pending_rotations() {
+            let Some(events) = self.ring.rotate_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
             self.post(space, vec![event]).await?;
@@ -404,6 +418,16 @@ impl Keys {
             let _ = self.cmds.send(Cmd::KeysChanged);
             self.changed.notify_one();
         }
+        Ok(())
+    }
+
+    /// Deletes a private space on the server with this account's signed `Delete` entry.
+    pub(crate) async fn delete_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.ensure_registered().await?;
+        let entry = self.ring.delete_event(space).map_err(Error::Keys)?;
+        let body = json!({ "entry": hex(&entry) });
+        let url = format!("{}/v1/spaces/{space}/delete", self.url);
+        json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
         Ok(())
     }
 
