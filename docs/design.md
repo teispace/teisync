@@ -439,6 +439,28 @@ connected members and are never stored, logged or replayed: a device that is off
   connection drops, since it can no longer be kept current.
 - **Limits:** a sealed, framed message stays under the bus's 4 KiB inline limit, hence the 3 KiB cap.
 
+### 6.7 Sealed notices: payloads an app relays
+
+An app sometimes needs to send a space's members something outside sync: an alert pushed through its own backend,
+which must not read it. `Client::seal_for_space(space, purpose, context, plaintext)` seals it for the members of a
+private space; `Client::open_sealed(space, purpose, context, sealed)` opens it and names the sender. Both are local:
+the app carries the bytes.
+
+```text
+epoch (4, BE) ‖ sender kid (16) ‖ nonce (24) ‖ XChaCha20-Poly1305(notify subkey, nonce, plaintext, aad) ‖ sig (64)
+aad = label ‖ space (16) ‖ epoch (4) ‖ sender kid (16) ‖ context
+sig = Ed25519(sender's AIK, "teisync/v1/sig/" ‖ sign label ‖ 0 ‖ aad ‖ nonce ‖ ciphertext)
+```
+
+- **Purpose:** the app's label (`myapp/v1/alert`; `teisync/` is reserved) and a signature label (`notice` unless an
+  existing format needs another; the engine's own labels are refused). The context says what it is about (a kind,
+  an alert id) and is bound as it is, so the app encodes several fields unambiguously.
+- **Members only:** sealed under the current epoch, so a member removed before can't open it; opened with the key of
+  the epoch it names (`NOT_FOUND` without it). The sender must be a member now, by the membership log on the device
+  (`FORBIDDEN` otherwise): an account removed from the space can't send with an old epoch's key, and the
+  signature keeps one member from speaking for another. Any other change fails to open (`CORRUPT`).
+- **Limits:** 64 KiB of plaintext, 1 KiB of context, 124 bytes of overhead.
+
 ---
 
 ## 7. Security **[frozen: envelope, key ids, key hierarchy]**
@@ -454,7 +476,7 @@ Account Root Key ARK: 32 random bytes per account; never derived from a password
 Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient),
    sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key for the local database
 Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
-   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "wrap" | "prev")
+   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev")
 File: random 32 B file key per blob, carried inside the encrypted change
 ```
 
@@ -1461,6 +1483,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
+| 2026-12-06 | §6.7: sealed notices: `seal_for_space` / `open_sealed` with the `notify` subkey, an app label and context as associated data, signed by the sender's AIK; `SealForSpace` (64), `OpenSealed` (65) | Apps relay alerts for a space's members without reaching into key internals (#123) |
+| 2026-12-06 | §11: the device's key task is event-driven (keys or membership changed, token, start and stop, reconnect, a box key due) with a one-hour safety net; failures back off from 5 s to 5 min | An idle phone isn't woken every 30 s (#124) |
 | 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
 | 2026-12-06 | §7.3, §8.3: invite codes for private spaces (`POST /v1/spaces/{id}/invites`, `POST /v1/invites/{id}/claim`): single use, expiring, revocable, no account id shown; the claim goes through the key log to an admin device, which invites with a signed entry; `[limits.invite]` | Invite people to a private space without exchanging account ids (#127) |
 | 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |

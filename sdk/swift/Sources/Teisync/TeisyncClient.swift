@@ -44,6 +44,8 @@ public typealias PendingLink = Teisync_Client_V1_PendingLink
 public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 /// A series read: the points of each chunk in the range (`parts`), and `more` when the limit cut it short.
 public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
+/// A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`.
+public typealias Unsealed = Teisync_Client_V1_OpenSealedReply
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -916,6 +918,40 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         let reply: Teisync_Client_V1_HasKeyReply = try await call(.hasKey, req)
         return reply.hasKey_p
+    }
+
+    /// Seals `plaintext` for the current members of the private space `space`, signed by this account, for the app
+    /// to relay (a push, an alert) through a server that can't read it. `label` names what it is for (1 to 64
+    /// printable ASCII characters, such as `myapp/v1/alert`) and `context` what it is about (a kind, an alert id);
+    /// both are bound into it, so it opens only with the same ones, in the same space. Leave `signLabel` empty
+    /// unless an existing format needs one. Local: no network. Throws `.notFound` while this device holds no key
+    /// for the space and `.forbidden` once this account was removed from it.
+    public func sealForSpace(
+        space: Data, label: String, context: Data = Data(), plaintext: Data, signLabel: String = ""
+    ) async throws -> Data {
+        var req = Teisync_Client_V1_SealForSpaceRequest()
+        req.space = space
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.plaintext = plaintext
+        let reply: Teisync_Client_V1_SealForSpaceReply = try await call(.sealForSpace, req)
+        return reply.sealed
+    }
+
+    /// Opens a payload sealed with `sealForSpace` for `space`, with the same `label`, `context` and `signLabel`,
+    /// and says who sealed it. The sender must be a member of the space now. Throws `.notFound` without a key for
+    /// the epoch it names, `.forbidden` when the sender isn't a member and `.corrupt` when it doesn't open.
+    public func openSealed(
+        space: Data, label: String, context: Data = Data(), sealed: Data, signLabel: String = ""
+    ) async throws -> Unsealed {
+        var req = Teisync_Client_V1_OpenSealedRequest()
+        req.space = space
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.sealed = sealed
+        return try await call(.openSealed, req)
     }
 
     /// Creates an end-to-end encrypted space of the app-defined `kind`, with this account as its only member and

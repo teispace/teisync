@@ -527,7 +527,23 @@ public enum Method
   METHOD_DELETE_SERIES(63),
   /**
    * <pre>
-   * 64 and 65 are taken by another change in review.
+   * SealForSpaceRequest -&gt; SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+   * account, for the app to relay. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_SEAL_FOR_SPACE = 64;</code>
+   */
+  METHOD_SEAL_FOR_SPACE(64),
+  /**
+   * <pre>
+   * OpenSealedRequest -&gt; OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_SEALED = 65;</code>
+   */
+  METHOD_OPEN_SEALED(65),
+  /**
+   * <pre>
    * LeaveRequest -&gt; LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
    * </pre>
    *
@@ -1098,7 +1114,23 @@ public enum Method
   public static final int METHOD_DELETE_SERIES_VALUE = 63;
   /**
    * <pre>
-   * 64 and 65 are taken by another change in review.
+   * SealForSpaceRequest -&gt; SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+   * account, for the app to relay. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_SEAL_FOR_SPACE = 64;</code>
+   */
+  public static final int METHOD_SEAL_FOR_SPACE_VALUE = 64;
+  /**
+   * <pre>
+   * OpenSealedRequest -&gt; OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_SEALED = 65;</code>
+   */
+  public static final int METHOD_OPEN_SEALED_VALUE = 65;
+  /**
+   * <pre>
    * LeaveRequest -&gt; LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
    * </pre>
    *
@@ -1241,6 +1273,8 @@ public enum Method
       case 61: return METHOD_APPEND_SERIES;
       case 62: return METHOD_READ_SERIES;
       case 63: return METHOD_DELETE_SERIES;
+      case 64: return METHOD_SEAL_FOR_SPACE;
+      case 65: return METHOD_OPEN_SEALED;
       case 66: return METHOD_LEAVE;
       case 67: return METHOD_SET_ROLE;
       case 68: return METHOD_DELETE_PRIVATE_SPACE;

@@ -142,7 +142,11 @@ enum Method {
   METHOD_READ_SERIES = 62;
   // DeleteSeriesRequest -> DeleteSeriesReply. Deletes a parent's series for good.
   METHOD_DELETE_SERIES = 63;
-  // 64 and 65 are taken by another change in review.
+  // SealForSpaceRequest -> SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+  // account, for the app to relay. Local: no network.
+  METHOD_SEAL_FOR_SPACE = 64;
+  // OpenSealedRequest -> OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+  METHOD_OPEN_SEALED = 65;
   // LeaveRequest -> LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
   METHOD_LEAVE = 66;
   // SetRoleRequest -> SetRoleReply. Changes a member's role. Needs the network and OpenRequest.api_url.
@@ -1608,4 +1612,65 @@ message DeleteSeriesRequest {
 message DeleteSeriesReply {
   // The local change that carries the delete (16 bytes).
   bytes change_id = 1;
+}
+
+// What a sealed payload is for. Both labels are bound into it: it opens only with the same ones.
+message SealPurpose {
+  // The app's label, 1 to 64 printable ASCII characters, such as `myapp/v1/alert` (`teisync/` is the engine's own).
+  // Distinct purposes need distinct labels, neither a prefix of the other.
+  string label = 1;
+  // The signature label, 1 to 64 of `a-z 0-9 . _ -`; empty for the engine's default (`notice`). Set it only to keep
+  // a format that already exists.
+  string sign_label = 2;
+}
+
+// Seals `plaintext` for the current members of a private space under its current key epoch, signed by this
+// account's identity, for the app to relay (a push, an alert) through a server that can't read it. The purpose and
+// `context` (what it is about: a kind, an alert id) are bound as associated data with the space, the epoch and the
+// sender. Layout: epoch (4, big-endian) ‖ sender kid (16) ‖ nonce (24) ‖ XChaCha20-Poly1305 ciphertext ‖ Ed25519
+// signature (64). Fails with NOT_FOUND while this device holds no key for the space, FORBIDDEN once this account
+// was removed from it, INVALID for a bad purpose or a context or plaintext over the limits.
+message SealForSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // What it is for.
+  SealPurpose purpose = 2;
+  // What it is about, at most 1024 bytes; bound as it is, so encode several fields unambiguously.
+  bytes context = 3;
+  // The payload, at most 65,536 bytes.
+  bytes plaintext = 4;
+}
+
+// The sealed payload.
+message SealForSpaceReply {
+  // The plaintext plus 124 bytes.
+  bytes sealed = 1;
+  // The key epoch it was sealed under.
+  uint32 epoch = 2;
+}
+
+// Opens a payload sealed for a private space, with the purpose and context it was sealed with. Its sender must be a
+// member of the space now, by the membership log on this device. Fails with NOT_FOUND when this device holds no key
+// for the epoch it names (sealed before this account joined, or under a rotation that hasn't synced yet), FORBIDDEN
+// when the sender isn't a member, CORRUPT when it doesn't open (another purpose, context or space, or changed on
+// the way) and INVALID when it isn't a sealed payload.
+message OpenSealedRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // What it is for.
+  SealPurpose purpose = 2;
+  // What it is about.
+  bytes context = 3;
+  // The sealed payload.
+  bytes sealed = 4;
+}
+
+// The payload, opened.
+message OpenSealedReply {
+  // What the sender sealed.
+  bytes plaintext = 1;
+  // The sender's account identity key (32 bytes), a member of the space.
+  bytes sender = 2;
+  // The key epoch it was sealed under.
+  uint32 epoch = 3;
 }

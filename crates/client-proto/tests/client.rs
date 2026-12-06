@@ -71,6 +71,8 @@ fn method_ids_are_frozen() {
         (Method::AppendSeries, 61),
         (Method::ReadSeries, 62),
         (Method::DeleteSeries, 63),
+        (Method::SealForSpace, 64),
+        (Method::OpenSealed, 65),
         (Method::Leave, 66),
         (Method::SetRole, 67),
         (Method::DeletePrivateSpace, 68),

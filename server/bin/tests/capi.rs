@@ -278,6 +278,33 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     assert!(roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer), "{roles:?}");
     eventually("bob gets the key", || has_key(&bob));
 
+    // A payload sealed for the space's members opens for Bob with the same purpose and context, and names Alice.
+    let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
+    let seal = |e: &Engine, context: &[u8], plaintext: &[u8]| {
+        let req = pb::SealForSpaceRequest {
+            space: space.clone(),
+            purpose: purpose.clone(),
+            context: context.to_vec(),
+            plaintext: plaintext.to_vec(),
+        };
+        e.ok::<pb::SealForSpaceReply>(Method::SealForSpace, &req)
+    };
+    let open = |e: &Engine, context: &[u8], sealed: &[u8]| {
+        let req = pb::OpenSealedRequest {
+            space: space.clone(),
+            purpose: purpose.clone(),
+            context: context.to_vec(),
+            sealed: sealed.to_vec(),
+        };
+        e.call::<pb::OpenSealedReply>(Method::OpenSealed, &req)
+    };
+    let sealed = seal(&alice, b"r1", b"flat tyre");
+    assert_eq!((sealed.epoch, sealed.sealed.len()), (0, 9 + 124));
+    let opened = open(&bob, b"r1", &sealed.sealed).unwrap();
+    let alice_identity = alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
+    assert_eq!((opened.plaintext.as_slice(), &opened.sender), (&b"flat tyre"[..], &alice_identity.identity));
+    assert_eq!(open(&bob, b"r2", &sealed.sealed).unwrap_err().code(), ErrorCode::Corrupt, "another context");
+
     // Cards: Bob reads Alice's from the server and it matches the one her device makes.
     let own = alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
     let looked_up =
@@ -299,6 +326,25 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
     assert_eq!(members(&alice).len(), 1);
+    // Sealed under the new epoch once the removal's events are applied here (until then nothing is sealed with the
+    // old one): Bob holds no key for it.
+    let seal_req = pb::SealForSpaceRequest {
+        space: space.clone(),
+        purpose: purpose.clone(),
+        context: b"r3".to_vec(),
+        plaintext: b"regroup".to_vec(),
+    };
+    let mut sealed = pb::SealForSpaceReply::default();
+    eventually("alice seals under the new epoch", || match alice.call(Method::SealForSpace, &seal_req) {
+        Ok(r) => {
+            sealed = r;
+            true
+        }
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("seal: {e:?}"),
+    });
+    assert_eq!(sealed.epoch, 1);
+    assert_eq!(open(&bob, b"r3", &sealed.sealed).unwrap_err().code(), ErrorCode::NotFound);
     // The last member can't leave; she deletes the space instead, and the server erases it.
     let leave = pb::LeaveRequest { space: space.clone() };
     assert!(alice.call::<pb::LeaveReply>(Method::Leave, &leave).is_err());

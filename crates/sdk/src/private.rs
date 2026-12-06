@@ -35,11 +35,12 @@
 //! private space for an app's backend: its first admin member then writes the log's first entry with
 //! [`Client::start_private_space`](crate::Client::start_private_space).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::json;
+use teisync_client::SyncStatus;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::invite::InviteCode;
@@ -47,15 +48,19 @@ use teisync_crypto::keys::{BoxPublic, DeviceCert};
 use teisync_crypto::recovery::{Envelope, RecoveryCode};
 use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
 use teisync_store::Store;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::http::{hex, json, unhex};
 use crate::{Cmd, Error};
 
-/// How long the announcer waits between checks when nothing happens.
-const IDLE: Duration = Duration::from_secs(30);
-/// How long it waits after a failure.
+/// The longest the key task sleeps when nothing happens: a safety net for an event it missed. Events wake it at
+/// once (keys or membership changed, a token, start and stop, a reconnect, a box key due), so an idle phone isn't
+/// woken for it.
+const IDLE: Duration = Duration::from_secs(60 * 60);
+/// How long it waits after a failure, doubling up to [`RETRY_MAX`] while failures go on; a reconnect retries at
+/// once.
 const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
 /// While wraps wait for a box key this device has no grant of yet (it joined after the account's box moved), it
 /// asks for the account box again after this, doubling up to [`BOX_RETRY_MAX`]: another device of the account
 /// adds a grant once it sees this one announce itself.
@@ -126,6 +131,15 @@ pub(crate) struct Keys {
     rekeying: tokio::sync::Mutex<()>,
     /// When to ask for the account box again while wraps wait, and the wait after that.
     box_retry: Mutex<(std::time::Instant, Duration)>,
+    /// Passes the background task made (for tests: an idle client makes none).
+    passes: AtomicU64,
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        // The background task holds a weak reference: wake it so it sees the client is gone and ends.
+        self.changed.notify_one();
+    }
 }
 
 impl std::fmt::Debug for Keys {
@@ -160,6 +174,7 @@ impl Keys {
             on: AtomicBool::new(false),
             rekeying: tokio::sync::Mutex::new(()),
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
+            passes: AtomicU64::new(0),
         })
     }
 
@@ -362,26 +377,58 @@ impl Keys {
         self.publish_box(&ab).await
     }
 
-    /// The background task: registers after sign-in and announces this device in spaces it joined.
-    pub(crate) async fn run(self: Arc<Self>) {
+    /// The background task: registers after sign-in, announces this device in spaces it joined and finishes
+    /// rekeys. Event-driven: it sleeps until keys or membership change, the token changes, the client starts or
+    /// stops, the sync connection comes back, or a box key it waits for is due; [`IDLE`] is only a safety net.
+    /// It holds the keys weakly and ends once the client is gone.
+    pub(crate) async fn run(keys: Weak<Self>, changed: Arc<Notify>, mut status: watch::Receiver<SyncStatus>) {
+        let mut failures = 0u32;
+        let mut status_open = true;
         loop {
-            let wait = if self.on.load(Ordering::Relaxed) {
-                match self.announce().await {
-                    Ok(()) if self.ring.wants_box() => {
-                        let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
-                        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), IDLE)
+            let wait = {
+                let Some(k) = keys.upgrade() else { return };
+                if k.on.load(Ordering::Relaxed) {
+                    k.passes.fetch_add(1, Ordering::Relaxed);
+                    if k.announce().await.is_ok() {
+                        failures = 0;
+                        Some(k.box_wait())
+                    } else {
+                        failures = failures.saturating_add(1);
+                        Some(retry_after(failures))
                     }
-                    Ok(()) => IDLE,
-                    Err(_) => RETRY,
+                } else {
+                    // Stopped: nothing to do until it starts again (which wakes the task).
+                    None
                 }
-            } else {
-                IDLE
             };
-            let _ = tokio::time::timeout(wait, self.changed.notified()).await;
-            if Arc::strong_count(&self) == 1 {
-                return;
+            let sleep = async {
+                match wait {
+                    Some(w) => tokio::time::sleep(w).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = changed.notified() => {}
+                () = sleep => {}
+                live = reconnected(&mut status), if status_open => {
+                    // `false`: the driver is gone, and the client with it; the weak reference ends the task.
+                    status_open = live;
+                    if live {
+                        failures = 0;
+                    }
+                }
             }
         }
+    }
+
+    /// How long to sleep after a pass that went well: until a box key this device waits for is due, else
+    /// [`IDLE`].
+    fn box_wait(&self) -> Duration {
+        if !self.ring.wants_box() {
+            return IDLE;
+        }
+        let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
+        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), IDLE)
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -597,6 +644,24 @@ impl Keys {
     }
 }
 
+/// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
+fn retry_after(failures: u32) -> Duration {
+    RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(RETRY_MAX)
+}
+
+/// Resolves when the sync connection is live again after it wasn't (`true`), or when the driver has gone
+/// (`false`).
+async fn reconnected(status: &mut watch::Receiver<SyncStatus>) -> bool {
+    loop {
+        if status.changed().await.is_err() {
+            return false;
+        }
+        if *status.borrow_and_update() == SyncStatus::Live {
+            return true;
+        }
+    }
+}
+
 fn keys_err(e: teisync_crypto::CryptoError) -> Error {
     Error::Keys(teisync_client::KeysError::Crypto(e))
 }
@@ -619,4 +684,82 @@ pub(crate) async fn recover(
         kind: None,
     })?;
     Envelope::from_bytes(&bytes).and_then(|e| e.open(code)).map_err(keys_err)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use teisync_crypto::keys::AccountKeys;
+    use teisync_foundation::SystemClock;
+    use teisync_schema::Schema;
+
+    use super::*;
+
+    /// Lets the key task run what is ready (time is paused, so this moves the clock by a millisecond only).
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_client_does_no_periodic_work() {
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+        let (cmds, _rx) = mpsc::unbounded_channel();
+        let changed = Arc::new(Notify::new());
+        let keys = Arc::new(
+            Keys::new(KeysParts {
+                // Nothing listens here: a pass that touched the network would fail and back off.
+                url: "http://127.0.0.1:9".into(),
+                token: String::new(),
+                ring,
+                store: Arc::new(Mutex::new(store)),
+                clock: Arc::new(SystemClock),
+                cmds,
+                changed: changed.clone(),
+            })
+            .unwrap(),
+        );
+        // Registered, in no space, nothing pending: a pass needs no network.
+        *keys.registered.lock().await = true;
+        let (status_tx, status) = watch::channel(SyncStatus::Live);
+        let task = tokio::spawn(Keys::run(Arc::downgrade(&keys), changed.clone(), status));
+        let passes = |k: &Keys| k.passes.load(Ordering::Relaxed);
+
+        // Stopped: it never wakes.
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(passes(&keys), 0, "a stopped client does no work");
+
+        // Started: one pass, then nothing until the safety net.
+        keys.set_on(true);
+        settle().await;
+        assert_eq!(passes(&keys), 1, "starting wakes it once");
+        tokio::time::sleep(IDLE.saturating_sub(Duration::from_secs(1))).await;
+        assert_eq!(passes(&keys), 1, "an idle client does no periodic work");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(passes(&keys), 2, "the safety net, once an hour");
+
+        // Events wake it at once: keys changed, a reconnect.
+        changed.notify_one();
+        settle().await;
+        assert_eq!(passes(&keys), 3, "keys changed");
+        status_tx.send(SyncStatus::Offline).unwrap();
+        settle().await;
+        assert_eq!(passes(&keys), 3, "going offline needs no pass");
+        status_tx.send(SyncStatus::Live).unwrap();
+        settle().await;
+        assert_eq!(passes(&keys), 4, "a reconnect");
+
+        // The client is gone: the task ends instead of sleeping on.
+        drop(keys);
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn failures_back_off() {
+        let waits: Vec<u64> = (1..=9).map(|n| retry_after(n).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(retry_after(u32::MAX), RETRY_MAX);
+    }
 }

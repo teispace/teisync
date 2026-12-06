@@ -360,6 +360,19 @@ class TeisyncClientTest {
             val space = newSpace()
             assertFalse(client.hasKey(space))
             assertTrue(client.members(space).isEmpty())
+            // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
+            try {
+                client.sealForSpace(space, "test/v1/alert", ByteString.EMPTY, ByteString.copyFromUtf8("x"))
+                fail("no key for the space")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
+            try {
+                client.openSealed(space, "test/v1/alert", ByteString.EMPTY, ByteString.copyFrom(ByteArray(200)))
+                fail("no key for its epoch")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
             try {
                 client.addMember(space, Role.ROLE_WRITER, card = card.card)
                 fail("private spaces need apiUrl")

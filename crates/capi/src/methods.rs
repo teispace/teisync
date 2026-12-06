@@ -513,6 +513,22 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
         }
+        Ok(Method::SealForSpace) => {
+            let r: pb::SealForSpaceRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let p = r.purpose.unwrap_or_default();
+            let sealed = client.seal_for_space(space, &convert::purpose(&p), &r.context, &r.plaintext).map_err(sdk)?;
+            // The header names the epoch (4 bytes, big-endian).
+            let epoch = sealed.first_chunk::<4>().map_or(0, |e| u32::from_be_bytes(*e));
+            pb::SealForSpaceReply { sealed, epoch }.encode_to_vec()
+        }
+        Ok(Method::OpenSealed) => {
+            let r: pb::OpenSealedRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let p = r.purpose.unwrap_or_default();
+            let o = client.open_sealed(space, &convert::purpose(&p), &r.context, &r.sealed).map_err(sdk)?;
+            pb::OpenSealedReply { plaintext: o.plaintext, sender: o.sender.0.to_vec(), epoch: o.epoch }.encode_to_vec()
+        }
         Ok(Method::Send) => {
             let r: pb::SendRequest = decode(req)?;
             client.send(convert::space(&r.space)?, &r.channel, convert::value(r.value)?, r.ttl_ms);

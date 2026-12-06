@@ -107,6 +107,7 @@ hs256_dev_secret = "{SECRET}"
     let bob_account = teisync_auth::account_id(tenant, ISSUER, "bob");
     let alice_keys = Arc::new(AccountKeys::generate().unwrap());
     let alice_root = *alice_keys.root().expose();
+    let alice_identity = alice_keys.identity_public();
     let client = |sub: &str, keys: Arc<AccountKeys>| {
         Client::open(
             Config::new(schema.clone())
@@ -169,6 +170,14 @@ hs256_dev_secret = "{SECRET}"
     let seen = |c: &Client| c.presence(space, "location").first().and_then(|e| e.value.clone());
     eventually("bob sees alice's location", || seen(&b) == Some(Value::from("27.70,85.32"))).await;
 
+    // A notice sealed for the space's members (an app relays it through its own backend) opens for Bob only with
+    // the same purpose and context, and names Alice.
+    let alert = teisync::keys::SealPurpose::new("test/v1/alert");
+    let notice = a.seal_for_space(space, &alert, b"r1", b"flat tyre at the pass").unwrap();
+    let opened = b.open_sealed(space, &alert, b"r1", &notice).unwrap();
+    assert_eq!((opened.plaintext.as_slice(), opened.sender), (&b"flat tyre at the pass"[..], alice_identity));
+    assert_eq!(b.open_sealed(space, &alert, b"r2", &notice).unwrap_err().kind(), ErrorKind::Corrupt);
+
     // The server holds ciphertext only; the devices never store the account root key.
     let server = db_bytes(&server_db);
     assert!(contains(&server, b"notes"), "the scan sees the space it stored");
@@ -192,6 +201,19 @@ hs256_dev_secret = "{SECRET}"
     a.send(space, "location", Value::from("27.71,85.30"), 0);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_ne!(seen(&b), Some(Value::from("27.71,85.30")), "bob can't open the new epoch's location");
+    // Sealed once the removal's events are applied on Alice's device (until then nothing is sealed with the old
+    // epoch).
+    let mut notice = Vec::new();
+    eventually("alice seals under the new epoch", || match a.seal_for_space(space, &alert, b"r3", b"regroup") {
+        Ok(n) => {
+            notice = n;
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => panic!("seal: {e:?}"),
+    })
+    .await;
+    assert_eq!(b.open_sealed(space, &alert, b"r3", &notice).unwrap_err().kind(), ErrorKind::NotFound, "no new key");
 
     // Alice's keys survive a restart: the same root key opens the stored keyring.
     drop(a);

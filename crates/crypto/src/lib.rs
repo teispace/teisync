@@ -7,6 +7,7 @@
 //! - [`membership`]: the signed, ordered membership log of a space.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
+//! - [`notice`]: short payloads sealed for a space's members and signed by the sender, for an app to relay.
 //! - [`franking`]: message franking: the server's tag binding a sealed message to its sender, for abuse reports.
 //! - [`invite`]: invite codes for private spaces, claimed through the server without exposing account ids.
 //!
@@ -21,6 +22,7 @@ pub mod invite;
 pub mod keys;
 pub mod link;
 pub mod membership;
+pub mod notice;
 mod prim;
 pub mod recovery;
 pub mod sealed;
