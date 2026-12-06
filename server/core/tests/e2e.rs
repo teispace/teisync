@@ -610,6 +610,41 @@ async fn a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(mode: SpaceMod
     let first = w.devs[1].store.read_series(space, "track", ride, SeriesRange { limit: 1, ..SeriesRange::default() });
     assert_eq!(first.unwrap().parts[0].points.rows().next().unwrap(), track(0, 1).values());
 
+    // The server reads the same points from its log, for readable and server spaces; a private space's are sealed.
+    let on_server = |from, to, limit| {
+        let range = teisync_server_core::SeriesRange { from, to, limit };
+        w.server.read_series(tenant, space, series, range)
+    };
+    if mode == SpaceMode::Private {
+        assert_eq!(on_server(None, None, 0).await.unwrap_err().kind(), ErrorKind::Forbidden);
+    } else {
+        let read = on_server(Some(1_800_000), Some(2_100_000), 0).await.unwrap();
+        let device = w.devs[1].store.read_series(space, "track", ride, r).unwrap();
+        assert_eq!(
+            read.parts.iter().map(|p| (p.seq, &p.points)).collect::<Vec<_>>(),
+            vec![(7, &device.parts[0].points)]
+        );
+        assert!(!read.more);
+        let (mut from, mut pages, mut keys) = (None, 0, Vec::new());
+        loop {
+            let page = on_server(from, None, 1000).await.unwrap();
+            pages += 1;
+            keys.extend(page.parts.iter().flat_map(|p| p.points.keys()));
+            if !page.more {
+                break;
+            }
+            from = keys.last().map(|k| k + 1);
+        }
+        assert_eq!(pages, 8);
+        assert_eq!(keys, (0..7200).map(|t| t * 1000).collect::<Vec<_>>());
+        let one = on_server(Some(1500), Some(2500), 0).await.unwrap();
+        assert_eq!(
+            (one.parts.len(), one.parts[0].seq, one.parts[0].points.values()),
+            (1, 1, track(0, 3).rows().nth(2).unwrap())
+        );
+        assert_eq!(on_server(Some(5), Some(5), 0).await.unwrap().parts, []);
+    }
+
     // Device 1 goes offline and writes one more chunk; device 0 deletes the ride meanwhile.
     let d = &mut w.devs[1];
     d.online = false;
@@ -619,6 +654,10 @@ async fn a_ride_track_syncs_reads_by_range_and_goes_with_its_ride(mode: SpaceMod
     w.devs[0].store.write(space, |x| x.delete("ride", ride)).unwrap();
     w.act(0, Event::LocalWrite(space)).await;
     assert_eq!(store.series_chunks(tenant, space, series, None, 100).await.unwrap(), []);
+    if mode != SpaceMode::Private {
+        let range = teisync_server_core::SeriesRange::default();
+        assert_eq!(w.server.read_series(tenant, space, series, range).await.unwrap().parts, []);
+    }
     let left = store.space(tenant, space).await.unwrap().unwrap().bytes;
     assert!(left * 10 < full, "the track's bytes left the count: {left} of {full}");
     // Only the ride's create and delete are left in the log.

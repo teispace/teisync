@@ -21,9 +21,12 @@ use teisync_auth::{Authenticator, account_id};
 use teisync_blobs::{BlobId, blob_prefix};
 use teisync_blobstore::BlobStore;
 use teisync_bus::Bus;
-use teisync_foundation::{AccountId, Hlc, SpaceId, SpaceStatus, TenantId};
+use teisync_foundation::{
+    AccountId, CollectionId, ErrorKind, Hlc, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
+};
 use teisync_gateway::{Gateway, RequestId};
-use teisync_server_core::{Actor, CoreError, account_key, ops_from_json};
+use teisync_schema::CollectionKind;
+use teisync_server_core::{Actor, CoreError, SeriesRange, account_key, ops_from_json};
 use teisync_storage::{
     AuditEntry, CommitBatch, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceWrite, StoreError,
     SyncStore,
@@ -99,6 +102,22 @@ pub(crate) struct EraseQuery {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct SeriesQuery {
+    tenant: String,
+    /// The lowest key (column 0) wanted.
+    from: Option<i64>,
+    /// The first key not wanted.
+    to: Option<i64>,
+    /// The most points to return ([`DEFAULT_POINTS`] by default, at most [`MAX_POINTS`]).
+    limit: Option<u32>,
+}
+
+/// The most points a series read returns, and its default.
+const MAX_POINTS: u32 = 100_000;
+const DEFAULT_POINTS: u32 = 10_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PurgeIn {
     tenant: String,
     /// Tombstones whose deleting change is older than this many days go.
@@ -162,6 +181,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>).get(list_members::<S, A, B>))
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/series/{collection}/{parent}", get(read_series::<S, A, B>))
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
         .route("/v1/admin/accounts/{account}", delete(erase_account::<S, A, B>))
@@ -865,6 +885,80 @@ async fn audit_log<S: SyncStore, A: Authenticator, B: Bus>(
         }
         Err(e) => store_fail(&e),
     }
+}
+
+/// `GET /v1/admin/spaces/{space}/series/{collection}/{parent}?tenant=…&from=…&to=…&limit=…`: a series' points
+/// (design §9b) whose key is in `[from, to)`, chunk by chunk in series order, at most `limit` points (10,000 by
+/// default, 100,000 at most). `collection` is the append collection's name in the server's schema, or its id.
+/// When `more` is set, `next_from` is where the next page starts. Readable and server spaces only (409 for a
+/// private one: its chunks are sealed); a deleted or unknown series reads empty.
+async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path((space, collection, parent)): Path<(String, String, String)>,
+    Query(q): Query<SeriesQuery>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Response {
+    let parsed = (|| {
+        a.guard(&headers)?;
+        let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+        let space = parse::<SpaceId>("space", &space)?;
+        let parent = parse::<RecordId>("parent", &parent)?;
+        let schema = a.gw.server.schema();
+        let coll = match (schema.and_then(|s| s.collection(&collection)), collection.parse::<u32>()) {
+            (Some(c), _) => Some(c),
+            (None, Ok(id)) => schema.and_then(|s| s.by_id(CollectionId(id))),
+            (None, Err(_)) => None,
+        };
+        let coll = match coll {
+            Some(c) if c.kind == CollectionKind::Append && c.parent.is_some() => c.id,
+            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "not an append collection with a parent")),
+            // Without a schema the server can't tell; an id is taken as given.
+            None => match (schema, collection.parse::<u32>()) {
+                (None, Ok(id)) => CollectionId(id),
+                _ => return Err(fail(StatusCode::NOT_FOUND, "no such collection")),
+            },
+        };
+        Ok::<_, Response>((tenant, space, SeriesKey { coll, parent }))
+    })();
+    let (tenant, space, series) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let limit = q.limit.unwrap_or(DEFAULT_POINTS).clamp(1, MAX_POINTS) as usize;
+    let range = SeriesRange { from: q.from, to: q.to, limit };
+    let read = match a.gw.server.read_series(tenant, space, series, range).await {
+        Ok(r) => r,
+        Err(e) => {
+            return match e.kind() {
+                ErrorKind::NotFound => fail(StatusCode::NOT_FOUND, e.to_string()),
+                ErrorKind::Forbidden => fail(StatusCode::CONFLICT, e.to_string()),
+                _ => core_fail(&e),
+            };
+        }
+    };
+    let points: usize = read.parts.iter().map(|p| p.points.len()).sum();
+    let detail =
+        serde_json::json!({ "collection": series.coll.0, "parent": series.parent.to_string(), "points": points });
+    a.audit(rid, Some(tenant), "series.read", space, detail).await;
+    let next_from = read
+        .more
+        .then(|| read.parts.last().and_then(|p| p.points.keys().last()).map(|k| k.saturating_add(1)))
+        .flatten();
+    let parts: Vec<_> = read
+        .parts
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "seq": p.seq,
+                "id": p.id.to_string(),
+                "change": p.change.0,
+                "columns": p.points.columns(),
+                "values": p.points.values(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "parts": parts, "more": read.more, "next_from": next_from })).into_response()
 }
 
 /// `GET /v1/admin/spaces/{space}/export?tenant=…`: the space as JSON lines (see [`crate::export`]).
