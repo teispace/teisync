@@ -600,6 +600,30 @@ public enum Method
    * <code>METHOD_REDEEM_INVITE = 72;</code>
    */
   METHOD_REDEEM_INVITE(72),
+  /**
+   * <pre>
+   * FrankingRequest -&gt; FrankingReply. The franking of a message this device received (design §7.6). Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING = 74;</code>
+   */
+  METHOD_FRANKING(74),
+  /**
+   * <pre>
+   * FrankingOpeningKeyRequest -&gt; FrankingOpeningKeyReply. A new opening key for a franked message. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_OPENING_KEY = 75;</code>
+   */
+  METHOD_FRANKING_OPENING_KEY(75),
+  /**
+   * <pre>
+   * FrankingCommitmentRequest -&gt; FrankingCommitmentReply. The commitment to a message under its opening key. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_COMMITMENT = 76;</code>
+   */
+  METHOD_FRANKING_COMMITMENT(76),
   UNRECOGNIZED(-1),
   ;
 
@@ -1187,6 +1211,30 @@ public enum Method
    * <code>METHOD_REDEEM_INVITE = 72;</code>
    */
   public static final int METHOD_REDEEM_INVITE_VALUE = 72;
+  /**
+   * <pre>
+   * FrankingRequest -&gt; FrankingReply. The franking of a message this device received (design §7.6). Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING = 74;</code>
+   */
+  public static final int METHOD_FRANKING_VALUE = 74;
+  /**
+   * <pre>
+   * FrankingOpeningKeyRequest -&gt; FrankingOpeningKeyReply. A new opening key for a franked message. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_OPENING_KEY = 75;</code>
+   */
+  public static final int METHOD_FRANKING_OPENING_KEY_VALUE = 75;
+  /**
+   * <pre>
+   * FrankingCommitmentRequest -&gt; FrankingCommitmentReply. The commitment to a message under its opening key. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_COMMITMENT = 76;</code>
+   */
+  public static final int METHOD_FRANKING_COMMITMENT_VALUE = 76;
 
 
   @java.lang.Override
@@ -1282,6 +1330,9 @@ public enum Method
       case 70: return METHOD_INVITES;
       case 71: return METHOD_REVOKE_INVITE;
       case 72: return METHOD_REDEEM_INVITE;
+      case 74: return METHOD_FRANKING;
+      case 75: return METHOD_FRANKING_OPENING_KEY;
+      case 76: return METHOD_FRANKING_COMMITMENT;
       default: return null;
     }
   }

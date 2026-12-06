@@ -540,3 +540,97 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     assert_eq!(revoked, vec![c2.1.clone()]);
     assert!(devices.iter().all(|d| d.created_ms > 0));
 }
+
+const FRANKED: &str = r#"
+version = 1
+[collections.message]
+id = 1
+[collections.message.fields]
+body       = { tag = 1, type = "text" }
+opening    = { tag = 2, type = "bytes" }
+commitment = { tag = 3, type = "bytes", franking = true }
+"#;
+const FRANKING_SECRET: &str = "a franking secret of at least 32 bytes, shared";
+
+#[test]
+fn the_c_abi_franks_a_message_and_reads_its_tag() {
+    use teisync_crypto::franking::{tag, verify_report};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let extra = "[franking]\nspace_kinds = [\"chat\"]\n";
+    let env = [("TEISYNC_FRANKING_SECRET", FRANKING_SECRET)];
+    let server = rt.block_on(common::start_with(FRANKED, &common::Options { extra, env: &env, ..Default::default() }));
+    let addr = server.addr.clone();
+    let open = |who: &str, root: u8| {
+        Engine::open(&pb::OpenRequest {
+            schema: FRANKED.into(),
+            path: server.dir.join(format!("{who}.db")).display().to_string(),
+            token: token(who),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            account_root: vec![root; 32],
+            ..Default::default()
+        })
+    };
+    let (ana, ben) = (open("ana", 0xa2), open("ben", 0xb2));
+    for e in [&ana, &ben] {
+        let _: pb::StartReply = e.ok(Method::Start, &pb::StartRequest {});
+    }
+    let tenant: teisync_foundation::TenantId = TENANT.parse().unwrap();
+    let account = |who: &str| teisync_auth::account_id(tenant, "https://auth.test", who);
+
+    // Ana makes a chat and adds Ben (his card reaches the server once his device registers).
+    let chat = ana
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "chat".into() },
+        )
+        .space;
+    let has_key =
+        |e: &Engine| e.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: chat.clone() }).has_key;
+    eventually("ana holds the key", || has_key(&ana));
+    let add = pb::AddMemberRequest {
+        space: chat.clone(),
+        who: Some(add_member_request::Who::Account(account("ben").as_bytes().to_vec())),
+        role: pb::Role::Writer.into(),
+    };
+    eventually("ben is added", || match ana.call::<pb::AddMemberReply>(Method::AddMember, &add) {
+        Ok(_) => true,
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("add: {e:?}"),
+    });
+    eventually("ben gets the key", || has_key(&ben));
+
+    // Ana sends a franked message: a fresh opening key inside the record, the commitment in the franking field.
+    let text = "meet me at the pass at six";
+    let opening =
+        ana.ok::<pb::FrankingOpeningKeyReply>(Method::FrankingOpeningKey, &pb::FrankingOpeningKeyRequest {}).key;
+    let commit = pb::FrankingCommitmentRequest { opening_key: opening.clone(), plaintext: text.as_bytes().to_vec() };
+    let commitment = ana.ok::<pb::FrankingCommitmentReply>(Method::FrankingCommitment, &commit).commitment;
+    let create = pb::write_op::Op::Create(pb::write_op::Create {
+        collection: "message".into(),
+        id: vec![],
+        fields: [
+            ("body".to_owned(), Value::from(text).into()),
+            ("opening".to_owned(), Value::Bytes(opening.clone()).into()),
+            ("commitment".to_owned(), Value::Bytes(commitment.clone()).into()),
+        ]
+        .into(),
+    });
+    let write = pb::WriteRequest { space: chat.clone(), ops: vec![pb::WriteOp { op: Some(create) }], mutation: None };
+    let msg = ana.ok::<pb::WriteReply>(Method::Write, &write).created.remove(0);
+
+    // Ben receives it with the server's tag, and the operator's check of his report holds for Ana.
+    let franking = pb::FrankingRequest { space: chat.clone(), record: msg.clone() };
+    eventually("ben has the tag", || ben.ok::<pb::FrankingReply>(Method::Franking, &franking).franking.is_some());
+    let f = ben.ok::<pb::FrankingReply>(Method::Franking, &franking).franking.unwrap();
+    assert_eq!(f.commitment, commitment);
+    let (space, record) =
+        (SpaceId::from_bytes(chat.clone().try_into().unwrap()), teisync::RecordId::from_bytes(msg.try_into().unwrap()));
+    let (c, t): ([u8; 32], [u8; 32]) = (f.commitment.try_into().unwrap(), f.tag.try_into().unwrap());
+    let secret = FRANKING_SECRET.as_bytes();
+    assert_eq!(t, tag(secret, &c, space, account("ana"), record), "the server stamped it");
+    let k: [u8; 32] = opening.try_into().unwrap();
+    assert!(verify_report(secret, text.as_bytes(), &k, &c, space, account("ana"), record, &t));
+    assert!(!verify_report(secret, text.as_bytes(), &k, &c, space, account("ben"), record, &t), "nobody else");
+}

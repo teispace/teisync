@@ -19,6 +19,9 @@ import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
+import com.teispace.teisync.proto.client.v1.FrankingCommitmentReply
+import com.teispace.teisync.proto.client.v1.FrankingOpeningKeyReply
+import com.teispace.teisync.proto.client.v1.FrankingReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
@@ -69,6 +72,9 @@ import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
 import com.teispace.teisync.proto.client.v1.fileUsageRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
+import com.teispace.teisync.proto.client.v1.frankingCommitmentRequest
+import com.teispace.teisync.proto.client.v1.frankingOpeningKeyRequest
+import com.teispace.teisync.proto.client.v1.frankingRequest
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
 import com.teispace.teisync.proto.client.v1.invitationsRequest
@@ -179,6 +185,9 @@ public data class LinkRequest(val id: String, val payload: String, val expiresMs
 
 /** A link request this device began answering: its [id] and the [code] to compare. */
 public data class LinkApproval(val id: String, val code: String)
+
+/** A received message's franking ([TeisyncClient.franking]): the sender's commitment and the server's tag. */
+public data class Franking(val commitment: ByteString, val tag: ByteString)
 
 /** An account's card: [card] (encoded, to add the account to a space) and its [identity] key (to remove it). */
 public typealias AccountCard = AccountCardReply
@@ -841,6 +850,38 @@ public class TeisyncClient(
     /** Whether this device holds a key for [space] (it can read and write it). */
     public suspend fun hasKey(space: ByteString): Boolean =
         HasKeyReply.parseFrom(call(Method.METHOD_HAS_KEY, hasKeyRequest { this.space = space })).hasKey
+
+    // Franking
+
+    /**
+     * The franking of a message this device received in a private space (design §7.6), when the record's collection
+     * has a franking field and the server tags the space's kind; null otherwise. A report hands both to the operator
+     * with the plaintext and the opening key.
+     */
+    public suspend fun franking(space: ByteString, record: ByteString): Franking? {
+        val request = frankingRequest {
+            this.space = space
+            this.record = record
+        }
+        val reply = FrankingReply.parseFrom(call(Method.METHOD_FRANKING, request))
+        return if (reply.hasFranking()) Franking(reply.franking.commitment, reply.franking.tag) else null
+    }
+
+    /** A new opening key for one franked message (32 random bytes). Keep it inside the encrypted record. */
+    public suspend fun frankingOpeningKey(): ByteString =
+        FrankingOpeningKeyReply.parseFrom(call(Method.METHOD_FRANKING_OPENING_KEY, frankingOpeningKeyRequest {})).key
+
+    /**
+     * The commitment to a message's [plaintext] under its [openingKey] (HMAC-SHA256, 32 bytes), for the collection's
+     * franking field. Fails with INVALID unless the key is 32 bytes.
+     */
+    public suspend fun frankingCommitment(openingKey: ByteString, plaintext: ByteString): ByteString {
+        val request = frankingCommitmentRequest {
+            this.openingKey = openingKey
+            this.plaintext = plaintext
+        }
+        return FrankingCommitmentReply.parseFrom(call(Method.METHOD_FRANKING_COMMITMENT, request)).commitment
+    }
 
     /**
      * Seals [plaintext] for the current members of the private space [space], signed by this account, for the app
