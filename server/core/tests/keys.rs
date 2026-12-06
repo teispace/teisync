@@ -286,7 +286,7 @@ async fn the_server_takes_leaves_role_changes_and_deletes_only_as_the_log_allows
     assert!(erased.members.iter().all(|m| m.state == MemberState::Removed));
     assert!(erased.deliveries.iter().any(|(a, _)| *a == alice.account), "members see the signed delete");
     assert_eq!(server.store().space(tenant, space).await.unwrap(), None, "erased");
-    assert!(server.store().membership_log(tenant, space).await.unwrap().is_empty());
+    assert_eq!(server.store().membership_log(tenant, space).await.unwrap(), Vec::<Vec<u8>>::new());
     assert!(server.delete_private_space(tenant, carol.account, space, entry).await.is_err(), "gone");
 
     drop(server);
