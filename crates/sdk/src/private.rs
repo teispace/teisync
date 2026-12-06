@@ -425,14 +425,15 @@ impl Keys {
         // offers. Another admin device may do the same; the server keeps one, and the other has nothing left to
         // do once it synced.
         for (space, claim) in self.ring.claims() {
-            match self.ring.claim_events(space, &claim) {
-                Ok(Some(events)) => match self.post(space, events).await {
-                    Ok(()) => {}
+            // Nothing to post (the claimant is in the space already, or the claim no longer checks out here): drop it.
+            if let Ok(Some(events)) = self.ring.claim_events(space, &claim) {
+                match self.post(space, events).await {
+                    // The log moved on: try again once it synced.
                     Err(Error::Server { status: 409, .. }) => continue,
-                    Err(Error::Server { status: 400..=499, .. }) => {}
+                    // Posted, or refused for good (no longer an admin, say).
+                    Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {}
                     Err(e) => return Err(e),
-                },
-                Ok(None) | Err(_) => {}
+                }
             }
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
