@@ -2,6 +2,11 @@
 //! enforces it but can't write it: every entry is signed by an admin's account identity, and every member
 //! replays the log to know who is in the space and with what role.
 //!
+//! The log also carries each member's ML-KEM key ([`Action::BindPq`]), bound to the box key it goes with. Once
+//! a member's box has one, epoch keys are wrapped to it with the hybrid KEM, and a classic wrap to that box is a
+//! downgrade that members and the server refuse ([`Log::requires_hybrid`]). A server can't take the binding out:
+//! entries are hash-chained and signed.
+//!
 //! **Leaving.** A member leaves with a `Leave` entry it signs itself. It can't start the next epoch (it would know
 //! its key), so the log then waits for a rotation: any remaining member may post the next `Rotate` and hand out its
 //! key ([`Log::pending_rotation`]), much like an MLS member proposes its own removal and another member commits it.
@@ -18,7 +23,9 @@ use teisync_foundation::SpaceId;
 
 use crate::CryptoError;
 use crate::keys::{AccountKeys, BoxPublic, SignPublic, sig_serde, verify};
+use crate::pq::PqPublic;
 use crate::prim::sha256;
+use crate::wrap::Recipient;
 
 /// The role that may change membership. Other role numbers are declared per space kind by the app.
 pub const ROLE_ADMIN: u16 = 1;
@@ -74,6 +81,18 @@ pub enum Action {
     SetBox {
         /// The new box key.
         boxk: BoxPublic,
+    },
+    /// Publishes the ML-KEM-768 key that goes with a member's or invitee's current box key: epoch keys wrapped to
+    /// that box from now on are hybrid, and classic wraps to it are refused. Signed by the account itself (a
+    /// member that isn't an admin may follow it with one `Rotate`, as after `SetBox`), or by an admin from the
+    /// account's checked card when it adds or invites it. A box key's binding can't be replaced.
+    BindPq {
+        /// The member or invitee.
+        account: SignPublic,
+        /// Its current box key.
+        boxk: BoxPublic,
+        /// The ML-KEM key that goes with it.
+        pq: PqPublic,
     },
     /// The author leaves the space. A remaining member starts the next epoch, which the author doesn't get. A space
     /// keeps an admin: its last admin hands the role over first (`SetRole`), and its last member deletes it instead.
@@ -145,6 +164,8 @@ pub struct Log {
     /// Who started each epoch (an admin, or a member right after its own `SetBox`): wraps for an epoch count only
     /// from an admin or from its rotator.
     rotators: BTreeMap<u32, SignPublic>,
+    /// ML-KEM keys bound to box keys, by account: the box key the binding is for, and the key.
+    pq: BTreeMap<[u8; 32], (BoxPublic, PqPublic)>,
     /// A member left or was removed and no `Rotate` followed yet: any remaining member may start the next epoch.
     pending: bool,
     /// A `Delete` closed the log.
@@ -185,6 +206,41 @@ impl Log {
         Ok(Entry { sig: author.sign("member", &bytes), body })
     }
 
+    /// Whether the entry's author may take its action, given the log so far.
+    fn may_author(&self, b: &Body) -> bool {
+        let genesis = self.entries.is_empty();
+        let author_is_admin = self.members.get(&b.author.0).is_some_and(|m| m.role == ROLE_ADMIN);
+        let self_add =
+            matches!(&b.action, Action::Add { account, role, .. } if *account == b.author && *role == ROLE_ADMIN);
+        let answer = matches!(b.action, Action::Accept | Action::Decline);
+        let own_box = matches!(b.action, Action::SetBox { .. });
+        let own_pq = matches!(&b.action, Action::BindPq { account, .. } if *account == b.author);
+        // A member that isn't an admin rotates only right after moving its own box (it revoked a device) or
+        // publishing its ML-KEM key (so the epoch other devices might have recorded classic wraps of ends).
+        let after_own_box = self.members.contains_key(&b.author.0)
+            && self.entries.last().is_some_and(|l| {
+                l.body.author == b.author
+                    && match &l.body.action {
+                        Action::SetBox { .. } => true,
+                        Action::BindPq { account, .. } => *account == b.author,
+                        _ => false,
+                    }
+            });
+        let author_is_member = self.members.contains_key(&b.author.0);
+        if answer {
+            self.invited.contains_key(&b.author.0)
+        } else if own_box || own_pq {
+            author_is_member || self.invited.contains_key(&b.author.0)
+        } else if matches!(b.action, Action::Rotate { .. }) {
+            // After a leave or a removal any remaining member may start the next epoch.
+            author_is_admin || after_own_box || self.pending && author_is_member
+        } else if matches!(b.action, Action::Leave) {
+            author_is_member
+        } else {
+            author_is_admin || genesis && self_add
+        }
+    }
+
     /// Checks and applies the next entry.
     pub fn apply(&mut self, e: Entry) -> Result<(), CryptoError> {
         let b = &e.body;
@@ -199,32 +255,7 @@ impl Log {
         if self.deleted {
             return Err(CryptoError::Chain("the space was deleted"));
         }
-        let genesis = self.entries.is_empty();
-        let author_is_admin = self.members.get(&b.author.0).is_some_and(|m| m.role == ROLE_ADMIN);
-        let self_add =
-            matches!(&b.action, Action::Add { account, role, .. } if *account == b.author && *role == ROLE_ADMIN);
-        let answer = matches!(b.action, Action::Accept | Action::Decline);
-        let own_box = matches!(b.action, Action::SetBox { .. });
-        // A member that isn't an admin rotates only right after moving its own box (it revoked a device).
-        let after_own_box = self.members.contains_key(&b.author.0)
-            && self
-                .entries
-                .last()
-                .is_some_and(|l| l.body.author == b.author && matches!(l.body.action, Action::SetBox { .. }));
-        let author_is_member = self.members.contains_key(&b.author.0);
-        let allowed = if answer {
-            self.invited.contains_key(&b.author.0)
-        } else if own_box {
-            author_is_member || self.invited.contains_key(&b.author.0)
-        } else if matches!(b.action, Action::Rotate { .. }) {
-            // After a leave or a removal any remaining member may start the next epoch.
-            author_is_admin || after_own_box || self.pending && author_is_member
-        } else if matches!(b.action, Action::Leave) {
-            author_is_member
-        } else {
-            author_is_admin || genesis && self_add
-        };
-        if !allowed {
+        if !self.may_author(b) {
             return Err(CryptoError::Chain("author may not change membership"));
         }
         match &b.action {
@@ -244,6 +275,7 @@ impl Log {
             }
             Action::Decline => {
                 self.invited.remove(&b.author.0);
+                self.pq.remove(&b.author.0);
             }
             Action::SetRole { account, role } => {
                 let m = self.members.get_mut(&account.0).ok_or(CryptoError::Chain("not a member"))?;
@@ -256,10 +288,12 @@ impl Log {
                 if member.is_none() && invite.is_none() {
                     return Err(CryptoError::Chain("not a member"));
                 }
+                self.pq.remove(&account.0);
                 self.pending |= member.is_some();
             }
             Action::Leave => {
                 self.members.remove(&b.author.0);
+                self.pq.remove(&b.author.0);
                 if self.members.is_empty() {
                     return Err(CryptoError::Chain("the last member deletes the space instead of leaving"));
                 }
@@ -278,6 +312,16 @@ impl Log {
                 if let Some(m) = self.members.get_mut(&b.author.0).or_else(|| self.invited.get_mut(&b.author.0)) {
                     m.boxk = *boxk;
                 }
+            }
+            Action::BindPq { account, boxk, pq } => {
+                let current = self.member(account).or_else(|| self.invitation(account));
+                if current.is_none_or(|m| m.boxk != *boxk) {
+                    return Err(CryptoError::Chain("not the account's current box key"));
+                }
+                if self.pq.get(&account.0).is_some_and(|(b, _)| b == boxk) {
+                    return Err(CryptoError::Chain("the box key has an ML-KEM key already"));
+                }
+                self.pq.insert(account.0, (*boxk, pq.clone()));
             }
         }
         if !self.members.values().any(|m| m.role == ROLE_ADMIN) {
@@ -334,6 +378,24 @@ impl Log {
             || self.members.contains_key(&author.0) && self.rotator(epoch) == Some(*author)
     }
 
+    /// The ML-KEM key bound to `account`'s current box key (a member's or an invitee's), if it published one.
+    pub fn pq(&self, account: &SignPublic) -> Option<&PqPublic> {
+        let boxk = self.member(account).or_else(|| self.invitation(account))?.boxk;
+        self.pq.get(&account.0).filter(|(b, _)| *b == boxk).map(|(_, pq)| pq)
+    }
+
+    /// Where epoch keys for `account` go: its current box key and the ML-KEM key bound to it, if any.
+    pub fn recipient(&self, account: &SignPublic) -> Option<Recipient> {
+        let boxk = self.member(account).or_else(|| self.invitation(account))?.boxk;
+        Some(Recipient { boxk, pq: self.pq(account).cloned() })
+    }
+
+    /// Whether a wrap to `account` at box key `boxk` must be hybrid: the log bound an ML-KEM key to that box, so a
+    /// classic wrap to it is a downgrade.
+    pub fn requires_hybrid(&self, account: &SignPublic, boxk: BoxPublic) -> bool {
+        self.pq.get(&account.0).is_some_and(|(b, _)| *b == boxk)
+    }
+
     /// How many entries it holds (the next entry's index).
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -381,6 +443,63 @@ mod tests {
         assert!(Log::replay(space, dropped).is_err());
         let last_admin_leaves = log.sign(&alice, Action::Remove { account: alice.identity_public() }).unwrap();
         assert!(log.apply(last_admin_leaves).is_err());
+    }
+
+    #[test]
+    fn ml_kem_keys_bind_to_the_current_box_and_stay() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob, carol) =
+            (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let (a, b, c) = (alice.identity_public(), bob.identity_public(), carol.identity_public());
+        for who in [&bob, &carol] {
+            let e = log.sign(&alice, Action::Add { account: who.identity_public(), boxk: who.box_public(), role: 2 });
+            log.apply(e.unwrap()).unwrap();
+        }
+        let bind = |k: &AccountKeys, boxk: BoxPublic, pq: &PqPublic| Action::BindPq {
+            account: k.identity_public(),
+            boxk,
+            pq: pq.clone(),
+        };
+        // Bob binds his own; an admin binds Alice's own and Carol's (from her card); nobody else may.
+        assert_eq!(log.recipient(&b).unwrap(), Recipient::classic(bob.box_public()), "classic until bound");
+        assert!(!log.requires_hybrid(&b, bob.box_public()));
+        let e = log.sign(&carol, bind(&bob, bob.box_public(), bob.pq_public())).unwrap();
+        assert!(log.clone().apply(e).is_err(), "a member can't bind another's key");
+        let e = log.sign(&bob, bind(&bob, alice.box_public(), bob.pq_public())).unwrap();
+        assert!(log.clone().apply(e).is_err(), "only the current box key");
+        for (author, k) in [(&alice, &alice), (&alice, &carol), (&bob, &bob)] {
+            let e = log.sign(author, bind(k, k.box_public(), k.pq_public())).unwrap();
+            log.apply(e).unwrap();
+        }
+        assert_eq!(log.pq(&b), Some(bob.pq_public()));
+        assert_eq!(log.recipient(&c).unwrap(), Recipient::hybrid(carol.box_public(), carol.pq_public().clone()));
+        assert!(log.requires_hybrid(&a, alice.box_public()));
+        // A bound key can't be swapped for another, by anyone.
+        let other = AccountKeys::generate().unwrap();
+        for author in [&alice, &bob] {
+            let e = log.sign(author, bind(&bob, bob.box_public(), other.pq_public())).unwrap();
+            assert!(log.clone().apply(e).is_err());
+        }
+        // Bob may start an epoch right after binding his own key, as after moving his box.
+        let e = log.sign(&bob, Action::Rotate { epoch: 1 }).unwrap();
+        log.apply(e).unwrap();
+        assert_eq!(log.rotator(1), Some(b));
+        // A new box key starts classic until its own key is bound; the old box stays hybrid-only.
+        let fresh = crate::keys::BoxKeys::generate().unwrap();
+        let e = log.sign(&bob, Action::SetBox { boxk: fresh.public() }).unwrap();
+        log.apply(e).unwrap();
+        assert_eq!(log.pq(&b), None);
+        assert!(log.requires_hybrid(&b, bob.box_public()) && !log.requires_hybrid(&b, fresh.public()));
+        let e = log.sign(&bob, bind(&bob, fresh.public(), fresh.pq_public())).unwrap();
+        log.apply(e).unwrap();
+        assert_eq!(log.pq(&b), Some(fresh.pq_public()));
+        let replayed = Log::replay(space, log.entries().to_vec()).unwrap();
+        assert_eq!(replayed.recipient(&b), log.recipient(&b));
+        // Removing a member drops its binding.
+        let e = log.sign(&alice, Action::Remove { account: c }).unwrap();
+        log.apply(e).unwrap();
+        assert!(log.pq(&c).is_none() && !log.requires_hybrid(&c, carol.box_public()));
     }
 
     #[test]

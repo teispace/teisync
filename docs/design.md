@@ -449,10 +449,13 @@ connected members and are never stored, logged or replayed: a device that is off
 Account Root Key ARK: 32 random bytes per account; never derived from a password
 ├─ HKDF → AIK  Ed25519  account identity: certifies devices and recovery records
 ├─ HKDF → ABK  X25519   account box: HPKE recipient for invites and epoch keys
-│        (after a device is revoked: a random box key, generation n, sealed to each remaining device)
+│  HKDF → ABK-PQ ML-KEM-768 next to it ("abk-pq"), for hybrid wraps (§7.3)
+│        (after a device is revoked: a random box key, generation n, sealed to each remaining device; its
+│         ML-KEM-768 key derives from the same seed, "box-pq")
 └─ HKDF → AVK  32 B     wraps the account's key-ring backup
-Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient),
-   sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key for the local database
+Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient) and its ML-KEM-768 key
+   (from the DBK seed, "dbk-pq"), sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key
+   for the local database. ML-KEM keys derive from seeds already kept, so the key store holds nothing new.
 Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
    HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "wrap" | "prev")
 File: random 32 B file key per blob, carried inside the encrypted change
@@ -528,6 +531,37 @@ signed.
   grant or a rotation (availability, not secrecy), and a server colluding with the revoked device can replay its
   old AIK signatures; members can't tell a box move from the account's own. (d) A recovery code restores the ARK
   only; box keys made after the code was saved come from another device of the account.
+- **Hybrid post-quantum wraps** (#125). A recorded HPKE wrap opens for anyone who later breaks X25519, so keys are
+  wrapped with a hybrid KEM once the recipient has published an ML-KEM-768 key: X25519 and ML-KEM-768 (FIPS 203,
+  libcrux's formally verified implementation), both shared secrets through
+  `HKDF-SHA256(salt = SHA-256("teisync/v2/hybrid-kem" ‖ ct_X ‖ pk_X ‖ SHA-256(ct_M) ‖ SHA-256(pk_M)),
+  ikm = ss_M ‖ ss_X, info = "teisync/v1/" ‖ purpose ‖ context)`, then XChaCha20-Poly1305. The key is safe while
+  either KEM holds; unlike X-Wing the ML-KEM ciphertext and key are bound too.
+  - **Formats.** A `Wrap` is format 1 (classic HPKE, `Sealed`) or format 2 (hybrid, `HybridSealed`). Device
+    certificates, account cards, signed wraps and account boxes have a format 2 that signs the ML-KEM key or the
+    `Wrap` under its own signature purpose (`…-v2`); their bytes start with an 8-byte prefix where format 1 had
+    none (key events use new `KeyPayload` tags). Every format-1 object still reads, verifies and opens. Devices
+    write format 2 only; a wrap inside is hybrid exactly when the recipient published an ML-KEM key, and there is
+    no way to ask for a classic one to such a recipient.
+  - **Publishing.** A device's certificate carries its ML-KEM key; account box grants to a device are hybrid when
+    its listed certificate has one (re-registering replaces the stored certificate), classic otherwise. An
+    account's card carries its box's ML-KEM key, and a membership entry `BindPq { account, boxk, pq }` binds it to
+    the box key in each space: signed by the account (it must match its card; the server checks), or by an admin
+    from the card when it adds or invites the account. A device whose space log names its box without one posts
+    `BindPq` and, as a member, starts an epoch (as after `SetBox`), so the epoch whose key went out classic ends.
+  - **Downgrades.** A box key's binding can't be replaced, and the log is signed and hash-chained, so the server
+    can't take one out. Once bound, a classic wrap to that box is refused by members and by the server. A device
+    that registered its ML-KEM key refuses a classic account box grant (another device re-grants it hybrid). A
+    hybrid wrap can't be turned into a classic one: the signature covers the format, and the combined key needs
+    the ML-KEM secret. Limits: the server can serve an older format-1 card of an account, or withhold a `BindPq`
+    from a member that wraps, which then wraps classic; once the binding is in the log that wrap is refused, so
+    this costs availability, not secrecy. Device links (§7.4) still seal the ARK with classic HPKE (follow-up).
+  - **Sizes.** ML-KEM-768 public key 1184 B, ciphertext 1088 B. A wrap of a 32-byte key: 113 B classic, 1203 B
+    hybrid. A signed epoch wrap: about 260 B classic, 1350 B hybrid, so 1090 B more per member per epoch; an
+    account box grant 1090 B more per device; a card 129 B in format 1, 1323 B in format 2; a device certificate
+    1194 B more; a `BindPq` entry about 1.4 KB per member per space, once per box key. All fit the 3 KiB key event
+    limit. The 48 KiB account box holds about 35 devices with hybrid grants (each grant also carries 32 B per box
+    generation).
 - **Invitations** need an answer. An admin signs `Invite` (account, box key, role) and wraps keys to the invitee
   at once, so no admin has to be online later. The invitee signs `Accept` or `Decline`; an admin can take an
   invitation back with `Remove`. The server mirrors it as an invited membership: the invitee pulls the key log,
@@ -1160,7 +1194,7 @@ teisync/
 │  ├─ schema          schema model, TOML/JSON loader, collection! macro, DDL and type generation
 │  ├─ merge           merge kinds, ops, ChangeSet, canonical encoding (pure, no I/O)
 │  ├─ proto           .proto files, prost types, Frame codec, zstd dictionaries
-│  ├─ crypto          keys, sealed changes, HPKE wraps, membership log, recovery envelopes (feature `e2ee`)
+│  ├─ crypto          keys, sealed changes, HPKE and hybrid ML-KEM wraps, membership log, recovery envelopes (feature `e2ee`)
 │  ├─ store           device store: SQLite tables, outbox, base and overlay, rebase, live queries, kv
 │  ├─ sqlite-sys      sqlite3mc build (feature `cipher`)
 │  ├─ client          sync state machine, scheduler, streams, ports
@@ -1443,6 +1477,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §9b, §11: series from the SDK and bindings: `AppendSeries` (61), `ReadSeries` (62), `DeleteSeries` (63) in the client proto, C ABI, Swift and Kotlin | Teiride's apps record and show ride tracks through the SDK (#106) |
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
+| 2026-12-06 | §7.1, §7.3: hybrid X25519 + ML-KEM-768 wraps for epoch keys and account box grants; format 2 of certificates, cards, signed wraps and account boxes; `BindPq` membership entries; classic wraps to a bound box refused | Recorded key traffic stays safe against later quantum attacks (#125) |
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
