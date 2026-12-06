@@ -79,6 +79,10 @@ pub use transport::WsTransport;
 /// Events [`Client::changes`] and [`Client::ephemeral`] keep for each receiver that hasn't read them. A receiver
 /// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
 pub const EVENT_BUFFER: usize = 256;
+
+/// How often answering an invitation waits for the log to catch up and signs again (100 ms, doubling).
+#[cfg(feature = "private")]
+const ANSWER_RETRIES: u32 = 5;
 pub use transport::{BoxFuture, Link, Transport};
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
@@ -710,14 +714,33 @@ impl Client {
     /// Accepts the invitation to `space`: this account becomes a member and the space syncs. Needs the network.
     #[cfg(feature = "private")]
     pub async fn accept(&self, space: SpaceId) -> Result<(), Error> {
-        let events = self.ring()?.answer_events(space, true, self.clock.0.now_ms())?;
-        self.keys()?.post(space, events).await
+        self.answer(space, true).await
     }
 
     /// Declines the invitation to `space`. Needs the network.
     #[cfg(feature = "private")]
     pub async fn decline(&self, space: SpaceId) -> Result<(), Error> {
-        let events = self.ring()?.answer_events(space, false, self.clock.0.now_ms())?;
+        self.answer(space, false).await
+    }
+
+    /// Answers an invitation. The answer is signed on the log as this device has it; when the log moved on first
+    /// (409: an entry the inviter posted with the invitation, such as the binding of this account's ML-KEM key,
+    /// or another admin's change, is still on its way here), it waits for the sync connection to bring it and
+    /// signs again, a few times over about three seconds.
+    #[cfg(feature = "private")]
+    async fn answer(&self, space: SpaceId, accept: bool) -> Result<(), Error> {
+        let mut wait = std::time::Duration::from_millis(100);
+        for _ in 0..ANSWER_RETRIES {
+            let events = self.ring()?.answer_events(space, accept, self.clock.0.now_ms())?;
+            match self.keys()?.post(space, events).await {
+                Err(Error::Server { status: 409, .. }) => {
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+                other => return other,
+            }
+        }
+        let events = self.ring()?.answer_events(space, accept, self.clock.0.now_ms())?;
         self.keys()?.post(space, events).await
     }
 
