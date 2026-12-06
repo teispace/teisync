@@ -17,8 +17,9 @@
 //!
 //! plus `seq` (and `pos` in the pull API) when it is delivered. Kinds: `record.changed`, `record.deleted`,
 //! `entry.changed`, `entry.deleted` (key-value collections; `key` or `key_hex`), `change.accepted` (private spaces:
-//! metadata only), `member.changed` (`member`: account, role, state; `by`: the acting account, when one acted;
-//! `cause`), `space.created`, `space.deleted` (`cause`: `admin`, `member` or `account.erased`; `by`),
+//! metadata only; a franked message adds `record` and `franking`: hex `commitment` and `tag`), `member.changed`
+//! (`member`: account, role, state; `by`: the acting account, when one acted; `cause`), `space.created`,
+//! `space.deleted` (`cause`: `admin`, `member` or `account.erased`; `by`),
 //! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
 //! spaces, only for collections the feed lists in `values`, never for collections marked private.
 
@@ -29,6 +30,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use teisync_client::Envelope;
+use teisync_crypto::franking::Franking;
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, RecordId, SpaceId, TenantId};
 use teisync_merge::{Op, Record};
 use teisync_schema::{Privacy, Schema};
@@ -478,6 +480,15 @@ impl Events {
             let mut extra = Map::new();
             extra.insert("change".into(), e.change_id().to_string().into());
             let Envelope::Plain(cs) = e else {
+                if let Envelope::Sealed(s) = e
+                    && let Some(tag) = s.stamps.get(&teisync_proto::STAMP_FRANKING_TAG)
+                    && let Some(f) =
+                        s.header.ext.get(&teisync_proto::EXT_FRANKING).and_then(|b| Franking::from_bytes(b))
+                {
+                    // A franked message (design §7.6): the backend may keep the tag to check reports by.
+                    extra.insert("record".into(), f.record.to_string().into());
+                    extra.insert("franking".into(), json!({ "commitment": hex(&f.commitment), "tag": hex(tag) }));
+                }
                 let d = Draft {
                     kind: "change.accepted",
                     tenant,

@@ -71,7 +71,13 @@ impl TryFrom<pb::SealedHeader> for SealedHeader {
 
 impl From<SealedChange> for pb::SealedChange {
     fn from(s: SealedChange) -> Self {
-        Self { header: Some(s.header.into()), nonce: s.nonce.to_vec(), ciphertext: s.ciphertext, sig: s.sig.to_vec() }
+        Self {
+            header: Some(s.header.into()),
+            nonce: s.nonce.to_vec(),
+            ciphertext: s.ciphertext,
+            sig: s.sig.to_vec(),
+            stamps: s.stamps.into_iter().collect(),
+        }
     }
 }
 
@@ -84,6 +90,7 @@ impl TryFrom<pb::SealedChange> for SealedChange {
             nonce: fixed("SealedChange.nonce", &m.nonce)?,
             ciphertext: m.ciphertext,
             sig: fixed("SealedChange.sig", &m.sig)?,
+            stamps: m.stamps.into_iter().collect(),
         })
     }
 }

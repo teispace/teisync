@@ -74,6 +74,11 @@ pub struct SealedChange {
     /// The device's signature.
     #[serde(with = "sig_serde")]
     pub sig: [u8; 64],
+    /// What the server stamped on the change when it accepted it, by key (1: the message franking tag,
+    /// [`crate::franking`]). Neither signed nor encrypted: a server's word, checked by whoever holds its secret.
+    /// Not part of this struct's serde form; the wire carries it beside the change.
+    #[serde(skip)]
+    pub stamps: BTreeMap<u32, Vec<u8>>,
 }
 
 /// What a writer passes to seal a change.
@@ -161,7 +166,7 @@ impl SealedChange {
         let nonce = random::<24>()?;
         let ciphertext = seal(&key.subkey("change"), &nonce, &aad(&hb), &padded)?;
         let sig = device.sign_raw(&signed_bytes(&hb, &nonce, &ciphertext));
-        Ok(Self { header, nonce, ciphertext, sig })
+        Ok(Self { header, nonce, ciphertext, sig, stamps: BTreeMap::new() })
     }
 
     /// Checks the device signature (what the server does, without any space key).

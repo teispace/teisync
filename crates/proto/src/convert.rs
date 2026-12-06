@@ -273,6 +273,13 @@ impl TryFrom<OpMsg> for Op {
 /// The sealed header's `ext` key that carries a change's [`SeriesIndex`] (design §7.2).
 pub const EXT_SERIES: u32 = 2;
 
+/// The sealed header's `ext` key that carries a franked message's record and commitment
+/// (`teisync_crypto::franking::Franking`, 48 bytes; design §7.6).
+pub const EXT_FRANKING: u32 = 1;
+
+/// The sealed change's stamp key that carries the server's franking tag (32 bytes; design §7.6).
+pub const STAMP_FRANKING_TAG: u32 = 1;
+
 fn series_ref(k: SeriesKey) -> SeriesRef {
     SeriesRef { coll: k.coll.0, parent: k.parent.as_bytes().to_vec() }
 }
