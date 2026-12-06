@@ -1,0 +1,11 @@
+# The schema SyncTests and its test server share (scripts/with-test-server.sh).
+version = 1
+
+[collections.ride]
+id = 1
+fields = { name = { tag = 1, type = "text" } }
+
+[collections.track]
+id = 2
+kind = "append"
+parent = "ride"

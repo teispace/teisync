@@ -1,0 +1,83 @@
+name: swift
+
+# The Swift SDK (sdk/swift) on a macOS runner: the C ABI built for iOS, the iOS simulator and macOS into the
+# XCFramework, a check that the committed SwiftProtobuf code matches protoc-gen-swift's output, the package's tests
+# on macOS and on an iOS simulator (SyncTests against a local teisync-server), and a build for iOS devices.
+# It runs only when something the package is built from changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sdk/swift/**"
+      - "crates/**"
+      - "server/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/swift.yml"
+  pull_request:
+    paths:
+      - "sdk/swift/**"
+      - "crates/**"
+      - "server/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/swift.yml"
+
+concurrency:
+  group: swift-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # aws-lc-rs (rustls) builds C for the target and needs the deployment target named.
+  IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+
+jobs:
+  swift:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: sdk/swift
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: sdk/swift/.build/checkouts
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('sdk/swift/Package.swift') }}
+      - name: XCFramework (iOS, iOS simulator, macOS; dev profile)
+        run: PROFILE=dev scripts/build-xcframework.sh
+      - name: teisync-server for SyncTests
+        run: cargo build -p teisync-server --bin teisync-server
+      - name: Generated SwiftProtobuf code is current
+        run: |
+          scripts/gen.sh
+          git diff --exit-code -- Sources/Teisync/Generated
+          test -z "$(git status --porcelain -- Sources)"
+      - name: swift test (macOS, with a server)
+        run: SERVER=../../target/debug/teisync-server scripts/with-test-server.sh swift test
+      - name: Tests on an iOS simulator (with a server)
+        run: |
+          xcodebuild build-for-testing -scheme Teisync -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath .build/xcode ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet \
+            IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET"
+          # The newest iPhone simulator on the runner.
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          version = lambda r: [int(n) for n in re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", r).groups()]
+          ios = sorted((r for r in runtimes if "SimRuntime.iOS-" in r), key=version, reverse=True)
+          print(next(d["udid"] for r in ios for d in runtimes[r] if d["name"].startswith("iPhone")))')"
+          echo "simulator $udid"
+          SERVER=../../target/debug/teisync-server scripts/with-test-server.sh \
+            xcodebuild test-without-building -scheme Teisync -destination "id=$udid" \
+            -derivedDataPath .build/xcode ARCHS=arm64
+      - name: Build for iOS devices
+        run: |
+          xcodebuild build -scheme Teisync -destination "generic/platform=iOS" -derivedDataPath .build/xcode \
+            CODE_SIGNING_ALLOWED=NO -quiet IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET"

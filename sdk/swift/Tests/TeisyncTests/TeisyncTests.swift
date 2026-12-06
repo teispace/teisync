@@ -51,8 +51,15 @@ final class TeisyncTests: XCTestCase {
         let space = newSpace()
         let ride = try await client.write(space: space, [.create("ride", ["name": .text("Hills")])]).created[0]
         // A 1 Hz track: time (ms), latitude and longitude (degrees × 10⁷), 300 points a chunk.
+        // Typed step by step: one literal expression is too slow for some Swift compilers to type-check.
         func track(_ t0: Int64) -> [Int64] {
-            (t0..<t0 + 300).flatMap { t in [t * 1000, 277_000_000 + t * 95, 853_000_000 - t * 61] }
+            var values: [Int64] = []
+            for t in t0..<t0 + 300 {
+                let lat: Int64 = 277_000_000 + t * 95
+                let lon: Int64 = 853_000_000 - t * 61
+                values += [t * 1000, lat, lon]
+            }
+            return values
         }
         let first = try await client.appendSeries(space: space, collection: "track", parent: ride, columns: 3, values: track(0))
         let second = try await client.appendSeries(space: space, collection: "track", parent: ride, columns: 3, values: track(300))

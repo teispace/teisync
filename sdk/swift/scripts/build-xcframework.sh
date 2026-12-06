@@ -30,8 +30,8 @@ for p in $platforms; do
   grep -qx "$t" <<<"$installed" || rustup target add "$t"
   # One build at a time (they are heavy).
   case "$p" in
-    ios|ios-sim) export IPHONEOS_DEPLOYMENT_TARGET=15.0 ;;
-    macos) export MACOSX_DEPLOYMENT_TARGET=12.0 ;;
+    ios|ios-sim) export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}" ;;
+    macos) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" ;;
   esac
   cargo build --manifest-path "$repo/Cargo.toml" -p teisync-capi --profile "$profile" --target "$t" --lib
   dir="$profile"; [[ "$profile" == "dev" ]] && dir=debug
