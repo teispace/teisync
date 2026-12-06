@@ -5,7 +5,14 @@
 //!   member and admin (201; 200 when the caller already made it; 409 when the id is taken).
 //! - `POST /v1/spaces/{space}/keys` `{"events": ["<hex of a postcard KeyPayload>", …]}`: appends key events in one
 //!   transaction: membership entries, device certificates, wrapped epoch keys (200 `{"seqs": [..]}`; 409 when
-//!   another admin changed the membership first: pull the space's keys and build the change again).
+//!   another admin changed the membership first: pull the space's keys and build the change again). Leaving
+//!   (`Leave`, signed by the leaver), handing over a role (`SetRole`, by an admin) and the rotation that follows a
+//!   leave (`Rotate` and its wrapped keys, by any remaining member) go here too; the log's rules decide who may.
+//! - `POST /v1/spaces/{space}/delete` `{"entry": "<hex of a postcard KeyPayload>"}`: deletes a private space on an
+//!   admin's signed `Delete` entry (the log's next one). The entry goes to every member's connections, then the
+//!   space and everything in it are erased and its files left to garbage collection (200 `{"members": n}`; 403
+//!   when the signer isn't an admin; 409 when the log moved on, or the space was deleted with another entry).
+//!   Repeating the same entry after a failure finishes the erase.
 //! - `GET /v1/accounts/{account}/card`: an account's card, `{"card": "<hex>"}` (404 when it has none). Members
 //!   use it to add the account to a space.
 //! - `PUT /v1/account/box` `{"card": "<hex>", "box": "<hex>"}`: moves the caller's account to a random box key
@@ -17,6 +24,9 @@
 //!   (design §7.4): the account root key sealed under a secret the server never sees, signed by the account.
 //! - `GET /v1/recovery/{method}`: the caller's envelope, `{"envelope": "<hex>"}` (404 when it has none). A new
 //!   device signs in, fetches it and opens it with the secret.
+//!
+//! The invite-code routes (`/v1/spaces/{space}/invites`, `/v1/invites/{id}/claim`) come with this router; see
+//! `invites.rs`.
 
 use std::sync::Arc;
 
@@ -59,6 +69,12 @@ struct BoxIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DeleteIn {
+    entry: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeysIn {
     events: Vec<String>,
 }
@@ -68,10 +84,12 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
     axum::Router::new()
         .route("/v1/spaces", post(create::<S, A, B>))
         .route("/v1/spaces/{space}/keys", post(post_keys::<S, A, B>))
+        .route("/v1/spaces/{space}/delete", post(delete::<S, A, B>))
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
         .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
-        .with_state(gw)
+        .with_state(gw.clone())
+        .merge(crate::invites::invites_router(gw))
 }
 
 fn keys_refusal(e: &CoreError) -> Response {
@@ -128,6 +146,28 @@ async fn post_keys<S: SyncStore, A: Authenticator, B: Bus>(
             let seqs: Vec<u64> = posted.seqs.iter().map(|s| s.0).collect();
             gw.publish_keys(p.tenant, posted).await;
             Json(serde_json::json!({ "seqs": seqs })).into_response()
+        }
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn delete<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<DeleteIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    let Some(entry) = unhex_vec(&body.entry) else { return fail(StatusCode::BAD_REQUEST, "entry must be hex") };
+    match gw.server.delete_private_space(p.tenant, p.account, space, entry).await {
+        Ok(erased) => {
+            let members = erased.members.len();
+            gw.publish_erased(p.tenant, erased).await;
+            Json(serde_json::json!({ "members": members })).into_response()
         }
         Err(e) => keys_refusal(&e),
     }

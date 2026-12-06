@@ -255,6 +255,10 @@ message SealedChange {
   bytes ciphertext = 3;
   // Ed25519 signature over header, nonce and ciphertext.
   bytes sig = 4;
+  // What the server stamped on the change when it accepted it (not signed by the device): 1 = the message
+  // franking tag, HMAC-SHA256 over the header's ext[1] commitment, the space, the sender account and the record.
+  // Devices never send it; the server ignores it on push.
+  map<uint32, bytes> stamps = 5;
 }
 
 // A change set as it travels: plain (readable and server spaces) or sealed (private spaces).

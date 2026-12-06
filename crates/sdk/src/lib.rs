@@ -62,7 +62,7 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
-pub use private::AccountDevice;
+pub use private::{AccountDevice, CreatedInvite, OpenInvite, RedeemedInvite};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -70,7 +70,7 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, Franked, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -80,6 +80,13 @@ pub use transport::WsTransport;
 /// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
 pub const EVENT_BUFFER: usize = 256;
 pub use transport::{BoxFuture, Link, Transport};
+
+/// Message franking (design §7.6): a sender writes a fresh [`franking::opening_key`] into the encrypted record and
+/// the [`franking::commitment`] to the plaintext into the collection's franking field; the server tags it, and
+/// [`Client::franking`] reads the tag on a received message for a report.
+pub mod franking {
+    pub use teisync_crypto::franking::{commitment, opening_key};
+}
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
@@ -603,6 +610,13 @@ impl Client {
         Ok(self.ring()?.members(space))
     }
 
+    /// The franking of a message this device received in a private space (design §7.6): the sender's commitment
+    /// and the server's tag, when the record's collection has a franking field and the server tags the space's
+    /// kind. A report hands both to the operator with the plaintext and the opening key.
+    pub fn franking(&self, space: SpaceId, record: RecordId) -> Result<Option<Franked>, Error> {
+        self.read(|s| s.franking(space, record))
+    }
+
     /// Whether this device holds a key for `space` (it can read and write it).
     pub fn has_key(&self, space: SpaceId) -> Result<bool, Error> {
         use teisync_client::Keyring as _;
@@ -752,6 +766,43 @@ impl Client {
         self.keys()?.post(space, events).await
     }
 
+    /// Makes an invite code for `space`, open for `ttl` (a minute to 7 days), offering `role` (with `history`,
+    /// what was written before too). Pass the code on any way you like: whoever redeems it first
+    /// ([`Client::redeem_invite`]) is invited by an admin device of the space, which needs no one's account id.
+    /// Only an admin can; a space has at most 20 open. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn create_invite(
+        &self,
+        space: SpaceId,
+        role: u16,
+        history: bool,
+        ttl: std::time::Duration,
+    ) -> Result<CreatedInvite, Error> {
+        self.keys()?.create_invite(space, role, history, ttl).await
+    }
+
+    /// The open invitations of `space`, oldest first (admins only). Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn invites(&self, space: SpaceId) -> Result<Vec<OpenInvite>, Error> {
+        self.keys()?.invites(space).await
+    }
+
+    /// Revokes an invitation by its id ([`CreatedInvite::id`], [`OpenInvite::id`]); a code no one claimed stops working. Needs the
+    /// network.
+    #[cfg(feature = "private")]
+    pub async fn revoke_invite(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        self.keys()?.revoke_invite(space, id).await
+    }
+
+    /// Redeems an invite code: claims it for this account (once; it then works for no one else) and returns what
+    /// it offers. An admin device of the space invites the account as soon as it is online; the invitation then
+    /// shows in [`Client::invitations`] and [`Client::accept`] joins. Fails with 404 when the code is wrong, lapsed
+    /// or revoked, and 409 when someone else used it. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn redeem_invite(&self, code: &str) -> Result<RedeemedInvite, Error> {
+        self.keys()?.redeem(code).await
+    }
+
     /// Declines the invitation to `space`. Needs the network.
     #[cfg(feature = "private")]
     pub async fn decline(&self, space: SpaceId) -> Result<(), Error> {
@@ -817,6 +868,40 @@ impl Client {
     pub async fn remove_account(&self, space: SpaceId, account: AccountId) -> Result<(), Error> {
         let card = self.card_of(account).await?;
         self.remove_member(space, card.identity()).await
+    }
+
+    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
+    /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
+    /// member deletes it instead ([`Client::delete_private_space`]). Needs the network. Fails with a conflict when
+    /// the members changed first; try again once the change has synced.
+    #[cfg(feature = "private")]
+    pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
+        let events = self.ring()?.leave_events(space)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or
+    /// changes a writer to a reader. Only an admin can, and the space must keep an admin. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn set_role(&self, space: SpaceId, member: keys::SignPublic, role: u16) -> Result<(), Error> {
+        let events = self.ring()?.set_role_events(space, member, role)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Gives a member (by its account id) a new role (see [`Client::set_role`]).
+    #[cfg(feature = "private")]
+    pub async fn set_account_role(&self, space: SpaceId, account: AccountId, role: u16) -> Result<(), Error> {
+        let card = self.card_of(account).await?;
+        self.set_role(space, card.identity(), role).await
+    }
+
+    /// Deletes a private space for everyone: the server erases it and everything in it (records, history, keys,
+    /// files). Only an admin can; the members' devices see the admin's signed delete before the space goes.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn delete_private_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.keys()?.delete_space(space).await
     }
 
     /// Attaches a file: returns the value for a `blob` field and uploads the bytes in the background (they are

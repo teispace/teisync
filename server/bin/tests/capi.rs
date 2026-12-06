@@ -20,6 +20,7 @@ use teisync_capi::{
 };
 use teisync_client_proto::pb::{
     self, ErrorCode, Method, add_member_request, derive_id_request, invite_request, remove_member_request,
+    set_role_request,
 };
 use teisync_foundation::{SpaceId, Value};
 
@@ -312,6 +313,13 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
 
     let bob_card =
         alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: bob_account.clone() });
+    // Roles: Alice makes Bob an admin by his account id, then a writer again by his identity.
+    let set_role = |who, role: pb::Role| pb::SetRoleRequest { space: space.clone(), who: Some(who), role: role.into() };
+    let to_admin = set_role(set_role_request::Who::Account(bob_account.clone()), pb::Role::Admin);
+    let _: pb::SetRoleReply = alice.ok(Method::SetRole, &to_admin);
+    assert!(members(&alice).iter().all(|m| m.role() == pb::Role::Admin));
+    let back = set_role(set_role_request::Who::Identity(bob_card.identity.clone()), pb::Role::Writer);
+    let _: pb::SetRoleReply = alice.ok(Method::SetRole, &back);
     let remove = pb::RemoveMemberRequest {
         space: space.clone(),
         who: Some(remove_member_request::Who::Identity(bob_card.identity)),
@@ -322,6 +330,15 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let sealed = seal(&alice, b"r3", b"regroup");
     assert_eq!(sealed.epoch, 1);
     assert_eq!(open(&bob, b"r3", &sealed.sealed).unwrap_err().code(), ErrorCode::NotFound);
+    // The last member can't leave; she deletes the space instead, and the server erases it.
+    let leave = pb::LeaveRequest { space: space.clone() };
+    assert!(alice.call::<pb::LeaveReply>(Method::Leave, &leave).is_err());
+    let delete = pb::DeletePrivateSpaceRequest { space: space.clone() };
+    // Until the removal's own events have synced back, her log may be a step behind: a conflict to retry.
+    eventually("alice deletes the space", || {
+        alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_ok()
+    });
+    assert!(alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_err(), "gone");
 
     // Grants and the account, as the handshake told them.
     let spaces = alice.ok::<pb::SpacesReply>(Method::Spaces, &pb::SpacesRequest {}).spaces;
@@ -384,10 +401,41 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     eventually("bob gets the trip's key", || {
         bob.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: trip.clone() }).has_key
     });
+    // Bob leaves the trip: Alice's device starts the next epoch on its own.
+    let _: pb::LeaveReply = bob.ok(Method::Leave, &pb::LeaveRequest { space: trip.clone() });
+    let trip_members =
+        || alice.ok::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: trip.clone() }).members;
+    eventually("alice sees bob leave", || trip_members().len() == 1);
+    eventually("alice's device moved the trip on", || {
+        alice.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: trip.clone() }).has_key
+    });
     let party = invite_to("party");
     eventually("bob is invited again", || invitations().iter().any(|i| i.space == party));
     let _: pb::DeclineReply = bob.ok(Method::Decline, &pb::DeclineRequest { space: party.clone() });
     eventually("the declined invitation goes", || invitations().iter().all(|i| i.space != party));
+    // Invite codes: Alice makes one for the trip; Bob redeems it, her device invites him, he accepts. She revokes
+    // a second one.
+    let request =
+        pb::CreateInviteRequest { space: trip.clone(), role: pb::Role::Reader.into(), history: false, ttl_ms: 600_000 };
+    let made = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &request);
+    assert_eq!((made.code.len(), made.id.len()), (19, 16));
+    let open_ones = alice.ok::<pb::InvitesReply>(Method::Invites, &pb::InvitesRequest { space: trip.clone() }).invites;
+    assert_eq!((open_ones.len(), open_ones[0].id.as_slice(), open_ones[0].claimed), (1, made.id.as_slice(), false));
+    let redeemed = bob.ok::<pb::RedeemInviteReply>(Method::RedeemInvite, &pb::RedeemInviteRequest { code: made.code });
+    assert_eq!(
+        (redeemed.space.as_slice(), redeemed.role(), redeemed.history),
+        (trip.as_slice(), pb::Role::Reader, false)
+    );
+    eventually("bob is invited by code", || invitations().iter().any(|i| i.space == trip));
+    // The invitation starts a new epoch: until that has synced too, accepting is a conflict to retry.
+    let accept = pb::AcceptRequest { space: trip.clone() };
+    eventually("bob accepts", || bob.call::<pb::AcceptReply>(Method::Accept, &accept).is_ok());
+    eventually("bob is back in the trip", || trip_members().len() == 2);
+    let second = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &request);
+    let revoke = pb::RevokeInviteRequest { space: trip.clone(), id: second.id };
+    let _: pb::RevokeInviteReply = alice.ok(Method::RevokeInvite, &revoke);
+    let late = pb::RedeemInviteRequest { code: second.code };
+    assert!(bob.call::<pb::RedeemInviteReply>(Method::RedeemInvite, &late).is_err(), "revoked");
 
     // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
     let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;

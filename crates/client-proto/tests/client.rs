@@ -73,6 +73,13 @@ fn method_ids_are_frozen() {
         (Method::DeleteSeries, 63),
         (Method::SealForSpace, 64),
         (Method::OpenSealed, 65),
+        (Method::Leave, 66),
+        (Method::SetRole, 67),
+        (Method::DeletePrivateSpace, 68),
+        (Method::CreateInvite, 69),
+        (Method::Invites, 70),
+        (Method::RevokeInvite, 71),
+        (Method::RedeemInvite, 72),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

@@ -24,6 +24,7 @@ mod devices;
 mod ephemeral;
 mod files;
 mod http;
+mod invites;
 mod keys;
 mod lifecycle;
 mod links;
@@ -56,7 +57,7 @@ use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
-use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session};
+use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -935,6 +936,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // Key events first, so a removed member's connections get the removal before they leave the space.
         self.publish_key_events(tenant, posted.deliveries).await;
         self.publish_members(tenant, posted.space, &posted.members).await;
+    }
+
+    /// Sends the signed `Delete` to the members' connections, then has them leave the space (after
+    /// [`Server::delete_private_space`]).
+    pub async fn publish_erased(&self, tenant: TenantId, erased: SpaceErased) {
+        self.publish_key_events(tenant, erased.deliveries).await;
+        self.publish_members(tenant, erased.space, &erased.members).await;
     }
 
     async fn publish_key_events(&self, tenant: TenantId, deliveries: Vec<(AccountId, Vec<Incoming>)>) {

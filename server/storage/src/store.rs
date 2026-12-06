@@ -15,8 +15,8 @@ use crate::types::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
     OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed,
-    StoredWindow,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreCaps, StoredDevice,
+    StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -506,6 +506,50 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         tenant: TenantId,
         account: AccountId,
+        id: [u8; 16],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Stores a new invitation unless its space already has `max_open` that haven't lapsed, or the id is taken
+    /// (then `false`). Lapsed invitations of the space go first.
+    fn invite_create(
+        &self,
+        tenant: TenantId,
+        invite: SpaceInvite,
+        max_open: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An invitation by id, if it hasn't lapsed.
+    fn invite(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<SpaceInvite>, StoreError>> + Send;
+
+    /// Claims an invitation for `account`: only one that hasn't lapsed and that nobody else claimed (the same
+    /// account again is fine). `false` when it couldn't.
+    fn invite_claim(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        account: AccountId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// A space's invitations that haven't lapsed, oldest first.
+    fn invites(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<SpaceInvite>, StoreError>> + Send;
+
+    /// Deletes one of a space's invitations; `false` when there was none.
+    fn invite_delete(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 

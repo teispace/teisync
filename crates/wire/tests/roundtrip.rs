@@ -318,3 +318,66 @@ fn sealed_series_changes_show_their_index_and_must_not_lie() {
     let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
     assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
 }
+
+#[test]
+fn franked_changes_show_their_commitment_carry_the_tag_and_must_not_lie() {
+    use prost::Message as _;
+    use teisync_crypto::franking::Franking;
+    use teisync_crypto::sealed::{SealInput, SealedChange};
+    use teisync_foundation::{FieldTag, Value};
+
+    let schema = Schema::from_toml(
+        r#"
+version = 1
+[collections.message]
+id = 1
+fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "bytes", franking = true } }
+"#,
+    )
+    .unwrap();
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let space = SpaceId::new_v7(1);
+    let (rec, commitment) = (RecordId::new_v7(4), [5u8; 32]);
+    let mut cs = change(space);
+    cs.ops = vec![Op::Create {
+        coll: CollectionId(1),
+        rec,
+        fields: vec![(FieldTag(1), Value::from("hi")), (FieldTag(2), Value::Bytes(commitment.to_vec()))],
+    }];
+    let keys = keyring(space, cs.device_id);
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    let Envelope::Sealed(inner) = &sealed else { panic!("a private space seals") };
+    let slot = Franking { record: rec, commitment }.to_bytes().to_vec();
+    assert_eq!(inner.header.ext.get(&teisync_proto::EXT_FRANKING), Some(&slot));
+    assert_eq!(open(space, &sealed, &keys).unwrap(), cs);
+    assert_eq!(teisync_client::franking_of(&cs, &schema), Some(Franking { record: rec, commitment }));
+
+    // The server's stamp travels down beside the signed change, which still verifies and opens.
+    let mut stamped = inner.clone();
+    stamped.stamps.insert(teisync_proto::STAMP_FRANKING_TAG, vec![3; 32]);
+    let stamped = Envelope::Sealed(stamped);
+    let down = Incoming::Changes { space, after: Seq(0), changes: vec![(Seq(1), stamped.clone())] };
+    let got = to_client(&mut c, &mut s, down.clone());
+    assert_eq!(got, down);
+    let f = teisync_client::franked(&stamped).unwrap();
+    assert_eq!((f.record, f.commitment, f.tag), (rec, commitment, [3; 32]));
+    assert_eq!(open(space, &stamped, &keys).unwrap(), cs);
+    assert_eq!(teisync_client::franked(&sealed), None, "no tag, nothing franked");
+
+    // A header whose franking the body doesn't write is caught by every member that opens it.
+    for lie in [Franking { record: rec, commitment: [6; 32] }.to_bytes().to_vec(), vec![1; 47]] {
+        let input = SealInput {
+            change_id: cs.change_id,
+            device: cs.device_id,
+            device_seq: cs.device_seq.0,
+            hlc: cs.hlc,
+            collection: "message",
+            prev_hash: [0; 32],
+            exposed: std::collections::BTreeMap::new(),
+            ext: std::collections::BTreeMap::from([(teisync_proto::EXT_FRANKING, lie)]),
+            body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
+        };
+        let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
+        assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
+    }
+}

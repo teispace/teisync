@@ -697,6 +697,8 @@ pub enum KeyEventKind {
     Device,
     /// An epoch key wrapped to one account.
     Epoch,
+    /// A claim of an invite code, written by the server for the space's admins.
+    Claim,
 }
 
 impl KeyEventKind {
@@ -706,6 +708,7 @@ impl KeyEventKind {
             Self::Member => 1,
             Self::Device => 2,
             Self::Epoch => 3,
+            Self::Claim => 4,
         }
     }
 
@@ -715,6 +718,7 @@ impl KeyEventKind {
             1 => Some(Self::Member),
             2 => Some(Self::Device),
             3 => Some(Self::Epoch),
+            4 => Some(Self::Claim),
             _ => None,
         }
     }
@@ -829,6 +833,61 @@ pub struct DeviceLink {
     pub reveal: Option<[u8; 32]>,
     /// The trusted device's signed answer (the root key sealed to the new device).
     pub answer: Option<Vec<u8>>,
+}
+
+/// An invitation to a private space by code (#127), filed under an id derived from the code. The server keeps what
+/// it can't open (the sealed offer, the invite key sealed under an epoch key) and who claimed it, once.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SpaceInvite {
+    /// Its id.
+    pub id: [u8; 16],
+    /// The space.
+    pub space: SpaceId,
+    /// The admin who made it.
+    pub created_by: AccountId,
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+    /// The epoch whose key sealed `escrow`.
+    pub epoch: u32,
+    /// The offer, sealed under the invite key.
+    pub offer: Vec<u8>,
+    /// The invite key, sealed under the epoch key.
+    pub escrow: Vec<u8>,
+    /// The account that claimed it.
+    pub claimed_by: Option<AccountId>,
+}
+
+impl SpaceInvite {
+    /// An invitation from its stored columns, in table order (for backends).
+    #[allow(clippy::too_many_arguments)] // one per column
+    pub fn from_columns(
+        id: &[u8],
+        space: &[u8],
+        created_by: &[u8],
+        created_ms: i64,
+        expires_ms: i64,
+        epoch: i64,
+        offer: Vec<u8>,
+        escrow: Vec<u8>,
+        claimed_by: Option<&[u8]>,
+    ) -> Result<Self, crate::StoreError> {
+        fn fixed(b: &[u8], what: &str) -> Result<[u8; 16], crate::StoreError> {
+            b.try_into().map_err(|_| crate::StoreError::Corrupt(format!("bad invitation {what}")))
+        }
+        Ok(Self {
+            id: fixed(id, "id")?,
+            space: SpaceId::from_bytes(fixed(space, "space")?),
+            created_by: AccountId::from_bytes(fixed(created_by, "account")?),
+            created_ms,
+            expires_ms,
+            epoch: u32::try_from(epoch).map_err(|_| crate::StoreError::Corrupt("bad invitation epoch".into()))?,
+            offer,
+            escrow,
+            claimed_by: claimed_by.map(|c| fixed(c, "claimant").map(AccountId::from_bytes)).transpose()?,
+        })
+    }
 }
 
 impl DeviceLink {

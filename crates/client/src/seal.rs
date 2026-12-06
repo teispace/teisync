@@ -10,10 +10,11 @@ use std::sync::{Arc, RwLock};
 
 use prost::Message;
 use teisync_crypto::CryptoError;
+use teisync_crypto::franking::Franking;
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
 use teisync_crypto::sealed::{SealInput, SealedChange};
-use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, Seq, SpaceId};
-use teisync_merge::{ChangeSet, SeriesIndex};
+use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, Value};
+use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
 use teisync_schema::Schema;
@@ -269,10 +270,13 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
         collection,
         prev_hash: [0; 32],
         exposed: BTreeMap::new(),
-        // The server indexes series chunks and deletes them by the series index alone (design §7.2).
+        // The server indexes series chunks and deletes them by the series index alone (design §7.2), and tags a
+        // franked message by its record and commitment (§7.6).
         ext: teisync_proto::series_ext(&cs.series_index())
-            .map(|b| BTreeMap::from([(teisync_proto::EXT_SERIES, b)]))
-            .unwrap_or_default(),
+            .map(|b| (teisync_proto::EXT_SERIES, b))
+            .into_iter()
+            .chain(franking_of(&cs, schema).map(|f| (teisync_proto::EXT_FRANKING, f.to_bytes().to_vec())))
+            .collect(),
         body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
     };
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
@@ -308,5 +312,50 @@ pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring) -> Result<Change
     if teisync_proto::series_from_ext(&h.ext)? != cs.series_index() {
         return Err(SealError::Mismatch("the sealed body disagrees with its series index"));
     }
+    // The server tags the franking in the clear: the body must write that commitment to that record.
+    if let Some(b) = h.ext.get(&teisync_proto::EXT_FRANKING) {
+        let f = Franking::from_bytes(b).ok_or(SealError::Mismatch("a franking slot that doesn't read"))?;
+        if !writes_value(&cs, f.record, &f.commitment) {
+            return Err(SealError::Mismatch("the sealed body disagrees with its franking"));
+        }
+    }
     Ok(cs)
+}
+
+/// The franked record and commitment a change set writes: its first write of a collection's franking field
+/// (design §7.6) with a 32-byte value, in a create or a set.
+pub fn franking_of(cs: &ChangeSet, schema: &Schema) -> Option<Franking> {
+    cs.ops.iter().find_map(|op| {
+        let (rec, value) = match op {
+            Op::Create { coll, rec, fields } => {
+                let tag = schema.by_id(*coll)?.franking_field()?.tag;
+                (rec, &fields.iter().find(|(t, _)| *t == tag)?.1)
+            }
+            Op::Set { coll, rec, tag, value } if schema.by_id(*coll)?.franking_field()?.tag == *tag => (rec, value),
+            _ => return None,
+        };
+        match value {
+            Value::Bytes(b) => Some(Franking { record: *rec, commitment: b.as_slice().try_into().ok()? }),
+            _ => None,
+        }
+    })
+}
+
+/// Whether the change set writes `value` (as bytes) to a field of `record`, in a create or a set.
+fn writes_value(cs: &ChangeSet, record: RecordId, value: &[u8; 32]) -> bool {
+    let is = |v: &Value| matches!(v, Value::Bytes(b) if b.as_slice() == value);
+    cs.ops.iter().any(|op| match op {
+        Op::Create { rec, fields, .. } => *rec == record && fields.iter().any(|(_, v)| is(v)),
+        Op::Set { rec, value: v, .. } => *rec == record && is(v),
+        _ => false,
+    })
+}
+
+/// The server's franking of a sealed change this device received: the record and commitment of its header's
+/// franking slot with the tag the server stamped. `None` when it isn't franked or carries no tag.
+pub fn franked(env: &Envelope) -> Option<teisync_store::Franked> {
+    let Envelope::Sealed(s) = env else { return None };
+    let f = Franking::from_bytes(s.header.ext.get(&teisync_proto::EXT_FRANKING)?)?;
+    let tag = s.stamps.get(&teisync_proto::STAMP_FRANKING_TAG)?.as_slice().try_into().ok()?;
+    Some(teisync_store::Franked { record: f.record, commitment: f.commitment, tag })
 }

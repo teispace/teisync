@@ -11,6 +11,7 @@ import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
+import com.teispace.teisync.proto.client.v1.CreateInviteReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
@@ -21,6 +22,7 @@ import com.teispace.teisync.proto.client.v1.FileUsageReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
+import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
@@ -39,6 +41,7 @@ import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
+import com.teispace.teisync.proto.client.v1.RedeemInviteReply
 import com.teispace.teisync.proto.client.v1.SealForSpaceReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
@@ -54,8 +57,10 @@ import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
+import com.teispace.teisync.proto.client.v1.createInviteRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
+import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
@@ -67,9 +72,11 @@ import com.teispace.teisync.proto.client.v1.filesConfig
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
 import com.teispace.teisync.proto.client.v1.invitationsRequest
+import com.teispace.teisync.proto.client.v1.invitesRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
+import com.teispace.teisync.proto.client.v1.leaveRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
 import com.teispace.teisync.proto.client.v1.linkCancelRequest
@@ -90,15 +97,18 @@ import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
 import com.teispace.teisync.proto.client.v1.recoverRequest
+import com.teispace.teisync.proto.client.v1.redeemInviteRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
+import com.teispace.teisync.proto.client.v1.revokeInviteRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
+import com.teispace.teisync.proto.client.v1.setRoleRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
 import com.teispace.teisync.proto.client.v1.setTransferConditionsRequest
 import com.teispace.teisync.proto.client.v1.setTransferPolicyRequest
@@ -145,6 +155,15 @@ public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
 public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
 public typealias SpaceStatus = com.teispace.teisync.proto.client.v1.SpaceStatus
 public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
+
+/** An invite code an admin made: `code` to pass on, `id` to list or revoke it, `expiresMs`. */
+public typealias CreatedInvite = CreateInviteReply
+
+/** An open invitation by code. */
+public typealias OpenInvite = com.teispace.teisync.proto.client.v1.OpenInvite
+
+/** What a redeemed invite code offers: `space`, `role`, `history`. */
+public typealias RedeemedInvite = RedeemInviteReply
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
@@ -949,6 +968,91 @@ public class TeisyncClient(
     public suspend fun decline(space: ByteString) {
         call(Method.METHOD_DECLINE, declineRequest { this.space = space })
     }
+
+    /**
+     * Leaves the private space [space]. This account stops receiving it at once and keeps what it could already read;
+     * a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The space
+     * keeps an admin: its last admin hands the role over first ([setRole]), and its last member deletes it instead
+     * ([deletePrivateSpace]). Fails with CONFLICT when the members changed first. Needs the network.
+     */
+    public suspend fun leave(space: ByteString) {
+        call(Method.METHOD_LEAVE, leaveRequest { this.space = space })
+    }
+
+    /**
+     * Gives a member, by its [identity] key or its [account] id (exactly one), a new [role]: hands the admin role
+     * over, or makes a writer a reader. Only an admin can, and the space must keep an admin. Needs the network.
+     */
+    public suspend fun setRole(
+        space: ByteString,
+        role: Role,
+        identity: ByteString? = null,
+        account: ByteString? = null,
+    ) {
+        require((identity == null) != (account == null)) { "pass an identity or an account" }
+        val request = setRoleRequest {
+            this.space = space
+            this.role = role
+            if (identity != null) this.identity = identity else if (account != null) this.account = account
+        }
+        call(Method.METHOD_SET_ROLE, request)
+    }
+
+    /**
+     * Deletes the private space [space] for everyone: the server erases it and everything in it (records, history,
+     * keys, files). Only an admin can; members' devices see the admin's signed delete first. Needs the network.
+     */
+    public suspend fun deletePrivateSpace(space: ByteString) {
+        call(Method.METHOD_DELETE_PRIVATE_SPACE, deletePrivateSpaceRequest { this.space = space })
+    }
+
+    /**
+     * Makes an invite code for [space], open for [ttlMs] (a minute to 7 days; 2 days by default), offering [role]
+     * (with [history], what was written before too). Pass the code on any way you like: whoever redeems it first is
+     * invited by an admin device of the space, and no one's account id is needed. Only an admin can; a space has at
+     * most 20 open. Needs the network.
+     */
+    public suspend fun createInvite(
+        space: ByteString,
+        role: Role = Role.ROLE_WRITER,
+        history: Boolean = false,
+        ttlMs: Long = 2L * 24 * 3600 * 1000,
+    ): CreatedInvite =
+        CreateInviteReply.parseFrom(
+            call(
+                Method.METHOD_CREATE_INVITE,
+                createInviteRequest {
+                    this.space = space
+                    this.role = role
+                    this.history = history
+                    this.ttlMs = ttlMs
+                },
+            ),
+        )
+
+    /** The open invitations of [space], oldest first (admins only). Needs the network. */
+    public suspend fun invites(space: ByteString): List<OpenInvite> =
+        InvitesReply.parseFrom(call(Method.METHOD_INVITES, invitesRequest { this.space = space })).invitesList
+
+    /** Revokes an invitation by its [id]: a code no one claimed stops working. Needs the network. */
+    public suspend fun revokeInvite(space: ByteString, id: ByteString) {
+        call(
+            Method.METHOD_REVOKE_INVITE,
+            revokeInviteRequest {
+                this.space = space
+                this.id = id
+            },
+        )
+    }
+
+    /**
+     * Redeems an invite [code] (case, spaces and dashes don't matter): claims it for this account, once, and says what
+     * it offers. An admin device of the space invites the account as soon as it is online; the invitation then shows
+     * in [invitations] and [accept] joins. Fails with `NOT_FOUND` when the code is wrong, lapsed or revoked, and
+     * `CONFLICT` when someone else used it. Needs the network.
+     */
+    public suspend fun redeemInvite(code: String): RedeemedInvite =
+        RedeemInviteReply.parseFrom(call(Method.METHOD_REDEEM_INVITE, redeemInviteRequest { this.code = code }))
 
     // Derived ids
 

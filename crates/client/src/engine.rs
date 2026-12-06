@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
 use teisync_merge::{ChangeSet, Record};
-use teisync_store::{Quarantined, SnapshotTook, Store, StoreError};
+use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
-use crate::seal::{Envelope, Keyring, NoKeys, open, seal};
+use crate::seal::{Envelope, Keyring, NoKeys, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -606,8 +606,9 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let (opened, held) = self.open_run(space, changes.into_iter().filter(|(s, _)| *s > have));
+                    let (opened, held, franked) = self.open_run(space, changes.into_iter().filter(|(s, _)| *s > have));
                     store.apply_remote_quarantining(space, &opened, &held)?;
+                    store.put_franking(space, &franked)?;
                     self.pulling.remove(&space);
                 }
             }
@@ -639,22 +640,26 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Opens a run of a space's changes; what doesn't open goes to quarantine and the run goes on.
+    /// Opens a run of a space's changes; what doesn't open goes to quarantine and the run goes on. Also returns
+    /// the franking the server stamped on the messages that opened.
     fn open_run(
         &self,
         space: SpaceId,
         changes: impl Iterator<Item = (Seq, Envelope)>,
-    ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>) {
+    ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
         let keys = self.keyring.as_ref();
         let private = keys.is_private(space);
-        let (mut opened, mut held) = (Vec::new(), Vec::new());
+        let (mut opened, mut held, mut franks) = (Vec::new(), Vec::new(), Vec::new());
         for (seq, env) in changes {
             let res = match env {
-                Envelope::Plain(cs) if !private => Ok(cs),
-                env => open(space, &env, keys).map_err(|e| (e, env)),
+                Envelope::Plain(cs) if !private => Ok((cs, None)),
+                env => open(space, &env, keys).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
             };
             match res {
-                Ok(cs) => opened.push((seq, cs)),
+                Ok((cs, f)) => {
+                    franks.extend(f);
+                    opened.push((seq, cs));
+                }
                 Err((e, env)) => held.push(Quarantined {
                     space,
                     seq,
@@ -664,21 +669,25 @@ impl SyncEngine {
                 }),
             }
         }
-        (opened, held)
+        (opened, held, franks)
     }
 
     /// Applies the quarantined changes that open now.
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
-        let mut by_space: BTreeMap<SpaceId, Vec<(Seq, ChangeSet)>> = BTreeMap::new();
+        type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
+        let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
         for q in store.quarantined()? {
             if let Ok(env) = Envelope::from_bytes(&q.body)
                 && let Ok(cs) = open(q.space, &env, self.keyring.as_ref())
             {
-                by_space.entry(q.space).or_default().push((q.seq, cs));
+                let (changes, franks) = by_space.entry(q.space).or_default();
+                changes.push((q.seq, cs));
+                franks.extend(franked(&env));
             }
         }
-        for (space, changes) in by_space {
+        for (space, (changes, franks)) in by_space {
             store.apply_remote(space, &changes)?;
+            store.put_franking(space, &franks)?;
         }
         Ok(())
     }

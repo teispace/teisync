@@ -26,8 +26,8 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
     RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -43,10 +43,11 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0009_device_links.sql"),
     include_str!("migrations/0010_file_lifecycle.sql"),
     include_str!("migrations/0011_series.sql"),
+    include_str!("migrations/0012_space_invites.sql"),
 ];
 
 /// Every table with a row per space; deleting a space deletes from each.
-const SPACE_TABLES: [&str; 13] = [
+const SPACE_TABLES: [&str; 14] = [
     "changes",
     "series",
     "series_deleted",
@@ -59,6 +60,7 @@ const SPACE_TABLES: [&str; 13] = [
     "windows",
     "outbox",
     "blobs",
+    "space_invites",
     "spaces",
 ];
 
@@ -193,6 +195,25 @@ fn opt_b(bytes: Option<&[u8]>) -> Value {
 fn marks(n: usize, per: usize) -> String {
     let one = format!("({})", vec!["?"; per].join(","));
     vec![one; n].join(",")
+}
+
+const INVITE_COLUMNS: &str =
+    "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
+
+/// An invitation from a row of [`INVITE_COLUMNS`].
+fn invite_from(r: &Row) -> Result<SpaceInvite, StoreError> {
+    let claimed: Option<Vec<u8>> = get(r, 8)?;
+    SpaceInvite::from_columns(
+        &get::<Vec<u8>>(r, 0)?,
+        &get::<Vec<u8>>(r, 1)?,
+        &get::<Vec<u8>>(r, 2)?,
+        get(r, 3)?,
+        get(r, 4)?,
+        get(r, 5)?,
+        get(r, 6)?,
+        get(r, 7)?,
+        claimed.as_deref(),
+    )
 }
 
 const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
@@ -1158,6 +1179,113 @@ impl SyncStore for MyStore {
         Ok(true)
     }
 
+    async fn invite_create(&self, t: TenantId, i: SpaceInvite, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, sb) = (b(t.as_bytes()), b(i.space.as_bytes()));
+        // One creator at a time per space, so the count holds.
+        tx.exec_drop("SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? FOR UPDATE", (tb.clone(), sb.clone()))
+            .await
+            .my()?;
+        tx.exec_drop(
+            "DELETE FROM space_invites WHERE tenant_id = ? AND space_id = ? AND expires_ms <= ?",
+            (tb.clone(), sb.clone(), int(now_ms)),
+        )
+        .await
+        .my()?;
+        let open: Option<i64> = tx
+            .exec_first(
+                "SELECT COUNT(*) FROM space_invites WHERE tenant_id = ? AND space_id = ?",
+                (tb.clone(), sb.clone()),
+            )
+            .await
+            .my()?;
+        if open.unwrap_or(0) >= i64::from(max_open) {
+            tx.rollback().await.my()?;
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT IGNORE INTO space_invites
+               (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                tb,
+                b(&i.id),
+                sb,
+                b(i.created_by.as_bytes()),
+                int(i.created_ms),
+                int(i.expires_ms),
+                i64::from(i.epoch),
+                i.offer,
+                i.escrow,
+            ),
+        )
+        .await
+        .my()?;
+        let n = tx.affected_rows();
+        tx.commit().await.my()?;
+        Ok(n == 1)
+    }
+
+    async fn invite(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<SpaceInvite>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(
+                format!(
+                    "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ?"
+                ),
+                (b(t.as_bytes()), b(&id), int(now_ms)),
+            )
+            .await
+            .my()?;
+        row.as_ref().map(invite_from).transpose()
+    }
+
+    async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now_ms: i64) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        // MySQL counts only rows it changed: the same claimant again matches but changes nothing, so it is read back.
+        c.exec_drop(
+            "UPDATE space_invites SET claimed_by = ?
+             WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ? AND claimed_by IS NULL",
+            (b(a.as_bytes()), b(t.as_bytes()), b(&id), int(now_ms)),
+        )
+        .await
+        .my()?;
+        let owner: Option<Option<Vec<u8>>> = c
+            .exec_first(
+                "SELECT claimed_by FROM space_invites WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ?",
+                (b(t.as_bytes()), b(&id), int(now_ms)),
+            )
+            .await
+            .my()?;
+        Ok(owner.flatten().is_some_and(|o| o == a.as_bytes()))
+    }
+
+    async fn invites(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<SpaceInvite>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = ? AND space_id = ? AND expires_ms > ?
+                     ORDER BY created_ms, invite_id"
+                ),
+                (b(t.as_bytes()), b(s.as_bytes()), int(now_ms)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(invite_from).collect()
+    }
+
+    async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM space_invites WHERE tenant_id = ? AND space_id = ? AND invite_id = ?",
+            (b(t.as_bytes()), b(s.as_bytes()), b(&id)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() == 1)
+    }
+
     async fn link_create(
         &self,
         t: TenantId,
@@ -1508,6 +1636,13 @@ impl SyncStore for MyStore {
         n += tx.affected_rows();
         tx.exec_drop(
             "UPDATE blobs SET account_id = NULL WHERE tenant_id = ? AND account_id = ?",
+            (b(t.as_bytes()), b(a.as_bytes())),
+        )
+        .await
+        .my()?;
+        n += tx.affected_rows();
+        tx.exec_drop(
+            "DELETE FROM space_invites WHERE tenant_id = ? AND claimed_by = ?",
             (b(t.as_bytes()), b(a.as_bytes())),
         )
         .await

@@ -16,10 +16,12 @@ teisync-client.workspace = true
 teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
+teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-storage.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 teisync-crypto.workspace = true

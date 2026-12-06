@@ -439,6 +439,13 @@ class TeisyncClientTest {
             assertInvalid { client.invite(space, Role.ROLE_READER, card = card.card, history = false) }
             assertInvalid { client.accept(space) }
             assertInvalid { client.decline(space) }
+            assertInvalid { client.leave(space) }
+            assertInvalid { client.setRole(space, Role.ROLE_ADMIN, identity = card.identity) }
+            assertInvalid { client.deletePrivateSpace(space) }
+            assertInvalid { client.createInvite(space, Role.ROLE_WRITER) }
+            assertInvalid { client.invites(space) }
+            assertInvalid { client.revokeInvite(space, ByteString.copyFrom(ByteArray(16) { 1 })) }
+            assertInvalid { client.redeemInvite("0000-0000-0000-0000") }
         }
     }
 

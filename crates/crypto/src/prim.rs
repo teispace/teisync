@@ -74,7 +74,7 @@ pub(crate) fn hmac16(key: &Secret32, msg: &[u8]) -> [u8; 16] {
 
 // HMAC accepts keys of any length, so this never runs.
 #[allow(clippy::panic)]
-fn unreachable_hmac() -> Hmac<Sha256> {
+pub(crate) fn unreachable_hmac() -> Hmac<Sha256> {
     panic!("HMAC rejected a 32-byte key")
 }
 

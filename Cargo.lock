@@ -3557,6 +3557,7 @@ dependencies = [
  "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
+ "teisync-proto",
  "teisync-schema",
  "teisync-storage",
  "teisync-storage-sqlite",
@@ -3565,6 +3566,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
