@@ -653,8 +653,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   plus list spaces and members a page at a time, export a space as JSON lines (space, members, changes up to the
   head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
   table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
-  whose deleting change is older than N days and still in the log). Every change and every export goes to the
-  audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
+  whose deleting change is older than N days and still in the log). It also reads a series by range
+  (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b). Every change, every
+  export and every series read goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
   what was done and where, never record values.
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
   2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
@@ -1073,6 +1074,13 @@ on_delete = "cascade"       # cascade (default): deleting the ride deletes its t
   `Store` inside `write` and `read`). Bindings: `AppendSeries` (61), `ReadSeries` (62) and `DeleteSeries` (63),
   with points as `SeriesPoints { columns, values }` (`sint64`, so small and negative values stay short across the
   boundary); Swift `appendSeries`, `readSeries`, `deleteSeries` and Kotlin the same.
+- **From a backend.** `GET /v1/admin/spaces/{space}/series/{collection}/{parent}?tenant=…&from=…&to=…&limit=…`
+  (admin token) reads a series by key range the way a device does, in series order. It returns
+  `{"parts": [{"seq", "id", "change", "columns", "values"}], "more", "next_from"}`, with at most `limit` points (10,000 by
+  default, 100,000 at most); `next_from` is the last key plus one when `more` is set. `collection` is the append
+  collection's name or id. The server unpacks the chunks from the changes its series index points at, so a read
+  costs about what a device's first download of the series does. It works for readable and server spaces only:
+  a private space's chunks are sealed (409). A deleted or unknown series reads empty.
 - **Cost** (Apple M2 Pro, `benches/series.rs`, per 1,000 points of five columns): pack 25 µs, unpack 15 µs, write a
   chunk to the device store on disk 210 µs (one transaction, packing included), read 1,000 points of a two-hour
   ride back 44 µs (unpacking included).
@@ -1374,5 +1382,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §9b, §11: series from the SDK and bindings: `AppendSeries` (61), `ReadSeries` (62), `DeleteSeries` (63) in the client proto, C ABI, Swift and Kotlin | Teiride's apps record and show ride tracks through the SDK (#106) |
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
+| 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
