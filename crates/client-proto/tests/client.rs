@@ -80,6 +80,7 @@ fn method_ids_are_frozen() {
         (Method::Invites, 70),
         (Method::RevokeInvite, 71),
         (Method::RedeemInvite, 72),
+        (Method::AccountHasKeys, 73),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

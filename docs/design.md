@@ -626,6 +626,11 @@ The server keeps one envelope per account and method (`PUT`/`GET /v1/recovery/{m
 that the account's pinned identity signed the envelope, and can't open it. The SDK ships the recovery code:
 `Client::save_recovery(&code)` on a signed-in device and `teisync::recover(url, token, &code)` on a new one.
 
+A new device asks first whether the account has keys at all (`GET /v1/account/keys`,
+`teisync::account_has_keys(url, token)`): true once any device of the account registered its card. It needs no key
+and reveals nothing else, so the app can offer "recover or link" or "create a key" without probing with a made-up
+code.
+
 **Link from a trusted device** is relayed live rather than stored. Both devices sign in as the account; the server
 relays and checks each step, and never sees a key (`/v1/links`, bearer token).
 

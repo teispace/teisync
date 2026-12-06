@@ -416,6 +416,7 @@ class TeisyncClientTest {
         assertInvalid { client.parseRecoveryCode("not a code") }
         assertInvalid { client.saveRecovery(code) }
         assertInvalid { client.recover(code, "token") }
+        assertInvalid { client.accountHasKeys("token") }
 
         // The ephemeral flow ends with a CancellationException when the client closes.
         val heard = async(start = CoroutineStart.UNDISPATCHED) {
