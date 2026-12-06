@@ -1114,9 +1114,9 @@ mod tests {
         }
         assert!(alice2.claim_events(space, c).unwrap().is_none(), "Bob is invited already");
         alice2.drop_claim(&mut sa2, space, c.id).unwrap();
-        assert!(alice2.claims().is_empty());
+        assert_eq!(alice2.claims().len(), 0, "dropped");
         alice.drop_claim(&mut sa, space, c.id).unwrap();
-        assert!(StoreKeyring::open(&mut sa, alice_keys).unwrap().claims().is_empty());
+        assert_eq!(StoreKeyring::open(&mut sa, alice_keys).unwrap().claims().len(), 0, "dropped for good");
 
         // Bob sees the invitation and accepts it; he reads the new epoch only (no history).
         assert_eq!(bob.invitations().iter().map(|i| (i.space, i.role)).collect::<Vec<_>>(), vec![(space, 2)]);
