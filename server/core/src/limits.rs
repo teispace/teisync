@@ -65,10 +65,12 @@ pub enum Op {
     Subscribe,
     /// An authenticated HTTP request (devices, keys, files).
     Http,
+    /// A claim of an invite code (on top of `Http`), kept low so codes can't be guessed in bulk.
+    Invite,
 }
 
 impl Op {
-    const ALL: [Self; 4] = [Self::Push, Self::Pull, Self::Subscribe, Self::Http];
+    const ALL: [Self; 5] = [Self::Push, Self::Pull, Self::Subscribe, Self::Http, Self::Invite];
 
     /// Its name in errors and metrics.
     pub const fn name(self) -> &'static str {
@@ -77,6 +79,7 @@ impl Op {
             Self::Pull => "pull",
             Self::Subscribe => "subscribe",
             Self::Http => "http",
+            Self::Invite => "invite",
         }
     }
 
@@ -86,6 +89,7 @@ impl Op {
             Self::Pull => 1,
             Self::Subscribe => 2,
             Self::Http => 3,
+            Self::Invite => 4,
         }
     }
 }
@@ -101,6 +105,8 @@ pub struct Limits {
     pub subscribe: ScopeRates,
     /// Authenticated HTTP requests (the connection scope doesn't apply).
     pub http: ScopeRates,
+    /// Claims of invite codes (the connection scope doesn't apply).
+    pub invite: ScopeRates,
     /// The largest frame a device may send, in bytes.
     pub max_frame_bytes: usize,
     /// The largest change, in stored bytes; a larger one is refused with `too_large`.
@@ -130,6 +136,7 @@ impl Default for Limits {
             pull: ScopeRates { connection: r(50, 200), account: r(100, 400), tenant: r(5000, 10_000) },
             subscribe: ScopeRates { connection: r(10, 50), account: r(20, 100), tenant: r(1000, 2000) },
             http: ScopeRates { connection: Rate::OFF, account: r(20, 100), tenant: r(1000, 2000) },
+            invite: ScopeRates { connection: Rate::OFF, account: r(1, 10), tenant: r(50, 200) },
             max_frame_bytes: 8 << 20,
             max_change_bytes: 1 << 20,
             max_spaces_per_account: 10_000,
@@ -150,6 +157,7 @@ impl Limits {
             Op::Pull => self.pull,
             Op::Subscribe => self.subscribe,
             Op::Http => self.http,
+            Op::Invite => self.invite,
         }
     }
 }
@@ -223,7 +231,7 @@ fn cap(rate: Rate) -> u64 {
 
 /// One connection's buckets, one per operation. Owned by the connection, so no locking.
 #[derive(Clone, Debug, Default)]
-pub struct ConnBuckets([Option<Bucket>; 4]);
+pub struct ConnBuckets([Option<Bucket>; 5]);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Key {
@@ -356,7 +364,7 @@ impl Limiter {
 }
 
 /// Every operation, for callers that list them.
-pub const OPS: [Op; 4] = Op::ALL;
+pub const OPS: [Op; 5] = Op::ALL;
 
 #[cfg(test)]
 mod tests {

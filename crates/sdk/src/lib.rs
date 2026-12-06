@@ -62,7 +62,7 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
-pub use private::AccountDevice;
+pub use private::{AccountDevice, CreatedInvite, OpenInvite, RedeemedInvite};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -712,6 +712,43 @@ impl Client {
     pub async fn accept(&self, space: SpaceId) -> Result<(), Error> {
         let events = self.ring()?.answer_events(space, true, self.clock.0.now_ms())?;
         self.keys()?.post(space, events).await
+    }
+
+    /// Makes an invite code for `space`, open for `ttl` (a minute to 7 days), offering `role` (with `history`,
+    /// what was written before too). Pass the code on any way you like: whoever redeems it first
+    /// ([`Client::redeem_invite`]) is invited by an admin device of the space, which needs no one's account id.
+    /// Only an admin can; a space has at most 20 open. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn create_invite(
+        &self,
+        space: SpaceId,
+        role: u16,
+        history: bool,
+        ttl: std::time::Duration,
+    ) -> Result<CreatedInvite, Error> {
+        self.keys()?.create_invite(space, role, history, ttl).await
+    }
+
+    /// The open invitations of `space`, oldest first (admins only). Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn invites(&self, space: SpaceId) -> Result<Vec<OpenInvite>, Error> {
+        self.keys()?.invites(space).await
+    }
+
+    /// Revokes an invitation by its id ([`CreatedInvite::id`], [`OpenInvite::id`]); a code no one claimed stops working. Needs the
+    /// network.
+    #[cfg(feature = "private")]
+    pub async fn revoke_invite(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        self.keys()?.revoke_invite(space, id).await
+    }
+
+    /// Redeems an invite code: claims it for this account (once; it then works for no one else) and returns what
+    /// it offers. An admin device of the space invites the account as soon as it is online; the invitation then
+    /// shows in [`Client::invitations`] and [`Client::accept`] joins. Fails with 404 when the code is wrong, lapsed
+    /// or revoked, and 409 when someone else used it. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn redeem_invite(&self, code: &str) -> Result<RedeemedInvite, Error> {
+        self.keys()?.redeem(code).await
     }
 
     /// Declines the invitation to `space`. Needs the network.

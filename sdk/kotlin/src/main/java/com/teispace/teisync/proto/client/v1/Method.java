@@ -551,6 +551,39 @@ public enum Method
    * <code>METHOD_DELETE_PRIVATE_SPACE = 68;</code>
    */
   METHOD_DELETE_PRIVATE_SPACE(68),
+  /**
+   * <pre>
+   * CreateInviteRequest -&gt; CreateInviteReply. Makes an invite code for a private space (admins only). Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_INVITE = 69;</code>
+   */
+  METHOD_CREATE_INVITE(69),
+  /**
+   * <pre>
+   * InvitesRequest -&gt; InvitesReply. A space's open invitations (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_INVITES = 70;</code>
+   */
+  METHOD_INVITES(70),
+  /**
+   * <pre>
+   * RevokeInviteRequest -&gt; RevokeInviteReply. Revokes an invitation (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_INVITE = 71;</code>
+   */
+  METHOD_REVOKE_INVITE(71),
+  /**
+   * <pre>
+   * RedeemInviteRequest -&gt; RedeemInviteReply. Claims an invite code for this account. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REDEEM_INVITE = 72;</code>
+   */
+  METHOD_REDEEM_INVITE(72),
   UNRECOGNIZED(-1),
   ;
 
@@ -1089,6 +1122,39 @@ public enum Method
    * <code>METHOD_DELETE_PRIVATE_SPACE = 68;</code>
    */
   public static final int METHOD_DELETE_PRIVATE_SPACE_VALUE = 68;
+  /**
+   * <pre>
+   * CreateInviteRequest -&gt; CreateInviteReply. Makes an invite code for a private space (admins only). Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_INVITE = 69;</code>
+   */
+  public static final int METHOD_CREATE_INVITE_VALUE = 69;
+  /**
+   * <pre>
+   * InvitesRequest -&gt; InvitesReply. A space's open invitations (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_INVITES = 70;</code>
+   */
+  public static final int METHOD_INVITES_VALUE = 70;
+  /**
+   * <pre>
+   * RevokeInviteRequest -&gt; RevokeInviteReply. Revokes an invitation (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_INVITE = 71;</code>
+   */
+  public static final int METHOD_REVOKE_INVITE_VALUE = 71;
+  /**
+   * <pre>
+   * RedeemInviteRequest -&gt; RedeemInviteReply. Claims an invite code for this account. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REDEEM_INVITE = 72;</code>
+   */
+  public static final int METHOD_REDEEM_INVITE_VALUE = 72;
 
 
   @java.lang.Override
@@ -1178,6 +1244,10 @@ public enum Method
       case 66: return METHOD_LEAVE;
       case 67: return METHOD_SET_ROLE;
       case 68: return METHOD_DELETE_PRIVATE_SPACE;
+      case 69: return METHOD_CREATE_INVITE;
+      case 70: return METHOD_INVITES;
+      case 71: return METHOD_REVOKE_INVITE;
+      case 72: return METHOD_REDEEM_INVITE;
       default: return null;
     }
   }

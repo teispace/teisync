@@ -379,6 +379,27 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     eventually("bob is invited again", || invitations().iter().any(|i| i.space == party));
     let _: pb::DeclineReply = bob.ok(Method::Decline, &pb::DeclineRequest { space: party.clone() });
     eventually("the declined invitation goes", || invitations().iter().all(|i| i.space != party));
+    // Invite codes: Alice makes one for the trip; Bob redeems it, her device invites him, he accepts. She revokes
+    // a second one.
+    let make =
+        pb::CreateInviteRequest { space: trip.clone(), role: pb::Role::Reader.into(), history: false, ttl_ms: 600_000 };
+    let made = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &make);
+    assert_eq!((made.code.len(), made.id.len()), (19, 16));
+    let open_ones = alice.ok::<pb::InvitesReply>(Method::Invites, &pb::InvitesRequest { space: trip.clone() }).invites;
+    assert_eq!((open_ones.len(), open_ones[0].id.as_slice(), open_ones[0].claimed), (1, made.id.as_slice(), false));
+    let redeemed = bob.ok::<pb::RedeemInviteReply>(Method::RedeemInvite, &pb::RedeemInviteRequest { code: made.code });
+    assert_eq!(
+        (redeemed.space.as_slice(), redeemed.role(), redeemed.history),
+        (trip.as_slice(), pb::Role::Reader, false)
+    );
+    eventually("bob is invited by code", || invitations().iter().any(|i| i.space == trip));
+    let _: pb::AcceptReply = bob.ok(Method::Accept, &pb::AcceptRequest { space: trip.clone() });
+    eventually("bob is back in the trip", || trip_members().len() == 2);
+    let second = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &make);
+    let revoke = pb::RevokeInviteRequest { space: trip.clone(), id: second.id };
+    let _: pb::RevokeInviteReply = alice.ok(Method::RevokeInvite, &revoke);
+    let late = pb::RedeemInviteRequest { code: second.code };
+    assert!(bob.call::<pb::RedeemInviteReply>(Method::RedeemInvite, &late).is_err(), "revoked");
 
     // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
     let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;

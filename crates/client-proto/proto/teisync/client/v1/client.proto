@@ -150,6 +150,15 @@ enum Method {
   // DeletePrivateSpaceRequest -> DeletePrivateSpaceReply. Deletes a private space for everyone. Needs the network
   // and OpenRequest.api_url.
   METHOD_DELETE_PRIVATE_SPACE = 68;
+  // CreateInviteRequest -> CreateInviteReply. Makes an invite code for a private space (admins only). Needs the
+  // network and OpenRequest.api_url.
+  METHOD_CREATE_INVITE = 69;
+  // InvitesRequest -> InvitesReply. A space's open invitations (admins only). Needs the network.
+  METHOD_INVITES = 70;
+  // RevokeInviteRequest -> RevokeInviteReply. Revokes an invitation (admins only). Needs the network.
+  METHOD_REVOKE_INVITE = 71;
+  // RedeemInviteRequest -> RedeemInviteReply. Claims an invite code for this account. Needs the network.
+  METHOD_REDEEM_INVITE = 72;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1280,6 +1289,84 @@ message DeletePrivateSpaceRequest {
 
 // The space is deleted.
 message DeletePrivateSpaceReply {}
+
+// Makes an invite code for a private space. Pass the code on any way you like: whoever redeems it first is invited
+// by an admin device of the space, and no one's account id is needed. Only an admin can; a space has at most 20
+// open.
+message CreateInviteRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The role it offers.
+  Role role = 2;
+  // Whether the invitee reads what was written before too.
+  bool history = 3;
+  // How long it stays open, in milliseconds (a minute to 7 days).
+  uint64 ttl_ms = 4;
+}
+
+// The invite code.
+message CreateInviteReply {
+  // The code to pass on, XXXX-XXXX-XXXX-XXXX. Shown once: the server never sees it.
+  string code = 1;
+  // The invitation's id (16 bytes), to list or revoke it.
+  bytes id = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+}
+
+// A space's open invitations, oldest first (admins only).
+message InvitesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The open invitations.
+message InvitesReply {
+  // The invitations.
+  repeated OpenInvite invites = 1;
+}
+
+// An open invitation by code.
+message OpenInvite {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // When it was made (Unix milliseconds).
+  int64 created_ms = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+  // Someone claimed it: it can't be used again.
+  bool claimed = 4;
+}
+
+// Revokes an invitation: a code no one claimed stops working.
+message RevokeInviteRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The invitation's id (16 bytes).
+  bytes id = 2;
+}
+
+// The invitation is revoked.
+message RevokeInviteReply {}
+
+// Redeems an invite code: claims it for this account (once; it then works for no one else). An admin device of the
+// space invites the account as soon as it is online; the invitation then shows in InvitationsReply and
+// AcceptRequest joins. Fails with NOT_FOUND when the code is wrong, lapsed or revoked, and CONFLICT when someone
+// else used it.
+message RedeemInviteRequest {
+  // The code, as typed (case, spaces and dashes don't matter).
+  string code = 1;
+}
+
+// What the code offers.
+message RedeemInviteReply {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The role it offers.
+  Role role = 2;
+  // Whether the account will read what was written before it joined.
+  bool history = 3;
+}
 
 // A local change set, as an app shows it: what it wrote where.
 message LocalChange {

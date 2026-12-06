@@ -24,6 +24,7 @@ mod devices;
 mod ephemeral;
 mod files;
 mod http;
+mod invites;
 mod keys;
 mod lifecycle;
 mod links;

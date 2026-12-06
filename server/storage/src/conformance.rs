@@ -23,7 +23,7 @@ use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, Rejection,
-    SeriesKey, SessionRotation, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -106,6 +106,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
     device_links_step_once_and_lapse(&*store).await;
+    space_invites_claim_once_and_lapse(&*store).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
     key_events_append_and_deliver(&*store).await;
@@ -1468,6 +1469,63 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
     assert_eq!(store.space(t, s).await.unwrap().unwrap().seq, Seq::ZERO);
+}
+
+/// Invitations to a space: a few open at a time, an id used once, claimed by one account only, gone when they
+/// lapse, are revoked, the space is deleted or the account that made or claimed one is erased.
+pub async fn space_invites_claim_once_and_lapse<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (admin, bob, carol) = (AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let invite = |n: u8, space: SpaceId, expires_ms: i64| SpaceInvite {
+        id: [n; 16],
+        space,
+        created_by: admin,
+        created_ms: now + i64::from(n),
+        expires_ms,
+        epoch: u32::from(n),
+        offer: vec![n; 40],
+        escrow: vec![n; 30],
+        claimed_by: None,
+    };
+    assert!(store.invite_create(t, invite(1, s, now + 1000), 2, now).await.unwrap());
+    assert!(store.invite_create(t, invite(2, s, now + 10), 2, now).await.unwrap());
+    assert!(!store.invite_create(t, invite(3, s, now + 1000), 2, now).await.unwrap(), "two open at most");
+    assert!(!store.invite_create(t, invite(1, s, now + 1000), 5, now).await.unwrap(), "an id is used once");
+    assert_eq!(store.invites(TenantId::new_random(), s, now).await.unwrap(), vec![]);
+    assert_eq!(store.invite(TenantId::new_random(), [1; 16], now).await.unwrap(), None);
+
+    let ids = |v: Vec<SpaceInvite>| v.iter().map(|i| i.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.invites(t, s, now).await.unwrap()), vec![1, 2]);
+    assert_eq!(store.invite(t, [1; 16], now).await.unwrap(), Some(invite(1, s, now + 1000)));
+    assert_eq!(ids(store.invites(t, s, now + 20).await.unwrap()), vec![1], "a lapsed invitation is gone");
+    assert_eq!(store.invite(t, [2; 16], now + 20).await.unwrap(), None);
+    assert!(!store.invite_claim(t, [2; 16], bob, now + 20).await.unwrap(), "a lapsed one can't be claimed");
+    // A lapsed one makes room for a new one.
+    assert!(store.invite_create(t, invite(3, s, now + 1000), 2, now + 20).await.unwrap());
+    assert_eq!(ids(store.invites(t, s, now + 20).await.unwrap()), vec![1, 3]);
+
+    assert!(store.invite_claim(t, [1; 16], bob, now).await.unwrap());
+    assert!(store.invite_claim(t, [1; 16], bob, now).await.unwrap(), "the same account again");
+    assert!(!store.invite_claim(t, [1; 16], carol, now).await.unwrap(), "claimed once");
+    assert!(!store.invite_claim(t, [9; 16], carol, now).await.unwrap(), "no such invitation");
+    assert_eq!(store.invite(t, [1; 16], now).await.unwrap().unwrap().claimed_by, Some(bob));
+    assert!(!store.invite_claim(t, [3; 16], carol, now + 1000).await.unwrap(), "lapsed at its expiry");
+
+    assert!(store.invite_delete(t, s, [3; 16]).await.unwrap());
+    assert!(!store.invite_delete(t, s, [3; 16]).await.unwrap());
+    assert!(!store.invite_delete(t, SpaceId::new_v7(1), [1; 16]).await.unwrap(), "only through its space");
+    assert_eq!(ids(store.invites(t, s, now).await.unwrap()), vec![1]);
+
+    // Erasing the claimant, or the admin who made one, takes their invitations; deleting the space takes the rest.
+    assert!(store.account_erase(t, bob, "bob".into(), false, vec![]).await.unwrap());
+    assert_eq!(store.invite(t, [1; 16], now).await.unwrap(), None);
+    assert!(store.invite_create(t, invite(4, s, now + 1000), 2, now).await.unwrap());
+    store.account_erase(t, admin, "admin".into(), false, vec![]).await.unwrap();
+    assert_eq!(store.invites(t, s, now).await.unwrap(), vec![]);
+    assert!(store.invite_create(t, invite(5, s, now + 1000), 2, now).await.unwrap());
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.invite(t, [5; 16], now).await.unwrap(), None);
 }
 
 /// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the

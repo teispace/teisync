@@ -547,6 +547,22 @@ signed.
   same entry finishes an erase that failed part way. The server can't forge any of these (each is signed by an
   account the log allows), but it can always drop a space it stores: members offline at the delete see only that
   the space is gone, without the signed entry.
+- **Invite codes** (#127). An admin can invite someone without knowing their account: its device makes a code of
+  80 random bits (`XXXX-XXXX-XXXX-XXXX`, Crockford base32) and derives from it an **id** and an **invite key**
+  (one-way, so the id says nothing of the key). It files the id, an **offer** (space, role, history) sealed under
+  the invite key, and the invite key sealed under the space's newest epoch key it holds (the **escrow**, so any
+  admin device can finish the job) with `POST /v1/spaces/{id}/invites`, open for a minute to 7 days, at most 20 per
+  space. The invitee's device claims it (`POST /v1/invites/{id}/claim`) with the account's card and a MAC under the
+  invite key over the id and the card; the server takes the first account's claim only, checks the card is the
+  caller's own, answers with the sealed offer (the device opens it with the code), and puts the claim in the
+  space's key log as a record that isn't a `KeyPayload` and has no member index, so every admin device hears of it,
+  also later when it was offline. An admin device opens the escrow, checks the MAC and the offer, and invites the
+  card with the usual signed `Invite` entry (two admin devices racing: the first post wins); the invitee then
+  accepts as for any invitation. The server never sees the code or the invite key, can't redirect a claim to
+  another card (the MAC fails), and writes nothing into the log a device would act on without that check. Neither
+  side shows an account id. Claims have their own rate limit (`[limits.invite]`); guessing a code is out of reach
+  anyway (2^80). Admins list (`GET`) and revoke (`DELETE /v1/spaces/{id}/invites/{invite}`) open ones; a revoked
+  code is refused, but a claim already in the log still reaches admin devices.
 - **Delivery (phase 1).** Each private space has a **key log** with its own seq, separate from changes. Its events
   are `KeyPayload`s, each signed by an account identity: a membership entry (public: the server replays it and
   mirrors it into the space's members, so it enforces the log without writing it), a member device's certificate,
@@ -785,8 +801,8 @@ Change capture from an app's existing database (Postgres logical replication, My
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
-  token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
-  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
+  token buckets per connection, account and tenant for pushes, pulls, subscriptions, authenticated HTTP routes
+  and invite-code claims (`[limits.invite]`, one a second per account by default), held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
   sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
@@ -1402,4 +1418,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
+| 2026-12-06 | §7.3, §8.3: invite codes for private spaces (`POST /v1/spaces/{id}/invites`, `POST /v1/invites/{id}/claim`): single use, expiring, revocable, no account id shown; the claim goes through the key log to an admin device, which invites with a signed entry; `[limits.invite]` | Invite people to a private space without exchanging account ids (#127) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

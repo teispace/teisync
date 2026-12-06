@@ -24,6 +24,9 @@
 //!   (design §7.4): the account root key sealed under a secret the server never sees, signed by the account.
 //! - `GET /v1/recovery/{method}`: the caller's envelope, `{"envelope": "<hex>"}` (404 when it has none). A new
 //!   device signs in, fetches it and opens it with the secret.
+//!
+//! The invite-code routes (`/v1/spaces/{space}/invites`, `/v1/invites/{id}/claim`) come with this router; see
+//! `invites.rs`.
 
 use std::sync::Arc;
 
@@ -85,7 +88,8 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
         .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
-        .with_state(gw)
+        .with_state(gw.clone())
+        .merge(crate::invites::invites_router(gw))
 }
 
 fn keys_refusal(e: &CoreError) -> Response {

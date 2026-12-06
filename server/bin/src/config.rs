@@ -476,6 +476,7 @@ pub(crate) struct Limits {
     pub pull: Option<ScopeRates>,
     pub subscribe: Option<ScopeRates>,
     pub http: Option<ScopeRates>,
+    pub invite: Option<ScopeRates>,
     pub max_frame_bytes: Option<usize>,
     pub max_change_bytes: Option<usize>,
     pub max_spaces_per_account: Option<usize>,
@@ -531,6 +532,7 @@ impl Limits {
             ("pull", &self.pull, &mut l.pull),
             ("subscribe", &self.subscribe, &mut l.subscribe),
             ("http", &self.http, &mut l.http),
+            ("invite", &self.invite, &mut l.invite),
         ] {
             let Some(r) = rates else { continue };
             for (scope, rate, into) in [

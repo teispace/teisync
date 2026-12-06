@@ -23,6 +23,12 @@
 //! others' conflicts are dropped. Until it lands no device seals anything new in the space. **Deleting** posts an
 //! admin's signed `Delete` to `POST /v1/spaces/{id}/delete`, and the server erases the space.
 //!
+//! **Invite codes** let an admin invite someone without knowing their account: the admin's device makes a code
+//! and files the invitation under an id derived from it (`POST /v1/spaces/{id}/invites`); the invitee's device
+//! claims it with the account's card (`POST /v1/invites/{id}/claim`) and learns what it offers; the server puts
+//! the claim in the space's key log, and the background task of an admin's device checks it and invites the card
+//! with the usual signed entry. The invitee then accepts as for any invitation.
+//!
 //! **Who may create:** any signed-in account can create a private space through `POST /v1/spaces`; it starts as
 //! the space's only member and admin. Members are then managed only through the signed membership log, which the
 //! server mirrors into its member table. The admin API still creates readable and server spaces, and can create a
@@ -36,6 +42,7 @@ use std::time::Duration;
 use serde_json::json;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
+use teisync_crypto::invite::InviteCode;
 use teisync_crypto::keys::{BoxPublic, DeviceCert};
 use teisync_crypto::recovery::{Envelope, RecoveryCode};
 use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
@@ -66,6 +73,41 @@ pub struct AccountDevice {
     pub revoked_ms: Option<i64>,
     /// Its box key (the account box is sealed to it).
     pub(crate) boxk: BoxPublic,
+}
+
+/// An invite code an admin made ([`Client::create_invite`](crate::Client::create_invite)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedInvite {
+    /// The code to pass on, `XXXX-XXXX-XXXX-XXXX`. Shown once: the server never sees it.
+    pub code: String,
+    /// The invitation's id, to list or revoke it.
+    pub id: [u8; 16],
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+}
+
+/// An open invitation of a space, as the server lists it to its admins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenInvite {
+    /// Its id.
+    pub id: [u8; 16],
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+    /// Someone claimed it (it can't be used again).
+    pub claimed: bool,
+}
+
+/// What a redeemed code offers ([`Client::redeem_invite`](crate::Client::redeem_invite)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedeemedInvite {
+    /// The space.
+    pub space: SpaceId,
+    /// The role it offers.
+    pub role: u16,
+    /// Whether the account will read what was written before it joined.
+    pub history: bool,
 }
 
 /// The keys half of a client: device registration, announcements, and membership changes.
@@ -379,6 +421,22 @@ impl Keys {
                 Err(e) => return Err(e),
             }
         }
+        // Someone claimed an invite code of a space this account administers: invite their card as the code
+        // offers. Another admin device may do the same; the server keeps one, and the other has nothing left to
+        // do once it synced.
+        for (space, claim) in self.ring.claims() {
+            match self.ring.claim_events(space, &claim) {
+                Ok(Some(events)) => match self.post(space, events).await {
+                    Ok(()) => {}
+                    Err(Error::Server { status: 409, .. }) => continue,
+                    Err(Error::Server { status: 400..=499, .. }) => {}
+                    Err(e) => return Err(e),
+                },
+                Ok(None) | Err(_) => {}
+            }
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
+        }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
             self.post(space, vec![event]).await?;
@@ -429,6 +487,70 @@ impl Keys {
         let url = format!("{}/v1/spaces/{space}/delete", self.url);
         json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
         Ok(())
+    }
+
+    /// Makes an invite code for `space` and files it on the server (admins only).
+    pub(crate) async fn create_invite(
+        &self,
+        space: SpaceId,
+        role: u16,
+        history: bool,
+        ttl: Duration,
+    ) -> Result<CreatedInvite, Error> {
+        self.ensure_registered().await?;
+        let draft = self.ring.new_invite(space, role, history).map_err(Error::Keys)?;
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let body = json!({
+            "id": hex(&draft.id),
+            "offer": hex(&draft.offer),
+            "escrow": hex(&draft.escrow),
+            "epoch": draft.epoch,
+            "ttl_ms": ttl_ms,
+        });
+        let url = format!("{}/v1/spaces/{space}/invites", self.url);
+        let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        let expires_ms = out.get("expires_ms").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        Ok(CreatedInvite { code: draft.code.display(), id: draft.id, expires_ms })
+    }
+
+    /// The open invitations of `space` (admins only).
+    pub(crate) async fn invites(&self, space: SpaceId) -> Result<Vec<OpenInvite>, Error> {
+        let url = format!("{}/v1/spaces/{space}/invites", self.url);
+        let out = json(self.http.get(url).bearer_auth(self.token()).send().await).await?;
+        let list = out.get("invites").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|i| {
+                Some(OpenInvite {
+                    id: unhex(i.get("id")?.as_str()?)?.try_into().ok()?,
+                    created_ms: i.get("created_ms")?.as_i64()?,
+                    expires_ms: i.get("expires_ms")?.as_i64()?,
+                    claimed: i.get("claimed")?.as_bool()?,
+                })
+            })
+            .collect())
+    }
+
+    /// Revokes an invitation of `space` by its id (admins only).
+    pub(crate) async fn revoke_invite(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        let url = format!("{}/v1/spaces/{space}/invites/{}", self.url, hex(&id));
+        json(self.http.delete(url).bearer_auth(self.token()).send().await).await?;
+        Ok(())
+    }
+
+    /// Claims the invitation of `code` with this account's card, and opens what it offers.
+    pub(crate) async fn redeem(&self, code: &str) -> Result<RedeemedInvite, Error> {
+        let code = InviteCode::parse(code).map_err(keys_err)?;
+        self.ensure_registered().await?;
+        let (id, key) = (code.id(), code.key());
+        let card = self.ring.card().map_err(Error::Keys)?.to_bytes().map_err(keys_err)?;
+        let body = json!({ "card": hex(&card), "mac": hex(&key.mac(&id, &card)) });
+        let url = format!("{}/v1/invites/{}/claim", self.url, hex(&id));
+        let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        let bad = || Error::Server { status: 502, message: "the server sent no offer".into(), kind: None };
+        let sealed = out.get("offer").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(bad)?;
+        let offer = key.open_offer(&id, &sealed).map_err(keys_err)?;
+        Ok(RedeemedInvite { space: offer.space, role: offer.role, history: offer.history })
     }
 
     /// Creates a private space on the server (or finds the one this account created with that id).
