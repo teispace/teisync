@@ -428,6 +428,15 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("account_card", self.0.account_card(t, a)).await
     }
 
+    async fn identities_page(
+        &self,
+        t: TenantId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        timed("identities_page", self.0.identities_page(t, after, limit)).await
+    }
+
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
         timed("account_by_identity", self.0.account_by_identity(t, identity)).await
     }

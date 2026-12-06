@@ -657,6 +657,17 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b). Every change, every
   export and every series read goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
   what was done and where, never record values.
+- **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
+  2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
+  so a member added by subject there pointed at an account nobody signs in as. The command reads each such
+  tenant's spaces and members. The derivation is one-way, so it derives forward from every account the server
+  knows: those with a pinned identity and those that are members of a space. It tries the forms a backend writes
+  an id in (hyphenated or not, lower or upper case). A member whose account has no identity and whose id is the
+  derivation of exactly one known account is re-mapped. The right account gets the role and state, unless it
+  already has a membership of that space (kept as it is), and the wrong id is removed. Both go in one write with
+  `member.changed` events and a `members.repair` audit entry. Removed members are skipped, so a second run
+  changes nothing. Suspects that trace to no known account are only counted. The command prints a JSON line
+  per change and a summary; `--dry-run` writes nothing.
 - **Account erasure** (`DELETE /v1/admin/accounts/{subject}?issuer=…[&tenant=…]`), which the app's backend calls
   once its own deletion is final (after its grace period). The subject maps to the account the same way tokens do
   (`subject_is_account` included); without `tenant`, every tenant that trusts the issuer. In order:
@@ -1372,4 +1383,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
+| 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

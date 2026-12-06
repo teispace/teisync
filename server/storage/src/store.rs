@@ -413,6 +413,15 @@ pub trait SyncStore: Send + Sync + 'static {
         token: [u8; 32],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// A page of the accounts with a pinned identity key (design §7.2), in account id order after `after`
+    /// (`None`: from the start); for maintenance.
+    fn identities_page(
+        &self,
+        tenant: TenantId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<AccountId>, StoreError>> + Send;
+
     /// The account whose pinned identity key is `identity`.
     fn account_by_identity(
         &self,

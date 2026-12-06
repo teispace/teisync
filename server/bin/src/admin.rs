@@ -441,7 +441,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     }
 
     /// Writes membership changes to a space and tells open connections (removed members leave it at once).
-    async fn write_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) -> Result<(), CoreError> {
+    pub(crate) async fn write_members(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        members: &[Member],
+    ) -> Result<(), CoreError> {
         let w = self.store.begin_write(tenant, space).await?;
         let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
         let outbox = self.gw.server.events().members(tenant, &space_ref, Actor::admin(), members, now_ms())?;
@@ -600,7 +605,7 @@ fn status_name(s: SpaceStatus) -> &'static str {
     }
 }
 
-const fn state_name(s: MemberState) -> &'static str {
+pub(crate) const fn state_name(s: MemberState) -> &'static str {
     match s {
         MemberState::Invited => "invited",
         MemberState::Active => "active",

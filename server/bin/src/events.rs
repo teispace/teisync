@@ -123,15 +123,26 @@ pub(crate) async fn start<S: SyncStore>(
     config: &EventsConfig,
     clock: &Arc<dyn Clock>,
 ) -> Result<Arc<Events>, BoxError> {
+    let events = open(store, config, clock).await?;
+    if !events.is_empty() {
+        info!(feeds = events.feeds().len(), "event feeds on");
+    }
+    Worker::spawn(store.clone(), events.clone(), clock.clone(), config.into())?;
+    Ok(events)
+}
+
+/// The feeds, registered and loaded, with no worker delivering them (a maintenance command writes events to the
+/// outbox; the running server delivers them).
+pub(crate) async fn open<S: SyncStore>(
+    store: &Arc<S>,
+    config: &EventsConfig,
+    clock: &Arc<dyn Clock>,
+) -> Result<Arc<Events>, BoxError> {
     let events = Arc::new(Events::new(config.limits()));
     register(&**store, &config.feeds, clock.now_ms() as i64).await?;
     for (feed, why) in load(&**store, &events).await? {
         warn!(feed = feed.0, "an event feed's stored definition doesn't parse, so it is skipped: {why}");
     }
-    if !events.is_empty() {
-        info!(feeds = events.feeds().len(), "event feeds on");
-    }
-    Worker::spawn(store.clone(), events.clone(), clock.clone(), config.into())?;
     Ok(events)
 }
 
