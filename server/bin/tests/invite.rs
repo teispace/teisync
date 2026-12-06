@@ -87,19 +87,9 @@ async fn a_code_invites_whoever_redeems_it_first() {
     a.start();
     live(&a).await;
     eventually("bob is invited", || b.invitations().unwrap().iter().any(|i| i.space == space)).await;
-    // The invitation starts a new epoch: until that has synced too, accepting is a conflict to retry.
-    let mut accepted = false;
-    for _ in 0..250 {
-        match b.accept(space).await {
-            Err(e) if e.kind() == ErrorKind::Conflict => tokio::time::sleep(Duration::from_millis(20)).await,
-            r => {
-                r.unwrap();
-                accepted = true;
-                break;
-            }
-        }
-    }
-    assert!(accepted, "bob accepts");
+    // The invitation starts a new epoch, which may not have synced yet: the client catches up and accepts on the
+    // new head, so the app never sees the conflict.
+    b.accept(space).await.unwrap();
     eventually("bob holds the key", || b.has_key(space).unwrap()).await;
     let (new, _) = a.write(space, |w| w.create("note", [("body", "after".into())])).unwrap();
     eventually("bob reads the new note", || body(&b, space, new) == Some(Value::from("after"))).await;
