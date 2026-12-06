@@ -303,7 +303,10 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let leave = pb::LeaveRequest { space: space.clone() };
     assert!(alice.call::<pb::LeaveReply>(Method::Leave, &leave).is_err());
     let delete = pb::DeletePrivateSpaceRequest { space: space.clone() };
-    let _: pb::DeletePrivateSpaceReply = alice.ok(Method::DeletePrivateSpace, &delete);
+    // Until the removal's own events have synced back, her log may be a step behind: a conflict to retry.
+    eventually("alice deletes the space", || {
+        alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_ok()
+    });
     assert!(alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_err(), "gone");
 
     // Grants and the account, as the handshake told them.
