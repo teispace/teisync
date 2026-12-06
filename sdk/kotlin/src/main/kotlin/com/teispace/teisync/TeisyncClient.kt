@@ -39,6 +39,7 @@ import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
+import com.teispace.teisync.proto.client.v1.SealForSpaceReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
@@ -81,6 +82,7 @@ import com.teispace.teisync.proto.client.v1.listRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.openRequest
+import com.teispace.teisync.proto.client.v1.openSealedRequest
 import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
@@ -93,6 +95,8 @@ import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
+import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
+import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
 import com.teispace.teisync.proto.client.v1.setTokenRequest
@@ -148,6 +152,8 @@ public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** One of this account's devices (`hasRevokedMs()` once revoked). */
 public typealias AccountDevice = com.teispace.teisync.proto.client.v1.AccountDevice
+/** A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`. */
+public typealias Unsealed = com.teispace.teisync.proto.client.v1.OpenSealedReply
 
 /** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
 public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
@@ -816,6 +822,57 @@ public class TeisyncClient(
     /** Whether this device holds a key for [space] (it can read and write it). */
     public suspend fun hasKey(space: ByteString): Boolean =
         HasKeyReply.parseFrom(call(Method.METHOD_HAS_KEY, hasKeyRequest { this.space = space })).hasKey
+
+    /**
+     * Seals [plaintext] for the current members of the private space [space], signed by this account, for the app
+     * to relay (a push, an alert) through a server that can't read it. [label] names what it is for (1 to 64
+     * printable ASCII characters, such as `myapp/v1/alert`) and [context] what it is about (a kind, an alert id);
+     * both are bound into it, so it opens only with the same ones, in the same space. Leave [signLabel] empty
+     * unless an existing format needs one. Local: no network. Fails with NOT_FOUND while this device holds no key
+     * for the space and FORBIDDEN once this account was removed from it.
+     */
+    public suspend fun sealForSpace(
+        space: ByteString,
+        label: String,
+        context: ByteString,
+        plaintext: ByteString,
+        signLabel: String = "",
+    ): ByteString {
+        val request = sealForSpaceRequest {
+            this.space = space
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.plaintext = plaintext
+        }
+        return SealForSpaceReply.parseFrom(call(Method.METHOD_SEAL_FOR_SPACE, request)).sealed
+    }
+
+    /**
+     * Opens a payload sealed with [sealForSpace] for [space], with the same [label], [context] and [signLabel], and
+     * says who sealed it. The sender must be a member of the space now. Fails with NOT_FOUND without a key for the
+     * epoch it names, FORBIDDEN when the sender isn't a member and CORRUPT when it doesn't open.
+     */
+    public suspend fun openSealed(
+        space: ByteString,
+        label: String,
+        context: ByteString,
+        sealed: ByteString,
+        signLabel: String = "",
+    ): Unsealed {
+        val request = openSealedRequest {
+            this.space = space
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.sealed = sealed
+        }
+        return Unsealed.parseFrom(call(Method.METHOD_OPEN_SEALED, request))
+    }
 
     /**
      * Creates an end-to-end encrypted space of the app-defined [kind], with this account as its only member and

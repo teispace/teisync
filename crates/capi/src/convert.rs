@@ -53,6 +53,12 @@ pub(crate) fn series(read: SeriesRead) -> pb::ReadSeriesReply {
     pb::ReadSeriesReply { parts, more: read.more }
 }
 
+/// A sealed payload's purpose; an empty signature label is the engine's default.
+pub(crate) fn purpose(p: &pb::SealPurpose) -> keys::SealPurpose<'_> {
+    let purpose = keys::SealPurpose::new(&p.label);
+    if p.sign_label.is_empty() { purpose } else { purpose.signed_as(&p.sign_label) }
+}
+
 /// A 16-byte account id.
 pub(crate) fn account(bytes: &[u8]) -> Result<AccountId, Fail> {
     AccountId::from_slice(bytes).ok_or_else(|| invalid(format!("account has {} bytes, expected 16", bytes.len())))

@@ -27,6 +27,7 @@ use teisync_crypto::CryptoError;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Log, Member, ROLE_ADMIN};
+use teisync_crypto::notice::{SealPurpose, notice_header, open_notice, seal_notice};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 use teisync_store::{KeyringUpdate, Store, StoreError};
 
@@ -48,6 +49,24 @@ pub enum KeysError {
     /// The operation doesn't fit the space's membership.
     #[error("{0}")]
     Membership(&'static str),
+    /// This device holds no key for the space, or for the epoch a sealed notice names (sealed before this account
+    /// joined, or under a rotation that hasn't arrived here yet).
+    #[error("no key for the space or its epoch on this device")]
+    NoKey,
+    /// The account isn't a member of the space (any more): the sender of a sealed notice, or this account sealing.
+    #[error("not a member of the space")]
+    NotMember,
+}
+
+/// A sealed notice, opened ([`StoreKeyring::open_sealed`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unsealed {
+    /// What the sender sealed.
+    pub plaintext: Vec<u8>,
+    /// The sender's account identity: a current member of the space.
+    pub sender: SignPublic,
+    /// The epoch it was sealed under.
+    pub epoch: u32,
 }
 
 #[derive(Debug, Default)]
@@ -624,6 +643,52 @@ impl StoreKeyring {
         self.log(space).map(|l| l.members().collect()).unwrap_or_default()
     }
 
+    /// Seals `plaintext` for the current members of `space` under its current epoch, signed by this account
+    /// ([`teisync_crypto::notice`]). `purpose` and `context` are bound as associated data: the opener must pass
+    /// the same.
+    ///
+    /// # Errors
+    /// [`KeysError::NoKey`] without a current key (or while a posted rotation waits to be applied);
+    /// [`KeysError::NotMember`] once this account was removed; a malformed purpose, context or plaintext.
+    pub fn seal_for_space(
+        &self,
+        space: SpaceId,
+        purpose: &SealPurpose<'_>,
+        context: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, KeysError> {
+        let key = self.current(space).ok_or(KeysError::NoKey)?;
+        let me = self.account.identity_public();
+        if !self.read(|s| s.logs.get(&space).is_some_and(|l| l.member(&me).is_some())).unwrap_or(false) {
+            return Err(KeysError::NotMember);
+        }
+        Ok(seal_notice(&key, &self.account, purpose, context, plaintext)?)
+    }
+
+    /// Opens a notice sealed for `space` with [`StoreKeyring::seal_for_space`], with the same `purpose` and
+    /// `context`. Its sender must be a member of the space now, by the membership log on this device.
+    ///
+    /// # Errors
+    /// [`KeysError::NoKey`] for an epoch this device holds no key for; [`KeysError::NotMember`] when the sender
+    /// isn't a member; [`KeysError::Crypto`] when it is malformed or doesn't open (another purpose, context or
+    /// space, or changed on the way).
+    pub fn open_sealed(
+        &self,
+        space: SpaceId,
+        purpose: &SealPurpose<'_>,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> Result<Unsealed, KeysError> {
+        let header = notice_header(sealed)?;
+        let key = self.epoch(space, header.epoch).ok_or(KeysError::NoKey)?;
+        let sender = self
+            .read(|s| s.logs.get(&space).and_then(|l| l.members().map(|(m, _)| m).find(|m| m.kid() == header.sender)))
+            .flatten()
+            .ok_or(KeysError::NotMember)?;
+        let plaintext = open_notice(&key, &sender, purpose, context, sealed)?;
+        Ok(Unsealed { plaintext, sender, epoch: header.epoch })
+    }
+
     /// Checks one key event against the state; returns what to store, or `None` to skip it.
     fn check(&self, st: &State, space: SpaceId, p: KeyPayload) -> Option<Applied> {
         match p {
@@ -946,5 +1011,74 @@ mod tests {
             StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())),
             Err(KeysError::OtherAccount)
         ));
+    }
+
+    #[test]
+    fn notices_open_for_current_members_only() {
+        let alert = SealPurpose::new("app/v1/alert");
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob_keys = Arc::new(AccountKeys::generate().unwrap());
+        let bob = StoreKeyring::open(&mut sb, bob_keys.clone()).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let created = alice.create_events(space, 1).unwrap();
+        let seq = feed(&alice, &mut sa, space, &created, 0);
+        let add = alice.add_events(space, &bob.card().unwrap(), 2).unwrap();
+        let mut seq = feed(&alice, &mut sa, space, &add, seq);
+        let all: Vec<Vec<u8>> = created.iter().chain(&add).cloned().collect();
+        feed(&bob, &mut sb, space, &all, 0);
+        // Carol sees the log (a relay could show it to her) but holds no key of the space.
+        feed(&carol, &mut sc, space, &all, 0);
+
+        // Round trip, both ways, with the sender and epoch reported.
+        let s = alice.seal_for_space(space, &alert, b"sos\0r1", b"27.7,85.3").unwrap();
+        let o = bob.open_sealed(space, &alert, b"sos\0r1", &s).unwrap();
+        assert_eq!(
+            (o.plaintext.as_slice(), o.sender, o.epoch),
+            (&b"27.7,85.3"[..], alice.account().identity_public(), 0)
+        );
+        let back = bob.seal_for_space(space, &alert, b"", b"ok").unwrap();
+        assert_eq!(alice.open_sealed(space, &alert, b"", &back).unwrap().sender, bob_keys.identity_public());
+
+        // The wrong associated data: another context or purpose.
+        assert!(matches!(bob.open_sealed(space, &alert, b"sos\0r2", &s), Err(KeysError::Crypto(_))));
+        let other = SealPurpose::new("app/v1/other");
+        assert!(matches!(bob.open_sealed(space, &other, b"sos\0r1", &s), Err(KeysError::Crypto(_))));
+        assert!(matches!(bob.open_sealed(SpaceId::new_v7(2), &alert, b"sos\0r1", &s), Err(KeysError::NoKey)));
+        // Tampered: every byte.
+        for i in 0..s.len() {
+            let mut bent = s.clone();
+            bent[i] ^= 0x80;
+            assert!(bob.open_sealed(space, &alert, b"sos\0r1", &bent).is_err(), "byte {i}");
+        }
+        // A non-member: no key to seal or open with.
+        assert!(matches!(carol.open_sealed(space, &alert, b"sos\0r1", &s), Err(KeysError::NoKey)));
+        assert!(matches!(carol.seal_for_space(space, &alert, b"", b"x"), Err(KeysError::NoKey)));
+        // An outsider who got hold of the key still isn't a member: her notices don't open.
+        let mallory = AccountKeys::generate().unwrap();
+        let forged =
+            teisync_crypto::notice::seal_notice(&alice.current(space).unwrap(), &mallory, &alert, b"", b"x").unwrap();
+        assert!(matches!(bob.open_sealed(space, &alert, b"", &forged), Err(KeysError::NotMember)));
+
+        // Bob is removed: the space moves to epoch 1, which he never gets.
+        let remove = alice.remove_events(space, bob_keys.identity_public()).unwrap();
+        let before = seq;
+        seq = feed(&alice, &mut sa, space, &remove, seq);
+        feed(&bob, &mut sb, space, &remove, before);
+        assert_eq!((alice.current(space).unwrap().epoch, bob.current(space).unwrap().epoch), (1, 0));
+        let after = alice.seal_for_space(space, &alert, b"", b"new place").unwrap();
+        assert!(matches!(bob.open_sealed(space, &alert, b"", &after), Err(KeysError::NoKey)));
+        // He knows he is out and seals nothing; one sealed with the old epoch's key doesn't open for Alice.
+        assert!(matches!(bob.seal_for_space(space, &alert, b"", b"x"), Err(KeysError::NotMember)));
+        let old =
+            teisync_crypto::notice::seal_notice(&bob.current(space).unwrap(), &bob_keys, &alert, b"", b"x").unwrap();
+        assert!(matches!(alice.open_sealed(space, &alert, b"", &old), Err(KeysError::NotMember)));
+        // Alice still opens her own notices from before, under the epoch she keeps.
+        assert_eq!(alice.open_sealed(space, &alert, b"sos\0r1", &s).unwrap().epoch, 0);
+
+        // While a posted rotation waits to be applied, nothing is sealed under the epoch it replaces.
+        alice.hold(&mut sa, space, Seq(seq + 2)).unwrap();
+        assert!(matches!(alice.seal_for_space(space, &alert, b"", b"x"), Err(KeysError::NoKey)));
     }
 }

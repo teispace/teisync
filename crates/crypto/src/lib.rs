@@ -7,6 +7,7 @@
 //! - [`membership`]: the signed, ordered membership log of a space.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
+//! - [`notice`]: short payloads sealed for a space's members and signed by the sender, for an app to relay.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>`. Secrets are zeroised on drop
 //! and never printed.
@@ -17,6 +18,7 @@ mod error;
 pub mod keys;
 pub mod link;
 pub mod membership;
+pub mod notice;
 mod prim;
 pub mod recovery;
 pub mod sealed;

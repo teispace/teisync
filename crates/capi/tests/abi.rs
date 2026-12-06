@@ -484,6 +484,21 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
     assert!(!has.has_key);
     let members = e.call::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).unwrap();
     assert_eq!(members.members, Vec::new());
+    // Sealing for a space needs its key; opening needs a sealed payload and the key of the epoch it names.
+    let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
+    let seal = pb::SealForSpaceRequest {
+        space: space.clone(),
+        purpose: purpose.clone(),
+        context: b"r1".to_vec(),
+        plaintext: b"x".to_vec(),
+    };
+    assert_eq!(e.call::<pb::SealForSpaceReply>(Method::SealForSpace, &seal).unwrap_err().code(), ErrorCode::NotFound);
+    let open = |sealed: Vec<u8>| {
+        let req = pb::OpenSealedRequest { space: space.clone(), purpose: purpose.clone(), context: vec![], sealed };
+        e.call::<pb::OpenSealedReply>(Method::OpenSealed, &req).unwrap_err().code()
+    };
+    assert_eq!(open(vec![1; 10]), ErrorCode::Invalid, "too short to be sealed");
+    assert_eq!(open(vec![0; 200]), ErrorCode::NotFound, "no key for its epoch");
     let add = pb::AddMemberRequest {
         space: space.clone(),
         who: Some(pb::add_member_request::Who::Card(card.card)),

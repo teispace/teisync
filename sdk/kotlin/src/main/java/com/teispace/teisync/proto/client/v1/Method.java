@@ -525,6 +525,23 @@ public enum Method
    * <code>METHOD_DELETE_SERIES = 63;</code>
    */
   METHOD_DELETE_SERIES(63),
+  /**
+   * <pre>
+   * SealForSpaceRequest -&gt; SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+   * account, for the app to relay. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_SEAL_FOR_SPACE = 64;</code>
+   */
+  METHOD_SEAL_FOR_SPACE(64),
+  /**
+   * <pre>
+   * OpenSealedRequest -&gt; OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_SEALED = 65;</code>
+   */
+  METHOD_OPEN_SEALED(65),
   UNRECOGNIZED(-1),
   ;
 
@@ -1037,6 +1054,23 @@ public enum Method
    * <code>METHOD_DELETE_SERIES = 63;</code>
    */
   public static final int METHOD_DELETE_SERIES_VALUE = 63;
+  /**
+   * <pre>
+   * SealForSpaceRequest -&gt; SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+   * account, for the app to relay. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_SEAL_FOR_SPACE = 64;</code>
+   */
+  public static final int METHOD_SEAL_FOR_SPACE_VALUE = 64;
+  /**
+   * <pre>
+   * OpenSealedRequest -&gt; OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_SEALED = 65;</code>
+   */
+  public static final int METHOD_OPEN_SEALED_VALUE = 65;
 
 
   @java.lang.Override
@@ -1123,6 +1157,8 @@ public enum Method
       case 61: return METHOD_APPEND_SERIES;
       case 62: return METHOD_READ_SERIES;
       case 63: return METHOD_DELETE_SERIES;
+      case 64: return METHOD_SEAL_FOR_SPACE;
+      case 65: return METHOD_OPEN_SEALED;
       default: return null;
     }
   }

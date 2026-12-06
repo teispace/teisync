@@ -83,10 +83,11 @@ pub use transport::{BoxFuture, Link, Transport};
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
-    pub use teisync_client::Invitation;
+    pub use teisync_client::{Invitation, Unsealed};
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
+    pub use teisync_crypto::notice::{DEFAULT_SIGN_LABEL, MAX_CONTEXT, MAX_PLAINTEXT, OVERHEAD, SealPurpose};
     pub use teisync_crypto::recovery::RecoveryCode;
     /// Reads and writes.
     pub const ROLE_WRITER: u16 = 2;
@@ -151,7 +152,8 @@ impl Error {
             Self::Store(e) | Self::Keys(KeysError::Store(e)) => e.kind(),
             Self::NoRuntime => ErrorKind::Internal,
             Self::Keys(KeysError::Crypto(e)) => e.kind(),
-            Self::Keys(KeysError::OtherAccount) => ErrorKind::Forbidden,
+            Self::Keys(KeysError::OtherAccount | KeysError::NotMember) => ErrorKind::Forbidden,
+            Self::Keys(KeysError::NoKey) => ErrorKind::NotFound,
             Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
             Self::Network(_) => ErrorKind::Retry,
             Self::Server { kind: Some(kind), .. } => *kind,
@@ -391,9 +393,9 @@ impl Client {
                     store: store.clone(),
                     clock: config.clock.clone(),
                     cmds: cmds.clone(),
-                    changed: keys_changed,
+                    changed: keys_changed.clone(),
                 })?);
-                rt.spawn(k.clone().run());
+                rt.spawn(private::Keys::run(Arc::downgrade(&k), keys_changed, status.clone()));
                 Some(k)
             }
             _ => None,
@@ -605,6 +607,42 @@ impl Client {
     pub fn has_key(&self, space: SpaceId) -> Result<bool, Error> {
         use teisync_client::Keyring as _;
         Ok(self.ring()?.current(space).is_some())
+    }
+
+    /// Seals `plaintext` for the current members of the private space `space`, signed by this account, for the
+    /// app to relay (a push, an alert) through a server that can't read it. `purpose` names what it is for and
+    /// `context` what it is about (a kind, an alert id); both are bound as associated data, so the payload opens
+    /// only with the same ones, in the same space. Sealed under the space's current epoch: a member removed before
+    /// can't open it. Local and offline: no network. At most [`keys::MAX_PLAINTEXT`] bytes, plus
+    /// [`keys::OVERHEAD`].
+    ///
+    /// Fails with [`ErrorKind::NotFound`] while this device holds no key for the space (or a rotation it posted
+    /// waits to be applied), and [`ErrorKind::Forbidden`] once this account was removed from it.
+    pub fn seal_for_space(
+        &self,
+        space: SpaceId,
+        purpose: &keys::SealPurpose<'_>,
+        context: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        Ok(self.ring()?.seal_for_space(space, purpose, context, plaintext)?)
+    }
+
+    /// Opens a payload sealed with [`Client::seal_for_space`] for `space`, with the same `purpose` and `context`,
+    /// and says who sealed it. The sender must be a member of the space now, by its membership log on this device.
+    ///
+    /// Fails with [`ErrorKind::NotFound`] when this device holds no key for the epoch it names (sealed before this
+    /// account joined, or under a rotation that hasn't synced yet), [`ErrorKind::Forbidden`] when the sender isn't a
+    /// member, [`ErrorKind::Corrupt`] when it doesn't open (another purpose, context or space, or changed on the
+    /// way) and [`ErrorKind::Invalid`] when it isn't a sealed payload.
+    pub fn open_sealed(
+        &self,
+        space: SpaceId,
+        purpose: &keys::SealPurpose<'_>,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> Result<keys::Unsealed, Error> {
+        Ok(self.ring()?.open_sealed(space, purpose, context, sealed)?)
     }
 
     #[cfg(feature = "private")]

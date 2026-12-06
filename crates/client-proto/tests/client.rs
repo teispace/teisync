@@ -71,6 +71,8 @@ fn method_ids_are_frozen() {
         (Method::AppendSeries, 61),
         (Method::ReadSeries, 62),
         (Method::DeleteSeries, 63),
+        (Method::SealForSpace, 64),
+        (Method::OpenSealed, 65),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

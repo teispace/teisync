@@ -241,6 +241,19 @@ final class TeisyncTests: XCTestCase {
         XCTAssertFalse(hasKey)
         let members = try await client.members(space: space)
         XCTAssertTrue(members.isEmpty)
+        // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
+        do {
+            _ = try await client.sealForSpace(space: space, label: "test/v1/alert", plaintext: Data("x".utf8))
+            XCTFail("no key for the space")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
+        do {
+            _ = try await client.openSealed(space: space, label: "test/v1/alert", sealed: Data(count: 200))
+            XCTFail("no key for its epoch")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
         do {
             try await client.addMember(space: space, card: card.card, role: .writer)
             XCTFail("private spaces need apiURL")
