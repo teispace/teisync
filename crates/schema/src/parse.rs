@@ -119,6 +119,8 @@ struct RawField {
     variants: Vec<String>,
     #[serde(default)]
     retired: bool,
+    #[serde(default)]
+    franking: bool,
 }
 
 fn default_kind() -> String {
@@ -223,6 +225,12 @@ impl Schema {
                     return Err(bad(format!("field `{name}.{fname}`: tag {} is 0 or used twice", rf.tag)));
                 }
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
+            }
+            if fields.values().filter(|f| f.franking && !f.retired).count() > 1 {
+                return Err(bad(format!("collection `{name}`: at most one live franking field")));
+            }
+            if kind != CollectionKind::Table && fields.values().any(|f| f.franking) {
+                return Err(bad(format!("collection `{name}`: only table collections have a franking field")));
             }
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
@@ -500,6 +508,9 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         (_, None) => None,
         (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
     };
+    if rf.franking && ty != FieldType::Bytes {
+        return Err(bad(format!("field `{at}`: a franking field holds the 32-byte commitment: type `bytes`")));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -510,6 +521,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         upload,
         variants: rf.variants.clone(),
         retired: rf.retired,
+        franking: rf.franking,
     })
 }
 
@@ -760,6 +772,27 @@ colour="red""#,
             "version = 1\n[channels.x]\nper_second = 500\n",
             "version = 1\n[channels.x]\nttl_ms = 0\n",
             "version = 1\n[channels.x]\nretain = true\n",
+        ] {
+            assert!(Schema::from_toml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_franking_field_holds_bytes_once_per_table() {
+        let ok = Schema::from_toml(
+            "version = 1\n[collections.message]\nid = 1\nfields = { body = { tag = 1, type = \"text\" }, \
+             c = { tag = 2, type = \"bytes\", franking = true } }",
+        )
+        .unwrap();
+        let message = &ok.collections["message"];
+        assert_eq!(message.franking_field().map(|f| f.tag), Some(FieldTag(2)));
+        assert!(!message.fields["body"].franking);
+        for bad in [
+            "version = 1\n[collections.m]\nid = 1\nfields = { c = { tag = 1, type = \"text\", franking = true } }",
+            "version = 1\n[collections.m]\nid = 1\nfields = { c = { tag = 1, type = \"bytes\", franking = true }, \
+             d = { tag = 2, type = \"bytes\", franking = true } }",
+            "version = 1\n[collections.m]\nid = 1\nkind = \"append\"\nfields = { c = { tag = 1, type = \"bytes\", \
+             franking = true } }",
         ] {
             assert!(Schema::from_toml(bad).is_err(), "{bad}");
         }

@@ -14,6 +14,7 @@ mod codec;
 mod engine;
 mod error;
 mod files;
+mod franking;
 mod grants;
 mod keys;
 mod read;
@@ -28,6 +29,7 @@ mod write;
 
 pub use error::StoreError;
 pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
+pub use franking::Franked;
 pub use keys::{KeyringRows, KeyringUpdate};
 pub use read::Row;
 pub use series::{SeriesPart, SeriesRange, SeriesRead};

@@ -82,6 +82,8 @@ const ENGINE_DDL: &[&str] = &[
      PRIMARY KEY (space, idx)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
      PRIMARY KEY (space, device)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
+     tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
 ];
 
 /// Prepares a connection: pragmas, engine tables, collection tables, and columns a newer schema added.
