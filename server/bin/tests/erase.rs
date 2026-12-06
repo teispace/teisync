@@ -38,12 +38,13 @@ fn notes(c: &Client, space: SpaceId) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: erase, then what the backend and the audit log hear
 async fn erasing_an_account_removes_it_and_leaves_shared_spaces_whole() {
     let run = &uuid::Uuid::new_v4().simple().to_string()[..12];
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
     let feed = format!("erase-{run}");
-    let spec = json!({ "kind": "pull", "tenant": TENANT, "kinds": ["account.*"] });
+    let spec = json!({ "kind": "pull", "tenant": TENANT, "kinds": ["account.*", "member.changed", "space.deleted"] });
     assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{feed}"), &spec).await.0, 201);
 
     let (ana, ben) = (subject("ana"), subject("ben"));
@@ -103,6 +104,36 @@ async fn erasing_an_account_removes_it_and_leaves_shared_spaces_whole() {
         page["events"].as_array().unwrap().iter().filter(|e| e["subject"] == ana.as_str()).collect();
     assert_eq!(ours.len(), 1, "{page}");
     assert_eq!((ours[0]["kind"].as_str(), ours[0]["source"].as_str()), (Some("account.erased"), Some("admin")));
+
+    // And of what the erasure did to each space, in order, each naming the erased account and why (issue #132).
+    let tenant: teisync_foundation::TenantId = TENANT.parse().unwrap();
+    let id = teisync_auth::account_id(tenant, "https://auth.test", &ana).to_string();
+    let all = page["events"].as_array().unwrap();
+    let left = all
+        .iter()
+        .position(|e| {
+            e["kind"] == "member.changed" && e["space"] == shared.to_string().as_str() && e["by"] == id.as_str()
+        })
+        .unwrap_or_else(|| panic!("ana's membership ended: {page}"));
+    assert_eq!(all[left]["member"]["account"], id.as_str());
+    assert_eq!(
+        (all[left]["member"]["state"].as_str(), all[left]["cause"].as_str()),
+        (Some("removed"), Some("account.erased"))
+    );
+    let deleted = all
+        .iter()
+        .position(|e| e["kind"] == "space.deleted" && e["space"] == solo.to_string().as_str())
+        .unwrap_or_else(|| panic!("ana's own space went: {page}"));
+    assert_eq!(
+        (all[deleted]["cause"].as_str(), all[deleted]["by"].as_str()),
+        (Some("account.erased"), Some(id.as_str()))
+    );
+    let erased = all.iter().position(|e| e["kind"] == "account.erased").unwrap();
+    assert!(deleted < erased && left < erased, "the account goes last: {page}");
+    assert!(
+        !all.iter().any(|e| e["kind"] == "member.changed" && e["space"] == solo.to_string().as_str()),
+        "a deleted space's pending events go with it"
+    );
 
     // Done is done: a repeat and a subject never seen are both 404, and nothing more is written.
     assert_eq!(call(&addr, "DELETE", &path, &Value::Null).await.0, 404);

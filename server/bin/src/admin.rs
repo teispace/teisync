@@ -410,12 +410,16 @@ impl<S, A, B> Admin<S, A, B> {
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     /// Deletes a space and everything in it, then its files; open connections leave it at once. Returns what went.
-    async fn remove_space(&self, tenant: TenantId, info: &SpaceInfo) -> Result<serde_json::Value, Response> {
+    async fn remove_space(
+        &self,
+        tenant: TenantId,
+        info: &SpaceInfo,
+        actor: Actor,
+    ) -> Result<serde_json::Value, Response> {
         let space = info.id;
         // Read before the delete: afterwards nobody knows who was in it.
         let members = self.store.members(tenant, space).await.map_err(|e| store_fail(&e))?;
-        let events =
-            self.gw.server.events().space_deleted(tenant, info, Actor::admin(), now_ms()).map_err(|e| core_fail(&e))?;
+        let events = self.gw.server.events().space_deleted(tenant, info, actor, now_ms()).map_err(|e| core_fail(&e))?;
         let orphans = self.store.space_delete(tenant, space, events).await.map_err(|e| store_fail(&e))?;
         let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
         self.gw.publish_members(tenant, space, &gone).await;
@@ -446,10 +450,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         tenant: TenantId,
         space: SpaceId,
         members: &[Member],
+        actor: Actor,
     ) -> Result<(), CoreError> {
         let w = self.store.begin_write(tenant, space).await?;
         let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
-        let outbox = self.gw.server.events().members(tenant, &space_ref, Actor::admin(), members, now_ms())?;
+        let outbox = self.gw.server.events().members(tenant, &space_ref, actor, members, now_ms())?;
         w.commit(CommitBatch { members: members.to_vec(), outbox, ..CommitBatch::default() }).await?;
         self.gw.publish_members(tenant, space, members).await;
         Ok(())
@@ -469,10 +474,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                 let Some(info) = self.store.space(tenant, space).await.map_err(|e| store_fail(&e))? else { continue };
                 if self.shared_with_others(tenant, space, account).await? {
                     let gone = Member { state: MemberState::Removed, ..member };
-                    self.write_members(tenant, space, &[gone]).await.map_err(|e| core_fail(&e))?;
+                    self.write_members(tenant, space, &[gone], Actor::erasing(account))
+                        .await
+                        .map_err(|e| core_fail(&e))?;
                     left += 1;
                 } else {
-                    self.remove_space(tenant, &info).await?;
+                    self.remove_space(tenant, &info, Actor::erasing(account)).await?;
                     deleted += 1;
                 }
             }
@@ -571,7 +578,7 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(e) = a.write_members(tenant, space, &members).await {
+    if let Err(e) = a.write_members(tenant, space, &members, Actor::admin()).await {
         return core_fail(&e);
     }
     let changed: Vec<_> = members
@@ -712,7 +719,7 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
         Err(e) => return store_fail(&e),
     };
-    let detail = match a.remove_space(tenant, &info).await {
+    let detail = match a.remove_space(tenant, &info, Actor::admin()).await {
         Ok(d) => d,
         Err(r) => return r,
     };

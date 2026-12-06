@@ -865,7 +865,11 @@ from **events**, so it can notify, index, moderate, count and audit.
   `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
   `collection`, `record` (or a kv entry's `key`), `change`, the actor's `account` and `device`, and `seq` (the
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
-  `change.accepted`, `member.changed`, `space.created`, `space.deleted`, `device.registered`, `device.revoked`,
+  `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
+  beside the member, when an account did: a member's signed entry in a private space, or the erased account;
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.deleted`
+  (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
+  account in it was erased); `by` for the last two), `device.registered`, `device.revoked`,
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
@@ -1419,4 +1423,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
 | 2026-12-06 | §7.3, §8.3: invite codes for private spaces (`POST /v1/spaces/{id}/invites`, `POST /v1/invites/{id}/claim`): single use, expiring, revocable, no account id shown; the claim goes through the key log to an admin device, which invites with a signed entry; `[limits.invite]` | Invite people to a private space without exchanging account ids (#127) |
+| 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

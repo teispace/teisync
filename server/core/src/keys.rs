@@ -254,7 +254,7 @@ impl<S: SyncStore> Server<S> {
             created_ms: i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX),
             members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
         };
-        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let actor = crate::Actor::account(account);
         let events = self.events.space_created(tenant, &ns, actor, self.clock.now_ms())?;
         match self.store.create_space_with(tenant, ns, events).await {
             Ok(()) => Ok(true),
@@ -433,7 +433,7 @@ impl<S: SyncStore> Server<S> {
             batch.events.push(ev);
         }
 
-        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let actor = crate::Actor::account(account);
         let space_ref = crate::events::SpaceRef::from(&info);
         batch.outbox = self.events.members(tenant, &space_ref, actor, &batch.members, self.clock.now_ms())?;
         let changed = batch.members.clone();
@@ -560,7 +560,7 @@ impl<S: SyncStore> Server<S> {
         }
 
         let now = self.clock.now_ms();
-        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let actor = crate::Actor::account(account);
         let events = self.events.space_deleted(tenant, &info, actor, now)?;
         let orphans = self.store.space_delete(tenant, space, events).await?;
         let now_ms = i64::try_from(now).unwrap_or(i64::MAX);
