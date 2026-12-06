@@ -14,11 +14,13 @@ getrandom.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 hpke.workspace = true
+libcrux-ml-kem.workspace = true
 postcard.workspace = true
 serde.workspace = true
 sha2.workspace = true
 teisync-foundation.workspace = true
 thiserror.workspace = true
+x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [lints]

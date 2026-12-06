@@ -231,7 +231,7 @@ async fn private_spaces_devices_and_personal_spaces_emit_metadata() {
     let dev = w.device();
     let keys = Arc::new(DeviceKeys::generate().unwrap());
     let cert = AccountKeys::generate().unwrap().certify(dev.device_id(), &keys.public(), 1);
-    let cert = postcard::to_stdvec(&cert).unwrap();
+    let cert = cert.to_bytes().unwrap();
     w.server.register_device(w.tenant, alice, Some(dev.device_id()), &cert).await.unwrap();
     w.server.register_device(w.tenant, alice, Some(dev.device_id()), &cert).await.unwrap();
 

@@ -1057,7 +1057,7 @@ impl Sim {
                 .iter()
                 .filter(|d| d.revoked_ms.is_none())
                 .filter_map(|d| DeviceCert::from_bytes(&d.cert).ok()?.verify().ok())
-                .map(|(d, public)| (d, public.boxk))
+                .map(|(d, public)| (d, teisync_crypto::wrap::Recipient { boxk: public.boxk, pq: public.pq }))
                 .collect();
             let d = &mut self.devs[0];
             let ab = if d.ring.box_pending() {

@@ -3,13 +3,14 @@
 //! - [`keys`]: the account root key and what derives from it, device keys, device certificates, space epoch keys.
 //! - [`sealed`]: the sealed change envelope: an authenticated cleartext header, XChaCha20-Poly1305 ciphertext,
 //!   and an Ed25519 signature the server can check without any key.
-//! - [`wrap`]: epoch keys wrapped to member accounts with HPKE (RFC 9180).
+//! - [`wrap`]: epoch keys wrapped to member accounts: HPKE (RFC 9180), or the hybrid X25519 + ML-KEM-768 KEM of
+//!   [`pq`] once the recipient published an ML-KEM key.
 //! - [`membership`]: the signed, ordered membership log of a space.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
 //!
-//! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>`. Secrets are zeroised on drop
-//! and never printed.
+//! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
+//! hybrid format uses). Secrets are zeroised on drop and never printed.
 
 pub mod delivery;
 pub mod ephemeral;
@@ -17,6 +18,7 @@ mod error;
 pub mod keys;
 pub mod link;
 pub mod membership;
+pub mod pq;
 mod prim;
 pub mod recovery;
 pub mod sealed;

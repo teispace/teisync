@@ -335,7 +335,8 @@ impl<S: SyncStore> Server<S> {
             if invited
                 && !matches!(&p, KeyPayload::Device(_))
                 && !matches!(&p, KeyPayload::Member(e)
-                    if matches!(e.action(), Action::Accept | Action::Decline | Action::SetBox { .. }))
+                    if matches!(e.action(), Action::Accept | Action::Decline | Action::SetBox { .. })
+                        || matches!(e.action(), Action::BindPq { account, .. } if *account == identity))
             {
                 return Err(refused(ErrorKind::Forbidden, "an invited account only accepts or declines"));
             }
@@ -352,6 +353,13 @@ impl<S: SyncStore> Server<S> {
                         && *boxk != card.boxk()
                     {
                         return Err(refused(ErrorKind::Forbidden, "a box key the account didn't publish"));
+                    }
+                    // An account binds only the ML-KEM key its card publishes with its current box key.
+                    if let Action::BindPq { account, boxk, pq } = e.action()
+                        && *account == identity
+                        && (*boxk != card.boxk() || card.pq() != Some(pq))
+                    {
+                        return Err(refused(ErrorKind::Forbidden, "an ML-KEM key the account didn't publish"));
                     }
                     if e.index() < log.len() as u64 {
                         return Err(refused(
@@ -401,6 +409,12 @@ impl<S: SyncStore> Server<S> {
                     let recipient = log.member(&w.to()).or_else(|| log.invitation(&w.to()));
                     if w.space() != space || w.epoch() > log.epoch() || recipient.is_none() {
                         return Err(invalid("a wrapped key for another space, a future epoch or a non-member"));
+                    }
+                    if !w.is_hybrid() && log.requires_hybrid(&w.to(), w.recipient()) {
+                        return Err(refused(
+                            ErrorKind::Forbidden,
+                            "a classic wrap to a box key with an ML-KEM key: wrap it hybrid",
+                        ));
                     }
                     if !log.may_wrap(&identity, w.epoch()) {
                         return Err(refused(

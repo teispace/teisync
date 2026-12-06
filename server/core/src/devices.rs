@@ -9,14 +9,15 @@ use teisync_crypto::keys::{DeviceCert, SignPublic};
 use teisync_crypto::sealed::{SUITE_1, SealedChange, VERSION};
 use teisync_foundation::{DeviceId, ErrorKind};
 
-/// Checks a device certificate (postcard bytes, as the device sent them) for `account`'s device: its signature,
-/// and that it names the device the token was issued to, if any. Returns the identity, device and signing key.
+/// Checks a device certificate (its bytes in either format, as the device sent them) for `account`'s device: its
+/// signature, and that it names the device the token was issued to, if any. Returns the identity, device and
+/// signing key.
 pub fn check_cert(
     bytes: &[u8],
     token_device: Option<DeviceId>,
 ) -> Result<(SignPublic, DeviceId, SignPublic), (ErrorKind, String)> {
     let bad = |why: &str| (ErrorKind::Invalid, format!("device certificate: {why}"));
-    let cert: DeviceCert = postcard::from_bytes(bytes).map_err(|_| bad("can't be read"))?;
+    let cert = DeviceCert::from_bytes(bytes).map_err(|_| bad("can't be read"))?;
     let (device, public) = cert.verify().map_err(|_| bad("the signature doesn't verify"))?;
     if token_device.is_some_and(|d| d != device) {
         return Err((ErrorKind::Forbidden, "the certificate is for another device".into()));
