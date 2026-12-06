@@ -1443,6 +1443,30 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn identities_page(
+        &self,
+        t: TenantId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT account_id FROM account_identities
+                     WHERE tenant_id = ?1 AND account_id > ?2 ORDER BY account_id LIMIT ?3",
+                )
+                .db()?;
+            let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
+            let raw: Vec<Vec<u8>> = stmt
+                .query_map(params![t.as_bytes(), after, limit], |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.iter().map(|a| id(a, AccountId::from_slice, "account id")).collect()
+        })
+        .await
+    }
+
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
         call(&self.reader, move |conn| {
             let a: Option<Vec<u8>> = conn

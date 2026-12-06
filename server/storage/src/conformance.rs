@@ -674,6 +674,21 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(listed, want, "every device, the revoked one marked");
     assert_eq!(store.account_devices(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
     assert_eq!(store.account_devices(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
+
+    // Accounts with a pinned identity, a page at a time in id order.
+    let mut others: Vec<AccountId> = (0..2).map(|_| AccountId::new_random()).collect();
+    for (i, o) in others.iter().enumerate() {
+        let r =
+            store.device_register(t, *o, [30 + i as u8; 32], DeviceId::new_random(), [40; 32], vec![], NOW_MS, vec![]);
+        assert_eq!(r.await.unwrap(), R::Registered);
+    }
+    others.push(a);
+    others.sort_unstable();
+    let first = store.identities_page(t, None, 2).await.unwrap();
+    assert_eq!(first, others[..2]);
+    assert_eq!(store.identities_page(t, Some(first[1]), 2).await.unwrap(), others[2..]);
+    assert_eq!(store.identities_page(t, Some(others[2]), 2).await.unwrap(), vec![]);
+    assert_eq!(store.identities_page(TenantId::new_random(), None, 10).await.unwrap(), vec![], "per tenant");
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.

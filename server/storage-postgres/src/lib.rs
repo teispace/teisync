@@ -1250,6 +1250,25 @@ impl SyncStore for PgStore {
             .map(|r| r.get(0)))
     }
 
+    async fn identities_page(
+        &self,
+        t: TenantId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        let client = self.client().await?;
+        let after: &[u8] = after.as_ref().map_or(&[], |a| &a.as_bytes()[..]);
+        let rows = client
+            .query(
+                "SELECT account_id FROM account_identities
+                 WHERE tenant_id = $1 AND account_id > $2 ORDER BY account_id LIMIT $3",
+                &[&&t.as_bytes()[..], &after, &i64::from(limit)],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(|r| get_id(r, 0, AccountId::from_slice, "account id")).collect()
+    }
+
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
         let client = self.client().await?;
         client

@@ -1317,6 +1317,25 @@ impl SyncStore for MyStore {
         .my()
     }
 
+    async fn identities_page(
+        &self,
+        t: TenantId,
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        let mut c = self.conn().await?;
+        let after = after.as_ref().map_or(&[][..], |a| &a.as_bytes()[..]);
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT account_id FROM account_identities
+                 WHERE tenant_id = ? AND account_id > ? ORDER BY account_id LIMIT ?",
+                (b(t.as_bytes()), b(after), int(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(|r| get_id(r, 0, AccountId::from_slice, "account id")).collect()
+    }
+
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
         let mut c = self.conn().await?;
         let row: Option<Row> = c

@@ -1,10 +1,13 @@
 //! `teisync-server [config.toml]` (or `TEISYNC_CONFIG`): the sync server.
+//! `teisync-server repair-members [--dry-run] [config.toml]`: re-maps memberships added by subject before the
+//! admin API named `subject_is_account` accounts the way tokens do (see `repair.rs`), then exits.
 
 mod admin;
 mod admin_events;
 mod config;
 mod events;
 mod export;
+mod repair;
 mod retention;
 
 use std::collections::HashMap;
@@ -40,14 +43,24 @@ async fn main() -> ExitCode {
         let addr = std::env::args().nth(2).unwrap_or_else(|| "127.0.0.1:9464".to_owned());
         return probe(&addr).await;
     }
-    let path = std::env::args()
-        .nth(1)
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = if args.first().is_some_and(|a| a == "repair-members") {
+        args.remove(0);
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        args.retain(|a| a != "--dry-run");
+        Mode::RepairMembers { dry_run }
+    } else {
+        Mode::Serve
+    };
+    let path = args
+        .into_iter()
+        .next()
         .or_else(|| std::env::var("TEISYNC_CONFIG").ok())
         .map_or_else(|| PathBuf::from("teisync.toml"), PathBuf::from);
     let config = Config::load(&path);
     init_logs(config.as_ref().map_or(&config::Log::default(), |c| &c.log));
     let result = match config {
-        Ok(c) => start(c).await,
+        Ok(c) => start(c, mode).await,
         Err(e) => Err(e.into()),
     };
     match result {
@@ -90,7 +103,14 @@ fn init_logs(log: &config::Log) {
     }
 }
 
-async fn start(config: Config) -> Result<(), BoxError> {
+/// What the binary was asked to do.
+#[derive(Clone, Copy)]
+enum Mode {
+    Serve,
+    RepairMembers { dry_run: bool },
+}
+
+async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
     let schema = match &config.schema {
         Some(p) => {
             let text = std::fs::read_to_string(p)?;
@@ -106,28 +126,86 @@ async fn start(config: Config) -> Result<(), BoxError> {
     let url = config.storage.url.clone();
     if let Some(file) = url.strip_prefix("sqlite:") {
         let store = SqliteStore::open(file).await?;
-        with_bus(config, schema, MeteredStore::new(store)).await
+        with_bus(config, schema, MeteredStore::new(store), mode).await
     } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let store = PgStore::connect(&url, config.storage.max_connections)?;
-        with_bus(config, schema, MeteredStore::new(store)).await
+        with_bus(config, schema, MeteredStore::new(store), mode).await
     } else if url.starts_with("mysql://") {
         let store = MyStore::connect(&url, config.storage.max_connections)?;
-        with_bus(config, schema, MeteredStore::new(store)).await
+        with_bus(config, schema, MeteredStore::new(store), mode).await
     } else {
         Err("storage.url must start with postgres://, mysql:// or sqlite:".into())
     }
 }
 
-async fn with_bus<S: SyncStore>(config: Config, schema: Option<Arc<Schema>>, store: S) -> Result<(), BoxError> {
+async fn with_bus<S: SyncStore>(
+    config: Config,
+    schema: Option<Arc<Schema>>,
+    store: S,
+    mode: Mode,
+) -> Result<(), BoxError> {
     store.migrate().await?;
     if let Some(url) = config.bus.url.clone() {
         let options = ValkeyOptions { capacity: config.bus.capacity, ..ValkeyOptions::default() };
         let bus = ValkeyBus::connect_with(&url, options).await?;
-        serve(config, schema, store, bus).await
+        run(config, schema, store, bus, mode).await
     } else {
         let bus = MemoryBus::with_capacity(config.bus.capacity);
-        serve(config, schema, store, bus).await
+        run(config, schema, store, bus, mode).await
     }
+}
+
+async fn run<S: SyncStore, B: Bus>(
+    config: Config,
+    schema: Option<Arc<Schema>>,
+    store: S,
+    bus: B,
+    mode: Mode,
+) -> Result<(), BoxError> {
+    match mode {
+        Mode::Serve => serve(config, schema, store, bus).await,
+        Mode::RepairMembers { dry_run } => repair_members(config, schema, store, bus, dry_run).await,
+    }
+}
+
+/// Each tenant's issuers, as the admin API names accounts by them.
+fn issuers(tenants: &[teisync_auth::TenantConfig]) -> HashMap<teisync_foundation::TenantId, Vec<admin::Issuer>> {
+    let mut issuers: HashMap<_, Vec<admin::Issuer>> = HashMap::new();
+    for t in tenants {
+        let issuer = admin::Issuer { name: t.issuer.clone(), subject_is_account: t.subject_is_account };
+        issuers.entry(t.tenant).or_default().push(issuer);
+    }
+    issuers
+}
+
+/// `repair-members`: see `repair.rs`. Writes through the admin API's own path (events, audit, the bus when shared),
+/// prints a JSON line per membership and a summary, and exits.
+async fn repair_members<S: SyncStore, B: Bus>(
+    config: Config,
+    schema: Option<Arc<Schema>>,
+    store: S,
+    bus: B,
+    dry_run: bool,
+) -> Result<(), BoxError> {
+    use std::io::Write;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
+    let issuers = issuers(&tenants);
+    let auth = Arc::new(TenantAuthenticator::new(tenants)?);
+    let store = Arc::new(store);
+    let events = events::open(&store, &config.events, &clock).await?;
+    let server = Server::new(store.clone(), schema, clock.clone()).with_config(config.core()?).with_events(events);
+    let gw = Arc::new(Gateway::new(Arc::new(server), auth, Arc::new(bus), clock));
+    let admin = admin::Admin { store, gw, token: String::new(), issuers, objects: None };
+    let mut out = std::io::stdout();
+    let r = admin.repair_members(&config.tenant_ids()?, dry_run, &mut out).await?;
+    let summary = serde_json::json!({
+        "summary": true, "dry_run": dry_run, "spaces": r.spaces, "members": r.members, "suspect": r.suspect,
+        "remapped": r.remapped, "unmatched": r.unmatched,
+    });
+    writeln!(out, "{summary}")?;
+    info!(remapped = r.remapped, unmatched = r.unmatched, dry_run, "repair-members done");
+    Ok(())
 }
 
 /// Builds the buckets of sync rules added since the last start (design §6.3.1) and logs what it did.
@@ -150,11 +228,7 @@ async fn serve<S: SyncStore, B: Bus>(
 ) -> Result<(), BoxError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
-    let mut issuers: HashMap<_, Vec<admin::Issuer>> = HashMap::new();
-    for t in &tenants {
-        let issuer = admin::Issuer { name: t.issuer.clone(), subject_is_account: t.subject_is_account };
-        issuers.entry(t.tenant).or_default().push(issuer);
-    }
+    let issuers = issuers(&tenants);
     let sessions = config.sessions.as_ref().map(|s| s.build(&config.tenants)).transpose()?.map(Arc::new);
     if let Some(s) = &sessions {
         let ids: Vec<_> = tenants.iter().map(|t| t.tenant).collect();
