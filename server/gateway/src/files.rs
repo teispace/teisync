@@ -378,7 +378,7 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
 
 /// The device's request as an event's actor.
 const fn actor(p: &Principal) -> Actor {
-    Actor { source: "device", account: Some(p.account), device: p.device }
+    Actor { source: "device", account: Some(p.account), device: p.device, cause: None }
 }
 
 async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(

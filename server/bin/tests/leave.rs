@@ -84,6 +84,14 @@ async fn members_leave_hand_over_and_delete() {
         live(x).await;
     }
 
+    // The backend follows the kind's membership on a pull feed (issue #132).
+    let feed = format!("group-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let spec = serde_json::json!({ "kind": "pull", "tenant": common::TENANT, "space_kinds": ["group"],
+        "kinds": ["member.changed", "space.deleted"] })
+    .to_string();
+    let put = common::http(&addr, "PUT", &format!("/v1/admin/events/feeds/{feed}"), common::ADMIN, &spec).await;
+    assert_eq!(put.0, 201, "{}", put.1);
+
     // Alice shares a space with Bob, Carol and Dave, then removes Dave: the space is past its first epoch.
     let space = a.create_private_space("group").await.unwrap();
     eventually("alice holds the key", || a.has_key(space).unwrap()).await;
@@ -135,12 +143,58 @@ async fn members_leave_hand_over_and_delete() {
     assert_eq!(body(&a, space, last), None, "alice reads nothing after she left");
     assert!(c.leave(space).await.is_err(), "the last member deletes instead");
 
-    // Carol deletes it: the server erases it.
+    // Every membership change reached the feed in order, each naming who made it beside the member.
+    let pending = || async {
+        let (status, out) =
+            common::http(&addr, "GET", &format!("/v1/admin/events/{feed}?limit=1000"), common::ADMIN, "").await;
+        assert_eq!(status, 200, "{out}");
+        let page: serde_json::Value = serde_json::from_str(&out).unwrap();
+        page["events"].as_array().unwrap().clone()
+    };
+    let events = pending().await;
+    assert!(events.iter().all(|e| e["kind"] == "member.changed" && e["space"] == space.to_string().as_str()));
+    let changes: Vec<(String, String, String, u64)> = events
+        .iter()
+        .map(|e| {
+            let member = &e["member"];
+            let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+            (text(&e["by"]), text(&member["account"]), text(&member["state"]), member["role"].as_u64().unwrap())
+        })
+        .collect();
+    let id = |i: usize| account(i).to_string();
+    let expect = [
+        (id(0), id(0), "active", u64::from(ROLE_ADMIN)),
+        (id(0), id(3), "removed", u64::from(ROLE_WRITER)),
+        (id(1), id(1), "left", u64::from(ROLE_WRITER)),
+        (id(0), id(2), "active", u64::from(ROLE_ADMIN)),
+        (id(0), id(0), "left", u64::from(ROLE_ADMIN)),
+    ];
+    let mut at = 0;
+    for want in &expect {
+        let found =
+            changes[at..].iter().position(|c| (&c.0, &c.1, c.2.as_str(), c.3) == (&want.0, &want.1, want.2, want.3));
+        at += found.unwrap_or_else(|| panic!("{want:?} in order in {changes:?}")) + 1;
+    }
+    let positions: Vec<u64> = events.iter().map(|e| e["pos"].as_u64().unwrap()).collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "in order");
+    let ack = serde_json::json!({ "events": positions }).to_string();
+    assert_eq!(common::http(&addr, "POST", &format!("/v1/admin/events/{feed}/ack"), common::ADMIN, &ack).await.0, 200);
+
+    // Carol deletes it: the server erases it, and the feed hears who did.
     let members = format!("/v1/admin/spaces/{space}/members?tenant={}", common::TENANT);
     assert_eq!(common::http(&addr, "GET", &members, common::ADMIN, "").await.0, 200);
     c.delete_private_space(space).await.unwrap();
     assert_eq!(common::http(&addr, "GET", &members, common::ADMIN, "").await.0, 404, "erased on the server");
     assert!(c.delete_private_space(space).await.is_err(), "gone");
+    let events = pending().await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let gone = &events[0];
+    assert_eq!(
+        (gone["kind"].as_str(), gone["space"].as_str()),
+        (Some("space.deleted"), Some(space.to_string().as_str()))
+    );
+    assert_eq!((gone["cause"].as_str(), gone["by"].as_str()), (Some("member"), Some(id(2).as_str())));
+    assert_eq!(gone["space_kind"], "group");
 
     drop((a, b, c, d));
 }
