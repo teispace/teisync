@@ -27,6 +27,6 @@ let package = Package(
             ],
             linkerSettings: [.linkedLibrary("iconv")]
         ),
-        .testTarget(name: "TeisyncTests", dependencies: ["Teisync"]),
+        .testTarget(name: "TeisyncTests", dependencies: ["Teisync"], exclude: ["sync.toml"]),
     ]
 )

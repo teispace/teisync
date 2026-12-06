@@ -69,8 +69,7 @@ jobs:
           done
 
   # The C ABI: its tests (open, write, read, streams, two engines syncing through the gateway) and a check that the
-  # committed include/teisync.h matches cbindgen's output. The Swift package (sdk/swift) needs a macOS runner and
-  # is built locally for now.
+  # committed include/teisync.h matches cbindgen's output. The Swift package (sdk/swift) runs in swift.yml on macOS.
   capi:
     runs-on: ubuntu-latest
     env:
