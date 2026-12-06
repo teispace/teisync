@@ -95,6 +95,17 @@ listen = "0.0.0.0:9464"
 # delay_secs = 0
 # drain_secs = 25
 
+# [franking]
+# Message franking for end-to-end encrypted messages (design §7.6), off unless set. A sender's app commits to a
+# message (HMAC-SHA256 of the text under a fresh opening key kept inside the encrypted record) in the collection's
+# franking field; the device puts the record and the commitment in the sealed header, and the server tags them:
+#   tag = HMAC-SHA256(secret, "teisync/franking/v1\n" || commitment || space || sender account || record)
+# with the ids as their 16 raw bytes. Members receive the tag with the message, and the event feed's
+# change.accepted carries it (hex). A reporter hands the text, opening key, commitment and tag to your backend,
+# which recomputes both with the same secret. Only private spaces of these kinds are tagged.
+# space_kinds = ["chat"]
+# secret_env = "TEISYNC_FRANKING_SECRET"   # the default; or secret = "..." (32 to 256 bytes)
+
 [events]
 # Events for the app's backend (design §8.5): every accepted change, membership change, device registered or
 # removed, and space created or deleted, written to a durable outbox with the write. Each feed below gets its own

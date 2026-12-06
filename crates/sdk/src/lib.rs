@@ -70,7 +70,7 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, Franked, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -80,6 +80,13 @@ pub use transport::WsTransport;
 /// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
 pub const EVENT_BUFFER: usize = 256;
 pub use transport::{BoxFuture, Link, Transport};
+
+/// Message franking (design §7.6): a sender writes a fresh [`franking::opening_key`] into the encrypted record and
+/// the [`franking::commitment`] to the plaintext into the collection's franking field; the server tags it, and
+/// [`Client::franking`] reads the tag on a received message for a report.
+pub mod franking {
+    pub use teisync_crypto::franking::{commitment, opening_key};
+}
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
@@ -599,6 +606,13 @@ impl Client {
     /// The members of a private space and their roles, from its membership log on this device.
     pub fn members(&self, space: SpaceId) -> Result<Vec<(keys::SignPublic, keys::Member)>, Error> {
         Ok(self.ring()?.members(space))
+    }
+
+    /// The franking of a message this device received in a private space (design §7.6): the sender's commitment
+    /// and the server's tag, when the record's collection has a franking field and the server tags the space's
+    /// kind. A report hands both to the operator with the plaintext and the opening key.
+    pub fn franking(&self, space: SpaceId, record: RecordId) -> Result<Option<Franked>, Error> {
+        self.read(|s| s.franking(space, record))
     }
 
     /// Whether this device holds a key for `space` (it can read and write it).

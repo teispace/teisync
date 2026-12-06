@@ -227,6 +227,7 @@ tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
 file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
+seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 
@@ -467,10 +468,12 @@ File: random 32 B file key per blob, carried inside the encrypted change
 SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
-         exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[2] = the series index)
+         exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
+         ext[2] = the series index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
+  stamps (map<u32, bytes>, not signed, set by the server on accept: stamps[1] = the franking tag, §7.6)
 ```
 
 The server verifies the signature and membership without any key, then stores and orders the ciphertext. Record ids,
@@ -641,6 +644,42 @@ The C ABI, Swift and Kotlin have the same methods.
   `[tls]` is set (certificate files reloaded while running; handshakes off the accept path, 1024 at once, 10 s
   each); otherwise the proxy in front does, and should be configured the same way.
 - **Server:** private spaces are ciphertext. Readable spaces rely on the database's own encryption at rest.
+
+### 7.6 Message franking
+
+A recipient of an end-to-end encrypted message can report it, and the operator can check that the reported text
+is what that account sent in that space, without the server reading any message (Facebook's message franking; the
+shape the IETF MIMI work proposes for MLS).
+
+- **Sender.** The collection has a franking field (`commitment = { tag = 3, type = "bytes", franking = true }`; at
+  most one per table collection). The app writes a fresh opening key `k` (32 random bytes,
+  `teisync::franking::opening_key`) into the encrypted record and `c = HMAC-SHA256(k, plaintext)`
+  (`teisync::franking::commitment`) into the franking field. Sealing a change that writes the field puts
+  `record ‖ c` (16 + 32 bytes) in the header's `ext[1]`, authenticated with the header.
+- **Server.** For private spaces of the kinds in `[franking] space_kinds` (off by default), it computes on accept
+
+  ```
+  tag = HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ c ‖ space ‖ sender ‖ record)
+  ```
+
+  with the ids as their 16 raw bytes and `sender` the account of the device that pushed the change, and stamps it
+  on the change (`stamps[1]`). The tag is stored with the change (after the sealed change in the body), served
+  with it on every pull, and put in the change's `change.accepted` event (`record`, `franking.commitment`,
+  `franking.tag`, hex). A slot that isn't 48 bytes is refused (`invalid`); stamps a device sends are dropped. The
+  secret (32 to 256 bytes, `TEISYNC_FRANKING_SECRET` by default) is shared with the operator's backend only.
+- **Recipient.** Opening checks that the body writes `c` to that record, so a sender can't tag one text and show
+  another. The device keeps the commitment and tag by record (`Client::franking(space, record)`). The app should
+  also check `c` against the text and `k` it shows; a message without a tag can't be proven.
+- **Report.** The reporter's app sends the operator's backend the plaintext, `k`, `c`, the tag, and the space,
+  sender and record ids. The backend checks, in constant time, `HMAC-SHA256(k, plaintext) = c` and the tag
+  formula above with its copy of the secret. Both must hold. Test vectors (`crates/crypto/src/franking.rs`):
+  secret `"s" × 32` (ASCII), `k = 00 01 … 1f`, plaintext `"see you at the pass"`, space
+  `0193f6a2-7c1e-7d3a-9b1f-2c4d5e6f7a8b`, sender `…7a01`, record `…7a02` (same prefix) give
+  `c = 99771cf5e0638b671b0be359e18c93c784bd0cd0a1c56876e3273cfb4b82802e` and
+  `tag = 4d58696415d7d6ca953fb537d80e716f06be79785bc17478b95fbc4713f04862`.
+- **What it shows.** The server learns which records are franked and their commitments, which say nothing of the
+  text without `k`. Tags of changes dropped by log retention (§6.5) are gone with them. Rotating the secret makes
+  older tags unverifiable unless the backend keeps the old secret for them.
 
 ---
 
@@ -873,7 +912,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
-  seq), since the server can't read them.
+  seq; a franked message adds its `record` and `franking` commitment and tag, §7.6), since the server can't read
+  them.
 - **Order and leases.** Within a space, outbox positions follow the commit order (the space lock is held while they
   are allocated). A consumer *leases* due events of a feed in position order; a lease skips every event that has an
   earlier pending event of its space that is not due (leased elsewhere, or waiting for a retry). So any number of
@@ -1423,5 +1463,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
 | 2026-12-06 | §7.3, §8.3: invite codes for private spaces (`POST /v1/spaces/{id}/invites`, `POST /v1/invites/{id}/claim`): single use, expiring, revocable, no account id shown; the claim goes through the key log to an admin device, which invites with a signed entry; `[limits.invite]` | Invite people to a private space without exchanging account ids (#127) |
+| 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -57,6 +57,8 @@ pub(crate) struct Config {
     pub shutdown: Shutdown,
     /// Server-issued sessions (`/v1/auth/*`); absent turns them off.
     pub sessions: Option<SessionsConfig>,
+    /// Message franking for private spaces (design §7.6); absent turns it off.
+    pub franking: Option<FrankingConfig>,
     /// Events for the app's backend: webhooks and pull feeds (design §8.5).
     #[serde(default)]
     pub events: EventsConfig,
@@ -69,6 +71,35 @@ pub(crate) struct Config {
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
+}
+
+/// Message franking: the server tags franked messages in private spaces of these kinds with a secret it shares with
+/// the operator's backend, which checks reports with it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrankingConfig {
+    /// The space kinds whose messages are tagged (at least one).
+    pub space_kinds: Vec<String>,
+    /// The secret (32 to 256 bytes); better in the environment variable named by `secret_env`.
+    pub secret: Option<String>,
+    /// The environment variable holding the secret; `TEISYNC_FRANKING_SECRET` when neither is given.
+    pub secret_env: Option<String>,
+}
+
+impl FrankingConfig {
+    /// The core's setting, with the secret read from the environment when named there.
+    pub(crate) fn core(&self) -> Result<teisync_server_core::FrankingConfig, ConfigError> {
+        let bad = |why: String| ConfigError::Invalid(format!("franking: {why}"));
+        let secret = match (&self.secret, &self.secret_env) {
+            (Some(_), Some(_)) => return Err(bad("give secret or secret_env, not both".into())),
+            (Some(s), None) => s.clone(),
+            (None, var) => {
+                let var = var.as_deref().unwrap_or("TEISYNC_FRANKING_SECRET");
+                std::env::var(var).map_err(|_| bad(format!("{var} is not set")))?
+            }
+        };
+        teisync_server_core::FrankingConfig::new(secret.into_bytes(), self.space_kinds.clone()).map_err(bad)
+    }
 }
 
 /// Server-issued sessions: devices exchange an ID token from any configured issuer for a short access token and a
@@ -835,6 +866,7 @@ impl Config {
             pull_rows: self.sync.pull_rows,
             pull_bytes: self.sync.pull_bytes,
             max_push_changes: self.sync.max_push_changes,
+            franking: self.franking.as_ref().map(FrankingConfig::core).transpose()?,
             ..teisync_server_core::Config::default()
         })
     }
@@ -868,6 +900,9 @@ impl Config {
         c.timeouts.check()?;
         c.retention.check()?;
         c.events.check()?;
+        if let Some(f) = &c.franking {
+            f.core()?;
+        }
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }
@@ -1072,6 +1107,24 @@ mod tests {
             assert!(c.check().is_err(), "{bad}");
         }
         assert!(toml::from_str::<EventsConfig>("[[feeds]]\nname = \"x\"\nkind = \"pull\"\nnope = 1").is_err());
+    }
+
+    #[test]
+    fn franking_is_checked() {
+        let f = |t: &str| toml::from_str::<FrankingConfig>(t).unwrap().core();
+        let secret = "s".repeat(32);
+        let ok = f(&format!("space_kinds = [\"chat\"]\nsecret = \"{secret}\"")).unwrap();
+        assert!(ok.franks("chat") && !ok.franks("notes"));
+        assert!(!format!("{ok:?}").contains(&secret), "the secret is never printed");
+        for bad in [
+            format!("space_kinds = []\nsecret = \"{secret}\""),
+            format!("space_kinds = [\"chat\"]\nsecret = \"{}\"", "s".repeat(31)),
+            format!("space_kinds = [\"chat\"]\nsecret = \"{secret}\"\nsecret_env = \"A\""),
+            "space_kinds = [\"chat\"]\nsecret_env = \"TEISYNC_SURELY_UNSET_FOR_TESTS\"".to_owned(),
+        ] {
+            assert!(f(&bad).is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<FrankingConfig>("space_kinds = [\"chat\"]\nnope = 1").is_err());
     }
 
     #[test]
