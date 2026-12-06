@@ -160,6 +160,9 @@ pub struct Field {
     pub variants: Vec<String>,
     /// Retired: no longer written or shown; its tag stays taken.
     pub retired: bool,
+    /// Bytes fields: holds the message franking commitment (design §7.6). In a private space, a change that
+    /// writes it carries the record and the commitment in its sealed header, for the server to tag.
+    pub franking: bool,
 }
 
 /// One collection.
@@ -231,6 +234,11 @@ impl Collection {
         schema.collections.values().filter(move |c| {
             c.parent.as_ref().is_some_and(|p| p.collection == self.name && p.on_delete == OnDelete::Cascade)
         })
+    }
+
+    /// The live franking field, if the collection has one.
+    pub fn franking_field(&self) -> Option<&Field> {
+        self.fields.values().find(|f| f.franking && !f.retired)
     }
 
     /// Live (not retired) fields in tag order.

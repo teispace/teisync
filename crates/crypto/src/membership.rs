@@ -6,6 +6,15 @@
 //! a member's box has one, epoch keys are wrapped to it with the hybrid KEM, and a classic wrap to that box is a
 //! downgrade that members and the server refuse ([`Log::requires_hybrid`]). A server can't take the binding out:
 //! entries are hash-chained and signed.
+//!
+//! **Leaving.** A member leaves with a `Leave` entry it signs itself. It can't start the next epoch (it would know
+//! its key), so the log then waits for a rotation: any remaining member may post the next `Rotate` and hand out its
+//! key ([`Log::pending_rotation`]), much like an MLS member proposes its own removal and another member commits it.
+//! The leaver keeps the keys it had and gets none after. An admin's `Remove` leaves the same wait until its
+//! rotation (which the admin normally posts with it).
+//!
+//! **Deleting.** An admin closes the log with a `Delete` entry: nothing applies after it. The server erases the
+//! space when it takes one; members that see it know the delete was an admin's, not the server's.
 
 use std::collections::BTreeMap;
 
@@ -85,6 +94,11 @@ pub enum Action {
         /// The ML-KEM key that goes with it.
         pq: PqPublic,
     },
+    /// The author leaves the space. A remaining member starts the next epoch, which the author doesn't get. A space
+    /// keeps an admin: its last admin hands the role over first (`SetRole`), and its last member deletes it instead.
+    Leave,
+    /// An admin deletes the space: the log closes, and the server erases the space's data.
+    Delete,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -152,6 +166,10 @@ pub struct Log {
     rotators: BTreeMap<u32, SignPublic>,
     /// ML-KEM keys bound to box keys, by account: the box key the binding is for, and the key.
     pq: BTreeMap<[u8; 32], (BoxPublic, PqPublic)>,
+    /// A member left or was removed and no `Rotate` followed yet: any remaining member may start the next epoch.
+    pending: bool,
+    /// A `Delete` closed the log.
+    deleted: bool,
 }
 
 impl Log {
@@ -199,6 +217,9 @@ impl Log {
         }
         let bytes = postcard::to_stdvec(b).map_err(|_| CryptoError::Malformed("entry"))?;
         verify(&b.author, "member", &bytes, &e.sig)?;
+        if self.deleted {
+            return Err(CryptoError::Chain("the space was deleted"));
+        }
         let genesis = self.entries.is_empty();
         let author_is_admin = self.members.get(&b.author.0).is_some_and(|m| m.role == ROLE_ADMIN);
         let self_add =
@@ -217,12 +238,16 @@ impl Log {
                         _ => false,
                     }
             });
+        let author_is_member = self.members.contains_key(&b.author.0);
         let allowed = if answer {
             self.invited.contains_key(&b.author.0)
         } else if own_box || own_pq {
-            self.members.contains_key(&b.author.0) || self.invited.contains_key(&b.author.0)
+            author_is_member || self.invited.contains_key(&b.author.0)
         } else if matches!(b.action, Action::Rotate { .. }) {
-            author_is_admin || after_own_box
+            // After a leave or a removal any remaining member may start the next epoch.
+            author_is_admin || after_own_box || self.pending && author_is_member
+        } else if matches!(b.action, Action::Leave) {
+            author_is_member
         } else {
             author_is_admin || genesis && self_add
         };
@@ -260,13 +285,24 @@ impl Log {
                     return Err(CryptoError::Chain("not a member"));
                 }
                 self.pq.remove(&account.0);
+                self.pending |= member.is_some();
             }
+            Action::Leave => {
+                self.members.remove(&b.author.0);
+                self.pq.remove(&b.author.0);
+                if self.members.is_empty() {
+                    return Err(CryptoError::Chain("the last member deletes the space instead of leaving"));
+                }
+                self.pending = true;
+            }
+            Action::Delete => self.deleted = true,
             Action::Rotate { epoch } => {
                 if *epoch <= self.epoch {
                     return Err(CryptoError::Chain("epoch must increase"));
                 }
                 self.epoch = *epoch;
                 self.rotators.insert(*epoch, b.author);
+                self.pending = false;
             }
             Action::SetBox { boxk } => {
                 if let Some(m) = self.members.get_mut(&b.author.0).or_else(|| self.invited.get_mut(&b.author.0)) {
@@ -314,6 +350,17 @@ impl Log {
     /// The current key epoch.
     pub fn epoch(&self) -> u32 {
         self.epoch
+    }
+
+    /// Whether a member left or was removed and no new epoch started yet: the current epoch's key is held by an
+    /// account that is gone, so nothing new should be sealed with it. Any remaining member may rotate.
+    pub fn pending_rotation(&self) -> bool {
+        self.pending
+    }
+
+    /// Whether an admin deleted the space (the log takes no more entries).
+    pub fn deleted(&self) -> bool {
+        self.deleted
     }
 
     /// Who started `epoch` with a `Rotate` (`None` for epoch 0, or an epoch the log hasn't reached).
@@ -492,6 +539,100 @@ mod tests {
         let outsider = AccountKeys::generate().unwrap();
         assert!(log.clone().apply(log.sign(&outsider, Action::SetBox { boxk: fresh }).unwrap()).is_err());
         assert_eq!(Log::replay(space, log.entries().to_vec()).unwrap().rotator(1), Some(bob.identity_public()));
+    }
+
+    #[test]
+    fn members_leave_and_any_remaining_member_starts_the_next_epoch() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob, carol) =
+            (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        for who in [&bob, &carol] {
+            let e = log
+                .sign(&alice, Action::Add { account: who.identity_public(), boxk: who.box_public(), role: 2 })
+                .unwrap();
+            log.apply(e).unwrap();
+        }
+        // A few rotations first: leaving works the same in any epoch.
+        for epoch in 1..=3 {
+            let e = log.sign(&alice, Action::Rotate { epoch }).unwrap();
+            log.apply(e).unwrap();
+        }
+        assert!(!log.pending_rotation());
+        assert!(log.clone().apply(log.sign(&carol, Action::Rotate { epoch: 4 }).unwrap()).is_err(), "not yet");
+
+        let leave = log.sign(&bob, Action::Leave).unwrap();
+        log.apply(leave).unwrap();
+        assert!(log.member(&bob.identity_public()).is_none() && log.pending_rotation());
+        // The leaver can't start the next epoch, nor leave twice; an outsider can't leave.
+        assert!(log.clone().apply(log.sign(&bob, Action::Rotate { epoch: 4 }).unwrap()).is_err());
+        assert!(log.clone().apply(log.sign(&bob, Action::Leave).unwrap()).is_err());
+        let outsider = AccountKeys::generate().unwrap();
+        assert!(log.clone().apply(log.sign(&outsider, Action::Leave).unwrap()).is_err());
+
+        // Carol isn't an admin, and completes it: she starts epoch 4 and may hand out its key, once.
+        let rot = log.sign(&carol, Action::Rotate { epoch: 4 }).unwrap();
+        log.apply(rot).unwrap();
+        assert!(!log.pending_rotation());
+        assert_eq!(log.rotator(4), Some(carol.identity_public()));
+        assert!(log.may_wrap(&carol.identity_public(), 4) && !log.may_wrap(&bob.identity_public(), 4));
+        assert!(log.clone().apply(log.sign(&carol, Action::Rotate { epoch: 5 }).unwrap()).is_err(), "only once");
+
+        // A removal leaves the same wait until its rotation.
+        let rm = log.sign(&alice, Action::Remove { account: carol.identity_public() }).unwrap();
+        log.apply(rm).unwrap();
+        assert!(log.pending_rotation());
+        let rot = log.sign(&alice, Action::Rotate { epoch: 5 }).unwrap();
+        log.apply(rot).unwrap();
+        assert!(!log.pending_rotation());
+
+        // The last member can't leave: it deletes the space.
+        assert!(log.clone().apply(log.sign(&alice, Action::Leave).unwrap()).is_err());
+        let replayed = Log::replay(space, log.entries().to_vec()).unwrap();
+        assert_eq!((replayed.members().count(), replayed.epoch(), replayed.pending_rotation()), (1, 5, false));
+    }
+
+    #[test]
+    fn the_last_admin_hands_over_before_leaving() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let e =
+            log.sign(&alice, Action::Add { account: bob.identity_public(), boxk: bob.box_public(), role: 2 }).unwrap();
+        log.apply(e).unwrap();
+        assert!(log.clone().apply(log.sign(&alice, Action::Leave).unwrap()).is_err(), "the space needs an admin");
+        let demote = log.sign(&alice, Action::SetRole { account: alice.identity_public(), role: 2 }).unwrap();
+        assert!(log.clone().apply(demote).is_err(), "nor can she step down first");
+
+        let hand_over = log.sign(&alice, Action::SetRole { account: bob.identity_public(), role: ROLE_ADMIN }).unwrap();
+        log.apply(hand_over).unwrap();
+        let leave = log.sign(&alice, Action::Leave).unwrap();
+        log.apply(leave).unwrap();
+        assert_eq!(log.member(&bob.identity_public()).unwrap().role, ROLE_ADMIN);
+        assert!(log.member(&alice.identity_public()).is_none());
+        // A former admin signs nothing that counts any more.
+        let sneaky = log.sign(&alice, Action::SetRole { account: alice.identity_public(), role: ROLE_ADMIN }).unwrap();
+        assert!(log.clone().apply(sneaky).is_err());
+    }
+
+    #[test]
+    fn only_an_admin_deletes_and_the_log_closes() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let e =
+            log.sign(&alice, Action::Add { account: bob.identity_public(), boxk: bob.box_public(), role: 2 }).unwrap();
+        log.apply(e).unwrap();
+        let e = log.sign(&alice, Action::Rotate { epoch: 1 }).unwrap();
+        log.apply(e).unwrap();
+        assert!(log.clone().apply(log.sign(&bob, Action::Delete).unwrap()).is_err(), "bob isn't an admin");
+        let del = log.sign(&alice, Action::Delete).unwrap();
+        log.apply(del).unwrap();
+        assert!(log.deleted());
+        for action in [Action::Rotate { epoch: 2 }, Action::Leave, Action::Delete] {
+            assert!(log.clone().apply(log.sign(&alice, action).unwrap()).is_err(), "closed");
+        }
+        assert!(Log::replay(space, log.entries().to_vec()).unwrap().deleted());
     }
 
     #[test]

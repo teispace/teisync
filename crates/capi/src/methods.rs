@@ -42,6 +42,9 @@ macro_rules! remote_methods {
             | Method::Invite
             | Method::Accept
             | Method::Decline
+            | Method::Leave
+            | Method::SetRole
+            | Method::DeletePrivateSpace
             | Method::LinkRequest
             | Method::LinkCode
             | Method::LinkFinish
@@ -300,6 +303,29 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::Decline => {
             client.decline(convert::space(&decode::<pb::DeclineRequest>(req)?.space)?).await.map_err(sdk)?;
             pb::DeclineReply {}.encode_to_vec()
+        }
+        Method::Leave => {
+            client.leave(convert::space(&decode::<pb::LeaveRequest>(req)?.space)?).await.map_err(sdk)?;
+            pb::LeaveReply {}.encode_to_vec()
+        }
+        Method::SetRole => {
+            let r: pb::SetRoleRequest = decode(req)?;
+            let (space, role) = (convert::space(&r.space)?, convert::role(r.role)?);
+            match r.who.ok_or_else(|| invalid("say whose role: an identity or an account"))? {
+                pb::set_role_request::Who::Identity(i) => {
+                    client.set_role(space, keys::SignPublic(convert::array(&i, "identity")?), role).await
+                }
+                pb::set_role_request::Who::Account(a) => {
+                    client.set_account_role(space, convert::account(&a)?, role).await
+                }
+            }
+            .map_err(sdk)?;
+            pb::SetRoleReply {}.encode_to_vec()
+        }
+        Method::DeletePrivateSpace => {
+            let space = convert::space(&decode::<pb::DeletePrivateSpaceRequest>(req)?.space)?;
+            client.delete_private_space(space).await.map_err(sdk)?;
+            pb::DeletePrivateSpaceReply {}.encode_to_vec()
         }
         m => return Err(pb::Error::new(ErrorKind::Internal, format!("{m:?} is not a remote method"))),
     })

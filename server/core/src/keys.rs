@@ -29,7 +29,8 @@ use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::Envelope;
 use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_storage::{
-    KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, SpaceMode, StoreError, SyncStore,
+    AuditEntry, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, SpaceMode, StoreError,
+    SyncStore,
 };
 
 use crate::{CoreError, ROLE_ADMIN, Server, Session};
@@ -49,6 +50,17 @@ pub struct KeyPosted {
     /// Per account: the `KeyEvent`s for its connections (members, and accounts this post removed).
     pub deliveries: Vec<(AccountId, Vec<Incoming>)>,
     /// The membership changes the post made (accounts added, re-roled or removed), for open connections.
+    pub members: Vec<Member>,
+}
+
+/// What a member's delete of a private space did ([`Server::delete_private_space`]).
+#[derive(Clone, PartialEq, Debug)]
+pub struct SpaceErased {
+    /// The space.
+    pub space: SpaceId,
+    /// Per account: the `Delete` entry as a `KeyEvent`, for its connections (sent before they leave the space).
+    pub deliveries: Vec<(AccountId, Vec<Incoming>)>,
+    /// Everyone who was in it, now removed, for open connections.
     pub members: Vec<Member>,
 }
 
@@ -242,7 +254,7 @@ impl<S: SyncStore> Server<S> {
             created_ms: i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX),
             members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
         };
-        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let actor = crate::Actor::account(account);
         let events = self.events.space_created(tenant, &ns, actor, self.clock.now_ms())?;
         match self.store.create_space_with(tenant, ns, events).await {
             Ok(()) => Ok(true),
@@ -361,6 +373,9 @@ impl<S: SyncStore> Server<S> {
                     {
                         return Err(refused(ErrorKind::Forbidden, "an ML-KEM key the account didn't publish"));
                     }
+                    if matches!(e.action(), Action::Delete) {
+                        return Err(invalid("a space is deleted through POST /v1/spaces/{space}/delete"));
+                    }
                     if e.index() < log.len() as u64 {
                         return Err(refused(
                             ErrorKind::Conflict,
@@ -379,7 +394,9 @@ impl<S: SyncStore> Server<S> {
                         }
                         Action::Invite { account: who, role, .. } => Some((who.0, *role, MemberState::Invited)),
                         Action::Accept => Some((author.0, offered(&author).map_or(0, |m| m.role), MemberState::Active)),
-                        Action::Decline => Some((author.0, offered(&author).map_or(0, |m| m.role), MemberState::Left)),
+                        Action::Decline | Action::Leave => {
+                            Some((author.0, offered(&author).map_or(0, |m| m.role), MemberState::Left))
+                        }
                         Action::Remove { account: who } => {
                             Some((who.0, offered(who).map_or(0, |m| m.role), MemberState::Removed))
                         }
@@ -430,7 +447,7 @@ impl<S: SyncStore> Server<S> {
             batch.events.push(ev);
         }
 
-        let actor = crate::Actor { source: "device", account: Some(account), device: None };
+        let actor = crate::Actor::account(account);
         let space_ref = crate::events::SpaceRef::from(&info);
         batch.outbox = self.events.members(tenant, &space_ref, actor, &batch.members, self.clock.now_ms())?;
         let changed = batch.members.clone();
@@ -470,6 +487,114 @@ impl<S: SyncStore> Server<S> {
             })
             .collect();
         Ok(KeyPosted { space, seqs, deliveries, members: changed })
+    }
+
+    /// Deletes a private space on a member's signed word: `entry` (a `KeyPayload` holding the log's next entry, a
+    /// `Delete` by an admin of the space, signed by `account`'s identity). The entry is appended to the key log and
+    /// sent to every member's connections first, so they see who deleted it; then the space and everything in it
+    /// go (records, changes, key log, members, windows, file references), and its files are left to garbage
+    /// collection. A retry after a failure part way (the log already ends with this entry) finishes the erase.
+    pub async fn delete_private_space(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        entry: Vec<u8>,
+    ) -> Result<SpaceErased, CoreError> {
+        if entry.len() > MAX_KEY_EVENT_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "a key event is too large"));
+        }
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        if info.mode != SpaceMode::Private {
+            return Err(invalid("only private spaces are deleted by their members; the admin API deletes others"));
+        }
+        if !self.store.membership(tenant, space, account).await?.is_some_and(|m| m.state == MemberState::Active) {
+            return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        let card = self.store.account_card(tenant, account).await?.ok_or_else(|| {
+            refused(ErrorKind::Forbidden, "this account has no card yet: register the device with its card")
+        })?;
+        let identity = AccountCard::from_bytes(&card)
+            .map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "card".into()))?
+            .identity();
+        let e = match KeyPayload::from_bytes(&entry) {
+            Ok(KeyPayload::Member(e)) if matches!(e.action(), Action::Delete) => e,
+            _ => return Err(invalid("send the log's signed Delete entry")),
+        };
+        if e.author() != identity {
+            return Err(refused(ErrorKind::Forbidden, "a membership entry signed by another account"));
+        }
+        let stored = self.store.membership_log(tenant, space).await?;
+        let mut entries = Vec::with_capacity(stored.len());
+        for p in &stored {
+            match KeyPayload::from_bytes(p) {
+                Ok(KeyPayload::Member(e)) => entries.push(e),
+                _ => return Err(CoreError::Refused(ErrorKind::Corrupt, "a stored membership entry".into())),
+            }
+        }
+        let mut log = Log::replay(space, entries)
+            .map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "the stored membership log".into()))?;
+        let members = self.store.members(tenant, space).await?;
+        let mut deliveries = Vec::new();
+        if log.deleted() {
+            // A retry: only the same entry finishes the erase.
+            if stored.last() != Some(&entry) {
+                return Err(refused(ErrorKind::Conflict, "the space was deleted already"));
+            }
+        } else {
+            if e.index() < log.len() as u64 {
+                return Err(refused(ErrorKind::Conflict, "the membership log moved on: sync its keys and try again"));
+            }
+            let index = e.index();
+            log.apply(e).map_err(|e| refused(ErrorKind::Forbidden, format!("membership entry: {e}")))?;
+            let ev = NewKeyEvent {
+                kind: KeyEventKind::Member,
+                member_index: Some(index),
+                recipient: None,
+                sender: account,
+                epoch: log.epoch(),
+                payload: entry.clone(),
+                created_ms: i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX),
+            };
+            let batch = KeyBatch { events: vec![ev], ..KeyBatch::default() };
+            let seqs = match self.store.key_append(tenant, space, batch).await? {
+                KeyAppend::Appended(seqs) => seqs,
+                KeyAppend::IndexTaken => {
+                    return Err(refused(
+                        ErrorKind::Conflict,
+                        "the membership log moved on: sync its keys and try again",
+                    ));
+                }
+            };
+            let (first, last) = (seqs.first().map_or(Seq::ZERO, |s| Seq(s.0 - 1)), seqs.last().copied());
+            for m in members.iter().filter(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
+                let mine = seqs.iter().map(|s| (*s, entry.clone())).collect();
+                deliveries.push((m.account, key_run(space, first, mine, last.unwrap_or(Seq::ZERO), false)));
+            }
+        }
+
+        let now = self.clock.now_ms();
+        let actor = crate::Actor::account(account);
+        let events = self.events.space_deleted(tenant, &info, actor, now)?;
+        let orphans = self.store.space_delete(tenant, space, events).await?;
+        let now_ms = i64::try_from(now).unwrap_or(i64::MAX);
+        for blob in &orphans {
+            // Nothing holds them now: garbage collection deletes their objects.
+            self.store.blob_gc_schedule(tenant, *blob, now_ms).await?;
+        }
+        self.store
+            .audit_append(AuditEntry {
+                at_ms: now_ms,
+                tenant: Some(tenant),
+                action: "space.delete".to_owned(),
+                target: space.to_string(),
+                request_id: None,
+                detail: serde_json::json!({ "by": "member", "account": account.to_string(), "files": orphans.len() })
+                    .to_string(),
+            })
+            .await?;
+        let gone = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
+        Ok(SpaceErased { space, deliveries, members: gone })
     }
 
     /// The key events after `after` for this session's account, closed by an empty event; a `KeyPoke` follows

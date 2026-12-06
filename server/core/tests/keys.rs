@@ -210,3 +210,122 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// Posts `events` from `who` and feeds them to every keyring of `rings` at the seqs they got.
+async fn post_and_apply(
+    server: &Server<SqliteStore>,
+    tenant: TenantId,
+    who: &Who,
+    space: SpaceId,
+    rings: &mut [(&StoreKeyring, &mut Store)],
+    events: Vec<Vec<u8>>,
+) -> KeyPosted {
+    let posted = server.post_keys(tenant, who.account, space, events.clone()).await.unwrap();
+    for (ring, store) in rings.iter_mut() {
+        for (seq, e) in posted.seqs.iter().zip(&events) {
+            ring.receive(store, space, *seq, e).unwrap();
+        }
+    }
+    posted
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: leave, rotate, hand over, delete, with forgeries refused on the way
+async fn the_server_takes_leaves_role_changes_and_deletes_only_as_the_log_allows() {
+    let path = std::env::temp_dir().join(format!("teisync-keys-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock));
+    let tenant = TenantId::new_random();
+    let alice = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let bob = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let carol = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let (mut sa, mut sb, mut sc) = (
+        Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap(),
+        Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap(),
+        Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap(),
+    );
+    let ra = StoreKeyring::open(&mut sa, alice.keys.clone()).unwrap();
+    let rb = StoreKeyring::open(&mut sb, bob.keys.clone()).unwrap();
+    let rc = StoreKeyring::open(&mut sc, carol.keys.clone()).unwrap();
+    let space = SpaceId::new_v7(1);
+    server.create_private_space(tenant, alice.account, space, "group").await.unwrap();
+    let mut all = vec![(&ra, &mut sa), (&rb, &mut sb), (&rc, &mut sc)];
+    post_and_apply(&server, tenant, &alice, space, &mut all, ra.create_events(space, 1).unwrap()).await;
+    for who in [&bob, &carol] {
+        let add = ra.add_events(space, &AccountCard::new(&who.keys).unwrap(), ROLE_WRITER).unwrap();
+        post_and_apply(&server, tenant, &alice, space, &mut all, add).await;
+    }
+    assert_eq!(rc.current(space).unwrap().epoch, 0);
+
+    // The server can't write a leave for Bob: one signed by anyone else is refused.
+    let log = ra.log(space).unwrap();
+    let forged = KeyPayload::Member(log.sign(&alice.keys, Action::Leave).unwrap()).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![forged]).await), ErrorKind::Forbidden);
+    // A delete never goes through the key log.
+    let del = KeyPayload::Member(log.sign(&alice.keys, Action::Delete).unwrap()).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, alice.account, space, vec![del]).await), ErrorKind::Invalid);
+
+    // Bob leaves: the server mirrors him out and tells his connections, then stops serving him.
+    let posted = post_and_apply(&server, tenant, &bob, space, &mut all, rb.leave_events(space).unwrap()).await;
+    let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
+    assert_eq!(m.state, MemberState::Left);
+    assert_eq!(posted.members, vec![m]);
+    assert!(!seqs_for(&posted, bob.account).is_empty(), "bob hears of his own leave");
+    // He can't start the next epoch on his way out.
+    let mut bobs = ra.log(space).unwrap();
+    let late = bobs.sign(&bob.keys, Action::Rotate { epoch: 1 }).unwrap();
+    assert!(bobs.apply(late.clone()).is_err());
+    let late = KeyPayload::Member(late).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![late]).await), ErrorKind::Forbidden);
+
+    // Carol, a writer, starts it; Bob gets nothing of it.
+    let rotate = rc.rotate_events(space).unwrap().unwrap();
+    let posted = post_and_apply(&server, tenant, &carol, space, &mut all, rotate).await;
+    assert!(seqs_for(&posted, bob.account).is_empty(), "nothing goes to bob any more");
+    assert_eq!(ra.current(space).unwrap().epoch, 1);
+    assert!(rb.epoch(space, 1).is_none());
+    // Alice's copy of the same rotation is a conflict now.
+    let entries = ra.log(space).unwrap().entries().to_vec();
+    let mut stale = Log::replay(space, entries[..entries.len() - 1].to_vec()).unwrap();
+    let dup = stale.sign(&alice.keys, Action::Rotate { epoch: 1 }).unwrap();
+    stale.apply(dup.clone()).unwrap();
+    let dup = KeyPayload::Member(dup).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, alice.account, space, vec![dup]).await), ErrorKind::Conflict);
+
+    // Alice hands the admin role to Carol; the server mirrors it.
+    let hand = ra.set_role_events(space, carol.keys.identity_public(), ROLE_ADMIN).unwrap();
+    post_and_apply(&server, tenant, &alice, space, &mut all, hand).await;
+    let m = server.store().membership(tenant, space, carol.account).await.unwrap().unwrap();
+    assert_eq!((m.role, m.state), (ROLE_ADMIN, MemberState::Active));
+
+    // Deleting: only an admin's own signed entry.
+    let not_member = KeyPayload::Member(ra.log(space).unwrap().sign(&bob.keys, Action::Delete).unwrap());
+    let not_member = not_member.to_bytes().unwrap();
+    assert_eq!(
+        refused(server.delete_private_space(tenant, bob.account, space, not_member).await),
+        ErrorKind::Forbidden,
+        "bob isn't a member any more"
+    );
+    let by_alice = ra.delete_event(space).unwrap();
+    assert_eq!(
+        refused(server.delete_private_space(tenant, carol.account, space, by_alice).await),
+        ErrorKind::Forbidden,
+        "signed by another account"
+    );
+    let entry = rc.delete_event(space).unwrap();
+    let erased = server.delete_private_space(tenant, carol.account, space, entry.clone()).await.unwrap();
+    assert!(erased.members.iter().all(|m| m.state == MemberState::Removed));
+    assert!(erased.deliveries.iter().any(|(a, _)| *a == alice.account), "members see the signed delete");
+    assert_eq!(server.store().space(tenant, space).await.unwrap(), None, "erased");
+    assert_eq!(server.store().membership_log(tenant, space).await.unwrap(), Vec::<Vec<u8>>::new());
+    assert!(server.delete_private_space(tenant, carol.account, space, entry).await.is_err(), "gone");
+
+    drop(server);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}

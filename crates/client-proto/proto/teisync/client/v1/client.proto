@@ -142,6 +142,14 @@ enum Method {
   METHOD_READ_SERIES = 62;
   // DeleteSeriesRequest -> DeleteSeriesReply. Deletes a parent's series for good.
   METHOD_DELETE_SERIES = 63;
+  // 64 and 65 are taken by another change in review.
+  // LeaveRequest -> LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
+  METHOD_LEAVE = 66;
+  // SetRoleRequest -> SetRoleReply. Changes a member's role. Needs the network and OpenRequest.api_url.
+  METHOD_SET_ROLE = 67;
+  // DeletePrivateSpaceRequest -> DeletePrivateSpaceReply. Deletes a private space for everyone. Needs the network
+  // and OpenRequest.api_url.
+  METHOD_DELETE_PRIVATE_SPACE = 68;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1231,6 +1239,47 @@ message DeclineRequest {
 
 // The invitation was declined.
 message DeclineReply {}
+
+// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
+// member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+// admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
+// (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
+message LeaveRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The account left.
+message LeaveReply {}
+
+// Gives a member a new role: hands the admin role over, or changes a writer to a reader. Only an admin can, and the
+// space must keep an admin.
+message SetRoleRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Who.
+  oneof who {
+    // Their identity key (32 bytes).
+    bytes identity = 2;
+    // Their account id (16 bytes); their card is looked up on the server.
+    bytes account = 3;
+  }
+  // The new role.
+  Role role = 4;
+}
+
+// The role changed.
+message SetRoleReply {}
+
+// Deletes a private space for everyone: the server erases it and everything in it (records, history, keys, files).
+// Only an admin can; the members' devices see the admin's signed delete before the space goes.
+message DeletePrivateSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space is deleted.
+message DeletePrivateSpaceReply {}
 
 // A local change set, as an app shows it: what it wrote where.
 message LocalChange {

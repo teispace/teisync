@@ -70,7 +70,7 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, Franked, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -84,6 +84,13 @@ pub const EVENT_BUFFER: usize = 256;
 #[cfg(feature = "private")]
 const ANSWER_RETRIES: u32 = 5;
 pub use transport::{BoxFuture, Link, Transport};
+
+/// Message franking (design §7.6): a sender writes a fresh [`franking::opening_key`] into the encrypted record and
+/// the [`franking::commitment`] to the plaintext into the collection's franking field; the server tags it, and
+/// [`Client::franking`] reads the tag on a received message for a report.
+pub mod franking {
+    pub use teisync_crypto::franking::{commitment, opening_key};
+}
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
@@ -605,6 +612,13 @@ impl Client {
         Ok(self.ring()?.members(space))
     }
 
+    /// The franking of a message this device received in a private space (design §7.6): the sender's commitment
+    /// and the server's tag, when the record's collection has a franking field and the server tags the space's
+    /// kind. A report hands both to the operator with the plaintext and the opening key.
+    pub fn franking(&self, space: SpaceId, record: RecordId) -> Result<Option<Franked>, Error> {
+        self.read(|s| s.franking(space, record))
+    }
+
     /// Whether this device holds a key for `space` (it can read and write it).
     pub fn has_key(&self, space: SpaceId) -> Result<bool, Error> {
         use teisync_client::Keyring as _;
@@ -802,6 +816,40 @@ impl Client {
     pub async fn remove_account(&self, space: SpaceId, account: AccountId) -> Result<(), Error> {
         let card = self.card_of(account).await?;
         self.remove_member(space, card.identity()).await
+    }
+
+    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
+    /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
+    /// member deletes it instead ([`Client::delete_private_space`]). Needs the network. Fails with a conflict when
+    /// the members changed first; try again once the change has synced.
+    #[cfg(feature = "private")]
+    pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
+        let events = self.ring()?.leave_events(space)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or
+    /// changes a writer to a reader. Only an admin can, and the space must keep an admin. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn set_role(&self, space: SpaceId, member: keys::SignPublic, role: u16) -> Result<(), Error> {
+        let events = self.ring()?.set_role_events(space, member, role)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Gives a member (by its account id) a new role (see [`Client::set_role`]).
+    #[cfg(feature = "private")]
+    pub async fn set_account_role(&self, space: SpaceId, account: AccountId, role: u16) -> Result<(), Error> {
+        let card = self.card_of(account).await?;
+        self.set_role(space, card.identity(), role).await
+    }
+
+    /// Deletes a private space for everyone: the server erases it and everything in it (records, history, keys,
+    /// files). Only an admin can; the members' devices see the admin's signed delete before the space goes.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn delete_private_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.keys()?.delete_space(space).await
     }
 
     /// Attaches a file: returns the value for a `blob` field and uploads the bytes in the background (they are

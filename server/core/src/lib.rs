@@ -24,6 +24,7 @@ mod access;
 mod devices;
 mod error;
 pub mod events;
+mod franking;
 mod intents;
 mod json;
 mod keys;
@@ -41,9 +42,12 @@ pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, OnFull, SpaceRef};
+pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use json::{ops_from_json, value as value_from_json, value_json};
-pub use keys::{KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS};
+pub use keys::{
+    KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, SpaceErased,
+};
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
@@ -82,6 +86,9 @@ pub struct Config {
     pub personal_space: Option<PersonalSpace>,
     /// Rate limits and quotas.
     pub limits: Limits,
+    /// Message franking (design §7.6): which space kinds' sealed messages the server tags, with which secret.
+    /// `None` (the default): no change is tagged.
+    pub franking: Option<FrankingConfig>,
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -103,6 +110,7 @@ impl Default for Config {
             require_device_keys: true,
             personal_space: None,
             limits: Limits::default(),
+            franking: None,
         }
     }
 }
@@ -553,19 +561,7 @@ impl<S: SyncStore> Server<S> {
         let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
 
         let mut verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
-        // Rewritten calls are logged with the handler's ops.
-        let changes: Vec<Envelope> = changes
-            .into_iter()
-            .zip(verdicts.iter_mut())
-            .map(|(e, v)| match (e, v) {
-                (Envelope::Plain(mut cs), Verdict::Accept(Some(ops))) => {
-                    cs.ops.clone_from(ops);
-                    Envelope::Plain(cs)
-                }
-                (e, _) => e,
-            })
-            .collect();
-
+        let changes = self.as_logged(session, &info, changes, &mut verdicts);
         let series = series_indexes(&changes, &mut verdicts);
         let deleted = deleted_series(&mut w, &series, &verdicts).await?;
         let mut batch = self.batch(&info, &changes, &series, deleted, &mut verdicts)?;
@@ -943,6 +939,44 @@ impl<S: SyncStore> Server<S> {
         }
     }
 
+    /// The changes as the log keeps them. Rewritten calls carry the handler's ops. Accepted sealed changes that ask
+    /// for franking in a franked space kind carry the server's tag (design §7.6), and a slot that doesn't read
+    /// refuses the change. Stamps a device sent are dropped: only the server stamps.
+    fn as_logged(
+        &self,
+        session: &Session,
+        info: &SpaceInfo,
+        changes: Vec<Envelope>,
+        verdicts: &mut [Verdict],
+    ) -> Vec<Envelope> {
+        let franking = self.config.franking.as_ref().filter(|f| f.franks(&info.kind));
+        changes
+            .into_iter()
+            .zip(verdicts.iter_mut())
+            .map(|(e, v)| {
+                let mut s = match (e, &mut *v) {
+                    (Envelope::Plain(mut cs), Verdict::Accept(Some(ops))) => {
+                        cs.ops.clone_from(ops);
+                        return Envelope::Plain(cs);
+                    }
+                    (Envelope::Sealed(s), _) => s,
+                    (e, _) => return e,
+                };
+                s.stamps.clear();
+                if let Some(f) = franking
+                    && matches!(v, Verdict::Accept(_))
+                    && let Some(ext) = s.header.ext.get(&teisync_proto::EXT_FRANKING)
+                {
+                    match f.tag(ext, info.id, session.account) {
+                        Ok(tag) => s.stamps = franking::stamps(tag),
+                        Err((kind, why)) => *v = Verdict::Refuse(kind, why),
+                    }
+                }
+                Envelope::Sealed(s)
+            })
+            .collect()
+    }
+
     /// A sealed change's signature, checked with the writer's registered key and no space key.
     fn check_sealed(&self, session: &Session, s: &SealedChange) -> Result<(), (ErrorKind, String)> {
         let bad = |_| (ErrorKind::Invalid, "the sealed change's signature doesn't verify".to_owned());
@@ -1045,17 +1079,24 @@ pub fn server_device(tenant: TenantId) -> DeviceId {
 }
 
 /// The stored body: the postcard bytes of the change set, or of the sealed change in private spaces.
+/// A change as stored: postcard of the change set, or of the sealed change followed by its server stamps (postcard
+/// of the map) when it has any. Bodies stored before stamps existed end with the sealed change and read the same.
 fn encode_body(e: &Envelope) -> Result<Vec<u8>, CoreError> {
     match e {
         Envelope::Plain(cs) => postcard::to_allocvec(cs),
-        Envelope::Sealed(s) => postcard::to_allocvec(s),
+        Envelope::Sealed(s) if s.stamps.is_empty() => postcard::to_allocvec(s),
+        Envelope::Sealed(s) => postcard::to_allocvec(s).and_then(|b| postcard::to_extend(&s.stamps, b)),
     }
     .map_err(|_| CoreError::Encode)
 }
 
 fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
     if mode == SpaceMode::Private {
-        postcard::from_bytes(body).ok().map(Envelope::Sealed)
+        let (mut s, rest) = postcard::take_from_bytes::<SealedChange>(body).ok()?;
+        if !rest.is_empty() {
+            s.stamps = postcard::from_bytes(rest).ok()?;
+        }
+        Some(Envelope::Sealed(s))
     } else {
         postcard::from_bytes(body).ok().map(Envelope::Plain)
     }
