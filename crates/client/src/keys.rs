@@ -756,9 +756,7 @@ impl StoreKeyring {
         log.apply(rotate.clone())?;
         let key = EpochKey::generate(space, epoch)?;
         let mut out = vec![KeyPayload::Member(rotate).to_bytes()?];
-        for (identity, m) in log.members().chain(log.invited()) {
-            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
-        }
+        out.extend(self.wrap_to_all(&log, &key)?);
         Ok(Some(out))
     }
 

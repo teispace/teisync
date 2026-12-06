@@ -206,20 +206,8 @@ impl Log {
         Ok(Entry { sig: author.sign("member", &bytes), body })
     }
 
-    /// Checks and applies the next entry.
-    pub fn apply(&mut self, e: Entry) -> Result<(), CryptoError> {
-        let b = &e.body;
-        if Some(b.space) != self.space || b.index != self.entries.len() as u64 {
-            return Err(CryptoError::Chain("wrong space or index"));
-        }
-        if b.prev != self.entries.last().map_or([0; 32], Entry::hash) {
-            return Err(CryptoError::Chain("wrong previous hash"));
-        }
-        let bytes = postcard::to_stdvec(b).map_err(|_| CryptoError::Malformed("entry"))?;
-        verify(&b.author, "member", &bytes, &e.sig)?;
-        if self.deleted {
-            return Err(CryptoError::Chain("the space was deleted"));
-        }
+    /// Whether the entry's author may take its action, given the log so far.
+    fn may_author(&self, b: &Body) -> bool {
         let genesis = self.entries.is_empty();
         let author_is_admin = self.members.get(&b.author.0).is_some_and(|m| m.role == ROLE_ADMIN);
         let self_add =
@@ -239,7 +227,7 @@ impl Log {
                     }
             });
         let author_is_member = self.members.contains_key(&b.author.0);
-        let allowed = if answer {
+        if answer {
             self.invited.contains_key(&b.author.0)
         } else if own_box || own_pq {
             author_is_member || self.invited.contains_key(&b.author.0)
@@ -250,8 +238,24 @@ impl Log {
             author_is_member
         } else {
             author_is_admin || genesis && self_add
-        };
-        if !allowed {
+        }
+    }
+
+    /// Checks and applies the next entry.
+    pub fn apply(&mut self, e: Entry) -> Result<(), CryptoError> {
+        let b = &e.body;
+        if Some(b.space) != self.space || b.index != self.entries.len() as u64 {
+            return Err(CryptoError::Chain("wrong space or index"));
+        }
+        if b.prev != self.entries.last().map_or([0; 32], Entry::hash) {
+            return Err(CryptoError::Chain("wrong previous hash"));
+        }
+        let bytes = postcard::to_stdvec(b).map_err(|_| CryptoError::Malformed("entry"))?;
+        verify(&b.author, "member", &bytes, &e.sig)?;
+        if self.deleted {
+            return Err(CryptoError::Chain("the space was deleted"));
+        }
+        if !self.may_author(b) {
             return Err(CryptoError::Chain("author may not change membership"));
         }
         match &b.action {
