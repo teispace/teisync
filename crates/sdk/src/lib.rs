@@ -781,6 +781,40 @@ impl Client {
         self.remove_member(space, card.identity()).await
     }
 
+    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
+    /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
+    /// member deletes it instead ([`Client::delete_private_space`]). Needs the network. Fails with a conflict when
+    /// the members changed first; try again once the change has synced.
+    #[cfg(feature = "private")]
+    pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
+        let events = self.ring()?.leave_events(space)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or
+    /// changes a writer to a reader. Only an admin can, and the space must keep an admin. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn set_role(&self, space: SpaceId, member: keys::SignPublic, role: u16) -> Result<(), Error> {
+        let events = self.ring()?.set_role_events(space, member, role)?;
+        self.keys()?.post(space, events).await
+    }
+
+    /// Gives a member (by its account id) a new role (see [`Client::set_role`]).
+    #[cfg(feature = "private")]
+    pub async fn set_account_role(&self, space: SpaceId, account: AccountId, role: u16) -> Result<(), Error> {
+        let card = self.card_of(account).await?;
+        self.set_role(space, card.identity(), role).await
+    }
+
+    /// Deletes a private space for everyone: the server erases it and everything in it (records, history, keys,
+    /// files). Only an admin can; the members' devices see the admin's signed delete before the space goes.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn delete_private_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.keys()?.delete_space(space).await
+    }
+
     /// Attaches a file: returns the value for a `blob` field and uploads the bytes in the background (they are
     /// staged on this device until then). Write the value in the same space.
     #[cfg(feature = "files")]

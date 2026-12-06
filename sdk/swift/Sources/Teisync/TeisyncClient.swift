@@ -1008,6 +1008,44 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DeclineReply = try await call(.decline, req)
     }
 
+    /// Leaves the private space `space`. This account stops receiving it at once and keeps what it could already
+    /// read; a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
+    /// space keeps an admin: its last admin hands the role over first (`setRole`), and its last member deletes it
+    /// instead (`deletePrivateSpace`). Fails with `.conflict` when the members changed first. Needs the network.
+    public func leave(space: Data) async throws {
+        var req = Teisync_Client_V1_LeaveRequest()
+        req.space = space
+        let _: Teisync_Client_V1_LeaveReply = try await call(.leave, req)
+    }
+
+    /// Gives a member (by identity key) a new role: hands the admin role over, or makes a writer a reader. Only an
+    /// admin can, and the space must keep an admin. Needs the network.
+    public func setRole(space: Data, identity: Data, role: Role) async throws {
+        try await setRole(space, .identity(identity), role)
+    }
+
+    /// Gives a member (by account id) a new role (its card names its identity).
+    public func setRole(space: Data, account: Data, role: Role) async throws {
+        try await setRole(space, .account(account), role)
+    }
+
+    private func setRole(_ space: Data, _ who: Teisync_Client_V1_SetRoleRequest.OneOf_Who, _ role: Role) async throws {
+        var req = Teisync_Client_V1_SetRoleRequest()
+        req.space = space
+        req.who = who
+        req.role = role
+        let _: Teisync_Client_V1_SetRoleReply = try await call(.setRole, req)
+    }
+
+    /// Deletes the private space `space` for everyone: the server erases it and everything in it (records,
+    /// history, keys, files). Only an admin can; members' devices see the admin's signed delete first. Needs the
+    /// network.
+    public func deletePrivateSpace(space: Data) async throws {
+        var req = Teisync_Client_V1_DeletePrivateSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DeletePrivateSpaceReply = try await call(.deletePrivateSpace, req)
+    }
+
     // MARK: Outbox
 
     /// The changes waiting to upload, oldest first within each space: `space` nil for every space, `limit` per

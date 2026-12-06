@@ -19,6 +19,11 @@
 //! The same type builds the events a member sends: [`StoreKeyring::create_events`],
 //! [`StoreKeyring::add_events`], [`StoreKeyring::remove_events`] and [`StoreKeyring::device_event`]. Nothing it
 //! builds changes local state: the events take effect when the server relays them back.
+//!
+//! **Leaving.** [`StoreKeyring::leave_events`] signs this account's own `Leave`. The leaver can't start the next
+//! epoch, so until a remaining member does ([`StoreKeyring::pending_rotations`], [`StoreKeyring::rotate_events`],
+//! which the SDK posts on its own) no device seals anything new in the space: the leaver still holds the current
+//! key.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -605,6 +610,78 @@ impl StoreKeyring {
         Ok(out)
     }
 
+    /// The event that has this account leave `space`. It can't start the next epoch itself (it would know the key):
+    /// a remaining member's device does that when the leave reaches it ([`Self::rotate_events`]). The space keeps
+    /// an admin, so its last admin hands the role over first ([`Self::set_role_events`]); its last member deletes
+    /// it instead ([`Self::delete_event`]).
+    pub fn leave_events(&self, space: SpaceId) -> Result<Vec<Vec<u8>>, KeysError> {
+        let log = self.log(space).ok_or(KeysError::Membership("this device has no membership log for the space"))?;
+        let me = self.account.identity_public();
+        let Some(mine) = log.member(&me) else {
+            return Err(KeysError::Membership("not a member: decline an invitation instead"));
+        };
+        if log.members().count() == 1 {
+            return Err(KeysError::Membership("the last member deletes the space instead of leaving"));
+        }
+        if mine.role == ROLE_ADMIN && log.members().filter(|(_, m)| m.role == ROLE_ADMIN).count() == 1 {
+            return Err(KeysError::Membership("the last admin hands the admin role to another member first"));
+        }
+        Ok(vec![KeyPayload::Member(log.sign(&self.account, Action::Leave)?).to_bytes()?])
+    }
+
+    /// The event that gives `member` the role `role` (an admin hands the admin role over, or changes a role).
+    /// Only an admin can; the space must keep an admin.
+    pub fn set_role_events(&self, space: SpaceId, member: SignPublic, role: u16) -> Result<Vec<Vec<u8>>, KeysError> {
+        let log = self.admin_log(space)?;
+        if log.member(&member).is_none() {
+            return Err(KeysError::Membership("not a member"));
+        }
+        let entry = log.sign(&self.account, Action::SetRole { account: member, role })?;
+        let mut check = log;
+        check.apply(entry.clone()).map_err(|_| KeysError::Membership("the space must keep an admin"))?;
+        Ok(vec![KeyPayload::Member(entry).to_bytes()?])
+    }
+
+    /// The signed entry that deletes `space` (postcard `KeyPayload` bytes), for the server's delete call. Only an
+    /// admin can.
+    pub fn delete_event(&self, space: SpaceId) -> Result<Vec<u8>, KeysError> {
+        let log = self.admin_log(space)?;
+        Ok(KeyPayload::Member(log.sign(&self.account, Action::Delete)?).to_bytes()?)
+    }
+
+    /// The spaces where a member left (or was removed) and no new epoch started yet, and this account is a member:
+    /// post [`Self::rotate_events`] to each. Until one lands, nothing new is sealed there.
+    pub fn pending_rotations(&self) -> Vec<SpaceId> {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            s.logs
+                .iter()
+                .filter(|(_, log)| log.pending_rotation() && log.member(&me).is_some())
+                .map(|(space, _)| *space)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The events that start the epoch a leave (or a removal) waits for: the rotation and its key wrapped to every
+    /// member and open invitation, so the account that left gets nothing new. `None` when no rotation is due. Two
+    /// members may post it at once: the server takes the first, and the other gets a conflict and drops it.
+    pub fn rotate_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        let Some(mut log) = self.log(space) else { return Ok(None) };
+        if !log.pending_rotation() || log.member(&self.account.identity_public()).is_none() {
+            return Ok(None);
+        }
+        let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
+        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
+        log.apply(rotate.clone())?;
+        let key = EpochKey::generate(space, epoch)?;
+        let mut out = vec![KeyPayload::Member(rotate).to_bytes()?];
+        for (identity, m) in log.members().chain(log.invited()) {
+            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
+        }
+        Ok(Some(out))
+    }
+
     /// Seals nothing in `space` until this device has applied its key events up to `upto`. A device that posts a
     /// removal and can't apply it at once (another event came first) would otherwise seal its next writes with
     /// the old epoch, which the removed member can still open.
@@ -692,6 +769,10 @@ impl Keyring for StoreKeyring {
         self.read(|s| {
             let cursor = s.cursors.get(&space).copied().unwrap_or(Seq::ZERO);
             if s.holds.get(&space).is_some_and(|&upto| cursor < upto) {
+                return None;
+            }
+            // Someone left and the next epoch hasn't started: they hold the current key. Writes wait for it.
+            if s.logs.get(&space).is_some_and(|l| l.pending_rotation() || l.deleted()) {
                 return None;
             }
             s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())
@@ -802,6 +883,12 @@ mod tests {
         Store::open_in_memory(Arc::new(Schema::from_toml("version = 1").unwrap()), Arc::new(SystemClock)).unwrap()
     }
 
+    /// Feeds a keyring the events of `log` (seq = index + 1) it hasn't seen yet.
+    fn catch_up(k: &StoreKeyring, store: &mut Store, space: SpaceId, log: &[Vec<u8>]) {
+        let at = k.key_cursor(space).unwrap().0;
+        feed(k, store, space, &log[at as usize..], at);
+    }
+
     /// Feeds events to a keyring as the server would relay them.
     fn feed(k: &StoreKeyring, store: &mut Store, space: SpaceId, events: &[Vec<u8>], from: u64) -> u64 {
         let mut seq = from;
@@ -876,6 +963,103 @@ mod tests {
         assert_eq!(again.current(space).unwrap().epoch, 2);
         let reopened = StoreKeyring::open(&mut s3, alice).unwrap();
         assert!(reopened.wants_box(), "the parked wraps are stored");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one story: rotate, leave, complete twice at once, hand over, delete
+    fn a_member_leaves_and_a_remaining_one_moves_the_space_on() {
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        // The server's view: every event in order. `post` appends what the server would accept (the first post
+        // built on the current log; a stale one is a conflict) and returns whether it went in.
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        let mut server = Log::replay(space, []).unwrap();
+        let post = |log: &mut Vec<Vec<u8>>, server: &mut Log, events: Vec<Vec<u8>>| {
+            let mut next = server.clone();
+            for e in &events {
+                if let Ok(KeyPayload::Member(m)) = KeyPayload::from_bytes(e)
+                    && next.apply(m).is_err()
+                {
+                    return false;
+                }
+            }
+            *server = next;
+            log.extend(events);
+            true
+        };
+        let created = std::mem::take(&mut log);
+        assert!(post(&mut log, &mut server, created));
+        catch_up(&alice, &mut sa, space, &log);
+        for who in [&bob, &carol] {
+            let add = alice.add_events(space, &who.card().unwrap(), 2).unwrap();
+            assert!(post(&mut log, &mut server, add));
+            catch_up(&alice, &mut sa, space, &log);
+        }
+        // Two rotations first (invitations without history start new epochs): leaving works in any epoch.
+        for _ in 0..2 {
+            let card = AccountCard::new(&AccountKeys::generate().unwrap()).unwrap();
+            let inv = alice.invite_events(space, &card, 3, false).unwrap();
+            assert!(post(&mut log, &mut server, inv));
+            catch_up(&alice, &mut sa, space, &log);
+        }
+        for (k, st) in [(&bob, &mut sb), (&carol, &mut sc)] {
+            catch_up(k, st, space, &log);
+        }
+        assert_eq!(bob.current(space).unwrap().epoch, 2);
+
+        // Bob can't leave as an outsider would, and the last admin can't leave while others remain.
+        assert!(alice.leave_events(space).is_err(), "alice is the only admin");
+        let leave = bob.leave_events(space).unwrap();
+        assert!(post(&mut log, &mut server, leave));
+        // Everyone sees the leave; nobody seals with epoch 2 any more (Bob holds it).
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb)] {
+            catch_up(k, st, space, &log);
+        }
+        assert!(alice.current(space).is_none(), "writes wait for the next epoch");
+        assert_eq!(alice.pending_rotations(), vec![space]);
+        assert!(bob.pending_rotations().is_empty() && bob.rotate_events(space).unwrap().is_none(), "not his to do");
+        assert!(bob.leave_events(space).is_err(), "gone already");
+
+        // Alice and Carol (who was offline and catches up now) both complete it at once: the first one wins, the
+        // other is a conflict. Carol isn't an admin.
+        catch_up(&carol, &mut sc, space, &log);
+        let by_carol = carol.rotate_events(space).unwrap().unwrap();
+        let by_alice = alice.rotate_events(space).unwrap().unwrap();
+        assert!(post(&mut log, &mut server, by_carol));
+        assert!(!post(&mut log, &mut server, by_alice), "a conflict: the log moved on");
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb), (&carol, &mut sc)] {
+            catch_up(k, st, space, &log);
+        }
+        assert_eq!(alice.current(space).unwrap().epoch, 3);
+        assert_eq!(alice.current(space).unwrap().secret(), carol.current(space).unwrap().secret());
+        assert!(alice.pending_rotations().is_empty() && alice.rotate_events(space).unwrap().is_none());
+        assert!(bob.epoch(space, 3).is_none(), "the leaver gets nothing after it left");
+        assert!(bob.epoch(space, 2).is_some(), "and keeps what it had");
+
+        // Alice hands the admin role to Carol, then leaves; Carol completes; then Carol deletes the space.
+        assert!(alice.set_role_events(space, alice.account().identity_public(), 2).is_err(), "keeps an admin");
+        assert!(carol.set_role_events(space, alice.account().identity_public(), 2).is_err(), "only admins");
+        let hand = alice.set_role_events(space, carol.account().identity_public(), ROLE_ADMIN).unwrap();
+        assert!(post(&mut log, &mut server, hand));
+        catch_up(&alice, &mut sa, space, &log);
+        let leave = alice.leave_events(space).unwrap();
+        assert!(post(&mut log, &mut server, leave));
+        catch_up(&carol, &mut sc, space, &log);
+        assert_eq!(carol.members(space).len(), 1);
+        let rot = carol.rotate_events(space).unwrap().unwrap();
+        assert!(post(&mut log, &mut server, rot));
+        catch_up(&carol, &mut sc, space, &log);
+        assert_eq!(carol.current(space).unwrap().epoch, 4);
+        assert!(carol.leave_events(space).is_err(), "the last member deletes instead");
+
+        let del = carol.delete_event(space).unwrap();
+        assert!(post(&mut log, &mut server, vec![del]));
+        catch_up(&carol, &mut sc, space, &log);
+        assert!(carol.log(space).unwrap().deleted());
+        assert!(carol.current(space).is_none(), "nothing is sealed in a deleted space");
     }
 
     #[test]

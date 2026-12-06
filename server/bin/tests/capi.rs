@@ -20,6 +20,7 @@ use teisync_capi::{
 };
 use teisync_client_proto::pb::{
     self, ErrorCode, Method, add_member_request, derive_id_request, invite_request, remove_member_request,
+    set_role_request,
 };
 use teisync_foundation::{SpaceId, Value};
 
@@ -285,12 +286,25 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
 
     let bob_card =
         alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest { account: bob_account.clone() });
+    // Roles: Alice makes Bob an admin by his account id, then a writer again by his identity.
+    let set_role = |who, role: pb::Role| pb::SetRoleRequest { space: space.clone(), who: Some(who), role: role.into() };
+    let to_admin = set_role(set_role_request::Who::Account(bob_account.clone()), pb::Role::Admin);
+    let _: pb::SetRoleReply = alice.ok(Method::SetRole, &to_admin);
+    assert!(members(&alice).iter().all(|m| m.role() == pb::Role::Admin));
+    let back = set_role(set_role_request::Who::Identity(bob_card.identity.clone()), pb::Role::Writer);
+    let _: pb::SetRoleReply = alice.ok(Method::SetRole, &back);
     let remove = pb::RemoveMemberRequest {
         space: space.clone(),
         who: Some(remove_member_request::Who::Identity(bob_card.identity)),
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
     assert_eq!(members(&alice).len(), 1);
+    // The last member can't leave; she deletes the space instead, and the server erases it.
+    let leave = pb::LeaveRequest { space: space.clone() };
+    assert!(alice.call::<pb::LeaveReply>(Method::Leave, &leave).is_err());
+    let delete = pb::DeletePrivateSpaceRequest { space: space.clone() };
+    let _: pb::DeletePrivateSpaceReply = alice.ok(Method::DeletePrivateSpace, &delete);
+    assert!(alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_err(), "gone");
 
     // Grants and the account, as the handshake told them.
     let spaces = alice.ok::<pb::SpacesReply>(Method::Spaces, &pb::SpacesRequest {}).spaces;
@@ -352,6 +366,14 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let _: pb::AcceptReply = bob.ok(Method::Accept, &pb::AcceptRequest { space: trip.clone() });
     eventually("bob gets the trip's key", || {
         bob.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: trip.clone() }).has_key
+    });
+    // Bob leaves the trip: Alice's device starts the next epoch on its own.
+    let _: pb::LeaveReply = bob.ok(Method::Leave, &pb::LeaveRequest { space: trip.clone() });
+    let trip_members =
+        || alice.ok::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: trip.clone() }).members;
+    eventually("alice sees bob leave", || trip_members().len() == 1);
+    eventually("alice's device moved the trip on", || {
+        alice.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: trip.clone() }).has_key
     });
     let party = invite_to("party");
     eventually("bob is invited again", || invitations().iter().any(|i| i.space == party));

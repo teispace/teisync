@@ -525,6 +525,32 @@ public enum Method
    * <code>METHOD_DELETE_SERIES = 63;</code>
    */
   METHOD_DELETE_SERIES(63),
+  /**
+   * <pre>
+   * 64 and 65 are taken by another change in review.
+   * LeaveRequest -&gt; LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_LEAVE = 66;</code>
+   */
+  METHOD_LEAVE(66),
+  /**
+   * <pre>
+   * SetRoleRequest -&gt; SetRoleReply. Changes a member's role. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SET_ROLE = 67;</code>
+   */
+  METHOD_SET_ROLE(67),
+  /**
+   * <pre>
+   * DeletePrivateSpaceRequest -&gt; DeletePrivateSpaceReply. Deletes a private space for everyone. Needs the network
+   * and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_PRIVATE_SPACE = 68;</code>
+   */
+  METHOD_DELETE_PRIVATE_SPACE(68),
   UNRECOGNIZED(-1),
   ;
 
@@ -1037,6 +1063,32 @@ public enum Method
    * <code>METHOD_DELETE_SERIES = 63;</code>
    */
   public static final int METHOD_DELETE_SERIES_VALUE = 63;
+  /**
+   * <pre>
+   * 64 and 65 are taken by another change in review.
+   * LeaveRequest -&gt; LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_LEAVE = 66;</code>
+   */
+  public static final int METHOD_LEAVE_VALUE = 66;
+  /**
+   * <pre>
+   * SetRoleRequest -&gt; SetRoleReply. Changes a member's role. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SET_ROLE = 67;</code>
+   */
+  public static final int METHOD_SET_ROLE_VALUE = 67;
+  /**
+   * <pre>
+   * DeletePrivateSpaceRequest -&gt; DeletePrivateSpaceReply. Deletes a private space for everyone. Needs the network
+   * and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_PRIVATE_SPACE = 68;</code>
+   */
+  public static final int METHOD_DELETE_PRIVATE_SPACE_VALUE = 68;
 
 
   @java.lang.Override
@@ -1123,6 +1175,9 @@ public enum Method
       case 61: return METHOD_APPEND_SERIES;
       case 62: return METHOD_READ_SERIES;
       case 63: return METHOD_DELETE_SERIES;
+      case 66: return METHOD_LEAVE;
+      case 67: return METHOD_SET_ROLE;
+      case 68: return METHOD_DELETE_PRIVATE_SPACE;
       default: return null;
     }
   }
