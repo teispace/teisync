@@ -17,7 +17,8 @@
 //!
 //! plus `seq` (and `pos` in the pull API) when it is delivered. Kinds: `record.changed`, `record.deleted`,
 //! `entry.changed`, `entry.deleted` (key-value collections; `key` or `key_hex`), `change.accepted` (private spaces:
-//! metadata only), `member.changed` (`member`: account, role, state), `space.created`, `space.deleted`,
+//! metadata only), `member.changed` (`member`: account, role, state; `by`: the acting account, when one acted;
+//! `cause`), `space.created`, `space.deleted` (`cause`: `admin`, `member` or `account.erased`; `by`),
 //! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
 //! spaces, only for collections the feed lists in `values`, never for collections marked private.
 
@@ -233,27 +234,41 @@ pub struct Actor {
     pub account: Option<AccountId>,
     /// The device.
     pub device: Option<DeviceId>,
+    /// Why, when the change wasn't the actor's own request (`account.erased`: the account's erasure).
+    pub cause: Option<&'static str>,
 }
 
 impl Actor {
     /// A device of an account.
     pub const fn device(account: AccountId, device: DeviceId) -> Self {
-        Self { source: "device", account: Some(account), device: Some(device) }
+        Self { source: "device", account: Some(account), device: Some(device), cause: None }
+    }
+
+    /// An account acting from one of its devices, when the write doesn't name the device (signed membership
+    /// entries, a member's delete of a private space).
+    pub const fn account(account: AccountId) -> Self {
+        Self { source: "device", account: Some(account), device: None, cause: None }
     }
 
     /// The admin API.
     pub const fn admin() -> Self {
-        Self { source: "admin", account: None, device: None }
+        Self { source: "admin", account: None, device: None, cause: None }
+    }
+
+    /// The admin API erasing `account` (its memberships end and the spaces only it was in go): the account is the
+    /// actor, and the cause is `account.erased`.
+    pub const fn erasing(account: AccountId) -> Self {
+        Self { source: "admin", account: Some(account), device: None, cause: Some("account.erased") }
     }
 
     /// The server writing as `device` (its server device).
     pub const fn server(device: DeviceId) -> Self {
-        Self { source: "server", account: None, device: Some(device) }
+        Self { source: "server", account: None, device: Some(device), cause: None }
     }
 
     /// The server's own housekeeping (garbage collection).
     pub const fn system() -> Self {
-        Self { source: "system", account: None, device: None }
+        Self { source: "system", account: None, device: None, cause: None }
     }
 }
 
@@ -505,7 +520,8 @@ impl Events {
         Ok(out)
     }
 
-    /// Events for membership changes: one `member.changed` per member.
+    /// Events for membership changes: one `member.changed` per member, with `by` (the acting account, when an
+    /// account acted) beside `member`, and `cause` when the change wasn't the actor's own request.
     pub fn members(
         &self,
         tenant: TenantId,
@@ -524,6 +540,12 @@ impl Events {
                 "member".into(),
                 json!({ "account": m.account.to_string(), "role": m.role, "state": state_name(m.state) }),
             );
+            if let Some(by) = actor.account {
+                extra.insert("by".into(), by.to_string().into());
+            }
+            if let Some(cause) = actor.cause {
+                extra.insert("cause".into(), cause.into());
+            }
             let d = Draft {
                 kind: "member.changed",
                 tenant,
@@ -560,7 +582,9 @@ impl Events {
         Ok(out)
     }
 
-    /// The event for a deleted space.
+    /// The event for a deleted space: `cause` says how (`admin`: the admin API; `member`: an admin of a private
+    /// space, on its signed word; `account.erased`: the erasure of the only account in it), and `by` names the
+    /// account for the last two.
     pub fn space_deleted(
         &self,
         tenant: TenantId,
@@ -569,15 +593,13 @@ impl Events {
         now_ms: u64,
     ) -> Result<Vec<NewOutboxEvent>, CoreError> {
         let r = SpaceRef::from(space);
-        let d = Draft {
-            kind: "space.deleted",
-            tenant,
-            space: Some(&r),
-            actor,
-            collection: None,
-            extra: Map::new(),
-            values: None,
-        };
+        let mut extra = Map::new();
+        let cause = actor.cause.unwrap_or(if actor.source == "device" { "member" } else { "admin" });
+        extra.insert("cause".into(), cause.into());
+        if let Some(by) = actor.account {
+            extra.insert("by".into(), by.to_string().into());
+        }
+        let d = Draft { kind: "space.deleted", tenant, space: Some(&r), actor, collection: None, extra, values: None };
         self.emit(&d, None, now_ms)
     }
 

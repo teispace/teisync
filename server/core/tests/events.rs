@@ -250,6 +250,7 @@ async fn private_spaces_devices_and_personal_spaces_emit_metadata() {
     assert_eq!((ev[0].get("space"), &ev[0]["device"]), (None, &Json::String(dev.device_id().to_string())));
     assert_eq!(ev[1]["space"], SpaceId::personal(w.tenant, alice).to_string());
     assert_eq!(ev[2]["member"], serde_json::json!({ "account": alice.to_string(), "role": 1, "state": "active" }));
+    assert_eq!((ev[2]["by"].as_str(), ev[2].get("cause")), (Some(alice.to_string().as_str()), None), "who did it");
 
     // A private space: one change.accepted per change, no collection, record or values.
     let ring = MemoryKeyring::new(Some(keys.clone()));
