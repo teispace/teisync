@@ -7,6 +7,7 @@ import com.google.protobuf.ByteString
 import com.google.protobuf.InvalidProtocolBufferException
 import com.google.protobuf.MessageLite
 import com.teispace.teisync.proto.client.v1.AccountCardReply
+import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
@@ -53,6 +54,7 @@ import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
 import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
+import com.teispace.teisync.proto.client.v1.accountHasKeysRequest
 import com.teispace.teisync.proto.client.v1.accountRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
 import com.teispace.teisync.proto.client.v1.appendSeriesRequest
@@ -525,6 +527,19 @@ public class TeisyncClient(
             this.url = url.orEmpty()
         }
         return RecoverReply.parseFrom(call(Method.METHOD_RECOVER, request)).accountRoot
+    }
+
+    /**
+     * Whether the account [token] signs in as already has keys (a device of it registered its card), asked at [url]
+     * (null for `apiUrl`) before this device holds any: on a new phone, offer [recover] or [linkRequest] when it has,
+     * and make new keys when it hasn't. Reveals nothing else about the account.
+     */
+    public suspend fun accountHasKeys(token: String, url: String? = null): Boolean {
+        val request = accountHasKeysRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        return AccountHasKeysReply.parseFrom(call(Method.METHOD_ACCOUNT_HAS_KEYS, request)).keys
     }
 
     // Devices

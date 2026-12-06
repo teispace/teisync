@@ -602,6 +602,15 @@ public enum Method
   METHOD_REDEEM_INVITE(72),
   /**
    * <pre>
+   * AccountHasKeysRequest -&gt; AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_HAS_KEYS = 73;</code>
+   */
+  METHOD_ACCOUNT_HAS_KEYS(73),
+  /**
+   * <pre>
    * FrankingRequest -&gt; FrankingReply. The franking of a message this device received (design §7.6). Local.
    * </pre>
    *
@@ -1213,6 +1222,15 @@ public enum Method
   public static final int METHOD_REDEEM_INVITE_VALUE = 72;
   /**
    * <pre>
+   * AccountHasKeysRequest -&gt; AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_HAS_KEYS = 73;</code>
+   */
+  public static final int METHOD_ACCOUNT_HAS_KEYS_VALUE = 73;
+  /**
+   * <pre>
    * FrankingRequest -&gt; FrankingReply. The franking of a message this device received (design §7.6). Local.
    * </pre>
    *
@@ -1330,6 +1348,7 @@ public enum Method
       case 70: return METHOD_INVITES;
       case 71: return METHOD_REVOKE_INVITE;
       case 72: return METHOD_REDEEM_INVITE;
+      case 73: return METHOD_ACCOUNT_HAS_KEYS;
       case 74: return METHOD_FRANKING;
       case 75: return METHOD_FRANKING_OPENING_KEY;
       case 76: return METHOD_FRANKING_COMMITMENT;

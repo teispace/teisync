@@ -463,6 +463,16 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     );
     let unsaved = pb::RecoverRequest { token: token("bob"), ..recover };
     assert_eq!(bob.call::<pb::RecoverReply>(Method::Recover, &unsaved).unwrap_err().code(), ErrorCode::NotFound);
+    // A new phone asks whether the account has keys before it holds one: Alice's has, a fresh account's hasn't.
+    let has = |who: &str| {
+        bob.ok::<pb::AccountHasKeysReply>(
+            Method::AccountHasKeys,
+            &pb::AccountHasKeysRequest { token: token(who), url: String::new() },
+        )
+        .keys
+    };
+    assert!(has("alice"), "alice's devices registered her card");
+    assert!(!has("nobody-yet"), "an account no device registered has no keys");
 
     // Everything synced: the outbox drains and nothing was refused or quarantined.
     eventually("alice's outbox drains", || {

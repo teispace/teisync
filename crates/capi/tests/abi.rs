@@ -579,6 +579,8 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &recover).unwrap_err().code(), ErrorCode::Invalid);
     let wrong = pb::RecoverRequest { code: "x".into(), ..recover };
     assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &wrong).unwrap_err().code(), ErrorCode::Invalid);
+    let has = pb::AccountHasKeysRequest { token: "t".into(), url: String::new() };
+    assert_eq!(e.call::<pb::AccountHasKeysReply>(Method::AccountHasKeys, &has).unwrap_err().code(), ErrorCode::Invalid);
 
     // Franking (design §7.6): a fresh 32-byte opening key each time; the commitment is HMAC-SHA256 under it; a
     // record that was never franked has none.

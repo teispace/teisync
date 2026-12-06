@@ -809,6 +809,17 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.accountRoot
     }
 
+    /// Whether the account `token` signs in as already has keys (a device of it registered its card), asked at `url`
+    /// (nil for `apiURL`) before this device holds any: on a new phone, offer `recover(code:token:url:)` or
+    /// `linkRequest(token:url:)` when it has, and make new keys when it hasn't. Reveals nothing else.
+    public func accountHasKeys(token: String, url: String? = nil) async throws -> Bool {
+        var req = Teisync_Client_V1_AccountHasKeysRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_AccountHasKeysReply = try await call(.accountHasKeys, req)
+        return reply.keys
+    }
+
     // MARK: Devices
 
     /// Asks, on a new device, to link it to the account `token` signs in as, from a device that already holds the

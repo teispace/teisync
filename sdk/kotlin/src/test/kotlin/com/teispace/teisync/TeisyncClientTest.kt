@@ -417,6 +417,7 @@ class TeisyncClientTest {
         assertInvalid { client.parseRecoveryCode("not a code") }
         assertInvalid { client.saveRecovery(code) }
         assertInvalid { client.recover(code, "token") }
+        assertInvalid { client.accountHasKeys("token") }
 
         // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
         val k1 = client.frankingOpeningKey()

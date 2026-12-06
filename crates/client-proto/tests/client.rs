@@ -80,6 +80,7 @@ fn method_ids_are_frozen() {
         (Method::Invites, 70),
         (Method::RevokeInvite, 71),
         (Method::RedeemInvite, 72),
+        (Method::AccountHasKeys, 73),
         (Method::Franking, 74),
         (Method::FrankingOpeningKey, 75),
         (Method::FrankingCommitment, 76),

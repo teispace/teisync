@@ -309,6 +309,12 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        do {
+            _ = try await client.accountHasKeys(token: "t")
+            XCTFail("asking needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
 
         // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
         let k1 = try await client.frankingOpeningKey()
