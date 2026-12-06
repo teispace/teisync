@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, SpaceId, TenantId};
+use teisync_server_core::Actor;
 use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
 use crate::admin::Admin;
@@ -157,7 +158,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                 });
                 writeln!(out, "{line}")?;
                 if !dry_run {
-                    self.write_members(tenant, space, &changes).await?;
+                    self.write_members(tenant, space, &changes, Actor::admin()).await?;
                     let detail = serde_json::json!({ "from": m.account.to_string(), "to": right.to_string() });
                     self.audit(None, Some(tenant), "members.repair", space, detail).await;
                 }
