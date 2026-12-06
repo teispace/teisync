@@ -326,8 +326,23 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
     assert_eq!(members(&alice).len(), 1);
-    // Sealed under the new epoch: Bob holds no key for it.
-    let sealed = seal(&alice, b"r3", b"regroup");
+    // Sealed under the new epoch once the removal's events are applied here (until then nothing is sealed with the
+    // old one): Bob holds no key for it.
+    let seal_req = pb::SealForSpaceRequest {
+        space: space.clone(),
+        purpose: purpose.clone(),
+        context: b"r3".to_vec(),
+        plaintext: b"regroup".to_vec(),
+    };
+    let mut sealed = pb::SealForSpaceReply::default();
+    eventually("alice seals under the new epoch", || match alice.call(Method::SealForSpace, &seal_req) {
+        Ok(r) => {
+            sealed = r;
+            true
+        }
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("seal: {e:?}"),
+    });
     assert_eq!(sealed.epoch, 1);
     assert_eq!(open(&bob, b"r3", &sealed.sealed).unwrap_err().code(), ErrorCode::NotFound);
     // The last member can't leave; she deletes the space instead, and the server erases it.

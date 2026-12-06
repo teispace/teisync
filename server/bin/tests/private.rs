@@ -201,7 +201,18 @@ hs256_dev_secret = "{SECRET}"
     a.send(space, "location", Value::from("27.71,85.30"), 0);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_ne!(seen(&b), Some(Value::from("27.71,85.30")), "bob can't open the new epoch's location");
-    let notice = a.seal_for_space(space, &alert, b"r3", b"regroup at the north road").unwrap();
+    // Sealed once the removal's events are applied on Alice's device (until then nothing is sealed with the old
+    // epoch).
+    let mut notice = Vec::new();
+    eventually("alice seals under the new epoch", || match a.seal_for_space(space, &alert, b"r3", b"regroup") {
+        Ok(n) => {
+            notice = n;
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => panic!("seal: {e:?}"),
+    })
+    .await;
     assert_eq!(b.open_sealed(space, &alert, b"r3", &notice).unwrap_err().kind(), ErrorKind::NotFound, "no new key");
 
     // Alice's keys survive a restart: the same root key opens the stored keyring.
