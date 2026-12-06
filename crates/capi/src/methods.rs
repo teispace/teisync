@@ -39,6 +39,7 @@ macro_rules! remote_methods {
             | Method::RemoveMember
             | Method::SaveRecovery
             | Method::Recover
+            | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
             | Method::Decline
@@ -200,6 +201,15 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             }
             let keys = teisync::recover(url, &r.token, &code).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::AccountHasKeys => {
+            let r: pb::AccountHasKeysRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid("account_has_keys needs a url (AccountHasKeysRequest.url or OpenRequest.api_url)"));
+            }
+            pb::AccountHasKeysReply { keys: teisync::account_has_keys(url, &r.token).await.map_err(sdk)? }
+                .encode_to_vec()
         }
         Method::LinkRequest => {
             let r: pb::LinkRequestRequest = decode(req)?;

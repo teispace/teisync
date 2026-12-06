@@ -163,6 +163,9 @@ enum Method {
   METHOD_REVOKE_INVITE = 71;
   // RedeemInviteRequest -> RedeemInviteReply. Claims an invite code for this account. Needs the network.
   METHOD_REDEEM_INVITE = 72;
+  // AccountHasKeysRequest -> AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+  // Needs the network.
+  METHOD_ACCOUNT_HAS_KEYS = 73;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1058,6 +1061,22 @@ message RecoverRequest {
 message RecoverReply {
   // The account root key (32 bytes), for OpenRequest.account_root. Keep it in the platform's key store.
   bytes account_root = 1;
+}
+
+// Asks whether the account a token signs in as already has keys (a device of it registered its card), before this
+// device holds any: on a new phone, offer RECOVER or LINK_REQUEST when it has, and make new keys when it hasn't.
+// The answer reveals nothing else about the account.
+message AccountHasKeysRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
+// The answer.
+message AccountHasKeysReply {
+  // True when the account has keys.
+  bool keys = 1;
 }
 
 // Asks to link this new device to the signed-in account from a device that already holds its keys. The engine

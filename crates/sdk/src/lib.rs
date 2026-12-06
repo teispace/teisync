@@ -114,6 +114,15 @@ pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Resul
     private::recover(url, token, code).await
 }
 
+/// Whether the signed-in account already has keys (a device of it registered its card), asked at `url` with the
+/// app's `token` before this device holds any key: on a new phone, `true` means offer recovery
+/// ([`recover`]) or a link from another device ([`link_request`]), `false` means make new keys
+/// ([`keys::AccountKeys::generate`]). Needs the network; the answer reveals nothing else about the account.
+#[cfg(feature = "private")]
+pub async fn account_has_keys(url: &str, token: &str) -> Result<bool, Error> {
+    private::account_has_keys(url, token).await
+}
+
 /// Asks to link this new device to the signed-in account from a device that already holds its keys (design §7.4):
 /// opens a short-lived request at `url` with the app's `token`. Show [`LinkRequest::payload`] as a QR code or the
 /// six digits from [`LinkRequest::code`], then [`LinkRequest::finish`] returns the account keys once the user

@@ -600,6 +600,15 @@ public enum Method
    * <code>METHOD_REDEEM_INVITE = 72;</code>
    */
   METHOD_REDEEM_INVITE(72),
+  /**
+   * <pre>
+   * AccountHasKeysRequest -&gt; AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_HAS_KEYS = 73;</code>
+   */
+  METHOD_ACCOUNT_HAS_KEYS(73),
   UNRECOGNIZED(-1),
   ;
 
@@ -1187,6 +1196,15 @@ public enum Method
    * <code>METHOD_REDEEM_INVITE = 72;</code>
    */
   public static final int METHOD_REDEEM_INVITE_VALUE = 72;
+  /**
+   * <pre>
+   * AccountHasKeysRequest -&gt; AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_HAS_KEYS = 73;</code>
+   */
+  public static final int METHOD_ACCOUNT_HAS_KEYS_VALUE = 73;
 
 
   @java.lang.Override
@@ -1282,6 +1300,7 @@ public enum Method
       case 70: return METHOD_INVITES;
       case 71: return METHOD_REVOKE_INVITE;
       case 72: return METHOD_REDEEM_INVITE;
+      case 73: return METHOD_ACCOUNT_HAS_KEYS;
       default: return null;
     }
   }

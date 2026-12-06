@@ -669,6 +669,18 @@ fn keys_err(e: teisync_crypto::CryptoError) -> Error {
 /// The recovery method name of a recovery code.
 const RECOVERY_CODE: &str = "code";
 
+/// Whether the signed-in account has keys yet (see [`crate::account_has_keys`]).
+pub(crate) async fn account_has_keys(url: &str, token: &str) -> Result<bool, Error> {
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/account/keys", url.trim_end_matches('/'));
+    let out = json(http.get(url).bearer_auth(token).send().await).await?;
+    out.get("keys").and_then(serde_json::Value::as_bool).ok_or_else(|| Error::Server {
+        status: 502,
+        message: "the server sent no answer".into(),
+        kind: None,
+    })
+}
+
 /// Fetches the signed-in account's recovery envelope and opens it with `code` (see [`crate::recover`]).
 pub(crate) async fn recover(
     url: &str,
