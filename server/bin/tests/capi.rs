@@ -349,10 +349,8 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let leave = pb::LeaveRequest { space: space.clone() };
     assert!(alice.call::<pb::LeaveReply>(Method::Leave, &leave).is_err());
     let delete = pb::DeletePrivateSpaceRequest { space: space.clone() };
-    // Until the removal's own events have synced back, her log may be a step behind: a conflict to retry.
-    eventually("alice deletes the space", || {
-        alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_ok()
-    });
+    // Her log may be a step behind until the removal's own events have synced back: the engine catches up itself.
+    let _: pb::DeletePrivateSpaceReply = alice.ok(Method::DeletePrivateSpace, &delete);
     assert!(alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_err(), "gone");
 
     // Grants and the account, as the handshake told them.
@@ -442,9 +440,8 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         (trip.as_slice(), pb::Role::Reader, false)
     );
     eventually("bob is invited by code", || invitations().iter().any(|i| i.space == trip));
-    // The invitation starts a new epoch: until that has synced too, accepting is a conflict to retry.
-    let accept = pb::AcceptRequest { space: trip.clone() };
-    eventually("bob accepts", || bob.call::<pb::AcceptReply>(Method::Accept, &accept).is_ok());
+    // The invitation starts a new epoch, which may not have synced yet: the engine catches up and accepts.
+    let _: pb::AcceptReply = bob.ok(Method::Accept, &pb::AcceptRequest { space: trip.clone() });
     eventually("bob is back in the trip", || trip_members().len() == 2);
     let second = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &request);
     let revoke = pb::RevokeInviteRequest { space: trip.clone(), id: second.id };

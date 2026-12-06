@@ -18,6 +18,10 @@
 //! box key made here, rekeys spaces whose log names an older box, fetches the account box when wraps wait for
 //! it, and grants the box to a device of the account that joined later.
 //!
+//! **Conflicts.** Every membership change is built from this device's copy of the log and names the index it
+//! extends; the server takes it only at the head (else 409). The client then waits for the events it missed to
+//! arrive on the sync connection and builds the change again ([`Keys::caught_up`]), so apps don't retry.
+//!
 //! **Leaving** posts the account's own signed `Leave`. It can't start the next epoch (it would know the key), so
 //! the background task of every remaining member's device does: the first rotation the server takes wins, and the
 //! others' conflicts are dropped. Until it lands no device seals anything new in the space. **Deleting** posts an
@@ -66,6 +70,11 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// adds a grant once it sees this one announce itself.
 const BOX_RETRY: Duration = Duration::from_secs(1);
 const BOX_RETRY_MAX: Duration = Duration::from_secs(300);
+/// How long, in all, a membership change waits for this device to catch up with a log that moved on before it
+/// gives the conflict back (the events it missed come on the sync connection, so offline it waits this long).
+const CATCH_UP: Duration = Duration::from_secs(10);
+/// The most times a membership change is built and posted.
+const CATCH_UP_TRIES: u32 = 8;
 
 /// One of the account's devices, as the server lists it (its certificate checked against the account identity).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +142,8 @@ pub(crate) struct Keys {
     box_retry: Mutex<(std::time::Instant, Duration)>,
     /// Passes the background task made (for tests: an idle client makes none).
     passes: AtomicU64,
+    /// Counts key events this device received (see [`Keys::caught_up`]).
+    received: Arc<watch::Sender<u64>>,
 }
 
 impl Drop for Keys {
@@ -157,6 +168,7 @@ pub(crate) struct KeysParts {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) cmds: mpsc::UnboundedSender<Cmd>,
     pub(crate) changed: Arc<Notify>,
+    pub(crate) received: Arc<watch::Sender<u64>>,
 }
 
 impl Keys {
@@ -175,6 +187,7 @@ impl Keys {
             rekeying: tokio::sync::Mutex::new(()),
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
             passes: AtomicU64::new(0),
+            received: p.received,
         })
     }
 
@@ -492,6 +505,42 @@ impl Keys {
         Ok(())
     }
 
+    /// Runs a membership change built from this device's copy of a space's log (`attempt` builds and posts it). When
+    /// the log moved on first (409: another member's change, or the epoch that came with an invitation), waits for
+    /// the events it missed to arrive on the sync connection, then builds and posts the change again on the new
+    /// head, up to [`CATCH_UP_TRIES`] times within [`CATCH_UP`]. A change that is no longer valid at the new head
+    /// fails as building it does (the last admin leaving, say); the conflict comes back only when this device
+    /// didn't catch up in time (offline, say).
+    pub(crate) async fn caught_up<F>(&self, mut attempt: impl FnMut() -> F) -> Result<(), Error>
+    where
+        F: Future<Output = Result<(), Error>>,
+    {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        let mut tries = 1;
+        loop {
+            // Watch from before the attempt, so events that land while it runs count.
+            let mut moved = self.received.subscribe();
+            match attempt().await {
+                Err(e @ Error::Server { status: 409, .. }) if tries < CATCH_UP_TRIES => {
+                    tries += 1;
+                    if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                        return Err(e);
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// [`Keys::caught_up`] for events that `build` makes from this device's log and [`Keys::post`] sends.
+    pub(crate) async fn change(
+        &self,
+        space: SpaceId,
+        build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
+    ) -> Result<(), Error> {
+        self.caught_up(|| async { self.post(space, build()?).await }).await
+    }
+
     /// Posts key events to `space` and applies them here at once when nothing came between (the server relays
     /// them back too; the copy is skipped).
     pub(crate) async fn post(&self, space: SpaceId, events: Vec<Vec<u8>>) -> Result<(), Error> {
@@ -528,13 +577,17 @@ impl Keys {
     }
 
     /// Deletes a private space on the server with this account's signed `Delete` entry.
+    /// Catches up and tries again when the log moved on first (see [`Keys::caught_up`]).
     pub(crate) async fn delete_space(&self, space: SpaceId) -> Result<(), Error> {
         self.ensure_registered().await?;
-        let entry = self.ring.delete_event(space).map_err(Error::Keys)?;
-        let body = json!({ "entry": hex(&entry) });
         let url = format!("{}/v1/spaces/{space}/delete", self.url);
-        json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
-        Ok(())
+        self.caught_up(|| async {
+            let entry = self.ring.delete_event(space).map_err(Error::Keys)?;
+            let body = json!({ "entry": hex(&entry) });
+            json(self.http.post(&url).bearer_auth(self.token()).json(&body).send().await).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Makes an invite code for `space` and files it on the server (admins only).
@@ -713,26 +766,108 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_idle_client_does_no_periodic_work() {
+    /// Keys on a fresh device whose server doesn't answer, and their wake-up.
+    fn offline_keys() -> (Arc<Keys>, Arc<Notify>) {
         let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
         let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
         let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
         let (cmds, _rx) = mpsc::unbounded_channel();
         let changed = Arc::new(Notify::new());
-        let keys = Arc::new(
-            Keys::new(KeysParts {
-                // Nothing listens here: a pass that touched the network would fail and back off.
-                url: "http://127.0.0.1:9".into(),
-                token: String::new(),
-                ring,
-                store: Arc::new(Mutex::new(store)),
-                clock: Arc::new(SystemClock),
-                cmds,
-                changed: changed.clone(),
+        let keys = Keys::new(KeysParts {
+            // Nothing listens here: a pass that touched the network would fail and back off.
+            url: "http://127.0.0.1:9".into(),
+            token: String::new(),
+            ring,
+            store: Arc::new(Mutex::new(store)),
+            clock: Arc::new(SystemClock),
+            cmds,
+            changed: changed.clone(),
+            received: Arc::new(watch::channel(0).0),
+        })
+        .unwrap();
+        (Arc::new(keys), changed)
+    }
+
+    fn conflict() -> Error {
+        Error::Server { status: 409, message: "the membership log moved on".into(), kind: None }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conflicting_change_is_built_again_once_the_log_moved_here() {
+        let (keys, _) = offline_keys();
+        let tries = AtomicU64::new(0);
+        // The first try meets a conflict; the event that came first arrives a moment later; the second goes in.
+        let received = keys.received.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            received.send_modify(|n| *n += 1);
+        });
+        let start = tokio::time::Instant::now();
+        let r = keys
+            .caught_up(|| async { if tries.fetch_add(1, Ordering::Relaxed) == 0 { Err(conflict()) } else { Ok(()) } })
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(300), "built again as soon as the log moved, not later");
+
+        // An event that landed while the try ran counts: no wait at all.
+        let tries = AtomicU64::new(0);
+        let start = tokio::time::Instant::now();
+        let r = keys
+            .caught_up(|| async {
+                if tries.fetch_add(1, Ordering::Relaxed) == 0 {
+                    keys.received.send_modify(|n| *n += 1);
+                    Err(conflict())
+                } else {
+                    Ok(())
+                }
             })
-            .unwrap(),
-        );
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_gives_the_conflict_back_when_the_log_never_catches_up() {
+        let (keys, _) = offline_keys();
+        let tries = AtomicU64::new(0);
+        let start = tokio::time::Instant::now();
+        let r = keys
+            .caught_up(|| async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Err(conflict())
+            })
+            .await;
+        assert!(matches!(r, Err(Error::Server { status: 409, .. })), "{r:?}");
+        assert_eq!((tries.load(Ordering::Relaxed), start.elapsed()), (1, CATCH_UP), "offline: one try, then the wait");
+
+        // Other failures come back at once, unretried.
+        let tries = AtomicU64::new(0);
+        let r = keys
+            .caught_up(|| async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Server { status: 403, message: "not an admin".into(), kind: None })
+            })
+            .await;
+        assert!(matches!(r, Err(Error::Server { status: 403, .. })));
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+
+        // A log that keeps moving under it: at most CATCH_UP_TRIES tries.
+        let tries = AtomicU64::new(0);
+        let r = keys
+            .caught_up(|| async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                keys.received.send_modify(|n| *n += 1);
+                Err(conflict())
+            })
+            .await;
+        assert!(matches!(r, Err(Error::Server { status: 409, .. })));
+        assert_eq!(tries.load(Ordering::Relaxed), u64::from(CATCH_UP_TRIES));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_client_does_no_periodic_work() {
+        let (keys, changed) = offline_keys();
         // Registered, in no space, nothing pending: a pass needs no network.
         *keys.registered.lock().await = true;
         let (status_tx, status) = watch::channel(SyncStatus::Live);
