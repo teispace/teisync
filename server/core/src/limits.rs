@@ -448,6 +448,6 @@ mod tests {
             l.check(Op::Push, None, t, Some(AccountId::new_random())).unwrap();
         }
         assert!(l.held() < 250, "full buckets were swept: {}", l.held());
-        assert_eq!(OPS.len(), 4);
+        assert_eq!(OPS.len(), 5);
     }
 }

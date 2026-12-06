@@ -393,7 +393,9 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         (trip.as_slice(), pb::Role::Reader, false)
     );
     eventually("bob is invited by code", || invitations().iter().any(|i| i.space == trip));
-    let _: pb::AcceptReply = bob.ok(Method::Accept, &pb::AcceptRequest { space: trip.clone() });
+    // The invitation starts a new epoch: until that has synced too, accepting is a conflict to retry.
+    let accept = pb::AcceptRequest { space: trip.clone() };
+    eventually("bob accepts", || bob.call::<pb::AcceptReply>(Method::Accept, &accept).is_ok());
     eventually("bob is back in the trip", || trip_members().len() == 2);
     let second = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &request);
     let revoke = pb::RevokeInviteRequest { space: trip.clone(), id: second.id };
