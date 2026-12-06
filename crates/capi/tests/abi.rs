@@ -582,6 +582,27 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     let has = pb::AccountHasKeysRequest { token: "t".into(), url: String::new() };
     assert_eq!(e.call::<pb::AccountHasKeysReply>(Method::AccountHasKeys, &has).unwrap_err().code(), ErrorCode::Invalid);
 
+    // Franking (design §7.6): a fresh 32-byte opening key each time; the commitment is HMAC-SHA256 under it; a
+    // record that was never franked has none.
+    let key = |e: &Engine| {
+        e.call::<pb::FrankingOpeningKeyReply>(Method::FrankingOpeningKey, &pb::FrankingOpeningKeyRequest {})
+    };
+    let (k1, k2) = (key(&e).unwrap().key, key(&e).unwrap().key);
+    assert_eq!((k1.len(), k2.len()), (32, 32));
+    assert_ne!(k1, k2);
+    let commit = pb::FrankingCommitmentRequest { opening_key: vec![7; 32], plaintext: b"meet at six".to_vec() };
+    let c = e.call::<pb::FrankingCommitmentReply>(Method::FrankingCommitment, &commit).unwrap().commitment;
+    let want: [u8; 32] = [
+        0xd3, 0x6f, 0x2a, 0xb4, 0x8b, 0x07, 0x35, 0x67, 0x0d, 0x11, 0xd9, 0xf8, 0x19, 0xbd, 0x6f, 0x2f, 0xe7, 0xc6,
+        0xa4, 0x30, 0x40, 0x50, 0xd3, 0x37, 0x43, 0x24, 0x41, 0xc7, 0xf0, 0xf8, 0x54, 0x52,
+    ];
+    assert_eq!(c, want, "HMAC-SHA256(key, plaintext)");
+    let short = pb::FrankingCommitmentRequest { opening_key: vec![7; 31], ..commit };
+    let err = e.call::<pb::FrankingCommitmentReply>(Method::FrankingCommitment, &short).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let none = pb::FrankingRequest { space: vec![1; 16], record: vec![2; 16] };
+    assert_eq!(e.call::<pb::FrankingReply>(Method::Franking, &none).unwrap().franking, None);
+
     drop(e);
     assert_eq!(heard.next().0, TsyncStatus::Cancelled);
 }

@@ -316,6 +316,25 @@ final class TeisyncTests: XCTestCase {
             XCTAssertEqual(e.code, .invalid)
         }
 
+        // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
+        let k1 = try await client.frankingOpeningKey()
+        XCTAssertEqual(k1.count, 32)
+        let k2 = try await client.frankingOpeningKey()
+        XCTAssertNotEqual(k1, k2)
+        let commitment = try await client.frankingCommitment(
+            openingKey: Data(repeating: 7, count: 32), plaintext: Data("meet at six".utf8))
+        XCTAssertEqual(
+            commitment.map { String(format: "%02x", $0) }.joined(),
+            "d36f2ab48b0735670d11d9f819bd6f2fe7c6a4304050d337432441c7f0f85452")
+        do {
+            _ = try await client.frankingCommitment(openingKey: Data(count: 31), plaintext: Data())
+            XCTFail("an opening key is 32 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        let none = try await client.franking(space: Data(repeating: 1, count: 16), record: Data(repeating: 2, count: 16))
+        XCTAssertNil(none)
+
         client.close()
         var it = heard.makeAsyncIterator()
         do {

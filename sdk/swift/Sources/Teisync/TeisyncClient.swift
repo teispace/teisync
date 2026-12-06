@@ -931,6 +931,37 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.hasKey_p
     }
 
+    // MARK: Franking
+
+    /// The franking of a message this device received in a private space (design §7.6): the sender's commitment and
+    /// the server's tag (32 bytes each), when the record's collection has a franking field and the server tags the
+    /// space's kind; nil otherwise. A report hands both to the operator with the plaintext and the opening key.
+    public func franking(space: Data, record: Data) async throws -> (commitment: Data, tag: Data)? {
+        var req = Teisync_Client_V1_FrankingRequest()
+        req.space = space
+        req.record = record
+        let reply: Teisync_Client_V1_FrankingReply = try await call(.franking, req)
+        return reply.hasFranking ? (reply.franking.commitment, reply.franking.tag) : nil
+    }
+
+    /// A new opening key for one franked message (32 random bytes). Keep it inside the encrypted record, never in
+    /// the clear.
+    public func frankingOpeningKey() async throws -> Data {
+        let reply: Teisync_Client_V1_FrankingOpeningKeyReply =
+            try await call(.frankingOpeningKey, Teisync_Client_V1_FrankingOpeningKeyRequest())
+        return reply.key
+    }
+
+    /// The commitment to a message's `plaintext` under its `openingKey` (HMAC-SHA256, 32 bytes), for the collection's
+    /// franking field. Throws `.invalid` unless the key is 32 bytes.
+    public func frankingCommitment(openingKey: Data, plaintext: Data) async throws -> Data {
+        var req = Teisync_Client_V1_FrankingCommitmentRequest()
+        req.openingKey = openingKey
+        req.plaintext = plaintext
+        let reply: Teisync_Client_V1_FrankingCommitmentReply = try await call(.frankingCommitment, req)
+        return reply.commitment
+    }
+
     /// Seals `plaintext` for the current members of the private space `space`, signed by this account, for the app
     /// to relay (a push, an alert) through a server that can't read it. `label` names what it is for (1 to 64
     /// printable ASCII characters, such as `myapp/v1/alert`) and `context` what it is about (a kind, an alert id);

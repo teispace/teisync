@@ -539,6 +539,24 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let o = client.open_sealed(space, &convert::purpose(&p), &r.context, &r.sealed).map_err(sdk)?;
             pb::OpenSealedReply { plaintext: o.plaintext, sender: o.sender.0.to_vec(), epoch: o.epoch }.encode_to_vec()
         }
+        Ok(Method::Franking) => {
+            let r: pb::FrankingRequest = decode(req)?;
+            let franked = client.franking(convert::space(&r.space)?, convert::record(&r.record)?).map_err(sdk)?;
+            let franking = franked.map(|f| pb::Franked { commitment: f.commitment.to_vec(), tag: f.tag.to_vec() });
+            pb::FrankingReply { franking }.encode_to_vec()
+        }
+        Ok(Method::FrankingOpeningKey) => {
+            decode::<pb::FrankingOpeningKeyRequest>(req)?;
+            let key = teisync::franking::opening_key().map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
+            pb::FrankingOpeningKeyReply { key: key.to_vec() }.encode_to_vec()
+        }
+        Ok(Method::FrankingCommitment) => {
+            let r: pb::FrankingCommitmentRequest = decode(req)?;
+            let key: [u8; 32] =
+                r.opening_key.as_slice().try_into().map_err(|_| invalid("an opening key is 32 bytes"))?;
+            let commitment = teisync::franking::commitment(&key, &r.plaintext);
+            pb::FrankingCommitmentReply { commitment: commitment.to_vec() }.encode_to_vec()
+        }
         Ok(Method::Send) => {
             let r: pb::SendRequest = decode(req)?;
             client.send(convert::space(&r.space)?, &r.channel, convert::value(r.value)?, r.ttl_ms);

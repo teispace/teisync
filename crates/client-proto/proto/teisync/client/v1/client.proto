@@ -166,6 +166,12 @@ enum Method {
   // AccountHasKeysRequest -> AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
   // Needs the network.
   METHOD_ACCOUNT_HAS_KEYS = 73;
+  // FrankingRequest -> FrankingReply. The franking of a message this device received (design §7.6). Local.
+  METHOD_FRANKING = 74;
+  // FrankingOpeningKeyRequest -> FrankingOpeningKeyReply. A new opening key for a franked message. Local.
+  METHOD_FRANKING_OPENING_KEY = 75;
+  // FrankingCommitmentRequest -> FrankingCommitmentReply. The commitment to a message under its opening key. Local.
+  METHOD_FRANKING_COMMITMENT = 76;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1692,4 +1698,52 @@ message OpenSealedReply {
   bytes sender = 2;
   // The key epoch it was sealed under.
   uint32 epoch = 3;
+}
+
+// The franking of a message this device received in a private space (design §7.6): the sender's commitment and the
+// server's tag, when the record's collection has a franking field and the server tags the space's kind. A report
+// hands both to the operator with the plaintext and the opening key.
+message FrankingRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The message's record id (16 bytes).
+  bytes record = 2;
+}
+
+// A message's franking.
+message Franked {
+  // The sender's commitment to the plaintext (32 bytes; also in the record's franking field).
+  bytes commitment = 1;
+  // The server's tag binding the commitment to the space, the sender and the record (32 bytes).
+  bytes tag = 2;
+}
+
+// The franking, when the message has one.
+message FrankingReply {
+  // Absent when the record has no franking on this device (not franked, not tagged, or not received yet).
+  Franked franking = 1;
+}
+
+// A new opening key for one franked message: 32 random bytes. The sender keeps it inside the encrypted record, never
+// in the clear.
+message FrankingOpeningKeyRequest {}
+
+// The opening key.
+message FrankingOpeningKeyReply {
+  // 32 bytes.
+  bytes key = 1;
+}
+
+// The sender's commitment to a message, HMAC-SHA256 keyed with its opening key, for the collection's franking field.
+message FrankingCommitmentRequest {
+  // The opening key (32 bytes, from FRANKING_OPENING_KEY).
+  bytes opening_key = 1;
+  // The message's plaintext, as the app will show it in a report.
+  bytes plaintext = 2;
+}
+
+// The commitment.
+message FrankingCommitmentReply {
+  // 32 bytes.
+  bytes commitment = 1;
 }

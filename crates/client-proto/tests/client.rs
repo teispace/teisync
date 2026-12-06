@@ -81,6 +81,9 @@ fn method_ids_are_frozen() {
         (Method::RevokeInvite, 71),
         (Method::RedeemInvite, 72),
         (Method::AccountHasKeys, 73),
+        (Method::Franking, 74),
+        (Method::FrankingOpeningKey, 75),
+        (Method::FrankingCommitment, 76),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");
