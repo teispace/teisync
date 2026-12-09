@@ -48,8 +48,9 @@ use teisync_client::SyncStatus;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::invite::InviteCode;
-use teisync_crypto::keys::{BoxPublic, DeviceCert};
+use teisync_crypto::keys::DeviceCert;
 use teisync_crypto::recovery::{Envelope, RecoveryCode};
+use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
 use teisync_store::Store;
 use tokio::sync::{Notify, mpsc, watch};
@@ -86,7 +87,7 @@ pub struct AccountDevice {
     /// When it was revoked; `None` while active.
     pub revoked_ms: Option<i64>,
     /// Its box key (the account box is sealed to it).
-    pub(crate) boxk: BoxPublic,
+    pub(crate) to: Recipient,
 }
 
 /// An invite code an admin made ([`Client::create_invite`](crate::Client::create_invite)).
@@ -228,6 +229,11 @@ impl Keys {
             .await?;
         *done = true;
         drop(done);
+        // The server lists this device with its ML-KEM key from now on, so a classic grant to it is a downgrade.
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.set_pq_registered(&mut store)?;
+        }
         // Catch up with a box key the account moved to while this device was away.
         self.sync_box().await?;
         Ok(())
@@ -300,7 +306,7 @@ impl Keys {
                         device,
                         created_ms: d.get("created_ms").and_then(serde_json::Value::as_i64).unwrap_or(0),
                         revoked_ms: d.get("revoked_ms").and_then(serde_json::Value::as_i64),
-                        boxk: public.boxk,
+                        to: Recipient { boxk: public.boxk, pq: public.pq },
                     };
                     (listed, cert)
                 })
@@ -331,8 +337,8 @@ impl Keys {
             self.sync_box().await?;
         }
         let listed = self.listed().await?;
-        let keep: Vec<(DeviceId, BoxPublic)> =
-            listed.iter().filter(|(d, _)| d.revoked_ms.is_none()).map(|(d, _)| (d.device, d.boxk)).collect();
+        let keep: Vec<(DeviceId, Recipient)> =
+            listed.iter().filter(|(d, _)| d.revoked_ms.is_none()).map(|(d, _)| (d.device, d.to.clone())).collect();
         let certs: Vec<DeviceCert> = listed.into_iter().map(|(_, c)| c).collect();
         if rotate {
             let ab = {
@@ -370,19 +376,20 @@ impl Keys {
         Ok(self.ring.set_box_pending(&mut store, false)?)
     }
 
-    async fn active_boxes(&self) -> Result<Vec<(DeviceId, BoxPublic)>, Error> {
-        Ok(self.devices().await?.into_iter().filter(|d| d.revoked_ms.is_none()).map(|d| (d.device, d.boxk)).collect())
+    async fn active_boxes(&self) -> Result<Vec<(DeviceId, Recipient)>, Error> {
+        Ok(self.devices().await?.into_iter().filter(|d| d.revoked_ms.is_none()).map(|d| (d.device, d.to)).collect())
     }
 
     /// Grants the account box to active devices of the account that have no grant yet (they joined after the box
-    /// key moved, with a recovery code say).
+    /// key moved, with a recovery code say), or only a classic one while they list an ML-KEM key now (they
+    /// upgraded, and refuse classic grants from then on).
     async fn top_up(&self) -> Result<(), Error> {
         let Some(current) = self.fetch_box().await? else { return Ok(()) };
         if current.generation() != self.ring.box_generation() {
             return Ok(());
         }
         let keep = self.active_boxes().await?;
-        if keep.iter().all(|(d, _)| current.devices().any(|g| g == *d)) {
+        if keep.iter().all(|(d, to)| current.hybrid_for(*d).is_some_and(|hybrid| hybrid || to.pq.is_none())) {
             return Ok(());
         }
         let _one = self.rekeying.lock().await;

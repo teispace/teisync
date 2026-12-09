@@ -258,7 +258,9 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Registers a device's signing key (design §7.2). The account's identity key is pinned at its first device;
     /// later devices must be certified by the same identity. `cert` is the certificate as the device sent it.
-    /// `events` go to the outbox (about no space, seq 0) in the same transaction, only when the device is new.
+    /// `events` go to the outbox (about no space, seq 0) in the same transaction, only when the device is new. A
+    /// device registering again with the same key replaces its stored certificate (it re-certified itself, with an
+    /// ML-KEM key say).
     #[allow(clippy::too_many_arguments)]
     fn device_register(
         &self,

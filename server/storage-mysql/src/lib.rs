@@ -1002,7 +1002,16 @@ impl SyncStore for MyStore {
         let out = match known {
             Some((_, Some(_))) => DeviceRegistration::Revoked,
             Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
-            Some(_) => DeviceRegistration::Registered,
+            Some(_) => {
+                // The same device re-certified itself (with an ML-KEM key, say): keep the newest certificate.
+                tx.exec_drop(
+                    "UPDATE devices SET cert = ? WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                    (Value::Bytes(cert), tb, ab, db),
+                )
+                .await
+                .my()?;
+                DeviceRegistration::Registered
+            }
             None => {
                 tx.exec_drop(
                     "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)

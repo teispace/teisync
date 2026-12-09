@@ -63,7 +63,7 @@ impl World {
         let dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
         let keys = Arc::new(DeviceKeys::generate().unwrap());
         let cert = AccountKeys::generate().unwrap().certify(dev.device_id(), &keys.public(), 1);
-        let cert = postcard::to_stdvec(&cert).unwrap();
+        let cert = cert.to_bytes().unwrap();
         server.register_device(tenant, alice, Some(dev.device_id()), &cert).await.unwrap();
         let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
         let session = server.hello(tenant, alice, &hello).await.unwrap().0;

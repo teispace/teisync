@@ -66,7 +66,7 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     let device = c.read(|s| Ok(s.device_id())).unwrap();
     let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
     let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
-    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&postcard::to_stdvec(&cert).unwrap()));
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
     assert_eq!(http(&addr, "POST", "/v1/devices", &token(&user), &cert).await.0, 204);
     let exchange = json!({ "id_token": token(&user), "device": device.to_string() });
     let (status, s1) = post(&addr, "/v1/auth/exchange", &exchange).await;

@@ -37,7 +37,7 @@ async fn the_binary_serves_sync_and_admin() {
     // A device registers its signing key (certified by the account identity); it can be removed.
     let (me, device) = (teisync_crypto::keys::AccountKeys::generate().unwrap(), teisync::DeviceId::new_random());
     let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
-    let hex = postcard::to_stdvec(&cert).unwrap().iter().fold(String::new(), |mut h, b| {
+    let hex = cert.to_bytes().unwrap().iter().fold(String::new(), |mut h, b| {
         use std::fmt::Write;
         let _ = write!(h, "{b:02x}");
         h
