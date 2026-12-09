@@ -18,6 +18,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -360,6 +361,19 @@ class TeisyncClientTest {
             val space = newSpace()
             assertFalse(client.hasKey(space))
             assertTrue(client.members(space).isEmpty())
+            // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
+            try {
+                client.sealForSpace(space, "test/v1/alert", ByteString.EMPTY, ByteString.copyFromUtf8("x"))
+                fail("no key for the space")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
+            try {
+                client.openSealed(space, "test/v1/alert", ByteString.EMPTY, ByteString.copyFrom(ByteArray(200)))
+                fail("no key for its epoch")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
             try {
                 client.addMember(space, Role.ROLE_WRITER, card = card.card)
                 fail("private spaces need apiUrl")
@@ -403,6 +417,20 @@ class TeisyncClientTest {
         assertInvalid { client.parseRecoveryCode("not a code") }
         assertInvalid { client.saveRecovery(code) }
         assertInvalid { client.recover(code, "token") }
+        assertInvalid { client.accountHasKeys("token") }
+
+        // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
+        val k1 = client.frankingOpeningKey()
+        assertEquals(32, k1.size())
+        assertNotEquals(k1, client.frankingOpeningKey())
+        val commitment =
+            client.frankingCommitment(ByteString.copyFrom(ByteArray(32) { 7 }), ByteString.copyFromUtf8("meet at six"))
+        assertEquals(
+            "d36f2ab48b0735670d11d9f819bd6f2fe7c6a4304050d337432441c7f0f85452",
+            commitment.toByteArray().joinToString("") { "%02x".format(it) },
+        )
+        assertInvalid { client.frankingCommitment(ByteString.copyFrom(ByteArray(31)), ByteString.EMPTY) }
+        assertNull(client.franking(ByteString.copyFrom(ByteArray(16) { 1 }), ByteString.copyFrom(ByteArray(16) { 2 })))
 
         // The ephemeral flow ends with a CancellationException when the client closes.
         val heard = async(start = CoroutineStart.UNDISPATCHED) {
@@ -429,6 +457,10 @@ class TeisyncClientTest {
             assertInvalid { client.leave(space) }
             assertInvalid { client.setRole(space, Role.ROLE_ADMIN, identity = card.identity) }
             assertInvalid { client.deletePrivateSpace(space) }
+            assertInvalid { client.createInvite(space, Role.ROLE_WRITER) }
+            assertInvalid { client.invites(space) }
+            assertInvalid { client.revokeInvite(space, ByteString.copyFrom(ByteArray(16) { 1 })) }
+            assertInvalid { client.redeemInvite("0000-0000-0000-0000") }
         }
     }
 

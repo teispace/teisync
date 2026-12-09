@@ -39,12 +39,17 @@ macro_rules! remote_methods {
             | Method::RemoveMember
             | Method::SaveRecovery
             | Method::Recover
+            | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
             | Method::Decline
             | Method::Leave
             | Method::SetRole
             | Method::DeletePrivateSpace
+            | Method::CreateInvite
+            | Method::Invites
+            | Method::RevokeInvite
+            | Method::RedeemInvite
             | Method::LinkRequest
             | Method::LinkCode
             | Method::LinkFinish
@@ -197,6 +202,15 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let keys = teisync::recover(url, &r.token, &code).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
         }
+        Method::AccountHasKeys => {
+            let r: pb::AccountHasKeysRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid("account_has_keys needs a url (AccountHasKeysRequest.url or OpenRequest.api_url)"));
+            }
+            pb::AccountHasKeysReply { keys: teisync::account_has_keys(url, &r.token).await.map_err(sdk)? }
+                .encode_to_vec()
+        }
         Method::LinkRequest => {
             let r: pb::LinkRequestRequest = decode(req)?;
             let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
@@ -326,6 +340,45 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let space = convert::space(&decode::<pb::DeletePrivateSpaceRequest>(req)?.space)?;
             client.delete_private_space(space).await.map_err(sdk)?;
             pb::DeletePrivateSpaceReply {}.encode_to_vec()
+        }
+        Method::CreateInvite => {
+            let r: pb::CreateInviteRequest = decode(req)?;
+            let (space, role) = (convert::space(&r.space)?, convert::role(r.role)?);
+            let ttl = std::time::Duration::from_millis(r.ttl_ms);
+            let made = client.create_invite(space, role, r.history, ttl).await.map_err(sdk)?;
+            pb::CreateInviteReply { code: made.code, id: made.id.to_vec(), expires_ms: made.expires_ms }.encode_to_vec()
+        }
+        Method::Invites => {
+            let space = convert::space(&decode::<pb::InvitesRequest>(req)?.space)?;
+            let invites = client.invites(space).await.map_err(sdk)?;
+            let invites = invites
+                .into_iter()
+                .map(|i| pb::OpenInvite {
+                    id: i.id.to_vec(),
+                    created_ms: i.created_ms,
+                    expires_ms: i.expires_ms,
+                    claimed: i.claimed,
+                })
+                .collect();
+            pb::InvitesReply { invites }.encode_to_vec()
+        }
+        Method::RevokeInvite => {
+            let r: pb::RevokeInviteRequest = decode(req)?;
+            let id: [u8; 16] = convert::array(&r.id, "id")?;
+            client.revoke_invite(convert::space(&r.space)?, id).await.map_err(sdk)?;
+            pb::RevokeInviteReply {}.encode_to_vec()
+        }
+        Method::RedeemInvite => {
+            let r: pb::RedeemInviteRequest = decode(req)?;
+            let got = client.redeem_invite(&r.code).await.map_err(sdk)?;
+            let role = match got.role {
+                keys::ROLE_ADMIN => pb::Role::Admin,
+                keys::ROLE_WRITER => pb::Role::Writer,
+                keys::ROLE_READER => pb::Role::Reader,
+                _ => pb::Role::Unspecified,
+            };
+            pb::RedeemInviteReply { space: got.space.as_bytes().to_vec(), role: role.into(), history: got.history }
+                .encode_to_vec()
         }
         m => return Err(pb::Error::new(ErrorKind::Internal, format!("{m:?} is not a remote method"))),
     })
@@ -469,6 +522,40 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
+        }
+        Ok(Method::SealForSpace) => {
+            let r: pb::SealForSpaceRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let p = r.purpose.unwrap_or_default();
+            let sealed = client.seal_for_space(space, &convert::purpose(&p), &r.context, &r.plaintext).map_err(sdk)?;
+            // The header names the epoch (4 bytes, big-endian).
+            let epoch = sealed.first_chunk::<4>().map_or(0, |e| u32::from_be_bytes(*e));
+            pb::SealForSpaceReply { sealed, epoch }.encode_to_vec()
+        }
+        Ok(Method::OpenSealed) => {
+            let r: pb::OpenSealedRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let p = r.purpose.unwrap_or_default();
+            let o = client.open_sealed(space, &convert::purpose(&p), &r.context, &r.sealed).map_err(sdk)?;
+            pb::OpenSealedReply { plaintext: o.plaintext, sender: o.sender.0.to_vec(), epoch: o.epoch }.encode_to_vec()
+        }
+        Ok(Method::Franking) => {
+            let r: pb::FrankingRequest = decode(req)?;
+            let franked = client.franking(convert::space(&r.space)?, convert::record(&r.record)?).map_err(sdk)?;
+            let franking = franked.map(|f| pb::Franked { commitment: f.commitment.to_vec(), tag: f.tag.to_vec() });
+            pb::FrankingReply { franking }.encode_to_vec()
+        }
+        Ok(Method::FrankingOpeningKey) => {
+            decode::<pb::FrankingOpeningKeyRequest>(req)?;
+            let key = teisync::franking::opening_key().map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
+            pb::FrankingOpeningKeyReply { key: key.to_vec() }.encode_to_vec()
+        }
+        Ok(Method::FrankingCommitment) => {
+            let r: pb::FrankingCommitmentRequest = decode(req)?;
+            let key: [u8; 32] =
+                r.opening_key.as_slice().try_into().map_err(|_| invalid("an opening key is 32 bytes"))?;
+            let commitment = teisync::franking::commitment(&key, &r.plaintext);
+            pb::FrankingCommitmentReply { commitment: commitment.to_vec() }.encode_to_vec()
         }
         Ok(Method::Send) => {
             let r: pb::SendRequest = decode(req)?;

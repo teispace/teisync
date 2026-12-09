@@ -20,10 +20,16 @@
 //!   the account keeps (204; 409 when the account already has a newer one).
 //! - `GET /v1/account/box`: the caller's account box, `{"box": "<hex>"}` (404 while the account has none). A
 //!   device takes its grant from it.
+//! - `GET /v1/account/keys`: whether the caller's account has keys yet, `{"keys": true|false}`: true once a
+//!   device of the account registered its card. A new phone asks it before it holds any key, to offer "recover or
+//!   link" or "create a key"; the answer says nothing else about the account.
 //! - `PUT /v1/recovery/{method}` `{"envelope": "<hex>"}`: stores the caller's recovery envelope for a method
 //!   (design §7.4): the account root key sealed under a secret the server never sees, signed by the account.
 //! - `GET /v1/recovery/{method}`: the caller's envelope, `{"envelope": "<hex>"}` (404 when it has none). A new
 //!   device signs in, fetches it and opens it with the secret.
+//!
+//! The invite-code routes (`/v1/spaces/{space}/invites`, `/v1/invites/{id}/claim`) come with this router; see
+//! `invites.rs`.
 
 use std::sync::Arc;
 
@@ -84,8 +90,10 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/spaces/{space}/delete", post(delete::<S, A, B>))
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
+        .route("/v1/account/keys", get(has_keys::<S, A, B>))
         .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
-        .with_state(gw)
+        .with_state(gw.clone())
+        .merge(crate::invites::invites_router(gw))
 }
 
 fn keys_refusal(e: &CoreError) -> Response {
@@ -215,6 +223,20 @@ async fn get_box<S: SyncStore, A: Authenticator, B: Bus>(
     match gw.server.account_box(p.tenant, p.account).await {
         Ok(Some(b)) => Json(serde_json::json!({ "box": hex(&b) })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "this account has no account box"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn has_keys<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match gw.server.account_card(p.tenant, p.account).await {
+        Ok(card) => Json(serde_json::json!({ "keys": card.is_some() })).into_response(),
         Err(e) => keys_refusal(&e),
     }
 }

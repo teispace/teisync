@@ -142,7 +142,11 @@ enum Method {
   METHOD_READ_SERIES = 62;
   // DeleteSeriesRequest -> DeleteSeriesReply. Deletes a parent's series for good.
   METHOD_DELETE_SERIES = 63;
-  // 64 and 65 are taken by another change in review.
+  // SealForSpaceRequest -> SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+  // account, for the app to relay. Local: no network.
+  METHOD_SEAL_FOR_SPACE = 64;
+  // OpenSealedRequest -> OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+  METHOD_OPEN_SEALED = 65;
   // LeaveRequest -> LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
   METHOD_LEAVE = 66;
   // SetRoleRequest -> SetRoleReply. Changes a member's role. Needs the network and OpenRequest.api_url.
@@ -150,6 +154,24 @@ enum Method {
   // DeletePrivateSpaceRequest -> DeletePrivateSpaceReply. Deletes a private space for everyone. Needs the network
   // and OpenRequest.api_url.
   METHOD_DELETE_PRIVATE_SPACE = 68;
+  // CreateInviteRequest -> CreateInviteReply. Makes an invite code for a private space (admins only). Needs the
+  // network and OpenRequest.api_url.
+  METHOD_CREATE_INVITE = 69;
+  // InvitesRequest -> InvitesReply. A space's open invitations (admins only). Needs the network.
+  METHOD_INVITES = 70;
+  // RevokeInviteRequest -> RevokeInviteReply. Revokes an invitation (admins only). Needs the network.
+  METHOD_REVOKE_INVITE = 71;
+  // RedeemInviteRequest -> RedeemInviteReply. Claims an invite code for this account. Needs the network.
+  METHOD_REDEEM_INVITE = 72;
+  // AccountHasKeysRequest -> AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+  // Needs the network.
+  METHOD_ACCOUNT_HAS_KEYS = 73;
+  // FrankingRequest -> FrankingReply. The franking of a message this device received (design §7.6). Local.
+  METHOD_FRANKING = 74;
+  // FrankingOpeningKeyRequest -> FrankingOpeningKeyReply. A new opening key for a franked message. Local.
+  METHOD_FRANKING_OPENING_KEY = 75;
+  // FrankingCommitmentRequest -> FrankingCommitmentReply. The commitment to a message under its opening key. Local.
+  METHOD_FRANKING_COMMITMENT = 76;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1047,6 +1069,22 @@ message RecoverReply {
   bytes account_root = 1;
 }
 
+// Asks whether the account a token signs in as already has keys (a device of it registered its card), before this
+// device holds any: on a new phone, offer RECOVER or LINK_REQUEST when it has, and make new keys when it hasn't.
+// The answer reveals nothing else about the account.
+message AccountHasKeysRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
+// The answer.
+message AccountHasKeysReply {
+  // True when the account has keys.
+  bool keys = 1;
+}
+
 // Asks to link this new device to the signed-in account from a device that already holds its keys. The engine
 // keeps the request's secrets until LINK_FINISH or LINK_CANCEL; they never leave it. Fails with NOT_FOUND when the
 // account has no device yet, and with QUOTA past three open requests. A request lapses after five minutes.
@@ -1280,6 +1318,84 @@ message DeletePrivateSpaceRequest {
 
 // The space is deleted.
 message DeletePrivateSpaceReply {}
+
+// Makes an invite code for a private space. Pass the code on any way you like: whoever redeems it first is invited
+// by an admin device of the space, and no one's account id is needed. Only an admin can; a space has at most 20
+// open.
+message CreateInviteRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The role it offers.
+  Role role = 2;
+  // Whether the invitee reads what was written before too.
+  bool history = 3;
+  // How long it stays open, in milliseconds (a minute to 7 days).
+  uint64 ttl_ms = 4;
+}
+
+// The invite code.
+message CreateInviteReply {
+  // The code to pass on, XXXX-XXXX-XXXX-XXXX. Shown once: the server never sees it.
+  string code = 1;
+  // The invitation's id (16 bytes), to list or revoke it.
+  bytes id = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+}
+
+// A space's open invitations, oldest first (admins only).
+message InvitesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The open invitations.
+message InvitesReply {
+  // The invitations.
+  repeated OpenInvite invites = 1;
+}
+
+// An open invitation by code.
+message OpenInvite {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // When it was made (Unix milliseconds).
+  int64 created_ms = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+  // Someone claimed it: it can't be used again.
+  bool claimed = 4;
+}
+
+// Revokes an invitation: a code no one claimed stops working.
+message RevokeInviteRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The invitation's id (16 bytes).
+  bytes id = 2;
+}
+
+// The invitation is revoked.
+message RevokeInviteReply {}
+
+// Redeems an invite code: claims it for this account (once; it then works for no one else). An admin device of the
+// space invites the account as soon as it is online; the invitation then shows in InvitationsReply and
+// AcceptRequest joins. Fails with NOT_FOUND when the code is wrong, lapsed or revoked, and CONFLICT when someone
+// else used it.
+message RedeemInviteRequest {
+  // The code, as typed (case, spaces and dashes don't matter).
+  string code = 1;
+}
+
+// What the code offers.
+message RedeemInviteReply {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The role it offers.
+  Role role = 2;
+  // Whether the account will read what was written before it joined.
+  bool history = 3;
+}
 
 // A local change set, as an app shows it: what it wrote where.
 message LocalChange {
@@ -1521,4 +1637,113 @@ message DeleteSeriesRequest {
 message DeleteSeriesReply {
   // The local change that carries the delete (16 bytes).
   bytes change_id = 1;
+}
+
+// What a sealed payload is for. Both labels are bound into it: it opens only with the same ones.
+message SealPurpose {
+  // The app's label, 1 to 64 printable ASCII characters, such as `myapp/v1/alert` (`teisync/` is the engine's own).
+  // Distinct purposes need distinct labels, neither a prefix of the other.
+  string label = 1;
+  // The signature label, 1 to 64 of `a-z 0-9 . _ -`; empty for the engine's default (`notice`). Set it only to keep
+  // a format that already exists.
+  string sign_label = 2;
+}
+
+// Seals `plaintext` for the current members of a private space under its current key epoch, signed by this
+// account's identity, for the app to relay (a push, an alert) through a server that can't read it. The purpose and
+// `context` (what it is about: a kind, an alert id) are bound as associated data with the space, the epoch and the
+// sender. Layout: epoch (4, big-endian) ‖ sender kid (16) ‖ nonce (24) ‖ XChaCha20-Poly1305 ciphertext ‖ Ed25519
+// signature (64). Fails with NOT_FOUND while this device holds no key for the space, FORBIDDEN once this account
+// was removed from it, INVALID for a bad purpose or a context or plaintext over the limits.
+message SealForSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // What it is for.
+  SealPurpose purpose = 2;
+  // What it is about, at most 1024 bytes; bound as it is, so encode several fields unambiguously.
+  bytes context = 3;
+  // The payload, at most 65,536 bytes.
+  bytes plaintext = 4;
+}
+
+// The sealed payload.
+message SealForSpaceReply {
+  // The plaintext plus 124 bytes.
+  bytes sealed = 1;
+  // The key epoch it was sealed under.
+  uint32 epoch = 2;
+}
+
+// Opens a payload sealed for a private space, with the purpose and context it was sealed with. Its sender must be a
+// member of the space now, by the membership log on this device. Fails with NOT_FOUND when this device holds no key
+// for the epoch it names (sealed before this account joined, or under a rotation that hasn't synced yet), FORBIDDEN
+// when the sender isn't a member, CORRUPT when it doesn't open (another purpose, context or space, or changed on
+// the way) and INVALID when it isn't a sealed payload.
+message OpenSealedRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // What it is for.
+  SealPurpose purpose = 2;
+  // What it is about.
+  bytes context = 3;
+  // The sealed payload.
+  bytes sealed = 4;
+}
+
+// The payload, opened.
+message OpenSealedReply {
+  // What the sender sealed.
+  bytes plaintext = 1;
+  // The sender's account identity key (32 bytes), a member of the space.
+  bytes sender = 2;
+  // The key epoch it was sealed under.
+  uint32 epoch = 3;
+}
+
+// The franking of a message this device received in a private space (design §7.6): the sender's commitment and the
+// server's tag, when the record's collection has a franking field and the server tags the space's kind. A report
+// hands both to the operator with the plaintext and the opening key.
+message FrankingRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The message's record id (16 bytes).
+  bytes record = 2;
+}
+
+// A message's franking.
+message Franked {
+  // The sender's commitment to the plaintext (32 bytes; also in the record's franking field).
+  bytes commitment = 1;
+  // The server's tag binding the commitment to the space, the sender and the record (32 bytes).
+  bytes tag = 2;
+}
+
+// The franking, when the message has one.
+message FrankingReply {
+  // Absent when the record has no franking on this device (not franked, not tagged, or not received yet).
+  Franked franking = 1;
+}
+
+// A new opening key for one franked message: 32 random bytes. The sender keeps it inside the encrypted record, never
+// in the clear.
+message FrankingOpeningKeyRequest {}
+
+// The opening key.
+message FrankingOpeningKeyReply {
+  // 32 bytes.
+  bytes key = 1;
+}
+
+// The sender's commitment to a message, HMAC-SHA256 keyed with its opening key, for the collection's franking field.
+message FrankingCommitmentRequest {
+  // The opening key (32 bytes, from FRANKING_OPENING_KEY).
+  bytes opening_key = 1;
+  // The message's plaintext, as the app will show it in a report.
+  bytes plaintext = 2;
+}
+
+// The commitment.
+message FrankingCommitmentReply {
+  // 32 bytes.
+  bytes commitment = 1;
 }

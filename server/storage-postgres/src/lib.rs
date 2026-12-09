@@ -22,8 +22,8 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
     RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -46,6 +46,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_device_links.sql"),
     include_str!("migrations/0014_file_lifecycle.sql"),
     include_str!("migrations/0015_series.sql"),
+    include_str!("migrations/0016_space_invites.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -258,7 +259,7 @@ fn link_from(r: &Row) -> Result<DeviceLink, StoreError> {
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 13] = [
+const SPACE_TABLES: [&str; 14] = [
     "changes",
     "series",
     "series_deleted",
@@ -271,8 +272,28 @@ const SPACE_TABLES: [&str; 13] = [
     "windows",
     "outbox",
     "blobs",
+    "space_invites",
     "spaces",
 ];
+
+const INVITE_COLUMNS: &str =
+    "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
+
+/// An invitation from a row of [`INVITE_COLUMNS`].
+fn invite_from(r: &Row) -> Result<SpaceInvite, StoreError> {
+    let claimed: Option<Vec<u8>> = r.try_get(8).pg()?;
+    SpaceInvite::from_columns(
+        &r.try_get::<_, Vec<u8>>(0).pg()?,
+        &r.try_get::<_, Vec<u8>>(1).pg()?,
+        &r.try_get::<_, Vec<u8>>(2).pg()?,
+        r.try_get(3).pg()?,
+        r.try_get(4).pg()?,
+        r.try_get(5).pg()?,
+        r.try_get(6).pg()?,
+        r.try_get(7).pg()?,
+        claimed.as_deref(),
+    )
+}
 
 fn member_from(row: &Row) -> Result<Member, StoreError> {
     member_from_at(row, 0)
@@ -1206,6 +1227,105 @@ impl SyncStore for PgStore {
         Ok(n == 1)
     }
 
+    async fn invite_create(&self, t: TenantId, i: SpaceInvite, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &i.space.as_bytes()[..]);
+        // One creator at a time per space, so the count holds.
+        tx.execute("SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE", &[&tb, &sb]).await.pg()?;
+        tx.execute(
+            "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND expires_ms <= $3",
+            &[&tb, &sb, &now_ms],
+        )
+        .await
+        .pg()?;
+        let open: i64 = tx
+            .query_one("SELECT COUNT(*) FROM space_invites WHERE tenant_id = $1 AND space_id = $2", &[&tb, &sb])
+            .await
+            .pg()?
+            .get(0);
+        if open >= i64::from(max_open) {
+            return Ok(false);
+        }
+        let n = tx
+            .execute(
+                "INSERT INTO space_invites
+                   (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+                &[
+                    &tb,
+                    &&i.id[..],
+                    &sb,
+                    &&i.created_by.as_bytes()[..],
+                    &i.created_ms,
+                    &i.expires_ms,
+                    &i64::from(i.epoch),
+                    &i.offer,
+                    &i.escrow,
+                ],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        Ok(n == 1)
+    }
+
+    async fn invite(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<SpaceInvite>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = $1 AND invite_id = $2 AND expires_ms > $3"
+                ),
+                &[&&t.as_bytes()[..], &&id[..], &now_ms],
+            )
+            .await
+            .pg()?
+            .as_ref()
+            .map(invite_from)
+            .transpose()
+    }
+
+    async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now_ms: i64) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE space_invites SET claimed_by = $3
+                 WHERE tenant_id = $1 AND invite_id = $2 AND expires_ms > $4 AND (claimed_by IS NULL OR claimed_by = $3)",
+                &[&&t.as_bytes()[..], &&id[..], &&a.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn invites(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<SpaceInvite>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND expires_ms > $3
+                     ORDER BY created_ms, invite_id"
+                ),
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(invite_from).collect()
+    }
+
+    async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND invite_id = $3",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let client = self.client().await?;
         Ok(client
@@ -1487,6 +1607,7 @@ impl SyncStore for PgStore {
             .execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
             .await
             .pg()?;
+        n += tx.execute("DELETE FROM space_invites WHERE tenant_id = $1 AND claimed_by = $2", &key).await.pg()?;
         if n > 0 {
             insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
         }

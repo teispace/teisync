@@ -241,6 +241,19 @@ final class TeisyncTests: XCTestCase {
         XCTAssertFalse(hasKey)
         let members = try await client.members(space: space)
         XCTAssertTrue(members.isEmpty)
+        // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
+        do {
+            _ = try await client.sealForSpace(space: space, label: "test/v1/alert", plaintext: Data("x".utf8))
+            XCTFail("no key for the space")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
+        do {
+            _ = try await client.openSealed(space: space, label: "test/v1/alert", sealed: Data(count: 200))
+            XCTFail("no key for its epoch")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
         do {
             try await client.addMember(space: space, card: card.card, role: .writer)
             XCTFail("private spaces need apiURL")
@@ -296,6 +309,31 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        do {
+            _ = try await client.accountHasKeys(token: "t")
+            XCTFail("asking needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+
+        // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
+        let k1 = try await client.frankingOpeningKey()
+        XCTAssertEqual(k1.count, 32)
+        let k2 = try await client.frankingOpeningKey()
+        XCTAssertNotEqual(k1, k2)
+        let commitment = try await client.frankingCommitment(
+            openingKey: Data(repeating: 7, count: 32), plaintext: Data("meet at six".utf8))
+        XCTAssertEqual(
+            commitment.map { String(format: "%02x", $0) }.joined(),
+            "d36f2ab48b0735670d11d9f819bd6f2fe7c6a4304050d337432441c7f0f85452")
+        do {
+            _ = try await client.frankingCommitment(openingKey: Data(count: 31), plaintext: Data())
+            XCTFail("an opening key is 32 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        let none = try await client.franking(space: Data(repeating: 1, count: 16), record: Data(repeating: 2, count: 16))
+        XCTAssertNil(none)
 
         client.close()
         var it = heard.makeAsyncIterator()
@@ -318,7 +356,7 @@ final class TeisyncTests: XCTestCase {
         let invitations = try await client.invitations()
         XCTAssertTrue(invitations.isEmpty)
         let card = try await client.accountCard()
-        for attempt in 0..<6 {
+        for attempt in 0..<10 {
             do {
                 switch attempt {
                 case 0: try await client.invite(space: space, card: card.card, role: .reader, history: false)
@@ -326,6 +364,10 @@ final class TeisyncTests: XCTestCase {
                 case 2: try await client.leave(space: space)
                 case 3: try await client.setRole(space: space, identity: card.identity, role: .admin)
                 case 4: try await client.deletePrivateSpace(space: space)
+                case 5: _ = try await client.createInvite(space: space, role: .writer)
+                case 6: _ = try await client.invites(space: space)
+                case 7: try await client.revokeInvite(space: space, id: Data(repeating: 1, count: 16))
+                case 8: _ = try await client.redeemInvite(code: "0000-0000-0000-0000")
                 default: try await client.decline(space: space)
                 }
                 XCTFail("no server")

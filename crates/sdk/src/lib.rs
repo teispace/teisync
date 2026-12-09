@@ -62,7 +62,7 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
-pub use private::AccountDevice;
+pub use private::{AccountDevice, CreatedInvite, OpenInvite, RedeemedInvite};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -80,9 +80,6 @@ pub use transport::WsTransport;
 /// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
 pub const EVENT_BUFFER: usize = 256;
 
-/// How often answering an invitation waits for the log to catch up and signs again (100 ms, doubling).
-#[cfg(feature = "private")]
-const ANSWER_RETRIES: u32 = 5;
 pub use transport::{BoxFuture, Link, Transport};
 
 /// Message franking (design §7.6): a sender writes a fresh [`franking::opening_key`] into the encrypted record and
@@ -94,10 +91,14 @@ pub mod franking {
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
-    pub use teisync_client::Invitation;
+    pub use teisync_client::{Invitation, Unsealed};
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
+    pub use teisync_crypto::notice::{
+        DEFAULT_SIGN_LABEL, MAX_CONTEXT, MAX_PLAINTEXT, NoticeHeader, NoticeKey, OVERHEAD, SealPurpose, notice_header,
+        open_notice_with,
+    };
     pub use teisync_crypto::recovery::RecoveryCode;
     /// Reads and writes.
     pub const ROLE_WRITER: u16 = 2;
@@ -112,6 +113,15 @@ pub mod keys {
 #[cfg(feature = "private")]
 pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Result<keys::AccountKeys, Error> {
     private::recover(url, token, code).await
+}
+
+/// Whether the signed-in account already has keys (a device of it registered its card), asked at `url` with the
+/// app's `token` before this device holds any key: on a new phone, `true` means offer recovery
+/// ([`recover`]) or a link from another device ([`link_request`]), `false` means make new keys
+/// ([`keys::AccountKeys::generate`]). Needs the network; the answer reveals nothing else about the account.
+#[cfg(feature = "private")]
+pub async fn account_has_keys(url: &str, token: &str) -> Result<bool, Error> {
+    private::account_has_keys(url, token).await
 }
 
 /// Asks to link this new device to the signed-in account from a device that already holds its keys (design §7.4):
@@ -162,7 +172,8 @@ impl Error {
             Self::Store(e) | Self::Keys(KeysError::Store(e)) => e.kind(),
             Self::NoRuntime => ErrorKind::Internal,
             Self::Keys(KeysError::Crypto(e)) => e.kind(),
-            Self::Keys(KeysError::OtherAccount) => ErrorKind::Forbidden,
+            Self::Keys(KeysError::OtherAccount | KeysError::NotMember) => ErrorKind::Forbidden,
+            Self::Keys(KeysError::NoKey) => ErrorKind::NotFound,
             Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
             Self::Network(_) => ErrorKind::Retry,
             Self::Server { kind: Some(kind), .. } => *kind,
@@ -303,6 +314,8 @@ pub(crate) enum Cmd {
 struct Ring {
     inner: Arc<teisync_client::StoreKeyring>,
     changed: Arc<tokio::sync::Notify>,
+    /// Counts key events received, so a membership change that met a conflict knows when the log moved here.
+    received: Arc<watch::Sender<u64>>,
 }
 
 impl teisync_client::Keyring for Ring {
@@ -329,6 +342,7 @@ impl teisync_client::Keyring for Ring {
         if changed {
             self.changed.notify_one();
         }
+        self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
     }
 }
@@ -369,6 +383,7 @@ impl Client {
         });
         let seed = u64::from_le_bytes(store.device_id().as_bytes()[..8].try_into().unwrap_or_default());
         let keys_changed = Arc::new(tokio::sync::Notify::new());
+        let received = Arc::new(watch::channel(0u64).0);
         let ring = match &config.account {
             Some(a) => Some(Arc::new(teisync_client::StoreKeyring::open(&mut store, a.clone())?)),
             None => None,
@@ -378,7 +393,11 @@ impl Client {
         let (status_tx, status) = watch::channel(SyncStatus::Stopped);
         let mut engine = teisync_client::SyncEngine::new(seed);
         if let Some(r) = &ring {
-            engine = engine.with_keyring(Arc::new(Ring { inner: r.clone(), changed: keys_changed.clone() }));
+            engine = engine.with_keyring(Arc::new(Ring {
+                inner: r.clone(),
+                changed: keys_changed.clone(),
+                received: received.clone(),
+            }));
         }
         let (eph_tx, _) = broadcast::channel(EVENT_BUFFER);
         let presence = ephemeral::Presence::default();
@@ -402,9 +421,10 @@ impl Client {
                     store: store.clone(),
                     clock: config.clock.clone(),
                     cmds: cmds.clone(),
-                    changed: keys_changed,
+                    changed: keys_changed.clone(),
+                    received,
                 })?);
-                rt.spawn(k.clone().run());
+                rt.spawn(private::Keys::run(Arc::downgrade(&k), keys_changed, status.clone()));
                 Some(k)
             }
             _ => None,
@@ -625,6 +645,52 @@ impl Client {
         Ok(self.ring()?.current(space).is_some())
     }
 
+    /// Seals `plaintext` for the current members of the private space `space`, signed by this account, for the
+    /// app to relay (a push, an alert) through a server that can't read it. `purpose` names what it is for and
+    /// `context` what it is about (a kind, an alert id); both are bound as associated data, so the payload opens
+    /// only with the same ones, in the same space. Sealed under the space's current epoch: a member removed before
+    /// can't open it. Local and offline: no network. At most [`keys::MAX_PLAINTEXT`] bytes, plus
+    /// [`keys::OVERHEAD`].
+    ///
+    /// Fails with [`ErrorKind::NotFound`] while this device holds no key for the space (or a rotation it posted
+    /// waits to be applied), and [`ErrorKind::Forbidden`] once this account was removed from it.
+    pub fn seal_for_space(
+        &self,
+        space: SpaceId,
+        purpose: &keys::SealPurpose<'_>,
+        context: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        Ok(self.ring()?.seal_for_space(space, purpose, context, plaintext)?)
+    }
+
+    /// Opens a payload sealed with [`Client::seal_for_space`] for `space`, with the same `purpose` and `context`,
+    /// and says who sealed it. The sender must be a member of the space now, by its membership log on this device.
+    ///
+    /// Fails with [`ErrorKind::NotFound`] when this device holds no key for the epoch it names (sealed before this
+    /// account joined, or under a rotation that hasn't synced yet), [`ErrorKind::Forbidden`] when the sender isn't a
+    /// member, [`ErrorKind::Corrupt`] when it doesn't open (another purpose, context or space, or changed on the
+    /// way) and [`ErrorKind::Invalid`] when it isn't a sealed payload.
+    pub fn open_sealed(
+        &self,
+        space: SpaceId,
+        purpose: &keys::SealPurpose<'_>,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> Result<keys::Unsealed, Error> {
+        Ok(self.ring()?.open_sealed(space, purpose, context, sealed)?)
+    }
+
+    /// The notice keys of the newest `max_epochs` epochs of `space` this device holds, newest first, for a host
+    /// that opens [`Client::seal_for_space`] payloads where the client doesn't run (a notification extension):
+    /// [`keys::open_notice_with`] opens them with the sender's identity from [`Client::members`]. A notice key opens
+    /// notices of its space and epoch and nothing else (design §6.7). Export again after the space's keys change,
+    /// keep them only where the app and its extensions read them, and delete them when the account leaves the space.
+    /// Empty while this device holds no key for the space.
+    pub fn notice_keys(&self, space: SpaceId, max_epochs: usize) -> Result<Vec<keys::NoticeKey>, Error> {
+        Ok(self.ring()?.notice_keys(space, max_epochs))
+    }
+
     #[cfg(feature = "private")]
     /// Stores this account's root key on the server sealed under `code` (design §7.4), so a new device can get
     /// the account back with [`recover`]. Show the code once ([`keys::RecoveryCode::display`]) and never keep it;
@@ -666,12 +732,12 @@ impl Client {
 
     /// Adds the account of `card` to `space` with `role` ([`keys::ROLE_ADMIN`], [`keys::ROLE_WRITER`] or
     /// [`keys::ROLE_READER`]) and gives it every key this device holds for the space, so it reads the history
-    /// too. Only an admin can. Fails with a conflict when another admin changed the members first; try again
-    /// once their change has synced.
+    /// too. Only an admin can. When another admin changed the members first, it catches up with their change and
+    /// adds on top of it (see [`Client::leave`] for how long it waits).
     #[cfg(feature = "private")]
     pub async fn add_member(&self, space: SpaceId, card: &keys::AccountCard, role: u16) -> Result<(), Error> {
-        let events = self.ring()?.add_events(space, card, role)?;
-        self.keys()?.post(space, events).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.add_events(space, card, role)?)).await
     }
 
     /// Adds an account by its id: looks its card up on the server, then [`Client::add_member`].
@@ -685,8 +751,8 @@ impl Client {
     /// members receive. The removed account keeps what it could already read, and can't read anything new.
     #[cfg(feature = "private")]
     pub async fn remove_member(&self, space: SpaceId, member: keys::SignPublic) -> Result<(), Error> {
-        let events = self.ring()?.remove_events(space, member)?;
-        self.keys()?.post(space, events).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.remove_events(space, member)?)).await
     }
 
     /// Invites the account of `card` to `space` with `role`. It joins only when it accepts
@@ -701,8 +767,8 @@ impl Client {
         role: u16,
         history: bool,
     ) -> Result<(), Error> {
-        let events = self.ring()?.invite_events(space, card, role, history)?;
-        self.keys()?.post(space, events).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.invite_events(space, card, role, history)?)).await
     }
 
     /// Invites an account by its id (see [`Client::invite`]).
@@ -728,34 +794,52 @@ impl Client {
     /// Accepts the invitation to `space`: this account becomes a member and the space syncs. Needs the network.
     #[cfg(feature = "private")]
     pub async fn accept(&self, space: SpaceId) -> Result<(), Error> {
-        self.answer(space, true).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.answer_events(space, true, self.clock.0.now_ms())?)).await
+    }
+
+    /// Makes an invite code for `space`, open for `ttl` (a minute to 7 days), offering `role` (with `history`,
+    /// what was written before too). Pass the code on any way you like: whoever redeems it first
+    /// ([`Client::redeem_invite`]) is invited by an admin device of the space, which needs no one's account id.
+    /// Only an admin can; a space has at most 20 open. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn create_invite(
+        &self,
+        space: SpaceId,
+        role: u16,
+        history: bool,
+        ttl: std::time::Duration,
+    ) -> Result<CreatedInvite, Error> {
+        self.keys()?.create_invite(space, role, history, ttl).await
+    }
+
+    /// The open invitations of `space`, oldest first (admins only). Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn invites(&self, space: SpaceId) -> Result<Vec<OpenInvite>, Error> {
+        self.keys()?.invites(space).await
+    }
+
+    /// Revokes an invitation by its id ([`CreatedInvite::id`], [`OpenInvite::id`]); a code no one claimed stops working. Needs the
+    /// network.
+    #[cfg(feature = "private")]
+    pub async fn revoke_invite(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        self.keys()?.revoke_invite(space, id).await
+    }
+
+    /// Redeems an invite code: claims it for this account (once; it then works for no one else) and returns what
+    /// it offers. An admin device of the space invites the account as soon as it is online; the invitation then
+    /// shows in [`Client::invitations`] and [`Client::accept`] joins. Fails with 404 when the code is wrong, lapsed
+    /// or revoked, and 409 when someone else used it. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn redeem_invite(&self, code: &str) -> Result<RedeemedInvite, Error> {
+        self.keys()?.redeem(code).await
     }
 
     /// Declines the invitation to `space`. Needs the network.
     #[cfg(feature = "private")]
     pub async fn decline(&self, space: SpaceId) -> Result<(), Error> {
-        self.answer(space, false).await
-    }
-
-    /// Answers an invitation. The answer is signed on the log as this device has it; when the log moved on first
-    /// (409: an entry the inviter posted with the invitation, such as the binding of this account's ML-KEM key,
-    /// or another admin's change, is still on its way here), it waits for the sync connection to bring it and
-    /// signs again, a few times over about three seconds.
-    #[cfg(feature = "private")]
-    async fn answer(&self, space: SpaceId, accept: bool) -> Result<(), Error> {
-        let mut wait = std::time::Duration::from_millis(100);
-        for _ in 0..ANSWER_RETRIES {
-            let events = self.ring()?.answer_events(space, accept, self.clock.0.now_ms())?;
-            match self.keys()?.post(space, events).await {
-                Err(Error::Server { status: 409, .. }) => {
-                    tokio::time::sleep(wait).await;
-                    wait *= 2;
-                }
-                other => return other,
-            }
-        }
-        let events = self.ring()?.answer_events(space, accept, self.clock.0.now_ms())?;
-        self.keys()?.post(space, events).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.answer_events(space, false, self.clock.0.now_ms())?)).await
     }
 
     /// This account's devices as the server lists them, oldest first, revoked ones included (each certificate
@@ -821,20 +905,25 @@ impl Client {
     /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
     /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
     /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
-    /// member deletes it instead ([`Client::delete_private_space`]). Needs the network. Fails with a conflict when
-    /// the members changed first; try again once the change has synced.
+    /// member deletes it instead ([`Client::delete_private_space`]). Needs the network.
+    ///
+    /// Like every membership change here (adding, removing, inviting, answering an invitation, roles, deleting), it
+    /// is built from this device's copy of the space's membership log. When the log moved on first (someone else's
+    /// change, or the epoch that came with an invitation), the client waits for what it missed on the sync
+    /// connection and builds the change again on the new head; it fails as building does when the change is no
+    /// longer valid there, and with a conflict only when it couldn't catch up within ten seconds (offline, say).
     #[cfg(feature = "private")]
     pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
-        let events = self.ring()?.leave_events(space)?;
-        self.keys()?.post(space, events).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.leave_events(space)?)).await
     }
 
     /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or
     /// changes a writer to a reader. Only an admin can, and the space must keep an admin. Needs the network.
     #[cfg(feature = "private")]
     pub async fn set_role(&self, space: SpaceId, member: keys::SignPublic, role: u16) -> Result<(), Error> {
-        let events = self.ring()?.set_role_events(space, member, role)?;
-        self.keys()?.post(space, events).await
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.set_role_events(space, member, role)?)).await
     }
 
     /// Gives a member (by its account id) a new role (see [`Client::set_role`]).

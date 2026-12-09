@@ -11,8 +11,8 @@ use teisync_storage::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
     OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -237,6 +237,26 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn link_delete(&self, t: TenantId, a: AccountId, id: [u8; 16]) -> Result<bool, StoreError> {
         timed("link_delete", self.0.link_delete(t, a, id)).await
+    }
+
+    async fn invite_create(&self, t: TenantId, i: SpaceInvite, max: u32, now: i64) -> Result<bool, StoreError> {
+        timed("invite_create", self.0.invite_create(t, i, max, now)).await
+    }
+
+    async fn invite(&self, t: TenantId, id: [u8; 16], now: i64) -> Result<Option<SpaceInvite>, StoreError> {
+        timed("invite", self.0.invite(t, id, now)).await
+    }
+
+    async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now: i64) -> Result<bool, StoreError> {
+        timed("invite_claim", self.0.invite_claim(t, id, a, now)).await
+    }
+
+    async fn invites(&self, t: TenantId, s: SpaceId, now: i64) -> Result<Vec<SpaceInvite>, StoreError> {
+        timed("invites", self.0.invites(t, s, now)).await
+    }
+
+    async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("invite_delete", self.0.invite_delete(t, s, id)).await
     }
 
     async fn recovery_set(

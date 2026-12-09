@@ -278,6 +278,33 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     assert!(roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer), "{roles:?}");
     eventually("bob gets the key", || has_key(&bob));
 
+    // A payload sealed for the space's members opens for Bob with the same purpose and context, and names Alice.
+    let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
+    let seal = |e: &Engine, context: &[u8], plaintext: &[u8]| {
+        let req = pb::SealForSpaceRequest {
+            space: space.clone(),
+            purpose: purpose.clone(),
+            context: context.to_vec(),
+            plaintext: plaintext.to_vec(),
+        };
+        e.ok::<pb::SealForSpaceReply>(Method::SealForSpace, &req)
+    };
+    let open = |e: &Engine, context: &[u8], sealed: &[u8]| {
+        let req = pb::OpenSealedRequest {
+            space: space.clone(),
+            purpose: purpose.clone(),
+            context: context.to_vec(),
+            sealed: sealed.to_vec(),
+        };
+        e.call::<pb::OpenSealedReply>(Method::OpenSealed, &req)
+    };
+    let sealed = seal(&alice, b"r1", b"flat tyre");
+    assert_eq!((sealed.epoch, sealed.sealed.len()), (0, 9 + 124));
+    let opened = open(&bob, b"r1", &sealed.sealed).unwrap();
+    let alice_identity = alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
+    assert_eq!((opened.plaintext.as_slice(), &opened.sender), (&b"flat tyre"[..], &alice_identity.identity));
+    assert_eq!(open(&bob, b"r2", &sealed.sealed).unwrap_err().code(), ErrorCode::Corrupt, "another context");
+
     // Cards: Bob reads Alice's from the server and it matches the one her device makes.
     let own = alice.ok::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default());
     let looked_up =
@@ -299,10 +326,30 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
     assert_eq!(members(&alice).len(), 1);
+    // Sealed under the new epoch once the removal's events are applied here (until then nothing is sealed with the
+    // old one): Bob holds no key for it.
+    let seal_req = pb::SealForSpaceRequest {
+        space: space.clone(),
+        purpose: purpose.clone(),
+        context: b"r3".to_vec(),
+        plaintext: b"regroup".to_vec(),
+    };
+    let mut sealed = pb::SealForSpaceReply::default();
+    eventually("alice seals under the new epoch", || match alice.call(Method::SealForSpace, &seal_req) {
+        Ok(r) => {
+            sealed = r;
+            true
+        }
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("seal: {e:?}"),
+    });
+    assert_eq!(sealed.epoch, 1);
+    assert_eq!(open(&bob, b"r3", &sealed.sealed).unwrap_err().code(), ErrorCode::NotFound);
     // The last member can't leave; she deletes the space instead, and the server erases it.
     let leave = pb::LeaveRequest { space: space.clone() };
     assert!(alice.call::<pb::LeaveReply>(Method::Leave, &leave).is_err());
     let delete = pb::DeletePrivateSpaceRequest { space: space.clone() };
+    // Her log may be a step behind until the removal's own events have synced back: the engine catches up itself.
     let _: pb::DeletePrivateSpaceReply = alice.ok(Method::DeletePrivateSpace, &delete);
     assert!(alice.call::<pb::DeletePrivateSpaceReply>(Method::DeletePrivateSpace, &delete).is_err(), "gone");
 
@@ -379,6 +426,28 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     eventually("bob is invited again", || invitations().iter().any(|i| i.space == party));
     let _: pb::DeclineReply = bob.ok(Method::Decline, &pb::DeclineRequest { space: party.clone() });
     eventually("the declined invitation goes", || invitations().iter().all(|i| i.space != party));
+    // Invite codes: Alice makes one for the trip; Bob redeems it, her device invites him, he accepts. She revokes
+    // a second one.
+    let request =
+        pb::CreateInviteRequest { space: trip.clone(), role: pb::Role::Reader.into(), history: false, ttl_ms: 600_000 };
+    let made = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &request);
+    assert_eq!((made.code.len(), made.id.len()), (19, 16));
+    let open_ones = alice.ok::<pb::InvitesReply>(Method::Invites, &pb::InvitesRequest { space: trip.clone() }).invites;
+    assert_eq!((open_ones.len(), open_ones[0].id.as_slice(), open_ones[0].claimed), (1, made.id.as_slice(), false));
+    let redeemed = bob.ok::<pb::RedeemInviteReply>(Method::RedeemInvite, &pb::RedeemInviteRequest { code: made.code });
+    assert_eq!(
+        (redeemed.space.as_slice(), redeemed.role(), redeemed.history),
+        (trip.as_slice(), pb::Role::Reader, false)
+    );
+    eventually("bob is invited by code", || invitations().iter().any(|i| i.space == trip));
+    // The invitation starts a new epoch, which may not have synced yet: the engine catches up and accepts.
+    let _: pb::AcceptReply = bob.ok(Method::Accept, &pb::AcceptRequest { space: trip.clone() });
+    eventually("bob is back in the trip", || trip_members().len() == 2);
+    let second = alice.ok::<pb::CreateInviteReply>(Method::CreateInvite, &request);
+    let revoke = pb::RevokeInviteRequest { space: trip.clone(), id: second.id };
+    let _: pb::RevokeInviteReply = alice.ok(Method::RevokeInvite, &revoke);
+    let late = pb::RedeemInviteRequest { code: second.code };
+    assert!(bob.call::<pb::RedeemInviteReply>(Method::RedeemInvite, &late).is_err(), "revoked");
 
     // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
     let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;
@@ -391,6 +460,16 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     );
     let unsaved = pb::RecoverRequest { token: token("bob"), ..recover };
     assert_eq!(bob.call::<pb::RecoverReply>(Method::Recover, &unsaved).unwrap_err().code(), ErrorCode::NotFound);
+    // A new phone asks whether the account has keys before it holds one: Alice's has, a fresh account's hasn't.
+    let has = |who: &str| {
+        bob.ok::<pb::AccountHasKeysReply>(
+            Method::AccountHasKeys,
+            &pb::AccountHasKeysRequest { token: token(who), url: String::new() },
+        )
+        .keys
+    };
+    assert!(has("alice"), "alice's devices registered her card");
+    assert!(!has("nobody-yet"), "an account no device registered has no keys");
 
     // Everything synced: the outbox drains and nothing was refused or quarantined.
     eventually("alice's outbox drains", || {
@@ -467,4 +546,98 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     let revoked: Vec<_> = devices.iter().filter(|d| d.revoked_ms.is_some()).map(|d| d.device.clone()).collect();
     assert_eq!(revoked, vec![c2.1.clone()]);
     assert!(devices.iter().all(|d| d.created_ms > 0));
+}
+
+const FRANKED: &str = r#"
+version = 1
+[collections.message]
+id = 1
+[collections.message.fields]
+body       = { tag = 1, type = "text" }
+opening    = { tag = 2, type = "bytes" }
+commitment = { tag = 3, type = "bytes", franking = true }
+"#;
+const FRANKING_SECRET: &str = "a franking secret of at least 32 bytes, shared";
+
+#[test]
+fn the_c_abi_franks_a_message_and_reads_its_tag() {
+    use teisync_crypto::franking::{tag, verify_report};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let extra = "[franking]\nspace_kinds = [\"chat\"]\n";
+    let env = [("TEISYNC_FRANKING_SECRET", FRANKING_SECRET)];
+    let server = rt.block_on(common::start_with(FRANKED, &common::Options { extra, env: &env, ..Default::default() }));
+    let addr = server.addr.clone();
+    let open = |who: &str, root: u8| {
+        Engine::open(&pb::OpenRequest {
+            schema: FRANKED.into(),
+            path: server.dir.join(format!("{who}.db")).display().to_string(),
+            token: token(who),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            account_root: vec![root; 32],
+            ..Default::default()
+        })
+    };
+    let (ana, ben) = (open("ana", 0xa2), open("ben", 0xb2));
+    for e in [&ana, &ben] {
+        let _: pb::StartReply = e.ok(Method::Start, &pb::StartRequest {});
+    }
+    let tenant: teisync_foundation::TenantId = TENANT.parse().unwrap();
+    let account = |who: &str| teisync_auth::account_id(tenant, "https://auth.test", who);
+
+    // Ana makes a chat and adds Ben (his card reaches the server once his device registers).
+    let chat = ana
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "chat".into() },
+        )
+        .space;
+    let has_key =
+        |e: &Engine| e.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: chat.clone() }).has_key;
+    eventually("ana holds the key", || has_key(&ana));
+    let add = pb::AddMemberRequest {
+        space: chat.clone(),
+        who: Some(add_member_request::Who::Account(account("ben").as_bytes().to_vec())),
+        role: pb::Role::Writer.into(),
+    };
+    eventually("ben is added", || match ana.call::<pb::AddMemberReply>(Method::AddMember, &add) {
+        Ok(_) => true,
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("add: {e:?}"),
+    });
+    eventually("ben gets the key", || has_key(&ben));
+
+    // Ana sends a franked message: a fresh opening key inside the record, the commitment in the franking field.
+    let text = "meet me at the pass at six";
+    let opening =
+        ana.ok::<pb::FrankingOpeningKeyReply>(Method::FrankingOpeningKey, &pb::FrankingOpeningKeyRequest {}).key;
+    let commit = pb::FrankingCommitmentRequest { opening_key: opening.clone(), plaintext: text.as_bytes().to_vec() };
+    let commitment = ana.ok::<pb::FrankingCommitmentReply>(Method::FrankingCommitment, &commit).commitment;
+    let create = pb::write_op::Op::Create(pb::write_op::Create {
+        collection: "message".into(),
+        id: vec![],
+        fields: [
+            ("body".to_owned(), Value::from(text).into()),
+            ("opening".to_owned(), Value::Bytes(opening.clone()).into()),
+            ("commitment".to_owned(), Value::Bytes(commitment.clone()).into()),
+        ]
+        .into(),
+    });
+    let write = pb::WriteRequest { space: chat.clone(), ops: vec![pb::WriteOp { op: Some(create) }], mutation: None };
+    let msg = ana.ok::<pb::WriteReply>(Method::Write, &write).created.remove(0);
+
+    // Ben receives it with the server's tag, and the operator's check of his report holds for Ana.
+    let franking = pb::FrankingRequest { space: chat.clone(), record: msg.clone() };
+    eventually("ben has the tag", || ben.ok::<pb::FrankingReply>(Method::Franking, &franking).franking.is_some());
+    let f = ben.ok::<pb::FrankingReply>(Method::Franking, &franking).franking.unwrap();
+    assert_eq!(f.commitment, commitment);
+    let (space, record) =
+        (SpaceId::from_bytes(chat.clone().try_into().unwrap()), teisync::RecordId::from_bytes(msg.try_into().unwrap()));
+    let (c, t): ([u8; 32], [u8; 32]) = (f.commitment.try_into().unwrap(), f.tag.try_into().unwrap());
+    let secret = FRANKING_SECRET.as_bytes();
+    assert_eq!(t, tag(secret, &c, space, account("ana"), record), "the server stamped it");
+    let k: [u8; 32] = opening.try_into().unwrap();
+    assert!(verify_report(secret, text.as_bytes(), &k, &c, space, account("ana"), record, &t));
+    assert!(!verify_report(secret, text.as_bytes(), &k, &c, space, account("ben"), record, &t), "nobody else");
 }

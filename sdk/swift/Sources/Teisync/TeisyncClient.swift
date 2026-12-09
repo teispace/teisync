@@ -29,6 +29,12 @@ public typealias SpaceGrant = Teisync_Client_V1_SpaceGrant
 public typealias SpaceMode = Teisync_Client_V1_SpaceMode
 public typealias SpaceStatus = Teisync_Client_V1_SpaceStatus
 public typealias Invitation = Teisync_Client_V1_Invitation
+/// An invite code an admin made: `code` to pass on, `id` to list or revoke it, `expiresMs`.
+public typealias CreatedInvite = Teisync_Client_V1_CreateInviteReply
+/// An open invitation by code.
+public typealias OpenInvite = Teisync_Client_V1_OpenInvite
+/// What a redeemed invite code offers: `space`, `role`, `history`.
+public typealias RedeemedInvite = Teisync_Client_V1_RedeemInviteReply
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
@@ -38,6 +44,8 @@ public typealias PendingLink = Teisync_Client_V1_PendingLink
 public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 /// A series read: the points of each chunk in the range (`parts`), and `more` when the limit cut it short.
 public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
+/// A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`.
+public typealias Unsealed = Teisync_Client_V1_OpenSealedReply
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -801,6 +809,17 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.accountRoot
     }
 
+    /// Whether the account `token` signs in as already has keys (a device of it registered its card), asked at `url`
+    /// (nil for `apiURL`) before this device holds any: on a new phone, offer `recover(code:token:url:)` or
+    /// `linkRequest(token:url:)` when it has, and make new keys when it hasn't. Reveals nothing else.
+    public func accountHasKeys(token: String, url: String? = nil) async throws -> Bool {
+        var req = Teisync_Client_V1_AccountHasKeysRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_AccountHasKeysReply = try await call(.accountHasKeys, req)
+        return reply.keys
+    }
+
     // MARK: Devices
 
     /// Asks, on a new device, to link it to the account `token` signs in as, from a device that already holds the
@@ -910,6 +929,71 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         let reply: Teisync_Client_V1_HasKeyReply = try await call(.hasKey, req)
         return reply.hasKey_p
+    }
+
+    // MARK: Franking
+
+    /// The franking of a message this device received in a private space (design §7.6): the sender's commitment and
+    /// the server's tag (32 bytes each), when the record's collection has a franking field and the server tags the
+    /// space's kind; nil otherwise. A report hands both to the operator with the plaintext and the opening key.
+    public func franking(space: Data, record: Data) async throws -> (commitment: Data, tag: Data)? {
+        var req = Teisync_Client_V1_FrankingRequest()
+        req.space = space
+        req.record = record
+        let reply: Teisync_Client_V1_FrankingReply = try await call(.franking, req)
+        return reply.hasFranking ? (reply.franking.commitment, reply.franking.tag) : nil
+    }
+
+    /// A new opening key for one franked message (32 random bytes). Keep it inside the encrypted record, never in
+    /// the clear.
+    public func frankingOpeningKey() async throws -> Data {
+        let reply: Teisync_Client_V1_FrankingOpeningKeyReply =
+            try await call(.frankingOpeningKey, Teisync_Client_V1_FrankingOpeningKeyRequest())
+        return reply.key
+    }
+
+    /// The commitment to a message's `plaintext` under its `openingKey` (HMAC-SHA256, 32 bytes), for the collection's
+    /// franking field. Throws `.invalid` unless the key is 32 bytes.
+    public func frankingCommitment(openingKey: Data, plaintext: Data) async throws -> Data {
+        var req = Teisync_Client_V1_FrankingCommitmentRequest()
+        req.openingKey = openingKey
+        req.plaintext = plaintext
+        let reply: Teisync_Client_V1_FrankingCommitmentReply = try await call(.frankingCommitment, req)
+        return reply.commitment
+    }
+
+    /// Seals `plaintext` for the current members of the private space `space`, signed by this account, for the app
+    /// to relay (a push, an alert) through a server that can't read it. `label` names what it is for (1 to 64
+    /// printable ASCII characters, such as `myapp/v1/alert`) and `context` what it is about (a kind, an alert id);
+    /// both are bound into it, so it opens only with the same ones, in the same space. Leave `signLabel` empty
+    /// unless an existing format needs one. Local: no network. Throws `.notFound` while this device holds no key
+    /// for the space and `.forbidden` once this account was removed from it.
+    public func sealForSpace(
+        space: Data, label: String, context: Data = Data(), plaintext: Data, signLabel: String = ""
+    ) async throws -> Data {
+        var req = Teisync_Client_V1_SealForSpaceRequest()
+        req.space = space
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.plaintext = plaintext
+        let reply: Teisync_Client_V1_SealForSpaceReply = try await call(.sealForSpace, req)
+        return reply.sealed
+    }
+
+    /// Opens a payload sealed with `sealForSpace` for `space`, with the same `label`, `context` and `signLabel`,
+    /// and says who sealed it. The sender must be a member of the space now. Throws `.notFound` without a key for
+    /// the epoch it names, `.forbidden` when the sender isn't a member and `.corrupt` when it doesn't open.
+    public func openSealed(
+        space: Data, label: String, context: Data = Data(), sealed: Data, signLabel: String = ""
+    ) async throws -> Unsealed {
+        var req = Teisync_Client_V1_OpenSealedRequest()
+        req.space = space
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.sealed = sealed
+        return try await call(.openSealed, req)
     }
 
     /// Creates an end-to-end encrypted space of the app-defined `kind`, with this account as its only member and
@@ -1044,6 +1128,47 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_DeletePrivateSpaceRequest()
         req.space = space
         let _: Teisync_Client_V1_DeletePrivateSpaceReply = try await call(.deletePrivateSpace, req)
+    }
+
+    /// Makes an invite code for `space`, open for `ttlMs` (a minute to 7 days; 2 days by default), offering
+    /// `role` (with `history`, what was written before too). Pass the code on any way you like: whoever redeems it
+    /// first is invited by an admin device of the space, and no one's account id is needed. Only an admin can; a
+    /// space has at most 20 open. Needs the network.
+    public func createInvite(
+        space: Data, role: Role = .writer, history: Bool = false, ttlMs: UInt64 = 2 * 24 * 3600 * 1000
+    ) async throws -> CreatedInvite {
+        var req = Teisync_Client_V1_CreateInviteRequest()
+        req.space = space
+        req.role = role
+        req.history = history
+        req.ttlMs = ttlMs
+        return try await call(.createInvite, req)
+    }
+
+    /// The open invitations of `space`, oldest first (admins only). Needs the network.
+    public func invites(space: Data) async throws -> [OpenInvite] {
+        var req = Teisync_Client_V1_InvitesRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_InvitesReply = try await call(.invites, req)
+        return reply.invites
+    }
+
+    /// Revokes an invitation by its id: a code no one claimed stops working. Needs the network.
+    public func revokeInvite(space: Data, id: Data) async throws {
+        var req = Teisync_Client_V1_RevokeInviteRequest()
+        req.space = space
+        req.id = id
+        let _: Teisync_Client_V1_RevokeInviteReply = try await call(.revokeInvite, req)
+    }
+
+    /// Redeems an invite code (case, spaces and dashes don't matter): claims it for this account, once, and says
+    /// what it offers. An admin device of the space invites the account as soon as it is online; the invitation
+    /// then shows in `invitations()` and `accept(space:)` joins. Fails with `.notFound` when the code is wrong,
+    /// lapsed or revoked, and `.conflict` when someone else used it. Needs the network.
+    public func redeemInvite(code: String) async throws -> RedeemedInvite {
+        var req = Teisync_Client_V1_RedeemInviteRequest()
+        req.code = code
+        return try await call(.redeemInvite, req)
     }
 
     // MARK: Outbox

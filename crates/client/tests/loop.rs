@@ -275,6 +275,38 @@ fn a_change_refused_for_now_goes_up_again_on_its_own() {
     assert!((2..=5).contains(&sent), "backed off: {sent} pushes");
 }
 
+/// A host that ticks only when the engine asks (`next_tick_ms`) misses nothing: the refused change goes up again
+/// on time, pings go out, and a stopped engine names no deadline at all.
+#[test]
+fn a_host_that_ticks_only_at_deadlines_misses_nothing() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { later_until: 20_000, ..Server::default() };
+    let mut devs = vec![device(&clock, 5)];
+    assert_eq!(devs[0].engine.next_tick_ms(), None, "stopped: nothing is due");
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    assert_eq!(devs[0].engine.next_tick_ms(), Some(31_000), "live and idle: the next ping");
+    devs[0].store.write(space, |w| w.create("note", [("body", "early".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_000);
+    assert_eq!(devs[0].engine.next_tick_ms(), Some(3_000), "refused for now: due again after 2 s");
+
+    let mut ticks = 0;
+    while !devs[0].store.pending(space, 10).unwrap().is_empty() {
+        let now = devs[0].engine.next_tick_ms().unwrap();
+        assert!(now <= 40_000, "the change never went up");
+        let d = &mut devs[0];
+        let acts = d.engine.handle(&mut d.store, now, Event::Tick).unwrap();
+        ticks += 1;
+        run(&mut devs, &mut server, 0, acts, now);
+        settle(&mut devs, &mut server, now);
+    }
+    assert!((2..=5).contains(&ticks), "{ticks} ticks");
+
+    let d = &mut devs[0];
+    d.engine.handle(&mut d.store, 40_000, Event::Stop).unwrap();
+    assert_eq!(d.engine.next_tick_ms(), None, "stopped again");
+}
+
 #[test]
 fn a_server_asking_to_wait_is_obeyed() {
     let clock = Arc::new(AtomicU64::new(1_000));

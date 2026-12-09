@@ -484,6 +484,21 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
     assert!(!has.has_key);
     let members = e.call::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).unwrap();
     assert_eq!(members.members, Vec::new());
+    // Sealing for a space needs its key; opening needs a sealed payload and the key of the epoch it names.
+    let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
+    let seal = pb::SealForSpaceRequest {
+        space: space.clone(),
+        purpose: purpose.clone(),
+        context: b"r1".to_vec(),
+        plaintext: b"x".to_vec(),
+    };
+    assert_eq!(e.call::<pb::SealForSpaceReply>(Method::SealForSpace, &seal).unwrap_err().code(), ErrorCode::NotFound);
+    let open = |sealed: Vec<u8>| {
+        let req = pb::OpenSealedRequest { space: space.clone(), purpose: purpose.clone(), context: vec![], sealed };
+        e.call::<pb::OpenSealedReply>(Method::OpenSealed, &req).unwrap_err().code()
+    };
+    assert_eq!(open(vec![1; 10]), ErrorCode::Invalid, "too short to be sealed");
+    assert_eq!(open(vec![0; 200]), ErrorCode::NotFound, "no key for its epoch");
     let add = pb::AddMemberRequest {
         space: space.clone(),
         who: Some(pb::add_member_request::Who::Card(card.card)),
@@ -564,6 +579,29 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &recover).unwrap_err().code(), ErrorCode::Invalid);
     let wrong = pb::RecoverRequest { code: "x".into(), ..recover };
     assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &wrong).unwrap_err().code(), ErrorCode::Invalid);
+    let has = pb::AccountHasKeysRequest { token: "t".into(), url: String::new() };
+    assert_eq!(e.call::<pb::AccountHasKeysReply>(Method::AccountHasKeys, &has).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Franking (design §7.6): a fresh 32-byte opening key each time; the commitment is HMAC-SHA256 under it; a
+    // record that was never franked has none.
+    let key = |e: &Engine| {
+        e.call::<pb::FrankingOpeningKeyReply>(Method::FrankingOpeningKey, &pb::FrankingOpeningKeyRequest {})
+    };
+    let (k1, k2) = (key(&e).unwrap().key, key(&e).unwrap().key);
+    assert_eq!((k1.len(), k2.len()), (32, 32));
+    assert_ne!(k1, k2);
+    let commit = pb::FrankingCommitmentRequest { opening_key: vec![7; 32], plaintext: b"meet at six".to_vec() };
+    let c = e.call::<pb::FrankingCommitmentReply>(Method::FrankingCommitment, &commit).unwrap().commitment;
+    let want: [u8; 32] = [
+        0xd3, 0x6f, 0x2a, 0xb4, 0x8b, 0x07, 0x35, 0x67, 0x0d, 0x11, 0xd9, 0xf8, 0x19, 0xbd, 0x6f, 0x2f, 0xe7, 0xc6,
+        0xa4, 0x30, 0x40, 0x50, 0xd3, 0x37, 0x43, 0x24, 0x41, 0xc7, 0xf0, 0xf8, 0x54, 0x52,
+    ];
+    assert_eq!(c, want, "HMAC-SHA256(key, plaintext)");
+    let short = pb::FrankingCommitmentRequest { opening_key: vec![7; 31], ..commit };
+    let err = e.call::<pb::FrankingCommitmentReply>(Method::FrankingCommitment, &short).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let none = pb::FrankingRequest { space: vec![1; 16], record: vec![2; 16] };
+    assert_eq!(e.call::<pb::FrankingReply>(Method::Franking, &none).unwrap().franking, None);
 
     drop(e);
     assert_eq!(heard.next().0, TsyncStatus::Cancelled);

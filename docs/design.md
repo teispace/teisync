@@ -439,6 +439,35 @@ connected members and are never stored, logged or replayed: a device that is off
   connection drops, since it can no longer be kept current.
 - **Limits:** a sealed, framed message stays under the bus's 4 KiB inline limit, hence the 3 KiB cap.
 
+### 6.7 Sealed notices: payloads an app relays
+
+An app sometimes needs to send a space's members something outside sync: an alert pushed through its own backend,
+which must not read it. `Client::seal_for_space(space, purpose, context, plaintext)` seals it for the members of a
+private space; `Client::open_sealed(space, purpose, context, sealed)` opens it and names the sender. Both are local:
+the app carries the bytes.
+
+```text
+epoch (4, BE) ‖ sender kid (16) ‖ nonce (24) ‖ XChaCha20-Poly1305(notify subkey, nonce, plaintext, aad) ‖ sig (64)
+aad = label ‖ space (16) ‖ epoch (4) ‖ sender kid (16) ‖ context
+sig = Ed25519(sender's AIK, "teisync/v1/sig/" ‖ sign label ‖ 0 ‖ aad ‖ nonce ‖ ciphertext)
+```
+
+- **Purpose:** the app's label (`myapp/v1/alert`; `teisync/` is reserved) and a signature label (`notice` unless an
+  existing format needs another; the engine's own labels are refused). The context says what it is about (a kind,
+  an alert id) and is bound as it is, so the app encodes several fields unambiguously.
+- **Members only:** sealed under the current epoch, so a member removed before can't open it; opened with the key of
+  the epoch it names (`NOT_FOUND` without it). The sender must be a member now, by the membership log on the device
+  (`FORBIDDEN` otherwise): an account removed from the space can't send with an old epoch's key, and the
+  signature keeps one member from speaking for another. Any other change fails to open (`CORRUPT`).
+- **Limits:** 64 KiB of plaintext, 1 KiB of context, 124 bytes of overhead.
+- **Notice keys:** a notice needs only the epoch's `notify` subkey. `Client::notice_keys(space, max_epochs)` exports
+  it for the newest epochs the device holds (`NoticeKey`: space ‖ epoch ‖ subkey, 52 bytes), and
+  `keys::open_notice_with(notice_key, sender, purpose, context, sealed)` opens with it, offline and without the
+  client: for an app's notification extension, which runs apart from the app's database. A notice key opens notices
+  of its space and epoch and nothing else (records, files and key wraps use other subkeys, and HKDF doesn't run
+  backwards). The app exports again when the space's keys or members change, passes the sender's identity from
+  `Client::members`, and deletes the keys when the account leaves.
+
 ---
 
 ## 7. Security **[frozen: envelope, key ids, key hierarchy]**
@@ -457,7 +486,7 @@ Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipi
    (from the DBK seed, "dbk-pq"), sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key
    for the local database. ML-KEM keys derive from seeds already kept, so the key store holds nothing new.
 Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
-   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "wrap" | "prev")
+   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev")
 File: random 32 B file key per blob, carried inside the encrypted change
 ```
 
@@ -584,6 +613,22 @@ signed.
   same entry finishes an erase that failed part way. The server can't forge any of these (each is signed by an
   account the log allows), but it can always drop a space it stores: members offline at the delete see only that
   the space is gone, without the signed entry.
+- **Invite codes** (#127). An admin can invite someone without knowing their account: its device makes a code of
+  80 random bits (`XXXX-XXXX-XXXX-XXXX`, Crockford base32) and derives from it an **id** and an **invite key**
+  (one-way, so the id says nothing of the key). It files the id, an **offer** (space, role, history) sealed under
+  the invite key, and the invite key sealed under the space's newest epoch key it holds (the **escrow**, so any
+  admin device can finish the job) with `POST /v1/spaces/{id}/invites`, open for a minute to 7 days, at most 20 per
+  space. The invitee's device claims it (`POST /v1/invites/{id}/claim`) with the account's card and a MAC under the
+  invite key over the id and the card; the server takes the first account's claim only, checks the card is the
+  caller's own, answers with the sealed offer (the device opens it with the code), and puts the claim in the
+  space's key log as a record that isn't a `KeyPayload` and has no member index, so every admin device hears of it,
+  also later when it was offline. An admin device opens the escrow, checks the MAC and the offer, and invites the
+  card with the usual signed `Invite` entry (two admin devices racing: the first post wins); the invitee then
+  accepts as for any invitation. The server never sees the code or the invite key, can't redirect a claim to
+  another card (the MAC fails), and writes nothing into the log a device would act on without that check. Neither
+  side shows an account id. Claims have their own rate limit (`[limits.invite]`); guessing a code is out of reach
+  anyway (2^80). Admins list (`GET`) and revoke (`DELETE /v1/spaces/{id}/invites/{invite}`) open ones; a revoked
+  code is refused, but a claim already in the log still reaches admin devices.
 - **Delivery (phase 1).** Each private space has a **key log** with its own seq, separate from changes. Its events
   are `KeyPayload`s, each signed by an account identity: a membership entry (public: the server replays it and
   mirrors it into the space's members, so it enforces the log without writing it), a member device's certificate,
@@ -614,6 +659,11 @@ Every method is an envelope around the ARK, signed by the AIK. Apps choose which
 The server keeps one envelope per account and method (`PUT`/`GET /v1/recovery/{method}`, bearer token). It checks
 that the account's pinned identity signed the envelope, and can't open it. The SDK ships the recovery code:
 `Client::save_recovery(&code)` on a signed-in device and `teisync::recover(url, token, &code)` on a new one.
+
+A new device asks first whether the account has keys at all (`GET /v1/account/keys`,
+`teisync::account_has_keys(url, token)`): true once any device of the account registered its card. It needs no key
+and reveals nothing else, so the app can offer "recover or link" or "create a key" without probing with a made-up
+code.
 
 **Link from a trusted device** is relayed live rather than stored. Both devices sign in as the account; the server
 relays and checks each step, and never sees a key (`/v1/links`, bearer token).
@@ -858,8 +908,8 @@ Change capture from an app's existing database (Postgres logical replication, My
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
-  token buckets per connection, account and tenant for pushes, pulls, subscriptions and authenticated HTTP routes,
-  held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
+  token buckets per connection, account and tenant for pushes, pulls, subscriptions, authenticated HTTP routes
+  and invite-code claims (`[limits.invite]`, one a second per account by default), held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
   sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
@@ -1480,7 +1530,11 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §7.1, §7.3: hybrid X25519 + ML-KEM-768 wraps for epoch keys and account box grants; format 2 of certificates, cards, signed wraps and account boxes; `BindPq` membership entries; classic wraps to a bound box refused | Recorded key traffic stays safe against later quantum attacks (#125) |
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
+| 2026-12-06 | §6.7: sealed notices: `seal_for_space` / `open_sealed` with the `notify` subkey, an app label and context as associated data, signed by the sender's AIK; `SealForSpace` (64), `OpenSealed` (65) | Apps relay alerts for a space's members without reaching into key internals (#123) |
+| 2026-12-06 | §11: the device's key task is event-driven (keys or membership changed, token, start and stop, reconnect, a box key due) with a one-hour safety net; failures back off from 5 s to 5 min | An idle phone isn't woken every 30 s (#124) |
 | 2026-12-06 | §7.3: members leave on their own (`Leave`; any remaining member starts the next epoch), admins hand roles over (`SetRole`), and an admin's signed `Delete` erases a private space (`POST /v1/spaces/{id}/delete`) | Private spaces an app's users manage themselves (#127) |
+| 2026-12-06 | §7.3, §8.3: invite codes for private spaces (`POST /v1/spaces/{id}/invites`, `POST /v1/invites/{id}/claim`): single use, expiring, revocable, no account id shown; the claim goes through the key log to an admin device, which invites with a signed entry; `[limits.invite]` | Invite people to a private space without exchanging account ids (#127) |
 | 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
+| 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

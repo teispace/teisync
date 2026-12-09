@@ -64,7 +64,8 @@ async fn a_trusted_device_links_a_new_one() {
         c
     };
 
-    // No device of the account yet: nothing to link from.
+    // No device of the account yet: it has no keys, and there is nothing to link from.
+    assert!(!teisync::account_has_keys(&url, &token).await.unwrap(), "no device registered a card yet");
     let e = teisync::link_request(&url, &token).await.unwrap_err();
     assert!(matches!(e, teisync::Error::Server { status: 404, .. }), "{e:?}");
 
@@ -87,6 +88,7 @@ async fn a_trusted_device_links_a_new_one() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(both, "both devices registered");
+    assert!(teisync::account_has_keys(&url, &token).await.unwrap(), "a new phone would offer recovery or a link");
     let lost = device(&a2);
     a2.stop();
     a1.revoke_device(lost).await.unwrap();

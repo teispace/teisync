@@ -71,9 +71,19 @@ fn method_ids_are_frozen() {
         (Method::AppendSeries, 61),
         (Method::ReadSeries, 62),
         (Method::DeleteSeries, 63),
+        (Method::SealForSpace, 64),
+        (Method::OpenSealed, 65),
         (Method::Leave, 66),
         (Method::SetRole, 67),
         (Method::DeletePrivateSpace, 68),
+        (Method::CreateInvite, 69),
+        (Method::Invites, 70),
+        (Method::RevokeInvite, 71),
+        (Method::RedeemInvite, 72),
+        (Method::AccountHasKeys, 73),
+        (Method::Franking, 74),
+        (Method::FrankingOpeningKey, 75),
+        (Method::FrankingCommitment, 76),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

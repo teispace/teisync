@@ -50,7 +50,7 @@ tokio-tungstenite = { workspace = true, optional = true, features = ["connect", 
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
 teisync-storage-sqlite.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 uuid.workspace = true
 
 [lints]

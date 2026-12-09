@@ -38,7 +38,8 @@ pub enum Event {
     Disconnected,
     /// A server message arrived.
     Received(Incoming),
-    /// Time passed (the host calls this about once a second while connected, and at timer deadlines).
+    /// Time passed. The host ticks at [`SyncEngine::next_tick_ms`] (it may tick more often; an early tick does
+    /// nothing).
     Tick,
     /// A local write committed in this space.
     LocalWrite(SpaceId),
@@ -177,6 +178,26 @@ impl SyncEngine {
     /// The current status.
     pub fn status(&self) -> SyncStatus {
         self.status
+    }
+
+    /// When the engine next needs an [`Event::Tick`], in the clock's milliseconds; `None` when nothing is due
+    /// until another event (stopped, or a connect under way). It is the earliest of: the reconnect deadline while
+    /// offline; the next ping and the dead-connection check while connected; a refused change due to go up again
+    /// while live. A host sleeps until then instead of ticking on a fixed timer, so an idle device stays asleep.
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        match self.conn {
+            Conn::Waiting => Some(self.reconnect_at_ms),
+            Conn::Handshaking | Conn::Live => {
+                let ping = self.last_ping_ms.saturating_add(PING_EVERY_MS);
+                let dead = self.last_heard_ms.saturating_add(DEAD_AFTER_MS);
+                // A retry at 0 has gone up already (it waits for the server's answer, not for time).
+                let retry = (self.conn == Conn::Live)
+                    .then(|| self.retry.values().map(|(at, _)| *at).filter(|at| *at > 0).min())
+                    .flatten();
+                Some(retry.map_or(ping.min(dead), |r| r.min(ping).min(dead)))
+            }
+            Conn::Stopped | Conn::Connecting => None,
+        }
     }
 
     /// Handles one event at `now_ms` and returns what the host must do, in order.

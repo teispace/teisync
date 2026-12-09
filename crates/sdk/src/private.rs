@@ -18,10 +18,20 @@
 //! box key made here, rekeys spaces whose log names an older box, fetches the account box when wraps wait for
 //! it, and grants the box to a device of the account that joined later.
 //!
+//! **Conflicts.** Every membership change is built from this device's copy of the log and names the index it
+//! extends; the server takes it only at the head (else 409). The client then waits for the events it missed to
+//! arrive on the sync connection and builds the change again ([`Keys::caught_up`]), so apps don't retry.
+//!
 //! **Leaving** posts the account's own signed `Leave`. It can't start the next epoch (it would know the key), so
 //! the background task of every remaining member's device does: the first rotation the server takes wins, and the
 //! others' conflicts are dropped. Until it lands no device seals anything new in the space. **Deleting** posts an
 //! admin's signed `Delete` to `POST /v1/spaces/{id}/delete`, and the server erases the space.
+//!
+//! **Invite codes** let an admin invite someone without knowing their account: the admin's device makes a code
+//! and files the invitation under an id derived from it (`POST /v1/spaces/{id}/invites`); the invitee's device
+//! claims it with the account's card (`POST /v1/invites/{id}/claim`) and learns what it offers; the server puts
+//! the claim in the space's key log, and the background task of an admin's device checks it and invites the card
+//! with the usual signed entry. The invitee then accepts as for any invitation.
 //!
 //! **Who may create:** any signed-in account can create a private space through `POST /v1/spaces`; it starts as
 //! the space's only member and admin. Members are then managed only through the signed membership log, which the
@@ -29,32 +39,43 @@
 //! private space for an app's backend: its first admin member then writes the log's first entry with
 //! [`Client::start_private_space`](crate::Client::start_private_space).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::json;
+use teisync_client::SyncStatus;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
+use teisync_crypto::invite::InviteCode;
 use teisync_crypto::keys::DeviceCert;
 use teisync_crypto::recovery::{Envelope, RecoveryCode};
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
 use teisync_store::Store;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::http::{hex, json, unhex};
 use crate::{Cmd, Error};
 
-/// How long the announcer waits between checks when nothing happens.
-const IDLE: Duration = Duration::from_secs(30);
-/// How long it waits after a failure.
+/// The longest the key task sleeps when nothing happens: a safety net for an event it missed. Events wake it at
+/// once (keys or membership changed, a token, start and stop, a reconnect, a box key due), so an idle phone isn't
+/// woken for it.
+const IDLE: Duration = Duration::from_secs(60 * 60);
+/// How long it waits after a failure, doubling up to [`RETRY_MAX`] while failures go on; a reconnect retries at
+/// once.
 const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
 /// While wraps wait for a box key this device has no grant of yet (it joined after the account's box moved), it
 /// asks for the account box again after this, doubling up to [`BOX_RETRY_MAX`]: another device of the account
 /// adds a grant once it sees this one announce itself.
 const BOX_RETRY: Duration = Duration::from_secs(1);
 const BOX_RETRY_MAX: Duration = Duration::from_secs(300);
+/// How long, in all, a membership change waits for this device to catch up with a log that moved on before it
+/// gives the conflict back (the events it missed come on the sync connection, so offline it waits this long).
+const CATCH_UP: Duration = Duration::from_secs(10);
+/// The most times a membership change is built and posted.
+const CATCH_UP_TRIES: u32 = 8;
 
 /// One of the account's devices, as the server lists it (its certificate checked against the account identity).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +88,41 @@ pub struct AccountDevice {
     pub revoked_ms: Option<i64>,
     /// Its box key (the account box is sealed to it).
     pub(crate) to: Recipient,
+}
+
+/// An invite code an admin made ([`Client::create_invite`](crate::Client::create_invite)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedInvite {
+    /// The code to pass on, `XXXX-XXXX-XXXX-XXXX`. Shown once: the server never sees it.
+    pub code: String,
+    /// The invitation's id, to list or revoke it.
+    pub id: [u8; 16],
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+}
+
+/// An open invitation of a space, as the server lists it to its admins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenInvite {
+    /// Its id.
+    pub id: [u8; 16],
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+    /// Someone claimed it (it can't be used again).
+    pub claimed: bool,
+}
+
+/// What a redeemed code offers ([`Client::redeem_invite`](crate::Client::redeem_invite)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedeemedInvite {
+    /// The space.
+    pub space: SpaceId,
+    /// The role it offers.
+    pub role: u16,
+    /// Whether the account will read what was written before it joined.
+    pub history: bool,
 }
 
 /// The keys half of a client: device registration, announcements, and membership changes.
@@ -85,6 +141,17 @@ pub(crate) struct Keys {
     rekeying: tokio::sync::Mutex<()>,
     /// When to ask for the account box again while wraps wait, and the wait after that.
     box_retry: Mutex<(std::time::Instant, Duration)>,
+    /// Passes the background task made (for tests: an idle client makes none).
+    passes: AtomicU64,
+    /// Counts key events this device received (see [`Keys::caught_up`]).
+    received: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        // The background task holds a weak reference: wake it so it sees the client is gone and ends.
+        self.changed.notify_one();
+    }
 }
 
 impl std::fmt::Debug for Keys {
@@ -102,6 +169,7 @@ pub(crate) struct KeysParts {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) cmds: mpsc::UnboundedSender<Cmd>,
     pub(crate) changed: Arc<Notify>,
+    pub(crate) received: Arc<watch::Sender<u64>>,
 }
 
 impl Keys {
@@ -119,6 +187,8 @@ impl Keys {
             on: AtomicBool::new(false),
             rekeying: tokio::sync::Mutex::new(()),
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
+            passes: AtomicU64::new(0),
+            received: p.received,
         })
     }
 
@@ -327,26 +397,58 @@ impl Keys {
         self.publish_box(&ab).await
     }
 
-    /// The background task: registers after sign-in and announces this device in spaces it joined.
-    pub(crate) async fn run(self: Arc<Self>) {
+    /// The background task: registers after sign-in, announces this device in spaces it joined and finishes
+    /// rekeys. Event-driven: it sleeps until keys or membership change, the token changes, the client starts or
+    /// stops, the sync connection comes back, or a box key it waits for is due; [`IDLE`] is only a safety net.
+    /// It holds the keys weakly and ends once the client is gone.
+    pub(crate) async fn run(keys: Weak<Self>, changed: Arc<Notify>, mut status: watch::Receiver<SyncStatus>) {
+        let mut failures = 0u32;
+        let mut status_open = true;
         loop {
-            let wait = if self.on.load(Ordering::Relaxed) {
-                match self.announce().await {
-                    Ok(()) if self.ring.wants_box() => {
-                        let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
-                        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), IDLE)
+            let wait = {
+                let Some(k) = keys.upgrade() else { return };
+                if k.on.load(Ordering::Relaxed) {
+                    k.passes.fetch_add(1, Ordering::Relaxed);
+                    if k.announce().await.is_ok() {
+                        failures = 0;
+                        Some(k.box_wait())
+                    } else {
+                        failures = failures.saturating_add(1);
+                        Some(retry_after(failures))
                     }
-                    Ok(()) => IDLE,
-                    Err(_) => RETRY,
+                } else {
+                    // Stopped: nothing to do until it starts again (which wakes the task).
+                    None
                 }
-            } else {
-                IDLE
             };
-            let _ = tokio::time::timeout(wait, self.changed.notified()).await;
-            if Arc::strong_count(&self) == 1 {
-                return;
+            let sleep = async {
+                match wait {
+                    Some(w) => tokio::time::sleep(w).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = changed.notified() => {}
+                () = sleep => {}
+                live = reconnected(&mut status), if status_open => {
+                    // `false`: the driver is gone, and the client with it; the weak reference ends the task.
+                    status_open = live;
+                    if live {
+                        failures = 0;
+                    }
+                }
             }
         }
+    }
+
+    /// How long to sleep after a pass that went well: until a box key this device waits for is due, else
+    /// [`IDLE`].
+    fn box_wait(&self) -> Duration {
+        if !self.ring.wants_box() {
+            return IDLE;
+        }
+        let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
+        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), IDLE)
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -386,11 +488,64 @@ impl Keys {
                 Err(e) => return Err(e),
             }
         }
+        // Someone claimed an invite code of a space this account administers: invite their card as the code
+        // offers. Another admin device may do the same; the server keeps one, and the other has nothing left to
+        // do once it synced.
+        for (space, claim) in self.ring.claims() {
+            // Nothing to post (the claimant is in the space already, or the claim no longer checks out here): drop it.
+            if let Ok(Some(events)) = self.ring.claim_events(space, &claim) {
+                match self.post(space, events).await {
+                    // The log moved on: try again once it synced.
+                    Err(Error::Server { status: 409, .. }) => continue,
+                    // Posted, or refused for good (no longer an admin, say).
+                    Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
+        }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
             self.post(space, vec![event]).await?;
         }
         Ok(())
+    }
+
+    /// Runs a membership change built from this device's copy of a space's log (`attempt` builds and posts it). When
+    /// the log moved on first (409: another member's change, or the epoch that came with an invitation), waits for
+    /// the events it missed to arrive on the sync connection, then builds and posts the change again on the new
+    /// head, up to [`CATCH_UP_TRIES`] times within [`CATCH_UP`]. A change that is no longer valid at the new head
+    /// fails as building it does (the last admin leaving, say); the conflict comes back only when this device
+    /// didn't catch up in time (offline, say).
+    pub(crate) async fn caught_up<F>(&self, mut attempt: impl FnMut() -> F) -> Result<(), Error>
+    where
+        F: Future<Output = Result<(), Error>>,
+    {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        let mut tries = 1;
+        loop {
+            // Watch from before the attempt, so events that land while it runs count.
+            let mut moved = self.received.subscribe();
+            match attempt().await {
+                Err(e @ Error::Server { status: 409, .. }) if tries < CATCH_UP_TRIES => {
+                    tries += 1;
+                    if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                        return Err(e);
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// [`Keys::caught_up`] for events that `build` makes from this device's log and [`Keys::post`] sends.
+    pub(crate) async fn change(
+        &self,
+        space: SpaceId,
+        build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
+    ) -> Result<(), Error> {
+        self.caught_up(|| async { self.post(space, build()?).await }).await
     }
 
     /// Posts key events to `space` and applies them here at once when nothing came between (the server relays
@@ -429,13 +584,81 @@ impl Keys {
     }
 
     /// Deletes a private space on the server with this account's signed `Delete` entry.
+    /// Catches up and tries again when the log moved on first (see [`Keys::caught_up`]).
     pub(crate) async fn delete_space(&self, space: SpaceId) -> Result<(), Error> {
         self.ensure_registered().await?;
-        let entry = self.ring.delete_event(space).map_err(Error::Keys)?;
-        let body = json!({ "entry": hex(&entry) });
         let url = format!("{}/v1/spaces/{space}/delete", self.url);
-        json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        self.caught_up(|| async {
+            let entry = self.ring.delete_event(space).map_err(Error::Keys)?;
+            let body = json!({ "entry": hex(&entry) });
+            json(self.http.post(&url).bearer_auth(self.token()).json(&body).send().await).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Makes an invite code for `space` and files it on the server (admins only).
+    pub(crate) async fn create_invite(
+        &self,
+        space: SpaceId,
+        role: u16,
+        history: bool,
+        ttl: Duration,
+    ) -> Result<CreatedInvite, Error> {
+        self.ensure_registered().await?;
+        let draft = self.ring.new_invite(space, role, history).map_err(Error::Keys)?;
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let body = json!({
+            "id": hex(&draft.id),
+            "offer": hex(&draft.offer),
+            "escrow": hex(&draft.escrow),
+            "epoch": draft.epoch,
+            "ttl_ms": ttl_ms,
+        });
+        let url = format!("{}/v1/spaces/{space}/invites", self.url);
+        let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        let expires_ms = out.get("expires_ms").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        Ok(CreatedInvite { code: draft.code.display(), id: draft.id, expires_ms })
+    }
+
+    /// The open invitations of `space` (admins only).
+    pub(crate) async fn invites(&self, space: SpaceId) -> Result<Vec<OpenInvite>, Error> {
+        let url = format!("{}/v1/spaces/{space}/invites", self.url);
+        let out = json(self.http.get(url).bearer_auth(self.token()).send().await).await?;
+        let list = out.get("invites").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|i| {
+                Some(OpenInvite {
+                    id: unhex(i.get("id")?.as_str()?)?.try_into().ok()?,
+                    created_ms: i.get("created_ms")?.as_i64()?,
+                    expires_ms: i.get("expires_ms")?.as_i64()?,
+                    claimed: i.get("claimed")?.as_bool()?,
+                })
+            })
+            .collect())
+    }
+
+    /// Revokes an invitation of `space` by its id (admins only).
+    pub(crate) async fn revoke_invite(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        let url = format!("{}/v1/spaces/{space}/invites/{}", self.url, hex(&id));
+        json(self.http.delete(url).bearer_auth(self.token()).send().await).await?;
         Ok(())
+    }
+
+    /// Claims the invitation of `code` with this account's card, and opens what it offers.
+    pub(crate) async fn redeem(&self, code: &str) -> Result<RedeemedInvite, Error> {
+        let code = InviteCode::parse(code).map_err(keys_err)?;
+        self.ensure_registered().await?;
+        let (id, key) = (code.id(), code.key());
+        let card = self.ring.card().map_err(Error::Keys)?.to_bytes().map_err(keys_err)?;
+        let body = json!({ "card": hex(&card), "mac": hex(&key.mac(&id, &card)) });
+        let url = format!("{}/v1/invites/{}/claim", self.url, hex(&id));
+        let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        let bad = || Error::Server { status: 502, message: "the server sent no offer".into(), kind: None };
+        let sealed = out.get("offer").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(bad)?;
+        let offer = key.open_offer(&id, &sealed).map_err(keys_err)?;
+        Ok(RedeemedInvite { space: offer.space, role: offer.role, history: offer.history })
     }
 
     /// Creates a private space on the server (or finds the one this account created with that id).
@@ -481,12 +704,42 @@ impl Keys {
     }
 }
 
+/// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
+fn retry_after(failures: u32) -> Duration {
+    RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(RETRY_MAX)
+}
+
+/// Resolves when the sync connection is live again after it wasn't (`true`), or when the driver has gone
+/// (`false`).
+async fn reconnected(status: &mut watch::Receiver<SyncStatus>) -> bool {
+    loop {
+        if status.changed().await.is_err() {
+            return false;
+        }
+        if *status.borrow_and_update() == SyncStatus::Live {
+            return true;
+        }
+    }
+}
+
 fn keys_err(e: teisync_crypto::CryptoError) -> Error {
     Error::Keys(teisync_client::KeysError::Crypto(e))
 }
 
 /// The recovery method name of a recovery code.
 const RECOVERY_CODE: &str = "code";
+
+/// Whether the signed-in account has keys yet (see [`crate::account_has_keys`]).
+pub(crate) async fn account_has_keys(url: &str, token: &str) -> Result<bool, Error> {
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/account/keys", url.trim_end_matches('/'));
+    let out = json(http.get(url).bearer_auth(token).send().await).await?;
+    out.get("keys").and_then(serde_json::Value::as_bool).ok_or_else(|| Error::Server {
+        status: 502,
+        message: "the server sent no answer".into(),
+        kind: None,
+    })
+}
 
 /// Fetches the signed-in account's recovery envelope and opens it with `code` (see [`crate::recover`]).
 pub(crate) async fn recover(
@@ -503,4 +756,164 @@ pub(crate) async fn recover(
         kind: None,
     })?;
     Envelope::from_bytes(&bytes).and_then(|e| e.open(code)).map_err(keys_err)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use teisync_crypto::keys::AccountKeys;
+    use teisync_foundation::SystemClock;
+    use teisync_schema::Schema;
+
+    use super::*;
+
+    /// Lets the key task run what is ready (time is paused, so this moves the clock by a millisecond only).
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    /// Keys on a fresh device whose server doesn't answer, and their wake-up.
+    fn offline_keys() -> (Arc<Keys>, Arc<Notify>) {
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+        let (cmds, _rx) = mpsc::unbounded_channel();
+        let changed = Arc::new(Notify::new());
+        let keys = Keys::new(KeysParts {
+            // Nothing listens here: a pass that touched the network would fail and back off.
+            url: "http://127.0.0.1:9".into(),
+            token: String::new(),
+            ring,
+            store: Arc::new(Mutex::new(store)),
+            clock: Arc::new(SystemClock),
+            cmds,
+            changed: changed.clone(),
+            received: Arc::new(watch::channel(0).0),
+        })
+        .unwrap();
+        (Arc::new(keys), changed)
+    }
+
+    fn conflict() -> Error {
+        Error::Server { status: 409, message: "the membership log moved on".into(), kind: None }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conflicting_change_is_built_again_once_the_log_moved_here() {
+        let (keys, _) = offline_keys();
+        let tries = AtomicU64::new(0);
+        // The first try meets a conflict; the event that came first arrives a moment later; the second goes in.
+        let received = keys.received.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            received.send_modify(|n| *n += 1);
+        });
+        let start = tokio::time::Instant::now();
+        let r = keys
+            .caught_up(|| async { if tries.fetch_add(1, Ordering::Relaxed) == 0 { Err(conflict()) } else { Ok(()) } })
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(300), "built again as soon as the log moved, not later");
+
+        // An event that landed while the try ran counts: no wait at all.
+        let tries = AtomicU64::new(0);
+        let start = tokio::time::Instant::now();
+        let r = keys
+            .caught_up(|| async {
+                if tries.fetch_add(1, Ordering::Relaxed) == 0 {
+                    keys.received.send_modify(|n| *n += 1);
+                    Err(conflict())
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_gives_the_conflict_back_when_the_log_never_catches_up() {
+        let (keys, _) = offline_keys();
+        let tries = AtomicU64::new(0);
+        let start = tokio::time::Instant::now();
+        let r = keys
+            .caught_up(|| async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Err(conflict())
+            })
+            .await;
+        assert!(matches!(r, Err(Error::Server { status: 409, .. })), "{r:?}");
+        assert_eq!((tries.load(Ordering::Relaxed), start.elapsed()), (1, CATCH_UP), "offline: one try, then the wait");
+
+        // Other failures come back at once, unretried.
+        let tries = AtomicU64::new(0);
+        let r = keys
+            .caught_up(|| async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Server { status: 403, message: "not an admin".into(), kind: None })
+            })
+            .await;
+        assert!(matches!(r, Err(Error::Server { status: 403, .. })));
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+
+        // A log that keeps moving under it: at most CATCH_UP_TRIES tries.
+        let tries = AtomicU64::new(0);
+        let r = keys
+            .caught_up(|| async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                keys.received.send_modify(|n| *n += 1);
+                Err(conflict())
+            })
+            .await;
+        assert!(matches!(r, Err(Error::Server { status: 409, .. })));
+        assert_eq!(tries.load(Ordering::Relaxed), u64::from(CATCH_UP_TRIES));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_client_does_no_periodic_work() {
+        let (keys, changed) = offline_keys();
+        // Registered, in no space, nothing pending: a pass needs no network.
+        *keys.registered.lock().await = true;
+        let (status_tx, status) = watch::channel(SyncStatus::Live);
+        let task = tokio::spawn(Keys::run(Arc::downgrade(&keys), changed.clone(), status));
+        let passes = |k: &Keys| k.passes.load(Ordering::Relaxed);
+
+        // Stopped: it never wakes.
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(passes(&keys), 0, "a stopped client does no work");
+
+        // Started: one pass, then nothing until the safety net.
+        keys.set_on(true);
+        settle().await;
+        assert_eq!(passes(&keys), 1, "starting wakes it once");
+        tokio::time::sleep(IDLE.saturating_sub(Duration::from_secs(1))).await;
+        assert_eq!(passes(&keys), 1, "an idle client does no periodic work");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(passes(&keys), 2, "the safety net, once an hour");
+
+        // Events wake it at once: keys changed, a reconnect.
+        changed.notify_one();
+        settle().await;
+        assert_eq!(passes(&keys), 3, "keys changed");
+        status_tx.send(SyncStatus::Offline).unwrap();
+        settle().await;
+        assert_eq!(passes(&keys), 3, "going offline needs no pass");
+        status_tx.send(SyncStatus::Live).unwrap();
+        settle().await;
+        assert_eq!(passes(&keys), 4, "a reconnect");
+
+        // The client is gone: the task ends instead of sleeping on.
+        drop(keys);
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn failures_back_off() {
+        let waits: Vec<u64> = (1..=9).map(|n| retry_after(n).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(retry_after(u32::MAX), RETRY_MAX);
+    }
 }

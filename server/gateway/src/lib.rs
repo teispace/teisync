@@ -24,6 +24,7 @@ mod devices;
 mod ephemeral;
 mod files;
 mod http;
+mod invites;
 mod keys;
 mod lifecycle;
 mod links;
@@ -336,6 +337,34 @@ fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
     }
 }
 
+/// How far a handshake's catch-up brought the device: per space, the last change seq and key seq it named.
+#[derive(Default)]
+struct Covered {
+    changes: HashMap<SpaceId, teisync_foundation::Seq>,
+    keys: HashMap<SpaceId, teisync_foundation::Seq>,
+}
+
+impl Covered {
+    fn of(catch_up: &[Incoming]) -> Self {
+        let mut c = Self::default();
+        let raise = |m: &mut HashMap<SpaceId, teisync_foundation::Seq>, space, seq| {
+            let e = m.entry(space).or_default();
+            *e = (*e).max(seq);
+        };
+        for msg in catch_up {
+            match msg {
+                Incoming::Changes { space, after, changes } => {
+                    raise(&mut c.changes, *space, changes.last().map_or(*after, |(s, _)| *s));
+                }
+                Incoming::Poke { space, seq } => raise(&mut c.changes, *space, *seq),
+                Incoming::KeyPoke { space, seq } => raise(&mut c.keys, *space, *seq),
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
 impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Serves one connection until either side closes it. `rx` brings the device's frames, `tx` (from
     /// [`outbound`] with [`Gateway::bounds`]) takes the server's. Everything it logs is inside a `conn` span with a
@@ -412,7 +441,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         metrics().connection_opened();
         conn.opened = true;
         tracing::debug!("connection open");
+        let covered = Covered::of(&welcome);
         if !conn.send(welcome).await {
+            return;
+        }
+        // The catch-up was read before the subscriptions above: what was committed in between reached neither.
+        if !self.poke_past(&mut conn, &session, &covered).await {
             return;
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
@@ -583,6 +617,27 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
             Err(_) => true,
         }
+    }
+
+    /// Pokes what moved on after a handshake's catch-up was read: a space's log or key log whose head is now
+    /// past what the catch-up told the device. Called once the connection follows its spaces, so anything later
+    /// arrives as a live event; `false` ends the connection.
+    async fn poke_past(&self, conn: &mut Conn, session: &Session, covered: &Covered) -> bool {
+        let mut pokes = Vec::new();
+        for (&space, &seq) in &covered.changes {
+            if let Ok(h) = self.server.store().space_head(session.tenant, space).await
+                && h.seq > seq
+            {
+                pokes.push(Incoming::Poke { space, seq: h.seq });
+            }
+        }
+        if let Ok(keys) = self.server.key_pokes(session.tenant, session.account).await {
+            pokes.extend(keys.into_iter().filter(|p| match p {
+                Incoming::KeyPoke { space, seq } => covered.keys.get(space).is_none_or(|had| seq > had),
+                _ => false,
+            }));
+        }
+        pokes.is_empty() || conn.send(pokes).await
     }
 
     /// After lost account events: follows exactly the spaces the account is an active member of, from storage,
@@ -994,5 +1049,27 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             metrics().bus_publish_failed();
             tracing::warn!(error = %e, "bus publish failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teisync_foundation::{Seq, SpaceId};
+
+    use super::{Covered, Incoming};
+
+    #[test]
+    fn a_catch_up_covers_its_last_change_poke_and_key_poke() {
+        let (a, b, k) = (SpaceId::new_v7(1), SpaceId::new_v7(2), SpaceId::new_v7(3));
+        let covered = Covered::of(&[
+            Incoming::Changes { space: a, after: Seq(4), changes: vec![] },
+            Incoming::Changes { space: b, after: Seq(1), changes: vec![] },
+            Incoming::Poke { space: b, seq: Seq(9) },
+            Incoming::KeyPoke { space: k, seq: Seq(3) },
+        ]);
+        assert_eq!(covered.changes.get(&a), Some(&Seq(4)), "an empty page covers up to where it started");
+        assert_eq!(covered.changes.get(&b), Some(&Seq(9)), "a partial page's poke names the head");
+        assert_eq!(covered.changes.get(&k), None);
+        assert_eq!(covered.keys.get(&k), Some(&Seq(3)));
     }
 }

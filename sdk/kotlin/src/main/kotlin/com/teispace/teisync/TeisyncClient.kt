@@ -7,10 +7,12 @@ import com.google.protobuf.ByteString
 import com.google.protobuf.InvalidProtocolBufferException
 import com.google.protobuf.MessageLite
 import com.teispace.teisync.proto.client.v1.AccountCardReply
+import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
+import com.teispace.teisync.proto.client.v1.CreateInviteReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
@@ -18,9 +20,13 @@ import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
+import com.teispace.teisync.proto.client.v1.FrankingCommitmentReply
+import com.teispace.teisync.proto.client.v1.FrankingOpeningKeyReply
+import com.teispace.teisync.proto.client.v1.FrankingReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
+import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
@@ -39,6 +45,8 @@ import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
+import com.teispace.teisync.proto.client.v1.RedeemInviteReply
+import com.teispace.teisync.proto.client.v1.SealForSpaceReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
@@ -46,6 +54,7 @@ import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
 import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
+import com.teispace.teisync.proto.client.v1.accountHasKeysRequest
 import com.teispace.teisync.proto.client.v1.accountRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
 import com.teispace.teisync.proto.client.v1.appendSeriesRequest
@@ -53,6 +62,7 @@ import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
+import com.teispace.teisync.proto.client.v1.createInviteRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
@@ -64,9 +74,13 @@ import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
 import com.teispace.teisync.proto.client.v1.fileUsageRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
+import com.teispace.teisync.proto.client.v1.frankingCommitmentRequest
+import com.teispace.teisync.proto.client.v1.frankingOpeningKeyRequest
+import com.teispace.teisync.proto.client.v1.frankingRequest
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
 import com.teispace.teisync.proto.client.v1.invitationsRequest
+import com.teispace.teisync.proto.client.v1.invitesRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
@@ -83,6 +97,7 @@ import com.teispace.teisync.proto.client.v1.listRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.openRequest
+import com.teispace.teisync.proto.client.v1.openSealedRequest
 import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
@@ -90,11 +105,15 @@ import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
 import com.teispace.teisync.proto.client.v1.recoverRequest
+import com.teispace.teisync.proto.client.v1.redeemInviteRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
+import com.teispace.teisync.proto.client.v1.revokeInviteRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
+import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
+import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
 import com.teispace.teisync.proto.client.v1.setRoleRequest
@@ -144,6 +163,15 @@ public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
 public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
 public typealias SpaceStatus = com.teispace.teisync.proto.client.v1.SpaceStatus
 public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
+
+/** An invite code an admin made: `code` to pass on, `id` to list or revoke it, `expiresMs`. */
+public typealias CreatedInvite = CreateInviteReply
+
+/** An open invitation by code. */
+public typealias OpenInvite = com.teispace.teisync.proto.client.v1.OpenInvite
+
+/** What a redeemed invite code offers: `space`, `role`, `history`. */
+public typealias RedeemedInvite = RedeemInviteReply
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
@@ -151,12 +179,17 @@ public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** One of this account's devices (`hasRevokedMs()` once revoked). */
 public typealias AccountDevice = com.teispace.teisync.proto.client.v1.AccountDevice
+/** A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`. */
+public typealias Unsealed = com.teispace.teisync.proto.client.v1.OpenSealedReply
 
 /** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
 public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
 
 /** A link request this device began answering: its [id] and the [code] to compare. */
 public data class LinkApproval(val id: String, val code: String)
+
+/** A received message's franking ([TeisyncClient.franking]): the sender's commitment and the server's tag. */
+public data class Franking(val commitment: ByteString, val tag: ByteString)
 
 /** An account's card: [card] (encoded, to add the account to a space) and its [identity] key (to remove it). */
 public typealias AccountCard = AccountCardReply
@@ -496,6 +529,19 @@ public class TeisyncClient(
         return RecoverReply.parseFrom(call(Method.METHOD_RECOVER, request)).accountRoot
     }
 
+    /**
+     * Whether the account [token] signs in as already has keys (a device of it registered its card), asked at [url]
+     * (null for `apiUrl`) before this device holds any: on a new phone, offer [recover] or [linkRequest] when it has,
+     * and make new keys when it hasn't. Reveals nothing else about the account.
+     */
+    public suspend fun accountHasKeys(token: String, url: String? = null): Boolean {
+        val request = accountHasKeysRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        return AccountHasKeysReply.parseFrom(call(Method.METHOD_ACCOUNT_HAS_KEYS, request)).keys
+    }
+
     // Devices
 
     /**
@@ -820,6 +866,89 @@ public class TeisyncClient(
     public suspend fun hasKey(space: ByteString): Boolean =
         HasKeyReply.parseFrom(call(Method.METHOD_HAS_KEY, hasKeyRequest { this.space = space })).hasKey
 
+    // Franking
+
+    /**
+     * The franking of a message this device received in a private space (design §7.6), when the record's collection
+     * has a franking field and the server tags the space's kind; null otherwise. A report hands both to the operator
+     * with the plaintext and the opening key.
+     */
+    public suspend fun franking(space: ByteString, record: ByteString): Franking? {
+        val request = frankingRequest {
+            this.space = space
+            this.record = record
+        }
+        val reply = FrankingReply.parseFrom(call(Method.METHOD_FRANKING, request))
+        return if (reply.hasFranking()) Franking(reply.franking.commitment, reply.franking.tag) else null
+    }
+
+    /** A new opening key for one franked message (32 random bytes). Keep it inside the encrypted record. */
+    public suspend fun frankingOpeningKey(): ByteString =
+        FrankingOpeningKeyReply.parseFrom(call(Method.METHOD_FRANKING_OPENING_KEY, frankingOpeningKeyRequest {})).key
+
+    /**
+     * The commitment to a message's [plaintext] under its [openingKey] (HMAC-SHA256, 32 bytes), for the collection's
+     * franking field. Fails with INVALID unless the key is 32 bytes.
+     */
+    public suspend fun frankingCommitment(openingKey: ByteString, plaintext: ByteString): ByteString {
+        val request = frankingCommitmentRequest {
+            this.openingKey = openingKey
+            this.plaintext = plaintext
+        }
+        return FrankingCommitmentReply.parseFrom(call(Method.METHOD_FRANKING_COMMITMENT, request)).commitment
+    }
+
+    /**
+     * Seals [plaintext] for the current members of the private space [space], signed by this account, for the app
+     * to relay (a push, an alert) through a server that can't read it. [label] names what it is for (1 to 64
+     * printable ASCII characters, such as `myapp/v1/alert`) and [context] what it is about (a kind, an alert id);
+     * both are bound into it, so it opens only with the same ones, in the same space. Leave [signLabel] empty
+     * unless an existing format needs one. Local: no network. Fails with NOT_FOUND while this device holds no key
+     * for the space and FORBIDDEN once this account was removed from it.
+     */
+    public suspend fun sealForSpace(
+        space: ByteString,
+        label: String,
+        context: ByteString,
+        plaintext: ByteString,
+        signLabel: String = "",
+    ): ByteString {
+        val request = sealForSpaceRequest {
+            this.space = space
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.plaintext = plaintext
+        }
+        return SealForSpaceReply.parseFrom(call(Method.METHOD_SEAL_FOR_SPACE, request)).sealed
+    }
+
+    /**
+     * Opens a payload sealed with [sealForSpace] for [space], with the same [label], [context] and [signLabel], and
+     * says who sealed it. The sender must be a member of the space now. Fails with NOT_FOUND without a key for the
+     * epoch it names, FORBIDDEN when the sender isn't a member and CORRUPT when it doesn't open.
+     */
+    public suspend fun openSealed(
+        space: ByteString,
+        label: String,
+        context: ByteString,
+        sealed: ByteString,
+        signLabel: String = "",
+    ): Unsealed {
+        val request = openSealedRequest {
+            this.space = space
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.sealed = sealed
+        }
+        return Unsealed.parseFrom(call(Method.METHOD_OPEN_SEALED, request))
+    }
+
     /**
      * Creates an end-to-end encrypted space of the app-defined [kind], with this account as its only member and
      * admin, and returns its id. Needs the network.
@@ -932,6 +1061,54 @@ public class TeisyncClient(
     public suspend fun deletePrivateSpace(space: ByteString) {
         call(Method.METHOD_DELETE_PRIVATE_SPACE, deletePrivateSpaceRequest { this.space = space })
     }
+
+    /**
+     * Makes an invite code for [space], open for [ttlMs] (a minute to 7 days; 2 days by default), offering [role]
+     * (with [history], what was written before too). Pass the code on any way you like: whoever redeems it first is
+     * invited by an admin device of the space, and no one's account id is needed. Only an admin can; a space has at
+     * most 20 open. Needs the network.
+     */
+    public suspend fun createInvite(
+        space: ByteString,
+        role: Role = Role.ROLE_WRITER,
+        history: Boolean = false,
+        ttlMs: Long = 2L * 24 * 3600 * 1000,
+    ): CreatedInvite =
+        CreateInviteReply.parseFrom(
+            call(
+                Method.METHOD_CREATE_INVITE,
+                createInviteRequest {
+                    this.space = space
+                    this.role = role
+                    this.history = history
+                    this.ttlMs = ttlMs
+                },
+            ),
+        )
+
+    /** The open invitations of [space], oldest first (admins only). Needs the network. */
+    public suspend fun invites(space: ByteString): List<OpenInvite> =
+        InvitesReply.parseFrom(call(Method.METHOD_INVITES, invitesRequest { this.space = space })).invitesList
+
+    /** Revokes an invitation by its [id]: a code no one claimed stops working. Needs the network. */
+    public suspend fun revokeInvite(space: ByteString, id: ByteString) {
+        call(
+            Method.METHOD_REVOKE_INVITE,
+            revokeInviteRequest {
+                this.space = space
+                this.id = id
+            },
+        )
+    }
+
+    /**
+     * Redeems an invite [code] (case, spaces and dashes don't matter): claims it for this account, once, and says what
+     * it offers. An admin device of the space invites the account as soon as it is online; the invitation then shows
+     * in [invitations] and [accept] joins. Fails with `NOT_FOUND` when the code is wrong, lapsed or revoked, and
+     * `CONFLICT` when someone else used it. Needs the network.
+     */
+    public suspend fun redeemInvite(code: String): RedeemedInvite =
+        RedeemInviteReply.parseFrom(call(Method.METHOD_REDEEM_INVITE, redeemInviteRequest { this.code = code }))
 
     // Derived ids
 

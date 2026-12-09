@@ -19,8 +19,8 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
     RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
+    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0013_device_links.sql"),
     include_str!("0014_file_lifecycle.sql"),
     include_str!("0015_series.sql"),
+    include_str!("0016_space_invites.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -121,6 +122,26 @@ impl<T> Db<T> for rusqlite::Result<T> {
             StoreError::backend(kind, e)
         })
     }
+}
+
+const INVITE_COLUMNS: &str =
+    "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
+
+/// An invitation from a row of [`INVITE_COLUMNS`].
+fn invite_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SpaceInvite, StoreError>> {
+    let (id, space, by): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+    let claimed: Option<Vec<u8>> = r.get(8)?;
+    Ok(SpaceInvite::from_columns(
+        &id,
+        &space,
+        &by,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        claimed.as_deref(),
+    ))
 }
 
 const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
@@ -328,7 +349,7 @@ fn space_info(
 }
 
 /// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 13] = [
+const SPACE_TABLES: [&str; 14] = [
     "changes",
     "series",
     "series_deleted",
@@ -341,6 +362,7 @@ const SPACE_TABLES: [&str; 13] = [
     "windows",
     "outbox",
     "blobs",
+    "space_invites",
     "spaces",
 ];
 
@@ -965,6 +987,7 @@ impl SyncStore for SqliteStore {
                 .execute("DELETE FROM windows WHERE tenant_id = ?1 AND key = ?2", params![t.as_bytes(), window_key])
                 .db()?;
             n += tx.execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
+            n += tx.execute("DELETE FROM space_invites WHERE tenant_id = ?1 AND claimed_by = ?2", key).db()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }
@@ -1363,6 +1386,110 @@ impl SyncStore for SqliteStore {
                 .execute(
                     "DELETE FROM device_links WHERE tenant_id = ?1 AND account_id = ?2 AND link_id = ?3",
                     params![t.as_bytes(), a.as_bytes(), id],
+                )
+                .db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn invite_create(&self, t: TenantId, i: SpaceInvite, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let space = params![t.as_bytes(), i.space.as_bytes()];
+            tx.execute(
+                "DELETE FROM space_invites WHERE tenant_id = ?1 AND space_id = ?2 AND expires_ms <= ?3",
+                params![t.as_bytes(), i.space.as_bytes(), now_ms],
+            )
+            .db()?;
+            let open: i64 = tx
+                .query_row("SELECT COUNT(*) FROM space_invites WHERE tenant_id = ?1 AND space_id = ?2", space, |r| {
+                    r.get(0)
+                })
+                .db()?;
+            let taken: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM space_invites WHERE tenant_id = ?1 AND invite_id = ?2",
+                    params![t.as_bytes(), i.id],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if open >= i64::from(max_open) || taken > 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO space_invites
+                   (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    t.as_bytes(),
+                    i.id,
+                    i.space.as_bytes(),
+                    i.created_by.as_bytes(),
+                    i.created_ms,
+                    i.expires_ms,
+                    i64::from(i.epoch),
+                    i.offer,
+                    i.escrow
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn invite(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<SpaceInvite>, StoreError> {
+        call(&self.reader, move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = ?1 AND invite_id = ?2 AND expires_ms > ?3"
+                ),
+                params![t.as_bytes(), id, now_ms],
+                invite_row,
+            )
+            .optional()
+            .db()?
+            .transpose()
+        })
+        .await
+    }
+
+    async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now_ms: i64) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE space_invites SET claimed_by = ?3
+                     WHERE tenant_id = ?1 AND invite_id = ?2 AND expires_ms > ?4 AND (claimed_by IS NULL OR claimed_by = ?3)",
+                    params![t.as_bytes(), id, a.as_bytes(), now_ms],
+                )
+                .db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn invites(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<SpaceInvite>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = ?1 AND space_id = ?2 AND expires_ms > ?3
+                     ORDER BY created_ms, invite_id"
+                ))
+                .db()?;
+            let rows = stmt.query_map(params![t.as_bytes(), s.as_bytes(), now_ms], invite_row).db()?;
+            rows.map(|r| r.db().and_then(|r| r)).collect()
+        })
+        .await
+    }
+
+    async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM space_invites WHERE tenant_id = ?1 AND space_id = ?2 AND invite_id = ?3",
+                    params![t.as_bytes(), s.as_bytes(), id],
                 )
                 .db()?;
             Ok(n == 1)

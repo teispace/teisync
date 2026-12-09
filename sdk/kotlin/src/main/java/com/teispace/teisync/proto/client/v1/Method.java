@@ -527,7 +527,23 @@ public enum Method
   METHOD_DELETE_SERIES(63),
   /**
    * <pre>
-   * 64 and 65 are taken by another change in review.
+   * SealForSpaceRequest -&gt; SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+   * account, for the app to relay. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_SEAL_FOR_SPACE = 64;</code>
+   */
+  METHOD_SEAL_FOR_SPACE(64),
+  /**
+   * <pre>
+   * OpenSealedRequest -&gt; OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_SEALED = 65;</code>
+   */
+  METHOD_OPEN_SEALED(65),
+  /**
+   * <pre>
    * LeaveRequest -&gt; LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
    * </pre>
    *
@@ -551,6 +567,72 @@ public enum Method
    * <code>METHOD_DELETE_PRIVATE_SPACE = 68;</code>
    */
   METHOD_DELETE_PRIVATE_SPACE(68),
+  /**
+   * <pre>
+   * CreateInviteRequest -&gt; CreateInviteReply. Makes an invite code for a private space (admins only). Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_INVITE = 69;</code>
+   */
+  METHOD_CREATE_INVITE(69),
+  /**
+   * <pre>
+   * InvitesRequest -&gt; InvitesReply. A space's open invitations (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_INVITES = 70;</code>
+   */
+  METHOD_INVITES(70),
+  /**
+   * <pre>
+   * RevokeInviteRequest -&gt; RevokeInviteReply. Revokes an invitation (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_INVITE = 71;</code>
+   */
+  METHOD_REVOKE_INVITE(71),
+  /**
+   * <pre>
+   * RedeemInviteRequest -&gt; RedeemInviteReply. Claims an invite code for this account. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REDEEM_INVITE = 72;</code>
+   */
+  METHOD_REDEEM_INVITE(72),
+  /**
+   * <pre>
+   * AccountHasKeysRequest -&gt; AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_HAS_KEYS = 73;</code>
+   */
+  METHOD_ACCOUNT_HAS_KEYS(73),
+  /**
+   * <pre>
+   * FrankingRequest -&gt; FrankingReply. The franking of a message this device received (design §7.6). Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING = 74;</code>
+   */
+  METHOD_FRANKING(74),
+  /**
+   * <pre>
+   * FrankingOpeningKeyRequest -&gt; FrankingOpeningKeyReply. A new opening key for a franked message. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_OPENING_KEY = 75;</code>
+   */
+  METHOD_FRANKING_OPENING_KEY(75),
+  /**
+   * <pre>
+   * FrankingCommitmentRequest -&gt; FrankingCommitmentReply. The commitment to a message under its opening key. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_COMMITMENT = 76;</code>
+   */
+  METHOD_FRANKING_COMMITMENT(76),
   UNRECOGNIZED(-1),
   ;
 
@@ -1065,7 +1147,23 @@ public enum Method
   public static final int METHOD_DELETE_SERIES_VALUE = 63;
   /**
    * <pre>
-   * 64 and 65 are taken by another change in review.
+   * SealForSpaceRequest -&gt; SealForSpaceReply. Seals a payload for a private space's current members, signed by this
+   * account, for the app to relay. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_SEAL_FOR_SPACE = 64;</code>
+   */
+  public static final int METHOD_SEAL_FOR_SPACE_VALUE = 64;
+  /**
+   * <pre>
+   * OpenSealedRequest -&gt; OpenSealedReply. Opens a payload sealed with METHOD_SEAL_FOR_SPACE. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_SEALED = 65;</code>
+   */
+  public static final int METHOD_OPEN_SEALED_VALUE = 65;
+  /**
+   * <pre>
    * LeaveRequest -&gt; LeaveReply. Leaves a private space. Needs the network and OpenRequest.api_url.
    * </pre>
    *
@@ -1089,6 +1187,72 @@ public enum Method
    * <code>METHOD_DELETE_PRIVATE_SPACE = 68;</code>
    */
   public static final int METHOD_DELETE_PRIVATE_SPACE_VALUE = 68;
+  /**
+   * <pre>
+   * CreateInviteRequest -&gt; CreateInviteReply. Makes an invite code for a private space (admins only). Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_INVITE = 69;</code>
+   */
+  public static final int METHOD_CREATE_INVITE_VALUE = 69;
+  /**
+   * <pre>
+   * InvitesRequest -&gt; InvitesReply. A space's open invitations (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_INVITES = 70;</code>
+   */
+  public static final int METHOD_INVITES_VALUE = 70;
+  /**
+   * <pre>
+   * RevokeInviteRequest -&gt; RevokeInviteReply. Revokes an invitation (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_INVITE = 71;</code>
+   */
+  public static final int METHOD_REVOKE_INVITE_VALUE = 71;
+  /**
+   * <pre>
+   * RedeemInviteRequest -&gt; RedeemInviteReply. Claims an invite code for this account. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REDEEM_INVITE = 72;</code>
+   */
+  public static final int METHOD_REDEEM_INVITE_VALUE = 72;
+  /**
+   * <pre>
+   * AccountHasKeysRequest -&gt; AccountHasKeysReply. Whether the signed-in account has keys yet; needs no key.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ACCOUNT_HAS_KEYS = 73;</code>
+   */
+  public static final int METHOD_ACCOUNT_HAS_KEYS_VALUE = 73;
+  /**
+   * <pre>
+   * FrankingRequest -&gt; FrankingReply. The franking of a message this device received (design §7.6). Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING = 74;</code>
+   */
+  public static final int METHOD_FRANKING_VALUE = 74;
+  /**
+   * <pre>
+   * FrankingOpeningKeyRequest -&gt; FrankingOpeningKeyReply. A new opening key for a franked message. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_OPENING_KEY = 75;</code>
+   */
+  public static final int METHOD_FRANKING_OPENING_KEY_VALUE = 75;
+  /**
+   * <pre>
+   * FrankingCommitmentRequest -&gt; FrankingCommitmentReply. The commitment to a message under its opening key. Local.
+   * </pre>
+   *
+   * <code>METHOD_FRANKING_COMMITMENT = 76;</code>
+   */
+  public static final int METHOD_FRANKING_COMMITMENT_VALUE = 76;
 
 
   @java.lang.Override
@@ -1175,9 +1339,19 @@ public enum Method
       case 61: return METHOD_APPEND_SERIES;
       case 62: return METHOD_READ_SERIES;
       case 63: return METHOD_DELETE_SERIES;
+      case 64: return METHOD_SEAL_FOR_SPACE;
+      case 65: return METHOD_OPEN_SEALED;
       case 66: return METHOD_LEAVE;
       case 67: return METHOD_SET_ROLE;
       case 68: return METHOD_DELETE_PRIVATE_SPACE;
+      case 69: return METHOD_CREATE_INVITE;
+      case 70: return METHOD_INVITES;
+      case 71: return METHOD_REVOKE_INVITE;
+      case 72: return METHOD_REDEEM_INVITE;
+      case 73: return METHOD_ACCOUNT_HAS_KEYS;
+      case 74: return METHOD_FRANKING;
+      case 75: return METHOD_FRANKING_OPENING_KEY;
+      case 76: return METHOD_FRANKING_COMMITMENT;
       default: return null;
     }
   }
