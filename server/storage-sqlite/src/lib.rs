@@ -18,9 +18,9 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -1485,6 +1485,88 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn recovery_put_capped(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+        prefix: &str,
+        max: u32,
+    ) -> Result<RecoveryPut, StoreError> {
+        let (method, like) = (method.to_owned(), format!("{prefix}%"));
+        call(&self.writer, move |conn| {
+            // IMMEDIATE: one writer at a time, so the count below holds until the insert.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let pinned: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(RecoveryPut::NotPinned);
+            }
+            let (held, this): (i64, i64) = tx
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(method = ?3), 0) FROM account_recovery
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND method LIKE ?4",
+                    params![t.as_bytes(), a.as_bytes(), method, like],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .db()?;
+            if this == 0 && held >= i64::from(max) {
+                return Ok(RecoveryPut::Full);
+            }
+            tx.execute(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+                params![t.as_bytes(), a.as_bytes(), method, envelope],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(RecoveryPut::Stored)
+        })
+        .await
+    }
+
+    async fn recovery_list(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let like = format!("{prefix}%");
+        call(&self.reader, move |conn| {
+            let mut st = conn
+                .prepare_cached(
+                    "SELECT method, envelope FROM account_recovery
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND method LIKE ?3 ORDER BY method",
+                )
+                .db()?;
+            let rows = st.query_map(params![t.as_bytes(), a.as_bytes(), like], |r| Ok((r.get(0)?, r.get(1)?))).db()?;
+            rows.collect::<Result<Vec<_>, _>>().db()
+        })
+        .await
+    }
+
+    async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
+        let method = method.to_owned();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM account_recovery WHERE tenant_id = ?1 AND account_id = ?2 AND method = ?3",
+                    params![t.as_bytes(), a.as_bytes(), method],
+                )
+                .db()?;
+            Ok(n > 0)
         })
         .await
     }

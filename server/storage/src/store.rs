@@ -14,7 +14,7 @@ use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
     SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreCaps, StoredDevice,
     StoredFeed, StoredWindow,
 };
@@ -370,6 +370,41 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         method: &str,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// As [`SyncStore::recovery_set`], but refused ([`RecoveryPut::Full`]) when the account already holds `max`
+    /// envelopes whose method starts with `prefix` and `method` isn't one of them: a capped family of methods (a
+    /// passkey per credential). The count and the write are one transaction, serialised per account, so racing
+    /// writes never pass the cap. `prefix` is plain text (methods are `a-z`, `0-9` and `-`).
+    #[allow(clippy::too_many_arguments)]
+    fn recovery_put_capped(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+        prefix: &str,
+        max: u32,
+    ) -> impl Future<Output = Result<RecoveryPut, StoreError>> + Send;
+
+    /// An account's recovery envelopes whose method starts with `prefix`, by method.
+    fn recovery_list(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Vec<(String, Vec<u8>)>, StoreError>> + Send;
+
+    /// Deletes an account's recovery envelope for `method`. Returns whether there was one.
+    ///
+    /// Re-pinning an account's identity (a new root key, "lock everything", design §7.3: later work) must delete
+    /// every recovery envelope of the account in the same transaction: each one seals the old root key.
+    fn recovery_delete(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        method: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Stores a new session's refresh token (a sign-in), and drops the tenant's expired ones.
     fn session_create(

@@ -172,6 +172,19 @@ enum Method {
   METHOD_FRANKING_OPENING_KEY = 75;
   // FrankingCommitmentRequest -> FrankingCommitmentReply. The commitment to a message under its opening key. Local.
   METHOD_FRANKING_COMMITMENT = 76;
+  // SavePasskeyWrapRequest -> SavePasskeyWrapReply. Recovery by passkey (design §7.4). Needs the network,
+  // OpenRequest.account_root and api_url.
+  METHOD_SAVE_PASSKEY_WRAP = 77;
+  // PasskeyWrapsRequest -> PasskeyWrapsReply. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_PASSKEY_WRAPS = 78;
+  // DeletePasskeyWrapRequest -> DeletePasskeyWrapReply. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_DELETE_PASSKEY_WRAP = 79;
+  // RecoverWithPasskeyRequest -> RecoverReply. Needs the network.
+  METHOD_RECOVER_WITH_PASSKEY = 80;
+  // PasskeyPrfInputRequest -> PasskeyPrfInputReply. Local.
+  METHOD_PASSKEY_PRF_INPUT = 81;
+  // PasskeyRefRequest -> PasskeyRefReply. Local.
+  METHOD_PASSKEY_REF = 82;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1061,6 +1074,70 @@ message RecoverRequest {
   string token = 2;
   // The server's base URL (`https://sync.example.com`); empty for OpenRequest.api_url.
   string url = 3;
+}
+
+// Stores this account's root key on the server sealed under a passkey: `prf` is the passkey's PRF output for
+// PASSKEY_PRF_INPUT. One wrap per credential (saving again replaces it), at most 16 per account; never the only
+// recovery method.
+message SavePasskeyWrapRequest {
+  // The passkey's WebAuthn credential id (raw bytes).
+  bytes credential_id = 1;
+  // Its PRF output (32 bytes).
+  bytes prf = 2;
+}
+
+// The wrap is stored.
+message SavePasskeyWrapReply {}
+
+// The credentials this account keeps a passkey wrap for.
+message PasskeyWrapsRequest {}
+
+message PasskeyWrapsReply {
+  // Their refs (32 bytes each, PASSKEY_REF of the credential id).
+  repeated bytes credentials = 1;
+}
+
+// Removes this account's passkey wrap for a credential (the user removed the passkey).
+message DeletePasskeyWrapRequest {
+  // The passkey's WebAuthn credential id (raw bytes).
+  bytes credential_id = 1;
+}
+
+message DeletePasskeyWrapReply {
+  // Whether there was one.
+  bool existed = 1;
+}
+
+// Gets an account back on a new device with a passkey: fetches the signed-in account's wrap for the credential
+// and opens it with its PRF output. Fails with NOT_FOUND when the account saved none for that credential, and with
+// an error when the PRF output differs. Answers RecoverReply.
+message RecoverWithPasskeyRequest {
+  // The WebAuthn credential id of the passkey the user just signed in with.
+  bytes credential_id = 1;
+  // Its PRF output (32 bytes) for PASSKEY_PRF_INPUT.
+  bytes prf = 2;
+  // The app's sign-in token for the account.
+  string token = 3;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 4;
+}
+
+// The PRF input to ask a passkey to evaluate (WebAuthn `prf.eval.first`).
+message PasskeyPrfInputRequest {}
+
+message PasskeyPrfInputReply {
+  // 32 bytes, the same for every account and credential.
+  bytes input = 1;
+}
+
+// A credential's ref on the server (to match PasskeyWrapsReply.credentials with the app's passkeys).
+message PasskeyRefRequest {
+  bytes credential_id = 1;
+}
+
+message PasskeyRefReply {
+  // 32 bytes.
+  bytes ref = 1;
 }
 
 // The account's keys.

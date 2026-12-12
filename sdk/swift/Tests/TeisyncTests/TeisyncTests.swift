@@ -303,6 +303,26 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Passkeys: a fixed PRF input, a stable ref per credential; saving needs an account, recovering a url.
+        let prfInput = try await client.passkeyPRFInput()
+        XCTAssertEqual(prfInput.count, 32)
+        let ref = try await client.passkeyRef(credentialID: Data("cred".utf8))
+        let again = try await client.passkeyRef(credentialID: Data("cred".utf8))
+        let other = try await client.passkeyRef(credentialID: Data("other".utf8))
+        XCTAssertEqual(ref, again)
+        XCTAssertNotEqual(ref, other)
+        do {
+            try await client.savePasskeyWrap(credentialID: Data("cred".utf8), prf: Data(repeating: 1, count: 32))
+            XCTFail("saving needs an account and a server")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.recoverWithPasskey(credentialID: Data("cred".utf8), prf: Data(repeating: 1, count: 32), token: "t")
+            XCTFail("recovering needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         do {
             _ = try await client.recover(code: code, token: "t")
             XCTFail("recovering needs a url")

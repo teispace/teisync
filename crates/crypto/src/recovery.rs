@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CryptoError;
 use crate::keys::{AccountKeys, SignPublic, sig_serde, verify};
-use crate::prim::{Secret32, derive, open, random, seal};
+use crate::prim::{Secret32, derive, open, random, seal, sha256};
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -138,6 +138,112 @@ impl Envelope {
     }
 }
 
+/// The PRF input an app asks a passkey to evaluate (WebAuthn `prf.eval.first`): fixed, so every sign-in with the
+/// same credential gives the same output. Different relying parties and credentials still give different outputs.
+pub fn passkey_prf_input() -> [u8; 32] {
+    sha256(&[b"teisync/v1/passkey-prf-input"])
+}
+
+/// A passkey's reference on the server: SHA-256 of its WebAuthn credential id (the id itself is never sent).
+pub fn passkey_ref(credential_id: &[u8]) -> [u8; 32] {
+    sha256(&[b"teisync/v1/passkey-ref", credential_id])
+}
+
+/// The format of [`PasskeyWrap`] this build writes (and the only one it reads).
+const PASSKEY_WRAP_V1: u8 = 1;
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+struct PasskeyBody {
+    v: u8,
+    account: SignPublic,
+    credential: [u8; 32],
+    salt: [u8; 32],
+    nonce: [u8; 24],
+    ct: Vec<u8>,
+}
+
+/// The account root key sealed under a passkey (design §7.4): the key is derived from the passkey's PRF output
+/// for [`passkey_prf_input`], bound to the account and the credential, and the wrap is signed by the account
+/// identity so a server can check it but can't open or swap it. One per credential; never the only method.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PasskeyWrap {
+    body: PasskeyBody,
+    #[serde(with = "sig_serde")]
+    sig: [u8; 64],
+}
+
+impl PasskeyWrap {
+    /// Seals the account's root key under `prf` (the 32-byte PRF output of the passkey `credential_id`).
+    pub fn seal(keys: &AccountKeys, credential_id: &[u8], prf: &[u8; 32]) -> Result<Self, CryptoError> {
+        let account = keys.identity_public();
+        let credential = passkey_ref(credential_id);
+        let salt = random::<32>()?;
+        let nonce = random::<24>()?;
+        let k = Self::key(prf, &salt, &credential, &account);
+        let ct = seal(&k, &nonce, &Self::aad(PASSKEY_WRAP_V1, &account, &credential), keys.root().expose())?;
+        let body = PasskeyBody { v: PASSKEY_WRAP_V1, account, credential, salt, nonce, ct };
+        let bytes = postcard::to_stdvec(&body).map_err(|_| CryptoError::Malformed("passkey wrap"))?;
+        Ok(Self { sig: keys.sign("passkey", &bytes), body })
+    }
+
+    fn key(prf: &[u8; 32], salt: &[u8; 32], credential: &[u8; 32], account: &SignPublic) -> Secret32 {
+        derive(prf, "passkey", &[salt.as_slice(), credential, &account.0].concat())
+    }
+
+    fn aad(v: u8, account: &SignPublic, credential: &[u8; 32]) -> Vec<u8> {
+        [b"teisync/v1/passkey".as_slice(), &[v], &account.0, credential].concat()
+    }
+
+    /// The wrap's bytes, to store on a server.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("passkey wrap"))
+    }
+
+    /// A wrap from its bytes, its format and signature checked.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let w: Self = postcard::from_bytes(bytes).map_err(|_| CryptoError::Malformed("passkey wrap"))?;
+        w.verify()?;
+        Ok(w)
+    }
+
+    /// The account this wrap recovers.
+    pub fn account(&self) -> SignPublic {
+        self.body.account
+    }
+
+    /// The credential it is for ([`passkey_ref`] of its id).
+    pub fn credential(&self) -> [u8; 32] {
+        self.body.credential
+    }
+
+    /// Checks the format and that the wrap is signed by the account it names (what a server can check).
+    pub fn verify(&self) -> Result<(), CryptoError> {
+        if self.body.v != PASSKEY_WRAP_V1 {
+            return Err(CryptoError::Malformed("passkey wrap version"));
+        }
+        let bytes = postcard::to_stdvec(&self.body).map_err(|_| CryptoError::Malformed("passkey wrap"))?;
+        verify(&self.body.account, "passkey", &bytes, &self.sig)
+    }
+
+    /// Opens with the PRF output of `credential_id` and returns the account keys, checking the credential and that
+    /// the keys are the signed account's.
+    pub fn open(&self, credential_id: &[u8], prf: &[u8; 32]) -> Result<AccountKeys, CryptoError> {
+        self.verify()?;
+        if passkey_ref(credential_id) != self.body.credential {
+            return Err(CryptoError::Decrypt);
+        }
+        let b = &self.body;
+        let k = Self::key(prf, &b.salt, &b.credential, &b.account);
+        let root = open(&k, &b.nonce, &Self::aad(b.v, &b.account, &b.credential), &b.ct)?;
+        let arr = <[u8; 32]>::try_from(root.as_slice()).map_err(|_| CryptoError::Malformed("root key"))?;
+        let keys = AccountKeys::from_root(Secret32::from_bytes(arr));
+        if keys.identity_public() != b.account {
+            return Err(CryptoError::Decrypt);
+        }
+        Ok(keys)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +268,46 @@ mod tests {
         forged.body.account = AccountKeys::generate().unwrap().identity_public();
         assert!(forged.verify().is_err(), "another account's name on it");
         assert!(!format!("{code:?}").contains(&shown));
+    }
+
+    #[test]
+    fn passkey_wrap_round_trip_and_binding() {
+        let keys = AccountKeys::generate().unwrap();
+        let prf = [7u8; 32];
+        let w = PasskeyWrap::seal(&keys, b"credential-a", &prf).unwrap();
+        assert_eq!(w.credential(), passkey_ref(b"credential-a"));
+        let back = PasskeyWrap::from_bytes(&w.to_bytes().unwrap()).unwrap();
+        assert_eq!(back.open(b"credential-a", &prf).unwrap().identity_public(), keys.identity_public());
+        assert_eq!(w.open(b"credential-a", &[8u8; 32]).unwrap_err(), CryptoError::Decrypt, "another PRF output");
+        assert_eq!(w.open(b"credential-b", &prf).unwrap_err(), CryptoError::Decrypt, "another credential");
+        // Two wraps of the same key never share a salt or nonce.
+        let again = PasskeyWrap::seal(&keys, b"credential-a", &prf).unwrap();
+        assert_ne!(again.body.salt, w.body.salt);
+        assert_ne!(again.body.ct, w.body.ct);
+    }
+
+    #[test]
+    fn a_passkey_wrap_cannot_be_swapped_or_moved() {
+        let keys = AccountKeys::generate().unwrap();
+        let prf = [7u8; 32];
+        let w = PasskeyWrap::seal(&keys, b"credential-a", &prf).unwrap();
+        let mut moved = w.clone();
+        moved.body.credential = passkey_ref(b"credential-b");
+        assert!(moved.verify().is_err(), "the signature covers the credential");
+        let mut other = w.clone();
+        other.body.account = AccountKeys::generate().unwrap().identity_public();
+        assert!(other.verify().is_err(), "another account's name on it");
+        let mut future = w.clone();
+        future.body.v = 2;
+        assert_eq!(future.verify().unwrap_err(), CryptoError::Malformed("passkey wrap version"));
+        // A recovery code's envelope is not a passkey wrap, and the other way round.
+        assert!(
+            PasskeyWrap::from_bytes(
+                &Envelope::seal(&keys, &RecoveryCode::generate().unwrap()).unwrap().to_bytes().unwrap()
+            )
+            .is_err()
+        );
+        assert!(Envelope::from_bytes(&w.to_bytes().unwrap()).is_err());
+        assert_ne!(passkey_prf_input(), passkey_ref(b""));
     }
 }

@@ -809,6 +809,60 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.accountRoot
     }
 
+    /// The PRF input to ask a passkey to evaluate (WebAuthn `prf.eval.first`, 32 bytes), the same for every account
+    /// and credential.
+    public func passkeyPRFInput() async throws -> Data {
+        let reply: Teisync_Client_V1_PasskeyPrfInputReply = try await call(.passkeyPrfInput, Teisync_Client_V1_PasskeyPrfInputRequest())
+        return reply.input
+    }
+
+    /// A credential's ref on the server (32 bytes), to match `passkeyWraps()` with the app's passkeys.
+    public func passkeyRef(credentialID: Data) async throws -> Data {
+        var req = Teisync_Client_V1_PasskeyRefRequest()
+        req.credentialID = credentialID
+        let reply: Teisync_Client_V1_PasskeyRefReply = try await call(.passkeyRef, req)
+        return reply.ref
+    }
+
+    /// Stores this account's root key on the server sealed under a passkey: `prf` is the PRF output (32 bytes) of the
+    /// passkey `credentialID` for `passkeyPRFInput()`, so `recoverWithPasskey` gets the account back on a new device
+    /// signing in with it. One wrap per credential, at most 16 per account. Needs the network, `accountRoot` and
+    /// `apiURL`.
+    public func savePasskeyWrap(credentialID: Data, prf: Data) async throws {
+        var req = Teisync_Client_V1_SavePasskeyWrapRequest()
+        req.credentialID = credentialID
+        req.prf = prf
+        let _: Teisync_Client_V1_SavePasskeyWrapReply = try await call(.savePasskeyWrap, req)
+    }
+
+    /// The refs of the credentials this account keeps a passkey wrap for. Needs the network.
+    public func passkeyWraps() async throws -> [Data] {
+        let reply: Teisync_Client_V1_PasskeyWrapsReply = try await call(.passkeyWraps, Teisync_Client_V1_PasskeyWrapsRequest())
+        return reply.credentials
+    }
+
+    /// Removes this account's passkey wrap for `credentialID`. Returns whether there was one. Needs the network.
+    @discardableResult
+    public func deletePasskeyWrap(credentialID: Data) async throws -> Bool {
+        var req = Teisync_Client_V1_DeletePasskeyWrapRequest()
+        req.credentialID = credentialID
+        let reply: Teisync_Client_V1_DeletePasskeyWrapReply = try await call(.deletePasskeyWrap, req)
+        return reply.existed
+    }
+
+    /// Gets an account back on a new device with the passkey `credentialID` the user just signed in with, and its
+    /// PRF output `prf`. Returns the account root key (32 bytes). Throws `.notFound` when the account saved no wrap
+    /// for that credential, and an error when the PRF output differs.
+    public func recoverWithPasskey(credentialID: Data, prf: Data, token: String, url: String? = nil) async throws -> Data {
+        var req = Teisync_Client_V1_RecoverWithPasskeyRequest()
+        req.credentialID = credentialID
+        req.prf = prf
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.recoverWithPasskey, req)
+        return reply.accountRoot
+    }
+
     /// Whether the account `token` signs in as already has keys (a device of it registered its card), asked at `url`
     /// (nil for `apiURL`) before this device holds any: on a new phone, offer `recover(code:token:url:)` or
     /// `linkRequest(token:url:)` when it has, and make new keys when it hasn't. Reveals nothing else.

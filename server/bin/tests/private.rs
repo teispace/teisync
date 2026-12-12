@@ -235,6 +235,40 @@ hs256_dev_secret = "{SECRET}"
     assert!(matches!(unsaved, Err(teisync::Error::Server { status: 404, .. })), "bob saved none: {unsaved:?}");
     assert!(!contains(&db_bytes(&server_db), &alice_root), "the server holds the root key sealed only");
 
+    // Alice adds a passkey wrap; a new device signing in with that passkey gets her account back, and only with
+    // the same PRF output and credential. Removing the passkey removes the wrap.
+    let (cred, prf) = (b"alice-passkey-1".as_slice(), [42u8; 32]);
+    a.save_passkey_wrap(cred, &prf).await.unwrap();
+    a.save_passkey_wrap(b"alice-passkey-2", &[43u8; 32]).await.unwrap();
+    let mut listed = a.passkey_wraps().await.unwrap();
+    listed.sort_unstable();
+    let mut expected = vec![teisync::keys::passkey_ref(cred), teisync::keys::passkey_ref(b"alice-passkey-2")];
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+    let back = teisync::recover_with_passkey(&url, &token("alice"), cred, &prf).await.unwrap();
+    assert_eq!(*back.root().expose(), alice_root, "the same account, by passkey");
+    let other_prf = teisync::recover_with_passkey(&url, &token("alice"), cred, &[0u8; 32]).await;
+    assert!(matches!(other_prf, Err(teisync::Error::Keys(_))), "another PRF output opens nothing: {other_prf:?}");
+    let other_cred = teisync::recover_with_passkey(&url, &token("alice"), b"unknown", &prf).await;
+    assert!(matches!(other_cred, Err(teisync::Error::Server { status: 404, .. })), "{other_cred:?}");
+    let bobs = teisync::recover_with_passkey(&url, &token("bob"), cred, &prf).await;
+    assert!(matches!(bobs, Err(teisync::Error::Server { status: 404, .. })), "per account: {bobs:?}");
+    assert!(a.delete_passkey_wrap(cred).await.unwrap());
+    assert!(!a.delete_passkey_wrap(cred).await.unwrap(), "already gone");
+    assert_eq!(a.passkey_wraps().await.unwrap(), vec![teisync::keys::passkey_ref(b"alice-passkey-2")]);
+    let gone = teisync::recover_with_passkey(&url, &token("alice"), cred, &prf).await;
+    assert!(matches!(gone, Err(teisync::Error::Server { status: 404, .. })), "{gone:?}");
+    // The generic route doesn't reach the passkey family.
+    let raw = reqwest::Client::new()
+        .put(format!("{url}/v1/recovery/passkey-0011"))
+        .bearer_auth(token("alice"))
+        .json(&serde_json::json!({ "envelope": "00" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), 400);
+    assert!(!contains(&db_bytes(&server_db), &alice_root), "still sealed only");
+
     drop((a, b));
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);

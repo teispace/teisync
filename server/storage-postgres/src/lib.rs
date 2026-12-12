@@ -21,9 +21,9 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -1315,6 +1315,86 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(n == 1)
+    }
+
+    async fn recovery_put_capped(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+        prefix: &str,
+        max: u32,
+    ) -> Result<RecoveryPut, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+        // FOR UPDATE: one capped write per account at a time, so the count below holds until the insert.
+        let pinned: Option<Vec<u8>> = tx
+            .query_opt(
+                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
+                &[&tb, &ab],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0));
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(RecoveryPut::NotPinned);
+        }
+        let like = format!("{prefix}%");
+        let row = tx
+            .query_one(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE method = $3) FROM account_recovery
+                 WHERE tenant_id = $1 AND account_id = $2 AND method LIKE $4",
+                &[&tb, &ab, &method, &like],
+            )
+            .await
+            .pg()?;
+        let (held, this): (i64, i64) = (row.get(0), row.get(1));
+        if this == 0 && held >= i64::from(max) {
+            return Ok(RecoveryPut::Full);
+        }
+        tx.execute(
+            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+            &[&tb, &ab, &method, &envelope],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(RecoveryPut::Stored)
+    }
+
+    async fn recovery_list(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let client = self.client().await?;
+        let like = format!("{prefix}%");
+        let rows = client
+            .query(
+                "SELECT method, envelope FROM account_recovery
+                 WHERE tenant_id = $1 AND account_id = $2 AND method LIKE $3 ORDER BY method",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &like],
+            )
+            .await
+            .pg()?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM account_recovery WHERE tenant_id = $1 AND account_id = $2 AND method = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &method],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
