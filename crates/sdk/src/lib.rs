@@ -729,11 +729,12 @@ impl Client {
         self.keys()?.passkey_wraps().await
     }
 
-    /// Removes this account's passkey wrap for `credential_id` (the user removed the passkey). Returns whether
-    /// there was one. Needs the network.
+    /// Removes this account's passkey wrap for `credential`, a [`keys::passkey_ref`] as [`Client::passkey_wraps`]
+    /// lists it (the user removed the passkey, or turned passkey recovery off). Returns whether there was one. Needs
+    /// the network.
     #[cfg(feature = "private")]
-    pub async fn delete_passkey_wrap(&self, credential_id: &[u8]) -> Result<bool, Error> {
-        self.keys()?.delete_passkey_wrap(credential_id).await
+    pub async fn delete_passkey_wrap(&self, credential: &[u8; 32]) -> Result<bool, Error> {
+        self.keys()?.delete_passkey_wrap(credential).await
     }
 
     #[cfg(feature = "private")]

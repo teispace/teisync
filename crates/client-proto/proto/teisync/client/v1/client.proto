@@ -1097,10 +1097,10 @@ message PasskeyWrapsReply {
   repeated bytes credentials = 1;
 }
 
-// Removes this account's passkey wrap for a credential (the user removed the passkey).
+// Removes this account's passkey wrap for a credential (the user removed the passkey, or turned it off).
 message DeletePasskeyWrapRequest {
-  // The passkey's WebAuthn credential id (raw bytes).
-  bytes credential_id = 1;
+  // The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
+  bytes credential = 1;
 }
 
 message DeletePasskeyWrapReply {

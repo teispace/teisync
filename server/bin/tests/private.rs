@@ -253,8 +253,8 @@ hs256_dev_secret = "{SECRET}"
     assert!(matches!(other_cred, Err(teisync::Error::Server { status: 404, .. })), "{other_cred:?}");
     let bobs = teisync::recover_with_passkey(&url, &token("bob"), cred, &prf).await;
     assert!(matches!(bobs, Err(teisync::Error::Server { status: 404, .. })), "per account: {bobs:?}");
-    assert!(a.delete_passkey_wrap(cred).await.unwrap());
-    assert!(!a.delete_passkey_wrap(cred).await.unwrap(), "already gone");
+    assert!(a.delete_passkey_wrap(&teisync::keys::passkey_ref(cred)).await.unwrap());
+    assert!(!a.delete_passkey_wrap(&teisync::keys::passkey_ref(cred)).await.unwrap(), "already gone");
     assert_eq!(a.passkey_wraps().await.unwrap(), vec![teisync::keys::passkey_ref(b"alice-passkey-2")]);
     let gone = teisync::recover_with_passkey(&url, &token("alice"), cred, &prf).await;
     assert!(matches!(gone, Err(teisync::Error::Server { status: 404, .. })), "{gone:?}");

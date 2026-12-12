@@ -12,7 +12,7 @@ public inline fun deletePasskeyWrapRequest(block: com.teispace.teisync.proto.cli
   com.teispace.teisync.proto.client.v1.DeletePasskeyWrapRequestKt.Dsl._create(com.teispace.teisync.proto.client.v1.DeletePasskeyWrapRequest.newBuilder()).apply { block() }._build()
 /**
  * ```
- * Removes this account's passkey wrap for a credential (the user removed the passkey).
+ * Removes this account's passkey wrap for a credential (the user removed the passkey, or turned it off).
  * ```
  *
  * Protobuf type `teisync.client.v1.DeletePasskeyWrapRequest`
@@ -35,27 +35,27 @@ public object DeletePasskeyWrapRequestKt {
 
     /**
      * ```
-     * The passkey's WebAuthn credential id (raw bytes).
+     * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
      * ```
      *
-     * `bytes credential_id = 1;`
+     * `bytes credential = 1;`
      */
-    public var credentialId: com.google.protobuf.ByteString
-      @kotlin.jvm.JvmName("getCredentialId")
-        get() = _builder.credentialId
-      @kotlin.jvm.JvmName("setCredentialId")
+    public var credential: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getCredential")
+        get() = _builder.credential
+      @kotlin.jvm.JvmName("setCredential")
         set(value) {
-        _builder.credentialId = value
+        _builder.credential = value
       }
     /**
      * ```
-     * The passkey's WebAuthn credential id (raw bytes).
+     * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
      * ```
      *
-     * `bytes credential_id = 1;`
+     * `bytes credential = 1;`
      */
-    public fun clearCredentialId() {
-      _builder.clearCredentialId()
+    public fun clearCredential() {
+      _builder.clearCredential()
     }
   }
 }

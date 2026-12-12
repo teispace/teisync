@@ -841,11 +841,12 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.credentials
     }
 
-    /// Removes this account's passkey wrap for `credentialID`. Returns whether there was one. Needs the network.
+    /// Removes this account's passkey wrap for `credential`, a ref as `passkeyWraps()` lists it or
+    /// `passkeyRef(credentialID:)` makes it. Returns whether there was one. Needs the network.
     @discardableResult
-    public func deletePasskeyWrap(credentialID: Data) async throws -> Bool {
+    public func deletePasskeyWrap(credential: Data) async throws -> Bool {
         var req = Teisync_Client_V1_DeletePasskeyWrapRequest()
-        req.credentialID = credentialID
+        req.credential = credential
         let reply: Teisync_Client_V1_DeletePasskeyWrapReply = try await call(.deletePasskeyWrap, req)
         return reply.existed
     }

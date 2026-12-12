@@ -7,7 +7,7 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * Removes this account's passkey wrap for a credential (the user removed the passkey).
+ * Removes this account's passkey wrap for a credential (the user removed the passkey, or turned it off).
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.DeletePasskeyWrapRequest}
@@ -19,45 +19,45 @@ public  final class DeletePasskeyWrapRequest extends
     // @@protoc_insertion_point(message_implements:teisync.client.v1.DeletePasskeyWrapRequest)
     DeletePasskeyWrapRequestOrBuilder {
   private DeletePasskeyWrapRequest() {
-    credentialId_ = com.google.protobuf.ByteString.EMPTY;
+    credential_ = com.google.protobuf.ByteString.EMPTY;
   }
-  public static final int CREDENTIAL_ID_FIELD_NUMBER = 1;
-  private com.google.protobuf.ByteString credentialId_;
+  public static final int CREDENTIAL_FIELD_NUMBER = 1;
+  private com.google.protobuf.ByteString credential_;
   /**
    * <pre>
-   * The passkey's WebAuthn credential id (raw bytes).
+   * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
    * </pre>
    *
-   * <code>bytes credential_id = 1;</code>
-   * @return The credentialId.
+   * <code>bytes credential = 1;</code>
+   * @return The credential.
    */
   @java.lang.Override
-  public com.google.protobuf.ByteString getCredentialId() {
-    return credentialId_;
+  public com.google.protobuf.ByteString getCredential() {
+    return credential_;
   }
   /**
    * <pre>
-   * The passkey's WebAuthn credential id (raw bytes).
+   * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
    * </pre>
    *
-   * <code>bytes credential_id = 1;</code>
-   * @param value The credentialId to set.
+   * <code>bytes credential = 1;</code>
+   * @param value The credential to set.
    */
-  private void setCredentialId(com.google.protobuf.ByteString value) {
+  private void setCredential(com.google.protobuf.ByteString value) {
     java.util.Objects.requireNonNull(value);
   
-    credentialId_ = value;
+    credential_ = value;
   }
   /**
    * <pre>
-   * The passkey's WebAuthn credential id (raw bytes).
+   * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
    * </pre>
    *
-   * <code>bytes credential_id = 1;</code>
+   * <code>bytes credential = 1;</code>
    */
-  private void clearCredentialId() {
+  private void clearCredential() {
 
-    credentialId_ = getDefaultInstance().getCredentialId();
+    credential_ = getDefaultInstance().getCredential();
   }
 
   public static com.teispace.teisync.proto.client.v1.DeletePasskeyWrapRequest parseFrom(
@@ -145,7 +145,7 @@ public  final class DeletePasskeyWrapRequest extends
 
   /**
    * <pre>
-   * Removes this account's passkey wrap for a credential (the user removed the passkey).
+   * Removes this account's passkey wrap for a credential (the user removed the passkey, or turned it off).
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.DeletePasskeyWrapRequest}
@@ -163,41 +163,41 @@ public  final class DeletePasskeyWrapRequest extends
 
     /**
      * <pre>
-     * The passkey's WebAuthn credential id (raw bytes).
+     * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
      * </pre>
      *
-     * <code>bytes credential_id = 1;</code>
-     * @return The credentialId.
+     * <code>bytes credential = 1;</code>
+     * @return The credential.
      */
     @java.lang.Override
-    public com.google.protobuf.ByteString getCredentialId() {
-      return instance.getCredentialId();
+    public com.google.protobuf.ByteString getCredential() {
+      return instance.getCredential();
     }
     /**
      * <pre>
-     * The passkey's WebAuthn credential id (raw bytes).
+     * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
      * </pre>
      *
-     * <code>bytes credential_id = 1;</code>
-     * @param value The credentialId to set.
+     * <code>bytes credential = 1;</code>
+     * @param value The credential to set.
      * @return This builder for chaining.
      */
-    public Builder setCredentialId(com.google.protobuf.ByteString value) {
+    public Builder setCredential(com.google.protobuf.ByteString value) {
       copyOnWrite();
-      instance.setCredentialId(value);
+      instance.setCredential(value);
       return this;
     }
     /**
      * <pre>
-     * The passkey's WebAuthn credential id (raw bytes).
+     * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
      * </pre>
      *
-     * <code>bytes credential_id = 1;</code>
+     * <code>bytes credential = 1;</code>
      * @return This builder for chaining.
      */
-    public Builder clearCredentialId() {
+    public Builder clearCredential() {
       copyOnWrite();
-      instance.clearCredentialId();
+      instance.clearCredential();
       return this;
     }
 
@@ -217,7 +217,7 @@ public  final class DeletePasskeyWrapRequest extends
       }
       case BUILD_MESSAGE_INFO: {
           java.lang.Object[] objects = new java.lang.Object[] {
-            "credentialId_",
+            "credential_",
           };
           java.lang.String info =
               "\u0000\u0001\u0000\u0000\u0001\u0001\u0001\u0000\u0000\u0000\u0001\n";

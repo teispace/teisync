@@ -12,11 +12,11 @@ public interface DeletePasskeyWrapRequestOrBuilder extends
 
   /**
    * <pre>
-   * The passkey's WebAuthn credential id (raw bytes).
+   * The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
    * </pre>
    *
-   * <code>bytes credential_id = 1;</code>
-   * @return The credentialId.
+   * <code>bytes credential = 1;</code>
+   * @return The credential.
    */
-  com.google.protobuf.ByteString getCredentialId();
+  com.google.protobuf.ByteString getCredential();
 }

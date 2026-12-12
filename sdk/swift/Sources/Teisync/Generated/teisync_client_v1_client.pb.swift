@@ -3134,14 +3134,14 @@ public nonisolated struct Teisync_Client_V1_PasskeyWrapsReply: Sendable {
   public init() {}
 }
 
-/// Removes this account's passkey wrap for a credential (the user removed the passkey).
+/// Removes this account's passkey wrap for a credential (the user removed the passkey, or turned it off).
 public nonisolated struct Teisync_Client_V1_DeletePasskeyWrapRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The passkey's WebAuthn credential id (raw bytes).
-  public var credentialID: Data = Data()
+  /// The credential's ref (32 bytes), as PasskeyWrapsReply.credentials lists it or PASSKEY_REF makes it.
+  public var credential: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -8678,7 +8678,7 @@ nonisolated extension Teisync_Client_V1_PasskeyWrapsReply: SwiftProtobuf.Message
 
 nonisolated extension Teisync_Client_V1_DeletePasskeyWrapRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".DeletePasskeyWrapRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}credential_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}credential\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -8686,21 +8686,21 @@ nonisolated extension Teisync_Client_V1_DeletePasskeyWrapRequest: SwiftProtobuf.
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularBytesField(value: &self.credentialID) }()
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.credential) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if !self.credentialID.isEmpty {
-      try visitor.visitSingularBytesField(value: self.credentialID, fieldNumber: 1)
+    if !self.credential.isEmpty {
+      try visitor.visitSingularBytesField(value: self.credential, fieldNumber: 1)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Teisync_Client_V1_DeletePasskeyWrapRequest, rhs: Teisync_Client_V1_DeletePasskeyWrapRequest) -> Bool {
-    if lhs.credentialID != rhs.credentialID {return false}
+    if lhs.credential != rhs.credential {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

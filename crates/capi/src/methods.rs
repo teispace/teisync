@@ -219,7 +219,8 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         }
         Method::DeletePasskeyWrap => {
             let r: pb::DeletePasskeyWrapRequest = decode(req)?;
-            let existed = client.delete_passkey_wrap(&r.credential_id).await.map_err(sdk)?;
+            let credential = convert::array::<32>(&r.credential, "credential")?;
+            let existed = client.delete_passkey_wrap(&credential).await.map_err(sdk)?;
             pb::DeletePasskeyWrapReply { existed }.encode_to_vec()
         }
         Method::RecoverWithPasskey => {

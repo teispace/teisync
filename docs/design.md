@@ -638,7 +638,7 @@ held). At most 16 per account, counted and written in one transaction (`SyncStor
 generic route refuses `passkey-*` methods. Puts and deletes are audited (`recovery.set`, `recovery.delete`, the ref
 only). Re-pinning an account identity (ARK rotation, later work) must delete every recovery row of the account in
 the same transaction, wraps included. The SDK: `Client::save_passkey_wrap(credential_id, &prf)`,
-`Client::passkey_wraps()`, `Client::delete_passkey_wrap(credential_id)` and
+`Client::passkey_wraps()` (refs), `Client::delete_passkey_wrap(&ref)` and
 `teisync::recover_with_passkey(url, token, credential_id, &prf)`. Never the only method: a PRF output differs between
 authenticators that don't sync the passkey's PRF secret, so apps keep the code and device link beside it.
 

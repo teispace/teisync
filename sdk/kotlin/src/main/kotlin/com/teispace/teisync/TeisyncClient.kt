@@ -564,10 +564,13 @@ public class TeisyncClient(
     public suspend fun passkeyWraps(): List<ByteString> =
         PasskeyWrapsReply.parseFrom(call(Method.METHOD_PASSKEY_WRAPS, passkeyWrapsRequest {})).credentialsList
 
-    /** Removes this account's passkey wrap for [credentialId]. Returns whether there was one. Needs the network. */
-    public suspend fun deletePasskeyWrap(credentialId: ByteString): Boolean =
+    /**
+     * Removes this account's passkey wrap for [credential], a ref as [passkeyWraps] lists it or [passkeyRef] makes it.
+     * Returns whether there was one. Needs the network.
+     */
+    public suspend fun deletePasskeyWrap(credential: ByteString): Boolean =
         DeletePasskeyWrapReply.parseFrom(
-            call(Method.METHOD_DELETE_PASSKEY_WRAP, deletePasskeyWrapRequest { this.credentialId = credentialId }),
+            call(Method.METHOD_DELETE_PASSKEY_WRAP, deletePasskeyWrapRequest { this.credential = credential }),
         ).existed
 
     /**

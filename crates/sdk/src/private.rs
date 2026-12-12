@@ -707,8 +707,8 @@ impl Keys {
             .collect()
     }
 
-    pub(crate) async fn delete_passkey_wrap(&self, credential_id: &[u8]) -> Result<bool, Error> {
-        let url = format!("{}/v1/recovery/passkeys/{}", self.url, hex(&passkey_ref(credential_id)));
+    pub(crate) async fn delete_passkey_wrap(&self, credential: &[u8; 32]) -> Result<bool, Error> {
+        let url = format!("{}/v1/recovery/passkeys/{}", self.url, hex(credential));
         match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
             Ok(_) => Ok(true),
             Err(Error::Server { status: 404, .. }) => Ok(false),
