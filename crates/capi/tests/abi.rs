@@ -579,6 +579,32 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &recover).unwrap_err().code(), ErrorCode::Invalid);
     let wrong = pb::RecoverRequest { code: "x".into(), ..recover };
     assert_eq!(e.call::<pb::RecoverReply>(Method::Recover, &wrong).unwrap_err().code(), ErrorCode::Invalid);
+    // Passkeys: the PRF input is fixed, a ref is the same for the same id; saving needs an account, recovering a
+    // url and a 32-byte PRF output.
+    let input = e.call::<pb::PasskeyPrfInputReply>(Method::PasskeyPrfInput, &pb::PasskeyPrfInputRequest {}).unwrap();
+    assert_eq!(input.input.len(), 32);
+    let r = |id: &[u8]| {
+        e.call::<pb::PasskeyRefReply>(Method::PasskeyRef, &pb::PasskeyRefRequest { credential_id: id.to_vec() })
+            .unwrap()
+            .r#ref
+    };
+    assert_eq!(r(b"cred"), r(b"cred"));
+    assert_ne!(r(b"cred"), r(b"other"));
+    assert_eq!(r(b"cred").len(), 32);
+    let save = pb::SavePasskeyWrapRequest { credential_id: b"cred".to_vec(), prf: vec![1; 32] };
+    let err = e.call::<pb::SavePasskeyWrapReply>(Method::SavePasskeyWrap, &save).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let short = pb::RecoverWithPasskeyRequest {
+        credential_id: b"cred".to_vec(),
+        prf: vec![1; 31],
+        token: "t".into(),
+        url: "http://127.0.0.1:9".into(),
+    };
+    let err = e.call::<pb::RecoverReply>(Method::RecoverWithPasskey, &short).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "a PRF output is 32 bytes");
+    let no_url = pb::RecoverWithPasskeyRequest { prf: vec![1; 32], url: String::new(), ..short };
+    let err = e.call::<pb::RecoverReply>(Method::RecoverWithPasskey, &no_url).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
     let has = pb::AccountHasKeysRequest { token: "t".into(), url: String::new() };
     assert_eq!(e.call::<pb::AccountHasKeysReply>(Method::AccountHasKeys, &has).unwrap_err().code(), ErrorCode::Invalid);
 

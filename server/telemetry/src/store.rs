@@ -10,7 +10,7 @@ use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
     SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
     StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
@@ -292,6 +292,32 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
         timed("session_revoke", self.0.session_revoke(t, token)).await
+    }
+
+    async fn recovery_put_capped(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+        prefix: &str,
+        max: u32,
+    ) -> Result<RecoveryPut, StoreError> {
+        timed("recovery_put_capped", self.0.recovery_put_capped(t, a, identity, method, envelope, prefix, max)).await
+    }
+
+    async fn recovery_list(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        timed("recovery_list", self.0.recovery_list(t, a, prefix)).await
+    }
+
+    async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
+        timed("recovery_delete", self.0.recovery_delete(t, a, method)).await
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {

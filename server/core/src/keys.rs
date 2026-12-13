@@ -26,11 +26,11 @@ use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
-use teisync_crypto::recovery::Envelope;
+use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_storage::{
-    AuditEntry, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, SpaceMode, StoreError,
-    SyncStore,
+    AuditEntry, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, RecoveryPut, SpaceMode,
+    StoreError, SyncStore,
 };
 
 use crate::{CoreError, ROLE_ADMIN, Server, Session};
@@ -70,6 +70,16 @@ fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
 
 /// The largest recovery envelope a server keeps (a code envelope is about 170 bytes).
 pub const MAX_ENVELOPE_BYTES: usize = 1024;
+
+/// The most passkey wraps an account keeps (one per credential, design §7.4).
+pub const MAX_PASSKEY_WRAPS: u32 = 16;
+
+/// The recovery methods that hold passkey wraps: `passkey-` and the first 12 bytes of the credential ref in hex.
+const PASSKEY_METHOD: &str = "passkey-";
+
+fn passkey_method(credential: &[u8; 32]) -> String {
+    format!("{PASSKEY_METHOD}{}", crate::json::hex(&credential[..12]))
+}
 /// The largest account box (a grant per device of every box generation's seed; it fits a MySQL `BLOB`).
 pub const MAX_ACCOUNT_BOX_BYTES: usize = 48 * 1024;
 /// Where the account box is kept: next to the recovery envelopes, under a name no recovery method can have
@@ -81,7 +91,13 @@ fn check_method(method: &str) -> Result<(), CoreError> {
     let ok = !method.is_empty()
         && method.len() <= 32
         && method.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if ok { Ok(()) } else { Err(invalid("a recovery method is 1 to 32 of a-z, 0-9 and -")) }
+    if !ok {
+        return Err(invalid("a recovery method is 1 to 32 of a-z, 0-9 and -"));
+    }
+    if method.starts_with(PASSKEY_METHOD) {
+        return Err(invalid("passkey wraps use /v1/recovery/passkeys"));
+    }
+    Ok(())
 }
 
 fn invalid(why: impl Into<String>) -> CoreError {
@@ -137,11 +153,110 @@ impl<S: SyncStore> Server<S> {
         }
         let env =
             Envelope::from_bytes(envelope).map_err(|_| invalid("recovery envelope: the signature doesn't verify"))?;
-        if self.store.recovery_set(tenant, account, env.account().0, method, envelope.to_vec()).await? {
-            Ok(())
-        } else {
-            Err(refused(ErrorKind::Forbidden, "the envelope must be signed by the account's identity"))
+        if !self.store.recovery_set(tenant, account, env.account().0, method, envelope.to_vec()).await? {
+            return Err(refused(ErrorKind::Forbidden, "the envelope must be signed by the account's identity"));
         }
+        self.audit_recovery(tenant, account, "recovery.set", serde_json::json!({ "method": method })).await
+    }
+
+    async fn audit_recovery(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        action: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), CoreError> {
+        let at_ms = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
+        let entry = AuditEntry {
+            at_ms,
+            tenant: Some(tenant),
+            action: action.to_owned(),
+            target: account.to_string(),
+            request_id: None,
+            detail: detail.to_string(),
+        };
+        self.store.audit_append(entry).await?;
+        Ok(())
+    }
+
+    /// Stores `account`'s passkey wrap for `credential` (its [`teisync_crypto::recovery::passkey_ref`]): postcard
+    /// bytes of a [`PasskeyWrap`] signed by the account's pinned identity and naming `credential`, replacing the
+    /// credential's earlier wrap. At most [`MAX_PASSKEY_WRAPS`] credentials per account. The server can't open it.
+    pub async fn set_passkey_wrap(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        credential: [u8; 32],
+        wrap: &[u8],
+    ) -> Result<(), CoreError> {
+        if wrap.len() > MAX_ENVELOPE_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "a passkey wrap is at most 1 KiB"));
+        }
+        let w = PasskeyWrap::from_bytes(wrap).map_err(|_| invalid("passkey wrap: the signature doesn't verify"))?;
+        if w.credential() != credential {
+            return Err(invalid("passkey wrap: it is for another credential"));
+        }
+        let method = passkey_method(&credential);
+        let put = self
+            .store
+            .recovery_put_capped(
+                tenant,
+                account,
+                w.account().0,
+                &method,
+                wrap.to_vec(),
+                PASSKEY_METHOD,
+                MAX_PASSKEY_WRAPS,
+            )
+            .await?;
+        match put {
+            RecoveryPut::Stored => {}
+            RecoveryPut::NotPinned => {
+                return Err(refused(ErrorKind::Forbidden, "the wrap must be signed by the account's identity"));
+            }
+            RecoveryPut::Full => {
+                return Err(refused(ErrorKind::Quota, "an account keeps at most 16 passkey wraps: remove one first"));
+            }
+        }
+        let detail = serde_json::json!({ "method": PASSKEY_METHOD, "credential": crate::json::hex(&credential) });
+        self.audit_recovery(tenant, account, "recovery.set", detail).await
+    }
+
+    /// `account`'s passkey wrap for `credential`, if it stored one.
+    pub async fn passkey_wrap(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        credential: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let stored = self.store.recovery(tenant, account, &passkey_method(&credential)).await?;
+        // The method holds 12 bytes of the ref: a wrap is returned only for the exact credential it names.
+        Ok(stored.filter(|w| PasskeyWrap::from_bytes(w).is_ok_and(|w| w.credential() == credential)))
+    }
+
+    /// The credentials (refs) `account` keeps a passkey wrap for, in a stable order.
+    pub async fn passkey_wraps(&self, tenant: TenantId, account: AccountId) -> Result<Vec<[u8; 32]>, CoreError> {
+        let rows = self.store.recovery_list(tenant, account, PASSKEY_METHOD).await?;
+        Ok(rows.into_iter().filter_map(|(_, w)| PasskeyWrap::from_bytes(&w).ok().map(|w| w.credential())).collect())
+    }
+
+    /// Deletes `account`'s passkey wrap for `credential` (the rider removed the passkey). Returns whether there was
+    /// one.
+    pub async fn delete_passkey_wrap(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        credential: [u8; 32],
+    ) -> Result<bool, CoreError> {
+        if self.passkey_wrap(tenant, account, credential).await?.is_none() {
+            return Ok(false);
+        }
+        let gone = self.store.recovery_delete(tenant, account, &passkey_method(&credential)).await?;
+        if gone {
+            let detail = serde_json::json!({ "method": PASSKEY_METHOD, "credential": crate::json::hex(&credential) });
+            self.audit_recovery(tenant, account, "recovery.delete", detail).await?;
+        }
+        Ok(gone)
     }
 
     /// `account`'s recovery envelope for `method`, if it stored one.
