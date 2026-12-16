@@ -25,6 +25,13 @@ kind = "kv"
 id = 4
 kind = "kv"
 sync = false
+[collections.ride]
+id = 5
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 6
+kind = "append"
+parent = "ride"
 "#;
 
 struct TestClock(AtomicU64);
@@ -93,10 +100,18 @@ fn a_local_space_keeps_everything_and_can_go() {
     assert_eq!(s.pending_spaces().unwrap(), vec![]);
     assert!(s.get(guest, "note", note).unwrap().is_some());
 
+    let (ride, _) = s.write(guest, |w| w.create("ride", [("name", "Hills".into())])).unwrap();
+    let pts = teisync_foundation::Points::new(2, vec![1, 2, 3, 4]).unwrap();
+    s.write(guest, |w| w.append_series("track", ride, &pts)).unwrap();
+    let other = s.create_local_space("copy").unwrap();
+    assert_eq!(s.copy_to_local(other, &CopyFilter::Space(guest)).unwrap(), 2, "records, not series");
+
     let tags = s.delete_local_space(guest).unwrap();
+    let all = teisync_store::SeriesRange::default();
+    assert!(s.read_series(guest, "track", ride, all).unwrap().parts.is_empty(), "the series goes too");
     assert!(!tags.is_empty());
     assert!(s.get(guest, "note", note).unwrap().is_none());
-    assert_eq!(s.local_spaces().unwrap(), vec![]);
+    assert_eq!(s.local_spaces().unwrap().iter().map(|l| l.space).collect::<Vec<_>>(), vec![other]);
     assert!(matches!(s.delete_local_space(SpaceId::new_v7(9)), Err(StoreError::Invalid(_))));
 }
 
