@@ -57,9 +57,12 @@ fn open_root(
     ct: &[u8],
     account: &SignPublic,
 ) -> Result<AccountKeys, CryptoError> {
-    let root = open(k, nonce, aad, ct)?;
-    let arr = <[u8; 32]>::try_from(root.as_slice()).map_err(|_| CryptoError::Malformed("root key"))?;
+    let mut root = open(k, nonce, aad, ct)?;
+    let arr = <[u8; 32]>::try_from(root.as_slice()).map_err(|_| CryptoError::Malformed("root key"));
+    zeroize::Zeroize::zeroize(&mut root);
+    let mut arr = arr?;
     let keys = AccountKeys::from_root(Secret32::from_bytes(arr));
+    zeroize::Zeroize::zeroize(&mut arr);
     if keys.identity_public() != *account {
         return Err(CryptoError::Decrypt);
     }
