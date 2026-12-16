@@ -1402,6 +1402,10 @@ lines each.
 
 - **Conformance:** YAML scenarios run against a local server through every SDK. This is the parity gate, as in
   teistro-sdk. README examples run as tests.
+  - Built in `crates/conformance`: the scenarios (`scenarios/*.yaml`: a schema, spaces and members, devices signed
+    in as users, and steps that go online and offline, write, and expect what devices read once they converge),
+    a runner, and a local server on SQLite. An SDK takes part through a `Driver` that opens devices; the Rust SDK
+    and the C ABI (`crates/capi/tests/conformance.rs`) run every scenario in CI.
 - **S0 (with B3):**
   - Write the `client.v1` protos and ABI rules.
   - Build one slice both ways (local RPC and UniFFI 0.33) for Swift and Kotlin, and measure it against the §1

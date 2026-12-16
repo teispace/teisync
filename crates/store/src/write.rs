@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
-use teisync_merge::{FieldState, MutationCall, Op, SeriesChunk};
+use teisync_merge::{FieldState, MergeKind, MutationCall, Op, SeriesChunk};
 use teisync_schema::{Collection, CollectionKind, Schema};
 
 use crate::store::{CountedIn, apply_visible, load_visible};
@@ -67,6 +67,20 @@ impl<'a> Writer<'a> {
             return Err(StoreError::Invalid(format!("collection `{name}` is not a {kind:?} collection")));
         }
         Ok(c)
+    }
+
+    /// A field's tag for an op that only its merge kind takes (`add` a counter, `set_add` a set…): any other field
+    /// is refused here, as every device's merge would drop the op.
+    fn tag_of(c: &Collection, field: &str, kind: MergeKind, op: &str) -> Result<FieldTag, StoreError> {
+        let tag = Self::tag(c, field)?;
+        match c.fields.get(field) {
+            Some(f) if f.merge == kind => Ok(tag),
+            Some(f) => Err(StoreError::Invalid(format!(
+                "`{op}` needs a {kind:?} field; `{}.{field}` merges as {:?}",
+                c.name, f.merge
+            ))),
+            None => Err(StoreError::Unknown { what: "field", name: format!("{}.{field}", c.name) }),
+        }
     }
 
     fn tag(c: &Collection, field: &str) -> Result<FieldTag, StoreError> {
@@ -143,14 +157,14 @@ impl<'a> Writer<'a> {
         value: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, MergeKind::Review, "resolve")?;
         self.push(Op::Resolve { coll: cid, rec, tag, value: value.into() })
     }
 
     /// Adds to a `counter` field.
     pub fn add(&mut self, coll: &str, rec: RecordId, field: &str, delta: i64) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, MergeKind::Counter, "add")?;
         self.push(Op::Add { coll: cid, rec, tag, delta })
     }
 
@@ -163,7 +177,7 @@ impl<'a> Writer<'a> {
         elem: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, MergeKind::Set, "set_add")?;
         self.push(Op::SetAdd { coll: cid, rec, tag, elem: elem.into() })
     }
 
@@ -176,7 +190,7 @@ impl<'a> Writer<'a> {
         elem: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, MergeKind::Set, "set_remove")?;
         let elem = elem.into();
         let observed = match load_visible(self.conn, self.schema, self.space, cid, rec)?
             .and_then(|r| r.fields.get(&tag).cloned())
@@ -199,14 +213,14 @@ impl<'a> Writer<'a> {
         value: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, MergeKind::Map, "put")?;
         self.push(Op::Put { coll: cid, rec, tag, key: key.into(), value: value.into() })
     }
 
     /// Deletes a key from a `map` field.
     pub fn del_key(&mut self, coll: &str, rec: RecordId, field: &str, key: &str) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, MergeKind::Map, "del_key")?;
         self.push(Op::Del { coll: cid, rec, tag, key: key.into() })
     }
 
