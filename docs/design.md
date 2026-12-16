@@ -1074,6 +1074,14 @@ export class TeisyncEvents {
   - Results cross the FFI as one compact row buffer per call.
 - **Live queries:** each write emits change tags `(space, collection, record ids)`. A watched query re-runs when its
   tags match, throttled to one run per frame, and emits a diff by key. Simple single-record watches take a fast path.
+- **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
+  (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
+  and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
+  request; each keeps its turn in the device sequence as an empty change, so the changes after it still go. A
+  change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
+  table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
+  are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
+  store. Keeping a copy in a local space comes with local spaces.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite
