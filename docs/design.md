@@ -937,6 +937,52 @@ The C ABI, Swift and Kotlin have the same methods.
 - **Who sees what.** The server sees public keys, nonces and the sealed answer, never a key. N's secrets stay in
   memory and are gone when the request ends.
 
+**Trusted contacts** split the ARK among 2 to 8 other accounts, any `t` of whom (2 ≤ `t` ≤ `n`) give it back; fewer
+learn nothing about it. Shamir sharing over GF(2⁸) (the AES field) splits the 32 ARK bytes. Each contact's share is a
+hybrid wrap (§7.3) to the box key on that contact's card, with purpose `recovery-share` and context
+`owner AIK ‖ contact AIK ‖ x ‖ t`. The set (`ContactSet`: owner, threshold, one entry per contact, created time) is
+signed by the AIK. The server keeps it as the recovery method `contacts`
+(`PUT`/`GET`/`DELETE /v1/recovery/contacts`; the generic route refuses that method). It takes the set only when the
+pinned identity signed it and every contact is another registered account, at most 16 KiB. Re-pinning deletes it
+with the other recovery rows.
+
+Getting the ARK back runs the link exchange once per contact, between the owner's new device N and the contact's
+client C (`/v1/recovery/asks`, each with its own bearer token):
+
+1. N fetches the set and, while on a call with a contact, opens an ask to that contact's AIK: a random id, a fresh
+   box key and the commitment, as in a link.
+2. C lists asks to it, posts its nonce, and gets the ask with the owner's set. Only the contact asked may challenge
+   and answer, and only the owner may reveal.
+3. N reveals its nonce. The server and C check it against the commitment.
+4. Both show the six-digit code. The owner reads it out on the call, and the contact approves only when it matches
+   the code on their own screen.
+5. C opens its share from the set (with the root box key, or a later box key its ring holds). It posts a
+   `ShareAnswer`: the share HPKE-sealed to `pub_N` with purpose `recovery-share-answer` and context
+   `transcript ‖ owner AIK`, signed by C's AIK over the transcript. The server takes it only when that signature is
+   the contact's pinned identity's.
+6. N opens each answer, checks it came from the contact it asked, and with `t` shares rebuilds the ARK. It keeps the
+   ARK only if the AIK it derives is the set's owner.
+
+An ask lapses after ten minutes, an account has at most eight open, and each step is written once. The ask, every
+answer and every end go to the audit log (`recovery.contacts.ask`, `.answer`, `.cancel`). Rust:
+`Client::save_recovery_contacts(cards, t)`, `recovery_contacts`, `delete_recovery_contacts`, and on the contact's
+side `recovery_asks`, `recovery_ask_begin`, `recovery_ask_approve` and `recovery_ask_deny`.
+`teisync::contact_recovery(url, token)` gives N a `ContactRecovery` (`ask`, `code`, `collect`, `finish`). The C ABI,
+Swift and Kotlin have the same methods.
+
+*Threat model.* The same as a link, per share, with these additions:
+
+- **Collusion.** Fewer than `t` contacts, together with the server, learn nothing about the ARK. `t` colluding
+  contacts can rebuild it, and that is the trust the owner places in them.
+- **The server, or anyone holding the owner's token,** can open asks. A contact gives a share only after the owner,
+  on a call the contact recognises, reads the matching code. A contact must never approve on a code sent through the
+  app itself.
+- **A contact who loses their own keys** (start fresh) can no longer open their share. The owner should save the
+  set again with current cards.
+- **Who sees what.** The server sees the set: who the contacts are, the threshold, and wraps it can't open. A contact
+  learns it was listed only when an ask arrives. It then sees the set too, the other contacts' identities included,
+  but none of their shares.
+
 ### 7.5 At rest and in transit
 
 - **Device database:** SQLite3 Multiple Ciphers (sqlite3mc) in SQLCipher-v4-compatible mode, with a raw 32-byte key
@@ -1970,6 +2016,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
+| 2026-12-17 | §7.4: trusted contacts: a signed `ContactSet` of hybrid-wrapped Shamir shares at `/v1/recovery/contacts`, shares handed back per contact through the link exchange at `/v1/recovery/asks`, audited | Recovery when every device and the code are lost (#187) |
 | 2026-12-13 | §7.4: passkey PRF recovery: one signed `PasskeyWrap` per credential, `/v1/recovery/passkeys/{ref}`, at most 16 per account, audited; the generic route refuses `passkey-*` | Recovery with the passkey a user already signs in with (#220) |
 | 2026-12-16 | §8.3: space limits: the app's backend caps a space's stored bytes (any mode) and a table collection's live records (readable and server spaces) through `/v1/admin/spaces/{space}/limits`; records past a cap are refused with `quota` (`limit_reached`), bytes past it wait | Plan limits for the apps: reminders per plan, storage per plan (#178) |
 | 2026-12-17 | §7.3: lock everything: `IdentityChange` (signed link old → new AIK, new ARK sealed to each kept device), `PUT/GET /v1/account/identity`, membership action `Repin`; the server re-pins, drops recovery wraps and devices not kept, and takes a `Repin` only along changes it recorded | A device that kept the ARK must lose the account, not just its box key (#151) |

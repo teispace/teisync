@@ -8,7 +8,8 @@
 //! - `POST /v1/recovery/asks` `{"id", "contact", "public", "commitment"}`: the owner's new device asks the contact
 //!   whose identity is `contact` for its share (201 `{"expires_ms"}`; 403 `quota` past eight open).
 //! - `GET /v1/recovery/asks`: the open asks the caller is the owner or the contact of, oldest first: `{"asks":
-//!   [{"id", "owner", "contact", "created_ms", "expires_ms", "challenged", "answered"}]}`.
+//!   [{"id", "side", "owner", "contact", "created_ms", "expires_ms", "challenged", "answered"}]}` (`side`: `owner`
+//!   or `contact`, the caller's).
 //! - `GET /v1/recovery/asks/{id}`: one ask with the steps taken (`challenge`, `reveal`, `answer`, each `null` until
 //!   set); for the contact also the owner's contact set (`contacts`), to open its share.
 //! - `PUT /v1/recovery/asks/{id}/challenge` `{"nonce"}`: the contact's nonce (204; 409 when one was set).
@@ -198,6 +199,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
                 .map(|a| {
                     serde_json::json!({
                         "id": hex(&a.link.id),
+                        "side": if a.owner == p.account { "owner" } else { "contact" },
                         "owner": a.owner.to_string(),
                         "contact": a.contact.to_string(),
                         "created_ms": a.link.created_ms,

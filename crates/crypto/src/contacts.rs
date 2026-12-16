@@ -395,7 +395,7 @@ impl ShareAnswer {
 
 /// Rebuilds the owner's account keys from at least `set.threshold()` shares of `set` (opened answers), and checks
 /// that they give the identity that signed the set.
-pub fn rebuild(set: &ContactSet, shares: &[Share]) -> Result<AccountKeys, CryptoError> {
+pub fn rebuild<'a>(set: &ContactSet, shares: impl IntoIterator<Item = &'a Share>) -> Result<AccountKeys, CryptoError> {
     set.verify()?;
     let mut picked: Vec<&Share> = Vec::new();
     for s in shares {
