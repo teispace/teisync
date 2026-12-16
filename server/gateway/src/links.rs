@@ -99,7 +99,7 @@ fn nonce(s: &str) -> Result<[u8; 32], Response> {
 
 macro_rules! principal_or_return {
     ($gw:expr, $headers:expr) => {
-        match principal(&*$gw.auth, &*$gw.clock, $gw.server.limiter(), &$headers).await {
+        match principal(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
             Ok(p) => p,
             Err(r) => return r,
         }

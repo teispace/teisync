@@ -13,15 +13,18 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
+use teisync_storage::row::{
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
+};
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
-    KnownOutcome, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
-    OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
+    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
+    OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
     SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    SyncStore, outbox_error, plan_commit,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -94,14 +97,6 @@ impl SqliteStore {
 /// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
-/// The account and device of a stored session.
-fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId, Option<DeviceId>), StoreError> {
-    let account = AccountId::from_slice(account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
-    let device =
-        device.map(|d| DeviceId::from_slice(d).ok_or_else(|| StoreError::Corrupt("device id".into()))).transpose()?;
-    Ok((account, device))
-}
-
 fn connect(path: &Path) -> Result<Connection, StoreError> {
     let c = Connection::open(path).db()?;
     c.pragma_update(None, "synchronous", "NORMAL").db()?;
@@ -127,46 +122,52 @@ impl<T> Db<T> for rusqlite::Result<T> {
     }
 }
 
-const INVITE_COLUMNS: &str =
-    "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
+/// This backend's marker for [`Columns`].
+#[derive(Debug)]
+enum Sqlite {}
 
-/// An invitation from a row of [`INVITE_COLUMNS`].
-fn invite_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SpaceInvite, StoreError>> {
-    let (id, space, by): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
-    let claimed: Option<Vec<u8>> = r.get(8)?;
-    Ok(SpaceInvite::from_columns(
-        &id,
-        &space,
-        &by,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-        r.get(7)?,
-        claimed.as_deref(),
-    ))
+impl Columns<Sqlite> for rusqlite::Row<'_> {
+    fn bytes(&self, i: usize) -> Result<Vec<u8>, StoreError> {
+        self.get(i).db()
+    }
+    fn opt_bytes(&self, i: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        self.get(i).db()
+    }
+    fn int(&self, i: usize) -> Result<i64, StoreError> {
+        self.get(i).db()
+    }
+    fn bool(&self, i: usize) -> Result<bool, StoreError> {
+        self.get(i).db()
+    }
+    fn text(&self, i: usize) -> Result<String, StoreError> {
+        self.get(i).db()
+    }
+    fn opt_text(&self, i: usize) -> Result<Option<String>, StoreError> {
+        self.get(i).db()
+    }
 }
 
-const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
-
-/// A device link from a row of [`LINK_COLUMNS`].
-fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceLink, StoreError>> {
-    let (id, public, commitment): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
-    let (challenge, reveal): (Option<Vec<u8>>, Option<Vec<u8>>) = (r.get(5)?, r.get(6)?);
-    Ok(DeviceLink::from_columns(
-        &id,
-        &public,
-        &commitment,
-        r.get(3)?,
-        r.get(4)?,
-        challenge.as_deref(),
-        reveal.as_deref(),
-        r.get(7)?,
-    ))
+/// Every row `stmt` returns for `params`, each decoded by `f`.
+fn all<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+    f: impl Fn(&rusqlite::Row<'_>) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut rows = stmt.query(params).db()?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().db()? {
+        out.push(f(r)?);
+    }
+    Ok(out)
 }
 
-fn corrupt(what: &str) -> StoreError {
-    StoreError::Corrupt(format!("bad {what}"))
+/// The first row `stmt` returns for `params`, decoded by `f`.
+fn one<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+    f: impl Fn(&rusqlite::Row<'_>) -> Result<T, StoreError>,
+) -> Result<Option<T>, StoreError> {
+    stmt.query(params).db()?.next().db()?.map(f).transpose()
 }
 
 fn id<T>(bytes: &[u8], from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
@@ -196,54 +197,6 @@ where
     F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
 {
     blocking(conn.clone().lock_owned().await, f).await.1
-}
-
-/// The columns an outbox event is read from, in [`outbox_row`]'s order.
-const OUTBOX_COLS: &str = "id, feed, tenant_id, space_id, seq, created_ms, state, attempts, last_error, payload";
-
-fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRaw> {
-    Ok(OutboxRaw {
-        pos: r.get(0)?,
-        feed: r.get(1)?,
-        tenant: r.get(2)?,
-        space: r.get(3)?,
-        seq: r.get(4)?,
-        created_ms: r.get(5)?,
-        state: r.get(6)?,
-        attempts: r.get(7)?,
-        last_error: r.get(8)?,
-        payload: r.get(9)?,
-    })
-}
-
-struct OutboxRaw {
-    pos: i64,
-    feed: String,
-    tenant: Vec<u8>,
-    space: Vec<u8>,
-    seq: i64,
-    created_ms: i64,
-    state: i16,
-    attempts: i64,
-    last_error: Option<String>,
-    payload: Vec<u8>,
-}
-
-impl OutboxRaw {
-    fn event(self) -> Result<OutboxEvent, StoreError> {
-        Ok(OutboxEvent {
-            pos: OutboxPos(self.pos as u64),
-            feed: FeedId(self.feed),
-            tenant: id(&self.tenant, TenantId::from_slice, "tenant id")?,
-            space: id(&self.space, SpaceId::from_slice, "space id")?,
-            seq: Seq(self.seq as u64),
-            created_ms: self.created_ms,
-            state: OutboxState::from_code(self.state).ok_or_else(|| corrupt("outbox state"))?,
-            attempts: self.attempts as u32,
-            last_error: self.last_error,
-            payload: self.payload,
-        })
-    }
 }
 
 /// Writes outbox events about space `s` (nil: none), each carrying the seq `seq` gives it.
@@ -287,10 +240,8 @@ const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ?1 AND o.state
 
 /// Reads outbox events: `tail` is the `WHERE` clause and what follows, over `params`.
 fn read_events(conn: &Connection, tail: &str, params: impl rusqlite::Params) -> Result<Vec<OutboxEvent>, StoreError> {
-    let sql = format!("SELECT {OUTBOX_COLS} FROM outbox {tail}");
-    let raw: Vec<OutboxRaw> =
-        conn.prepare_cached(&sql).db()?.query_map(params, outbox_row).db()?.collect::<rusqlite::Result<_>>().db()?;
-    raw.into_iter().map(OutboxRaw::event).collect()
+    let sql = format!("SELECT {OUTBOX_COLUMNS} FROM outbox {tail}");
+    all(&mut *conn.prepare_cached(&sql).db()?, params, |r| row::outbox_event(r))
 }
 
 /// Sets the state of pending events of `feed` with `sql` (whose `?1` is the feed and `?2` the position); returns
@@ -316,39 +267,12 @@ fn update_pending(
     tx.commit().db()?;
     Ok(n)
 }
-type SpaceRaw = (String, i16, i16, Option<Vec<u8>>, i64, i64, i64, i64);
 /// id, at_ms, tenant_id, action, target, request_id, detail.
 type AuditRaw = (i64, i64, Option<Vec<u8>>, String, String, Option<String>, String);
 
 fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
-    let raw: Option<SpaceRaw> = conn
-        .prepare_cached(
-            "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces WHERE tenant_id = ?1 AND space_id = ?2",
-        )
-        .db()?
-        .query_row(params![t.as_bytes(), s.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
-        })
-        .optional()
-        .db()?;
-    raw.map(|raw| space_info(s, raw)).transpose()
-}
-
-fn space_info(
-    s: SpaceId,
-    (kind, mode, status, parent, seq, floor, created, bytes): SpaceRaw,
-) -> Result<SpaceInfo, StoreError> {
-    Ok(SpaceInfo {
-        id: s,
-        kind,
-        mode: SpaceMode::from_code(mode).ok_or_else(|| corrupt("space mode"))?,
-        status: SpaceStatus::from_code(status).ok_or_else(|| corrupt("space status"))?,
-        parent: parent.map(|p| id(&p, SpaceId::from_slice, "parent id")).transpose()?,
-        seq: Seq(seq as u64),
-        floor: Seq(floor as u64),
-        created_ms: created,
-        bytes: bytes as u64,
-    })
+    let sql = format!("SELECT {SPACE_COLUMNS} FROM spaces WHERE tenant_id = ?1 AND space_id = ?2");
+    one(&mut *conn.prepare_cached(&sql).db()?, params![t.as_bytes(), s.as_bytes()], |r| row::space_at(r, s, 0))
 }
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
@@ -360,14 +284,6 @@ fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Resu
     .execute(params![t.as_bytes(), s.as_bytes(), m.account.as_bytes(), m.role, m.state.code()])
     .db()?;
     Ok(())
-}
-
-fn member(account: &[u8], role: i64, state: i16) -> Result<Member, StoreError> {
-    Ok(Member {
-        account: id(account, AccountId::from_slice, "account id")?,
-        role: u16::try_from(role).map_err(|_| corrupt("role"))?,
-        state: MemberState::from_code(state).ok_or_else(|| corrupt("member state"))?,
-    })
 }
 
 fn record_row(key: RecordKey, seq: i64, deleted: bool, body: Vec<u8>) -> RecordRow {
@@ -570,15 +486,12 @@ impl SyncStore for SqliteStore {
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         call(&self.reader, move |conn| {
-            conn.prepare_cached(
-                "SELECT role, state FROM members WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
-            )
-            .db()?
-            .query_row(params![t.as_bytes(), s.as_bytes(), a.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .db()?
-            .map(|(role, state)| member(a.as_bytes(), role, state))
-            .transpose()
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT account_id, role, state FROM members WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
+                )
+                .db()?;
+            one(&mut stmt, params![t.as_bytes(), s.as_bytes(), a.as_bytes()], |r| row::member_at(r, 0))
         })
         .await
     }
@@ -616,20 +529,13 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT space_id, role, state FROM members WHERE tenant_id = ?1 AND account_id = ?2 AND state = ?3
-                     ORDER BY space_id",
+                    "SELECT space_id, account_id, role, state FROM members
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND state = ?3 ORDER BY space_id",
                 )
                 .db()?;
-            let raw: Vec<(Vec<u8>, i64, i16)> = stmt
-                .query_map(params![t.as_bytes(), a.as_bytes(), state.code()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .db()?
-                .collect::<rusqlite::Result<_>>()
-                .db()?;
-            raw.iter()
-                .map(|(s, role, state)| {
-                    Ok((id(s, SpaceId::from_slice, "space id")?, member(a.as_bytes(), *role, *state)?))
-                })
-                .collect()
+            all(&mut stmt, params![t.as_bytes(), a.as_bytes(), state.code()], |r| {
+                Ok((r.id(0, SpaceId::from_slice, "space id")?, row::member_at(r, 1)?))
+            })
         })
         .await
     }
@@ -1336,8 +1242,7 @@ impl SyncStore for SqliteStore {
                      ORDER BY created_ms, link_id"
                 ))
                 .db()?;
-            let rows = stmt.query_map(params![t.as_bytes(), a.as_bytes(), now_ms], link_row).db()?;
-            rows.map(|r| r.db().and_then(|r| r)).collect()
+            all(&mut stmt, params![t.as_bytes(), a.as_bytes(), now_ms], |r| row::link(r))
         })
         .await
     }
@@ -1350,17 +1255,13 @@ impl SyncStore for SqliteStore {
         now_ms: i64,
     ) -> Result<Option<DeviceLink>, StoreError> {
         call(&self.reader, move |conn| {
-            conn.query_row(
-                &format!(
+            let mut stmt = conn
+                .prepare_cached(&format!(
                     "SELECT {LINK_COLUMNS} FROM device_links
                      WHERE tenant_id = ?1 AND account_id = ?2 AND link_id = ?3 AND expires_ms > ?4"
-                ),
-                params![t.as_bytes(), a.as_bytes(), id, now_ms],
-                link_row,
-            )
-            .optional()
-            .db()?
-            .transpose()
+                ))
+                .db()?;
+            one(&mut stmt, params![t.as_bytes(), a.as_bytes(), id, now_ms], |r| row::link(r))
         })
         .await
     }
@@ -1449,16 +1350,12 @@ impl SyncStore for SqliteStore {
 
     async fn invite(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<SpaceInvite>, StoreError> {
         call(&self.reader, move |conn| {
-            conn.query_row(
-                &format!(
+            let mut stmt = conn
+                .prepare_cached(&format!(
                     "SELECT {INVITE_COLUMNS} FROM space_invites WHERE tenant_id = ?1 AND invite_id = ?2 AND expires_ms > ?3"
-                ),
-                params![t.as_bytes(), id, now_ms],
-                invite_row,
-            )
-            .optional()
-            .db()?
-            .transpose()
+                ))
+                .db()?;
+            one(&mut stmt, params![t.as_bytes(), id, now_ms], |r| row::invite(r))
         })
         .await
     }
@@ -1485,8 +1382,7 @@ impl SyncStore for SqliteStore {
                      ORDER BY created_ms, invite_id"
                 ))
                 .db()?;
-            let rows = stmt.query_map(params![t.as_bytes(), s.as_bytes(), now_ms], invite_row).db()?;
-            rows.map(|r| r.db().and_then(|r| r)).collect()
+            all(&mut stmt, params![t.as_bytes(), s.as_bytes(), now_ms], |r| row::invite(r))
         })
         .await
     }
@@ -1902,21 +1798,19 @@ impl SyncStore for SqliteStore {
                     |r| r.get(0),
                 )
                 .db()?;
-            let raw: Vec<(i64, i16, i64, Vec<u8>)> = tx
-                .prepare_cached(
-                    "SELECT seq, kind, epoch, payload FROM key_events
-                     WHERE tenant_id = ?1 AND space_id = ?2 AND seq > ?3 AND seq <= ?4
-                       AND (recipient IS NULL OR recipient = ?5)
-                     ORDER BY seq LIMIT ?6",
-                )
-                .db()?
-                .query_map(params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit) + 1], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .db()?
-                .collect::<rusqlite::Result<_>>()
-                .db()?;
-            key_page(raw, limit, Seq((head as u64).max(after.0)))
+            let events = all(
+                &mut *tx
+                    .prepare_cached(
+                        "SELECT seq, kind, epoch, payload FROM key_events
+                         WHERE tenant_id = ?1 AND space_id = ?2 AND seq > ?3 AND seq <= ?4
+                           AND (recipient IS NULL OR recipient = ?5)
+                         ORDER BY seq LIMIT ?6",
+                    )
+                    .db()?,
+                params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit) + 1],
+                |r| row::key_event(r),
+            )?;
+            Ok(row::key_page(events, limit, Seq((head as u64).max(after.0))))
         })
         .await
     }
@@ -2005,17 +1899,9 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
-            let raw: Vec<(Vec<u8>, SpaceRaw)> = stmt
-                .query_map(params![t.as_bytes(), after, limit], |r| {
-                    Ok((
-                        r.get(0)?,
-                        (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?),
-                    ))
-                })
-                .db()?
-                .collect::<rusqlite::Result<_>>()
-                .db()?;
-            raw.into_iter().map(|(s, raw)| space_info(id(&s, SpaceId::from_slice, "space id")?, raw)).collect()
+            all(&mut stmt, params![t.as_bytes(), after, limit], |r| {
+                row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)
+            })
         })
         .await
     }
@@ -2035,12 +1921,7 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
-            let raw: Vec<(Vec<u8>, i64, i16)> = stmt
-                .query_map(params![t.as_bytes(), s.as_bytes(), after, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .db()?
-                .collect::<rusqlite::Result<_>>()
-                .db()?;
-            raw.iter().map(|(a, role, state)| member(a, *role, *state)).collect()
+            all(&mut stmt, params![t.as_bytes(), s.as_bytes(), after, limit], |r| row::member_at(r, 0))
         })
         .await
     }
@@ -2137,12 +2018,7 @@ impl SyncStore for SqliteStore {
                      ORDER BY account_id",
                 )
                 .db()?;
-            let raw: Vec<(Vec<u8>, i64, i16)> = stmt
-                .query_map(params![t.as_bytes(), s.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .db()?
-                .collect::<rusqlite::Result<_>>()
-                .db()?;
-            raw.iter().map(|(a, role, state)| member(a, *role, *state)).collect()
+            all(&mut stmt, params![t.as_bytes(), s.as_bytes()], |r| row::member_at(r, 0))
         })
         .await
     }
@@ -2567,26 +2443,6 @@ impl SyncStore for SqliteStore {
     }
 }
 
-/// A page of key events from rows read with `limit + 1`: when the extra row is there, the page ends at the last
-/// row kept; otherwise it reaches `head`.
-fn key_page(raw: Vec<(i64, i16, i64, Vec<u8>)>, limit: u32, head: Seq) -> Result<KeyPage, StoreError> {
-    let has_more = raw.len() > limit as usize;
-    let events = raw
-        .into_iter()
-        .take(limit as usize)
-        .map(|(seq, kind, epoch, payload)| {
-            Ok(StoredKeyEvent {
-                seq: Seq(seq as u64),
-                kind: KeyEventKind::from_code(kind).ok_or_else(|| corrupt("key event kind"))?,
-                epoch: u32::try_from(epoch).map_err(|_| corrupt("key epoch"))?,
-                payload,
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
-    let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
-    Ok(KeyPage { events, upto, has_more })
-}
-
 /// An open SQLite write: holds the writer connection, which is the lock.
 #[derive(Debug)]
 pub struct SqliteWrite {
@@ -2789,11 +2645,6 @@ fn commit_batch(
     .db()?;
     tx.commit().db()?;
     Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
-}
-
-/// A chunk number as SQLite stores it (numbers past `i64::MAX` are clamped; devices count from 1).
-fn sql_u64(n: u64) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// Indexes a change that holds only chunks of series `key`, from chunk number `first`.
