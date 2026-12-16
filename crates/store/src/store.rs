@@ -41,8 +41,8 @@ pub const WINDOW_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) schema: Arc<Schema>,
-    device: DeviceId,
-    clock: HlcClock,
+    pub(crate) device: DeviceId,
+    pub(crate) clock: HlcClock,
     pub(crate) wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
     pub(crate) window_ttl_ms: u64,

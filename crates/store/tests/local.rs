@@ -187,3 +187,52 @@ fn a_local_field_is_never_uploaded_and_survives_rebuilds() {
     let row = s.get(space, "note", note).unwrap().unwrap();
     assert_eq!((row.get("body"), row.get("cursor")), (Value::from("edited elsewhere"), Value::I64(12)));
 }
+
+#[test]
+fn signing_out_can_keep_the_local_spaces() {
+    let path = std::env::temp_dir().join(format!("teisync-keep-local-{}.db", SpaceId::new_v7(1)));
+    let open = || {
+        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        Store::open(&path, schema, Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap()
+    };
+    let mut s = open();
+    let account = SpaceId::new_v7(1);
+    let (mine, _) =
+        s.write(account, |w| w.create("note", [("body", "account".into()), ("cursor", 3i64.into())])).unwrap();
+    s.write(account, |w| w.kv_put("prefs", b"units", "km", None)).unwrap();
+    let kept = s.create_local_space("kept").unwrap();
+    assert_eq!(s.copy_to_local(kept, &CopyFilter::Pending).unwrap(), 2);
+    let photo = Value::Blob(teisync_foundation::BlobRefBytes(vec![9; 4]));
+    let (draft, _) = s.write(kept, |w| w.create("note", [("body", "draft".into())])).unwrap();
+    s.write(kept, |w| w.set("note", draft, "cursor", 7i64)).unwrap();
+    s.write(kept, |w| w.kv_put("prefs", b"photo", photo.clone(), None)).unwrap();
+    let ride = s.write(kept, |w| w.create("ride", [("name", "Hills".into())])).unwrap().0;
+    let pts = teisync_foundation::Points::new(2, vec![1, 2]).unwrap();
+    s.write(kept, |w| w.append_series("track", ride, &pts)).unwrap();
+    let device = s.device_id();
+
+    let files = s.wipe_keeping_local().unwrap();
+    assert_eq!(files, vec![photo.clone()], "the files the local spaces refer to");
+    assert_ne!(s.device_id(), device, "a new device id");
+    assert!(s.get(account, "note", mine).unwrap().is_none());
+    assert_eq!(s.kv_get(account, "prefs", b"units").unwrap(), None);
+    assert_eq!(s.pending(account, 10).unwrap(), vec![]);
+    drop(s);
+
+    // After a restart the local spaces are all there is.
+    let s = open();
+    let row = s.get(kept, "note", draft).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("cursor")), (Value::from("draft"), Value::I64(7)));
+    assert_eq!(s.get(kept, "note", mine).unwrap().unwrap().get("cursor"), Value::I64(3), "the copy kept");
+    assert_eq!(s.kv_get(kept, "prefs", b"units").unwrap(), Some(Value::from("km")));
+    assert_eq!(s.kv_get(kept, "prefs", b"photo").unwrap(), Some(photo));
+    let track = s.read_series(kept, "track", ride, teisync_store::SeriesRange::default()).unwrap();
+    assert_eq!(track.parts.len(), 1);
+    assert_eq!(s.local_spaces().unwrap().len(), 1);
+    drop(s);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}

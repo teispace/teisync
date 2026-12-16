@@ -201,6 +201,32 @@ impl Files {
         Ok(())
     }
 
+    /// Deletes staged uploads and cached downloads except those of `keep` (file values the local spaces still
+    /// refer to, at a sign-out that keeps them).
+    pub(crate) fn wipe_except(&self, keep: &[Value]) -> std::io::Result<()> {
+        let kept: Vec<String> = keep
+            .iter()
+            .filter_map(|v| if let Value::Blob(b) = v { BlobRef::from_bytes(b).ok() } else { None })
+            .map(|b| hex(b.blob_id.as_bytes()))
+            .collect();
+        for sub in ["up", "cache"] {
+            let entries = match std::fs::read_dir(self.dir.join(sub)) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if kept.iter().any(|k| entry.file_name().to_string_lossy().starts_with(k.as_str())) {
+                    continue;
+                }
+                let path = entry.path();
+                if entry.file_type()?.is_dir() { std::fs::remove_dir_all(path)? } else { std::fs::remove_file(path)? }
+            }
+        }
+        Ok(())
+    }
+
     /// Wakes the worker to try what is due now.
     pub(crate) fn nudge(&self) {
         self.wake.notify_one();
