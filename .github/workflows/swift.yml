@@ -26,7 +26,7 @@ on:
       - ".github/workflows/swift.yml"
 
 concurrency:
-  group: swift-${{ github.ref }}
+  group: swift-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   # Superseded PR runs are cancelled; every commit on main finishes its run, so a red main names its commit.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
