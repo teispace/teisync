@@ -186,6 +186,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
         .route("/v1/admin/accounts/{account}", delete(erase_account::<S, A, B>))
         .route("/v1/admin/accounts/{account}/devices/{device}", delete(remove_device::<S, A, B>))
+        .route("/v1/admin/devices/remove", post(remove_devices::<S, A, B>))
         .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
         .with_state(admin.clone())
@@ -745,17 +746,7 @@ async fn erase_account<S: SyncStore, A: Authenticator, B: Bus>(
 ) -> Response {
     let parsed = (|| {
         a.guard(&headers)?;
-        let tenants: Vec<TenantId> = match (&q.tenant, &q.issuer) {
-            (Some(t), _) => vec![parse("tenant", t)?],
-            (None, Some(iss)) => {
-                a.issuers.iter().filter(|(_, l)| l.iter().any(|i| i.name == *iss)).map(|(t, _)| *t).collect()
-            }
-            (None, None) => return Err(fail(StatusCode::BAD_REQUEST, "give issuer (or tenant)")),
-        };
-        tenants
-            .into_iter()
-            .map(|t| Ok((t, a.account(t, q.issuer.as_deref(), &subject)?)))
-            .collect::<Result<Vec<_>, Response>>()
+        a.subject_accounts(q.tenant.as_deref(), q.issuer.as_deref(), &subject)
     })();
     let accounts = match parsed {
         Ok(p) if p.is_empty() => return fail(StatusCode::NOT_FOUND, "no tenant trusts that issuer"),
@@ -790,37 +781,169 @@ async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
     let parsed = (|| {
         a.guard(&headers)?;
         let device: teisync_foundation::DeviceId = parse("device", &device)?;
-        let tenants: Vec<TenantId> = match (&q.tenant, &q.issuer) {
-            (Some(t), _) => vec![parse("tenant", t)?],
-            (None, Some(iss)) => {
-                a.issuers.iter().filter(|(_, l)| l.iter().any(|i| i.name == *iss)).map(|(t, _)| *t).collect()
-            }
-            (None, None) => return Err(fail(StatusCode::BAD_REQUEST, "give issuer (or tenant)")),
-        };
-        let accounts = tenants
-            .into_iter()
-            .map(|t| Ok((t, a.account(t, q.issuer.as_deref(), &subject)?)))
-            .collect::<Result<Vec<_>, Response>>()?;
-        Ok((accounts, device))
+        Ok((a.subject_accounts(q.tenant.as_deref(), q.issuer.as_deref(), &subject)?, device))
     })();
     let (accounts, device) = match parsed {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let mut removed = false;
-    for (tenant, account) in accounts {
-        match a.gw.server.revoke_device_as(tenant, account, device, Actor::admin()).await {
-            Ok(true) => {
-                removed = true;
-                a.gw.publish_device_removed(tenant, account, device).await;
-                let detail = serde_json::json!({ "account": account.to_string(), "subject": subject });
-                a.audit(rid.clone(), Some(tenant), "device_removed", device, detail).await;
-            }
-            Ok(false) => {}
-            Err(e) => return core_fail(&e),
-        }
+    match a.remove_device(&accounts, &subject, device, rid.as_ref()).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => fail(StatusCode::NOT_FOUND, "no such active device"),
+        Err(r) => r,
     }
-    if removed { StatusCode::NO_CONTENT.into_response() } else { fail(StatusCode::NOT_FOUND, "no such active device") }
+}
+
+/// The most devices one `POST /v1/admin/devices/remove` takes.
+const MAX_REMOVE_BATCH: usize = 1000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveDevicesIn {
+    /// The tenant; without it, every tenant that trusts `issuer`.
+    tenant: Option<String>,
+    /// The issuer the subjects are from.
+    issuer: Option<String>,
+    /// Report what would be removed, removing nothing.
+    #[serde(default)]
+    dry_run: bool,
+    devices: Vec<RemoveDeviceIn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveDeviceIn {
+    subject: String,
+    device: String,
+}
+
+/// `POST /v1/admin/devices/remove` `{"issuer", "tenant"?, "dry_run"?, "devices": [{"subject", "device"}, …]}`: signs
+/// out up to 1000 devices, each as `DELETE /v1/admin/accounts/{subject}/devices/{device}` does; for a backfill of
+/// devices the app's backend already signed out. Answers `{"removed", "gone", "invalid", "results": [{"subject",
+/// "device", "result"}]}` in the order given, where `result` is `removed` (`would_remove` in a dry run), `gone`
+/// (unknown or already removed) or `invalid` (with an `error`). Safe to repeat: a second run finds every device
+/// gone. A storage failure stops the batch with its error; the devices before it are removed, so run it again.
+async fn remove_devices<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(body): Json<RemoveDevicesIn>,
+) -> Response {
+    if let Err(r) = a.guard(&headers) {
+        return r;
+    }
+    if body.devices.len() > MAX_REMOVE_BATCH {
+        return fail(StatusCode::BAD_REQUEST, format!("at most {MAX_REMOVE_BATCH} devices a call"));
+    }
+    match a.tenants_of(body.tenant.as_deref(), body.issuer.as_deref()) {
+        Ok(t) if t.is_empty() => return fail(StatusCode::NOT_FOUND, "no tenant trusts that issuer"),
+        Ok(_) => {}
+        Err(r) => return r,
+    }
+    let (mut removed, mut gone, mut invalid) = (0u32, 0u32, 0u32);
+    let mut results = Vec::with_capacity(body.devices.len());
+    for item in &body.devices {
+        let target = parse::<teisync_foundation::DeviceId>("device", &item.device)
+            .and_then(|d| Ok((a.subject_accounts(body.tenant.as_deref(), body.issuer.as_deref(), &item.subject)?, d)));
+        let outcome = match target {
+            Err(r) => Err(r),
+            Ok((accounts, device)) if body.dry_run => a.device_active(&accounts, device).await,
+            Ok((accounts, device)) => a.remove_device(&accounts, &item.subject, device, rid.as_ref()).await,
+        };
+        let mut row = serde_json::json!({ "subject": item.subject, "device": item.device });
+        match outcome {
+            Ok(true) => {
+                removed += 1;
+                row["result"] = (if body.dry_run { "would_remove" } else { "removed" }).into();
+            }
+            Ok(false) => {
+                gone += 1;
+                row["result"] = "gone".into();
+            }
+            // A bad item (an unparsable id, an issuer no tenant trusts) is reported; anything else stops the batch.
+            Err(r) if r.status() == StatusCode::BAD_REQUEST || r.status() == StatusCode::NOT_FOUND => {
+                invalid += 1;
+                row["result"] = "invalid".into();
+                row["error"] = error_text(r).await.into();
+            }
+            Err(r) => return r,
+        }
+        results.push(row);
+    }
+    let out = serde_json::json!({ "dry_run": body.dry_run, "removed": removed, "gone": gone, "invalid": invalid,
+        "results": results });
+    Json(out).into_response()
+}
+
+/// The message of an error response made by [`fail`].
+async fn error_text(r: Response) -> String {
+    let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap_or_default();
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
+    /// The accounts a subject names: in `tenant`, or in every tenant that trusts `issuer`.
+    fn subject_accounts(
+        &self,
+        tenant: Option<&str>,
+        issuer: Option<&str>,
+        subject: &str,
+    ) -> Result<Vec<(TenantId, AccountId)>, Response> {
+        self.tenants_of(tenant, issuer)?.into_iter().map(|t| Ok((t, self.account(t, issuer, subject)?))).collect()
+    }
+
+    /// `tenant`, or every tenant that trusts `issuer`.
+    fn tenants_of(&self, tenant: Option<&str>, issuer: Option<&str>) -> Result<Vec<TenantId>, Response> {
+        Ok(match (tenant, issuer) {
+            (Some(t), _) => vec![parse("tenant", t)?],
+            (None, Some(iss)) => {
+                self.issuers.iter().filter(|(_, l)| l.iter().any(|i| i.name == iss)).map(|(t, _)| *t).collect()
+            }
+            (None, None) => return Err(fail(StatusCode::BAD_REQUEST, "give issuer (or tenant)")),
+        })
+    }
+
+    /// Signs `device` out of whichever of `accounts` has it: revoked, connections closed, audited. Whether one did.
+    async fn remove_device(
+        &self,
+        accounts: &[(TenantId, AccountId)],
+        subject: &str,
+        device: teisync_foundation::DeviceId,
+        rid: Option<&Extension<RequestId>>,
+    ) -> Result<bool, Response> {
+        let mut removed = false;
+        for &(tenant, account) in accounts {
+            match self.gw.server.revoke_device_as(tenant, account, device, Actor::admin()).await {
+                Ok(true) => {
+                    removed = true;
+                    self.gw.publish_device_removed(tenant, account, device).await;
+                    let detail = serde_json::json!({ "account": account.to_string(), "subject": subject });
+                    self.audit(rid.cloned(), Some(tenant), "device_removed", device, detail).await;
+                }
+                Ok(false) => {}
+                Err(e) => return Err(core_fail(&e)),
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Whether any of `accounts` has `device` registered and active.
+    async fn device_active(
+        &self,
+        accounts: &[(TenantId, AccountId)],
+        device: teisync_foundation::DeviceId,
+    ) -> Result<bool, Response> {
+        for &(tenant, account) in accounts {
+            let d = self.store.device(tenant, account, device).await.map_err(|e| store_fail(&e))?;
+            if d.is_some_and(|d| d.revoked_ms.is_none()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// `POST /v1/admin/trash/purge`: deletes the tenant's tombstones whose deleting change is older than

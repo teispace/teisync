@@ -201,3 +201,82 @@ async fn a_removed_members_presence_clears_at_once() {
     drop((a, b));
     drop(server);
 }
+
+/// Registers a new device for `user`, certified by the account's keys `me`, and returns its id.
+async fn register(addr: &str, user: &str, me: &teisync_crypto::keys::AccountKeys) -> teisync::DeviceId {
+    let device = teisync::DeviceId::new_random();
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(addr, "POST", "/v1/devices", &token(user), &cert).await.0, 204);
+    device
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backend_removes_many_devices_once() {
+    let server = common::start_with(SCHEMA, &Options::default()).await;
+    let addr = server.addr.clone();
+    let (ann, bo) = (subject("batch-a"), subject("batch-b"));
+    let keys = || teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let (ann_keys, bo_keys) = (keys(), keys());
+    let (a1, a2) = (register(&addr, &ann, &ann_keys).await, register(&addr, &ann, &ann_keys).await);
+    let (b1, kept) = (register(&addr, &bo, &bo_keys).await, register(&addr, &ann, &ann_keys).await);
+    let unknown = teisync::DeviceId::new_random();
+    let batch = |dry_run: bool| {
+        json!({ "issuer": "https://auth.test", "dry_run": dry_run, "devices": [
+            { "subject": ann, "device": a1.to_string() },
+            { "subject": ann, "device": a2.to_string() },
+            { "subject": bo, "device": b1.to_string() },
+            { "subject": ann, "device": unknown.to_string() },
+            { "subject": ann, "device": "not-a-device" },
+        ]})
+        .to_string()
+    };
+    let run = |body: String| {
+        let addr = addr.clone();
+        async move {
+            let (status, out) = http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &body).await;
+            assert_eq!(status, 200, "{out}");
+            let out: Json = serde_json::from_str(&out).unwrap();
+            let results: Vec<String> =
+                out["results"].as_array().unwrap().iter().map(|r| r["result"].as_str().unwrap().to_owned()).collect();
+            (out, results)
+        }
+    };
+    let active = |user: String| {
+        let addr = addr.clone();
+        async move {
+            let (_, list) = http(&addr, "GET", "/v1/devices", &token(&user), "").await;
+            let list: Json = serde_json::from_str(&list).unwrap();
+            list["devices"].as_array().unwrap().iter().filter(|d| d["revoked_ms"].is_null()).count()
+        }
+    };
+
+    assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", "nope", &batch(false)).await.0, 401);
+    // A dry run says what would go and changes nothing.
+    let (out, results) = run(batch(true)).await;
+    assert_eq!(results, ["would_remove", "would_remove", "would_remove", "gone", "invalid"], "{out}");
+    assert_eq!((out["removed"].as_u64(), out["gone"].as_u64(), out["invalid"].as_u64()), (Some(3), Some(1), Some(1)));
+    assert_eq!(active(ann.clone()).await, 3);
+    // The real run removes them, the other device stays, and a second run finds them all gone.
+    let (out, results) = run(batch(false)).await;
+    assert_eq!(results, ["removed", "removed", "removed", "gone", "invalid"], "{out}");
+    assert_eq!(active(ann.clone()).await, 1, "{kept} stays");
+    assert_eq!(active(bo.clone()).await, 0);
+    let (out, results) = run(batch(false)).await;
+    assert_eq!(results, ["gone", "gone", "gone", "gone", "invalid"], "{out}");
+    assert_eq!(out["removed"], 0);
+
+    // Each removal is audited as a single one is.
+    let (_, audit) = http(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}&limit=1000"), ADMIN, "").await;
+    let audit: Json = serde_json::from_str(&audit).unwrap();
+    let removed = audit["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "device_removed").count();
+    assert_eq!(removed, 3, "{audit}");
+
+    // Limits: an issuer no tenant trusts, and too many devices in one call.
+    let stranger = json!({ "issuer": "https://nobody.test", "devices": [] }).to_string();
+    assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &stranger).await.0, 404);
+    let item = json!({ "subject": ann, "device": unknown.to_string() });
+    let huge = json!({ "issuer": "https://auth.test", "devices": vec![item; 1001] }).to_string();
+    assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &huge).await.0, 400);
+    drop(server);
+}
