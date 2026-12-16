@@ -94,4 +94,23 @@ impl Client {
         }
         Ok(())
     }
+
+    /// Signs out like [`Client::wipe`] but keeps this device's local spaces (a copy kept with
+    /// [`Client::copy_to_local`], guest data) and the files their records refer to. Everything else goes: the
+    /// account's records, outbox and keys, other staged and cached files. The store keeps its file with a new
+    /// device id, so a new client opened on it for the next account (or none) finds the local spaces.
+    pub fn wipe_keeping_local(&self) -> Result<(), Error> {
+        self.stop();
+        let files = self.store.lock().unwrap_or_else(PoisonError::into_inner).wipe_keeping_local()?;
+        if let Some(r) = &self.ring {
+            r.forget();
+        }
+        #[cfg(feature = "files")]
+        if let Some(f) = &self.files {
+            f.wipe_except(&files).map_err(crate::StoreError::File)?;
+        }
+        #[cfg(not(feature = "files"))]
+        let _ = files;
+        Ok(())
+    }
 }

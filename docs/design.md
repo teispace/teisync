@@ -1173,7 +1173,9 @@ export class TeisyncEvents {
   change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
-  store. Keeping a copy in a local space comes with local spaces.
+  store. To keep a copy, `copy_to_local` the pending changes (or a whole space) into a local space, then
+  `wipe_keeping_local()`. It erases the same way but keeps the local spaces and the files their records refer to,
+  under a new device id.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite

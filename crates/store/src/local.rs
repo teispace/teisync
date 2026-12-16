@@ -107,7 +107,49 @@ enum Item {
     Key(SpaceId, CollectionId, Vec<u8>),
 }
 
+/// Tables keyed by `space` that hold a local space's data (besides the collection tables, keyed by `_space`).
+const LOCAL_DATA: [&str; 5] = ["_ts_kv", "_ts_series", "_ts_series_deleted", "_ts_local_field", "_ts_history"];
+
 impl Store {
+    /// Signs out but keeps this device's local spaces (a copy kept at sign-out, guest data): everything else is
+    /// erased as [`Store::wipe`] erases it, with `secure_delete` on and the write-ahead log truncated: the account's
+    /// records, outbox, cursors, sealed keys and the device id. The store goes on with the same file, a new device
+    /// id and only the local spaces. Returns the file values the local spaces still refer to, so their bytes can
+    /// stay too.
+    pub fn wipe_keeping_local(&mut self) -> Result<Vec<teisync_foundation::Value>, StoreError> {
+        let mut files = Vec::new();
+        for l in self.local_spaces()? {
+            files.extend(self.export_space(l.space)?.blobs().into_iter().cloned());
+        }
+        self.conn.pragma_update(None, "secure_delete", true)?;
+        let tx = self.conn.transaction()?;
+        let tables: Vec<String> = {
+            let mut st =
+                tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let typed: BTreeSet<String> =
+            self.schema.collections.values().filter(|c| !c.log_only()).map(sqlite::table_name).collect();
+        let local = "(SELECT space FROM _ts_local_space)";
+        for t in &tables {
+            let q = sqlite::quote(t);
+            if t == "_ts_local_space" {
+                // The local spaces themselves stay.
+            } else if typed.contains(t) {
+                tx.exec(&format!("DELETE FROM {q} WHERE _space NOT IN {local}"), [])?;
+            } else if LOCAL_DATA.contains(&t.as_str()) {
+                tx.exec(&format!("DELETE FROM {q} WHERE space NOT IN {local}"), [])?;
+            } else {
+                tx.exec(&format!("DELETE FROM {q}"), [])?;
+            }
+        }
+        self.device = teisync_foundation::DeviceId::new_random();
+        crate::store::set_meta(&tx, "device_id", self.device.as_bytes())?;
+        tx.commit()?;
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(files)
+    }
+
     /// Makes a space that lives only on this device: guest data before sign-in, drafts that must never leave.
     /// Everything written to it stays here; [`Store::copy_to_local`] copies synced data into it.
     pub fn create_local_space(&mut self, kind: &str) -> Result<SpaceId, StoreError> {

@@ -48,3 +48,32 @@ async fn an_export_holds_the_data_and_its_files_and_reads_back() {
     drop(c);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_out_keeps_the_local_spaces_and_their_files() {
+    let dir = std::env::temp_dir().join(format!("teisync-keep-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let files = FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files") };
+    let db = dir.join("device.db");
+    let c = Client::open(Config::new(schema.clone()).token("t").path(&db).files(files.clone()), Offline).unwrap();
+    let account = SpaceId::new_v7(1);
+    let theirs = c.attach(account, b"account photo", FileMode::Sealed, "image/jpeg", None).unwrap();
+    c.write(account, |w| w.create("note", [("photo", theirs.clone())])).unwrap();
+    let guest = c.create_local_space("guest").unwrap();
+    let mine = c.attach(guest, b"guest photo", FileMode::Sealed, "image/jpeg", None).unwrap();
+    let (note, _) = c.write(guest, |w| w.create("note", [("body", "kept".into()), ("photo", mine.clone())])).unwrap();
+
+    c.wipe_keeping_local().unwrap();
+    assert!(c.fetch(&theirs).await.is_err(), "the account's file is gone");
+    assert_eq!(c.fetch(&mine).await.unwrap(), b"guest photo");
+    drop(c);
+
+    let c = Client::open(Config::new(schema).token("t").path(&db).files(files), Offline).unwrap();
+    assert_eq!(c.local_spaces().unwrap().len(), 1);
+    let row = c.read(|s| s.get(guest, "note", note)).unwrap().unwrap();
+    assert_eq!(row.get("body"), Value::from("kept"));
+    assert_eq!(c.fetch(&mine).await.unwrap(), b"guest photo");
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
