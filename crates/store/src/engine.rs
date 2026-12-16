@@ -61,6 +61,9 @@ const ENGINE_DDL: &[&str] = &[
     // Series deleted on this device or by another: a chunk ordered before the delete but applied after it stays out.
     "CREATE TABLE IF NOT EXISTS _ts_series_deleted (space BLOB NOT NULL, coll INTEGER NOT NULL, parent BLOB NOT NULL, \
      PRIMARY KEY (space, coll, parent)) WITHOUT ROWID",
+    // Spaces that live only on this device (design §8b, local-only data): nothing written in them syncs.
+    "CREATE TABLE IF NOT EXISTS _ts_local_space (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, \
+     created_ms INTEGER NOT NULL) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",

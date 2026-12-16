@@ -52,6 +52,7 @@ hmac = "0.13.0"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 object_store = { version = "0.14.2", default-features = false }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
@@ -74,6 +75,7 @@ tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 tokio-postgres = "0.7.19"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 toml = "1.2.3"
 tracing = "0.1.44"

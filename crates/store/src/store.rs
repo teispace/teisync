@@ -13,7 +13,7 @@ use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
-use crate::{StoreError, engine, series};
+use crate::{StoreError, engine, local, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -114,8 +114,9 @@ impl Store {
         }
     }
 
-    /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit.
-    /// Returns `f`'s result and the change id (`None` when `f` changed nothing).
+    /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit,
+    /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
+    /// Returns `f`'s result and the change id (`None` when nothing goes to the server).
     pub fn write<R>(
         &mut self,
         space: SpaceId,
@@ -127,7 +128,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
         let out = f(&mut w)?;
-        let (mut ops, mutation, tags) = w.finish();
+        let (mut ops, mut mutation, tags) = w.finish();
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
@@ -137,6 +138,20 @@ impl Store {
             return Err(StoreError::Invalid(
                 "series chunks are written alone: one series per write, no other ops".into(),
             ));
+        }
+        // Local-only data is applied above and never enters the outbox: a local space keeps everything, and a
+        // `sync = false` collection keeps its ops.
+        if local::is_local_space(&tx, space)? {
+            ops.clear();
+            mutation = None;
+        } else {
+            ops.retain(|op| local::syncs(&self.schema, op));
+        }
+        if ops.is_empty() && mutation.is_none() {
+            save_clock(&tx, &self.clock)?;
+            tx.commit()?;
+            self.notify(&tags);
+            return Ok((out, None));
         }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(

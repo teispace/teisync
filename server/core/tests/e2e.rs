@@ -126,7 +126,7 @@ impl World {
                 &keys[i].public(),
                 1,
             );
-            let cert = postcard::to_stdvec(&cert).unwrap();
+            let cert = cert.to_bytes().unwrap();
             self.server.register_device(self.tenant, account, Some(id), &cert).await.unwrap();
             self.devs[i].engine = SyncEngine::new(i as u64 + 1).with_keyring(ring.clone());
         }
@@ -832,4 +832,32 @@ async fn devices_behind_the_floor_bootstrap_from_the_snapshot_and_keep_their_out
         assert_eq!(d.store.pending(space, 10).unwrap(), vec![], "device {i}");
         assert_eq!(d.store.applied_seq(space).unwrap(), Seq(12), "device {i}");
     }
+}
+
+/// A `sync = false` collection stays on devices (#169): the server refuses an op on one, from a device that writes
+/// it anyway (an old or broken client).
+#[tokio::test]
+async fn the_server_refuses_ops_on_a_collection_that_does_not_sync() {
+    let account = AccountId::new_random();
+    let local = "[collections.capture]\nid = 9\nsync = false\nfields = { peripheral = { tag = 1, type = \"text\" } }\n";
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{local}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let session = w.devs[0].session.clone().unwrap();
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "a".into())])).unwrap();
+    let mut cs = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let teisync_merge::Op::Create { rec, .. } = cs.ops[0].clone() else { panic!("a create") };
+    cs.ops = vec![teisync_merge::Op::Create {
+        coll: teisync_foundation::CollectionId(9),
+        rec,
+        fields: vec![(teisync_foundation::FieldTag(1), Value::from("ble-42"))],
+    }];
+    let p = w.server.push(&session, space, vec![Envelope::Plain(cs)]).await.unwrap();
+    let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+    assert!(
+        matches!(&results[0].1, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, message }
+            if message.contains("sync = false")),
+        "{results:?}"
+    );
 }

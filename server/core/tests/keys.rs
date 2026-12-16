@@ -80,8 +80,8 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     let created = ring.create_events(space, 1).unwrap();
     assert_eq!(refused(server.post_keys(tenant, bob.account, space, created.clone()).await), ErrorKind::Forbidden);
     let posted = server.post_keys(tenant, alice.account, space, created.clone()).await.unwrap();
-    assert_eq!(posted.seqs, vec![Seq(1), Seq(2), Seq(3)]);
-    assert_eq!(seqs_for(&posted, alice.account), vec![(1, 0, false), (2, 1, false), (3, 2, false)]);
+    assert_eq!(posted.seqs, vec![Seq(1), Seq(2), Seq(3), Seq(4)]);
+    assert_eq!(seqs_for(&posted, alice.account), vec![(1, 0, false), (2, 1, false), (3, 2, false), (4, 3, false)]);
     for (i, e) in created.iter().enumerate() {
         ring.receive(&mut store_a, space, Seq(i as u64 + 1), e).unwrap();
     }
@@ -91,14 +91,18 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     // Adding Bob: the server mirrors him in; his key goes to him alone.
     let add = ring.add_events(space, &AccountCard::new(&bob.keys).unwrap(), ROLE_WRITER).unwrap();
     let posted = server.post_keys(tenant, alice.account, space, add.clone()).await.unwrap();
-    assert_eq!(posted.seqs, vec![Seq(4), Seq(5)]);
+    assert_eq!(posted.seqs, vec![Seq(5), Seq(6), Seq(7)], "the entry, the binding of his ML-KEM key, his key");
     let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
     assert_eq!((m.role, m.state), (ROLE_WRITER, MemberState::Active));
     assert_eq!(posted.members, vec![m], "open connections are told");
-    assert_eq!(seqs_for(&posted, bob.account), vec![(4, 3, false), (5, 4, false)]);
-    assert_eq!(seqs_for(&posted, alice.account), vec![(4, 3, false), (5, 4, true)], "bob's key isn't hers");
+    assert_eq!(seqs_for(&posted, bob.account), vec![(5, 4, false), (6, 5, false), (7, 6, false)]);
+    assert_eq!(
+        seqs_for(&posted, alice.account),
+        vec![(5, 4, false), (6, 5, false), (7, 6, true)],
+        "bob's key isn't hers"
+    );
     for (i, e) in add.iter().enumerate() {
-        ring.receive(&mut store_a, space, Seq(i as u64 + 4), e).unwrap();
+        ring.receive(&mut store_a, space, Seq(i as u64 + 5), e).unwrap();
     }
     // A change made on a stale copy of the log (another admin got there first) is a conflict; nothing is stored.
     let mut stale = Log::replay(space, ring.log(space).unwrap().entries()[..1].to_vec()).unwrap();
@@ -126,17 +130,43 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
         &bob.keys,
         &EpochKey::generate(space, 0).unwrap(),
         carol.keys.identity_public(),
-        carol.keys.box_public(),
+        &teisync_crypto::wrap::Recipient::classic(carol.keys.box_public()),
     )
     .unwrap();
     let to_carol = KeyPayload::Epoch(to_carol).to_bytes().unwrap();
     assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![to_carol]).await), ErrorKind::Invalid);
 
+    // Bob's box has an ML-KEM key in the log: even an admin's classic wrap to it is a downgrade, refused.
+    assert!(log.requires_hybrid(&bob.keys.identity_public(), bob.keys.box_public()));
+    let classic = SignedWrap::new(
+        &alice.keys,
+        &EpochKey::generate(space, 0).unwrap(),
+        bob.keys.identity_public(),
+        &teisync_crypto::wrap::Recipient::classic(bob.keys.box_public()),
+    )
+    .unwrap();
+    let classic = KeyPayload::Epoch(classic).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, alice.account, space, vec![classic]).await), ErrorKind::Forbidden);
+    // Nor may Bob bind an ML-KEM key his card doesn't publish.
+    let other = AccountKeys::generate().unwrap();
+    let swap = log
+        .sign(
+            &bob.keys,
+            Action::BindPq {
+                account: bob.keys.identity_public(),
+                boxk: bob.keys.box_public(),
+                pq: other.pq_public().clone(),
+            },
+        )
+        .unwrap();
+    let swap = KeyPayload::Member(swap).to_bytes().unwrap();
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![swap]).await), ErrorKind::Forbidden);
+
     // Removing Bob: he hears of it, but not the new key; the server stops serving him.
     let remove = ring.remove_events(space, bob.keys.identity_public()).unwrap();
     let posted = server.post_keys(tenant, alice.account, space, remove).await.unwrap();
-    assert_eq!(posted.seqs, vec![Seq(6), Seq(7), Seq(8)]);
-    assert_eq!(seqs_for(&posted, bob.account), vec![(6, 5, false), (7, 6, false), (8, 7, true)]);
+    assert_eq!(posted.seqs, vec![Seq(8), Seq(9), Seq(10)]);
+    assert_eq!(seqs_for(&posted, bob.account), vec![(8, 7, false), (9, 8, false), (10, 9, true)]);
     let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
     assert_eq!(m.state, MemberState::Removed);
     assert_eq!(posted.members, vec![m], "bob's open connections leave the space");
@@ -144,7 +174,7 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     // Pulls: everything for the account after its cursor, closed by an empty event at the head.
     let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![] };
     let (sa, welcome) = server.hello(tenant, alice.account, &hello(DeviceId::new_random())).await.unwrap();
-    assert!(welcome.contains(&Incoming::KeyPoke { space, seq: Seq(8) }));
+    assert!(welcome.contains(&Incoming::KeyPoke { space, seq: Seq(10) }));
     let pulled = server.pull_keys(&sa, space, Seq(3)).await.unwrap();
     let got: Vec<(u64, u64, bool)> = pulled
         .iter()
@@ -153,7 +183,10 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
             other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(got, vec![(4, 3, false), (6, 4, false), (7, 6, false), (8, 7, false), (8, 8, true)]);
+    assert_eq!(
+        got,
+        vec![(4, 3, false), (5, 4, false), (6, 5, false), (8, 6, false), (9, 8, false), (10, 9, false), (10, 10, true)]
+    );
     let (sb, _) = server.hello(tenant, bob.account, &hello(DeviceId::new_random())).await.unwrap();
     assert_eq!(refused(server.pull_keys(&sb, space, Seq::ZERO).await), ErrorKind::Forbidden);
     assert_eq!(

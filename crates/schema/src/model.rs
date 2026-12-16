@@ -191,6 +191,9 @@ pub struct Collection {
     /// Append collections only: the table collection whose records own this collection's series (a ride owns
     /// its track). Such a collection holds series chunks, never plain items.
     pub parent: Option<SeriesParent>,
+    /// Whether its data syncs (the default). `sync = false` keeps it on the device: its writes never enter the
+    /// outbox and no server ever sees them (device settings, peripheral ids, captures).
+    pub sync: bool,
 }
 
 /// The owner of an append collection's series.

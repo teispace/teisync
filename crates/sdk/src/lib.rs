@@ -72,8 +72,8 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, Franked, PendingChange, PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store,
-    StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Franked, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row, SeriesPart,
+    SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -82,6 +82,7 @@ pub use transport::WsTransport;
 /// Events [`Client::changes`] and [`Client::ephemeral`] keep for each receiver that hasn't read them. A receiver
 /// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
 pub const EVENT_BUFFER: usize = 256;
+
 pub use transport::{BoxFuture, Link, Transport};
 
 /// Message franking (design §7.6): a sender writes a fresh [`franking::opening_key`] into the encrypted record and
@@ -564,6 +565,30 @@ impl Client {
     /// record does this already when the collection says `on_delete = "cascade"`.
     pub fn delete_series(&self, space: SpaceId, coll: &str, parent: RecordId) -> Result<Option<ChangeId>, Error> {
         Ok(self.write(space, |w| w.delete_series(coll, parent))?.1)
+    }
+
+    /// Makes a space that lives only on this device (guest data before sign-in, drafts that must never leave):
+    /// everything written to it stays here. Its records read and write like any other space's.
+    pub fn create_local_space(&self, kind: &str) -> Result<SpaceId, Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).create_local_space(kind)?)
+    }
+
+    /// The spaces that live only on this device, oldest first.
+    pub fn local_spaces(&self) -> Result<Vec<LocalSpace>, Error> {
+        self.read(Store::local_spaces)
+    }
+
+    /// Deletes a local space and everything in it. Fails with an `invalid` error for a space that syncs.
+    pub fn delete_local_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner).delete_local_space(space)?;
+        Ok(())
+    }
+
+    /// Copies records and kv entries into the local space `target`, every field with its stamp: what is pending
+    /// (sign-out: "keep a copy"), some pending changes, or a whole space. A record already there with the same id
+    /// is replaced. Returns how many were copied.
+    pub fn copy_to_local(&self, target: SpaceId, filter: &CopyFilter) -> Result<usize, Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_to_local(target, filter)?)
     }
 
     /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.

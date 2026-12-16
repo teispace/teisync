@@ -35,6 +35,25 @@ pub const ACCOUNT_TABLES: [&str; 8] = [
     "account_quotas",
     "space_invites",
 ];
+/// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
+/// rows from each (`spaces` last).
+pub const SPACE_TABLES: [&str; 15] = [
+    "changes",
+    "series",
+    "series_deleted",
+    "dedupe",
+    "device_seqs",
+    "members",
+    "records",
+    "bucket_rows",
+    "key_events",
+    "windows",
+    "outbox",
+    "blobs",
+    "space_invites",
+    "space_limits",
+    "spaces",
+];
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
@@ -42,6 +61,6 @@ pub use types::{
     Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
     NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
     ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow,
-    feed_stats, outbox_error, window_ids, window_ids_from,
+    SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
+    StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
 };
