@@ -262,7 +262,20 @@ impl Log {
         }
     }
 
-    /// Checks and applies the next entry.
+    /// Whether the members still include an admin once `b` applies: the one account `b` changes counts with the
+    /// role it ends with (none when it leaves or is removed).
+    fn keeps_an_admin(&self, b: &Body) -> bool {
+        let (changed, role_after) = match &b.action {
+            Action::Add { account, role, .. } | Action::SetRole { account, role } => (Some(account.0), Some(*role)),
+            Action::Accept => (Some(b.author.0), self.invited.get(&b.author.0).map(|m| m.role)),
+            Action::Remove { account } => (Some(account.0), None),
+            Action::Leave => (Some(b.author.0), None),
+            _ => (None, None),
+        };
+        role_after == Some(ROLE_ADMIN) || self.members.iter().any(|(k, m)| Some(*k) != changed && m.role == ROLE_ADMIN)
+    }
+
+    /// Checks and applies the next entry. A refused entry changes nothing.
     pub fn apply(&mut self, e: Entry) -> Result<(), CryptoError> {
         let b = &e.body;
         if Some(b.space) != self.space || b.index != self.entries.len() as u64 {
@@ -278,6 +291,14 @@ impl Log {
         }
         if !self.may_author(b) {
             return Err(CryptoError::Chain("author may not change membership"));
+        }
+        // Everything that can refuse the entry is checked before anything changes: a refused entry leaves the log
+        // as it was.
+        if matches!(b.action, Action::Leave) && self.members.keys().all(|k| *k == b.author.0) {
+            return Err(CryptoError::Chain("the last member deletes the space instead of leaving"));
+        }
+        if !self.keeps_an_admin(b) {
+            return Err(CryptoError::Chain("a space needs an admin"));
         }
         match &b.action {
             Action::Add { account, boxk, role } => {
@@ -315,9 +336,6 @@ impl Log {
             Action::Leave => {
                 self.members.remove(&b.author.0);
                 self.pq.remove(&b.author.0);
-                if self.members.is_empty() {
-                    return Err(CryptoError::Chain("the last member deletes the space instead of leaving"));
-                }
                 self.pending = true;
             }
             Action::Delete => self.deleted = true,
@@ -345,9 +363,6 @@ impl Log {
                 self.pq.insert(account.0, (*boxk, pq.clone()));
             }
             Action::Repin { chain, boxk } => self.repin(b.author, chain, *boxk)?,
-        }
-        if !self.members.values().any(|m| m.role == ROLE_ADMIN) {
-            return Err(CryptoError::Chain("a space needs an admin"));
         }
         self.entries.push(e);
         Ok(())
@@ -675,6 +690,42 @@ mod tests {
         // A former admin signs nothing that counts any more.
         let sneaky = log.sign(&alice, Action::SetRole { account: alice.identity_public(), role: ROLE_ADMIN }).unwrap();
         assert!(log.clone().apply(sneaky).is_err());
+    }
+
+    #[test]
+    fn a_refused_entry_changes_nothing() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let add =
+            log.sign(&alice, Action::Add { account: bob.identity_public(), boxk: bob.box_public(), role: 2 }).unwrap();
+        log.apply(add).unwrap();
+        let state = |l: &Log| {
+            let mut m: Vec<_> = l.members().map(|(a, m)| (a.0, m.role)).collect();
+            m.sort_unstable();
+            (m, l.len(), l.epoch(), l.pending_rotation())
+        };
+        let before = state(&log);
+        // Each of these would leave no admin, or no member: refused, and the log is untouched.
+        let refused = [
+            log.sign(&alice, Action::Leave).unwrap(),
+            log.sign(&alice, Action::SetRole { account: alice.identity_public(), role: 2 }).unwrap(),
+            log.sign(&alice, Action::Remove { account: alice.identity_public() }).unwrap(),
+            log.sign(&alice, Action::Add { account: alice.identity_public(), boxk: alice.box_public(), role: 3 })
+                .unwrap(),
+        ];
+        for e in refused {
+            assert!(log.apply(e).is_err());
+            assert_eq!(state(&log), before, "a refused entry changes nothing");
+        }
+        // The same log still takes the next valid entry at the same index.
+        let hand_over = log.sign(&alice, Action::SetRole { account: bob.identity_public(), role: ROLE_ADMIN }).unwrap();
+        log.apply(hand_over).unwrap();
+
+        let solo = Log::genesis(SpaceId::new_v7(2), &alice).unwrap();
+        let mut copy = solo.clone();
+        assert!(copy.apply(solo.sign(&alice, Action::Leave).unwrap()).is_err());
+        assert_eq!(copy.members().count(), 1, "the last member stays: it deletes the space instead");
     }
 
     #[test]
