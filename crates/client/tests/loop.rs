@@ -41,13 +41,40 @@ struct Server {
     refuse_body: Option<String>,
     /// Pushes before this time are refused for now (`clock_ahead`).
     later_until: u64,
+    /// Answers handshakes that ask for it with the account feed: the spaces written since the cursor, poked.
+    feed: bool,
+    /// Accepted pushes so far (the feed's clock), and when each space last took one.
+    tick: u64,
+    touched: BTreeMap<SpaceId, u64>,
+    /// Per handshake: how many positions it carried and its account cursor.
+    hellos: Vec<(usize, Option<Vec<u8>>)>,
 }
 
 impl Server {
     /// Handles one message from device `i`; returns (to sender, pokes to everyone else).
     fn handle(&mut self, msg: Outgoing, now: u64) -> (Vec<Incoming>, Vec<Incoming>) {
         match msg {
-            Outgoing::Hello { cursors, .. } => {
+            Outgoing::Hello { cursors, account, .. } => {
+                self.hellos.push((cursors.len(), account.clone()));
+                if let (true, Some(cursor)) = (self.feed, account) {
+                    let since = cursor.try_into().map(u64::from_be_bytes).ok();
+                    let listed: Vec<SpaceId> =
+                        self.touched.iter().filter(|(_, t)| since.is_none_or(|s| **t > s)).map(|(s, _)| *s).collect();
+                    let mut out = vec![Incoming::Welcome {
+                        server_ms: now,
+                        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+                        spaces: listed.iter().map(|&space| grant(space)).collect(),
+                    }];
+                    for space in listed {
+                        out.push(Incoming::Poke { space, seq: Seq(self.logs[&space].len() as u64) });
+                    }
+                    out.push(Incoming::AccountFeed {
+                        cursor: self.tick.to_be_bytes().to_vec(),
+                        complete: since.is_none(),
+                        left: vec![],
+                    });
+                    return (out, vec![]);
+                }
                 let mut out = vec![Incoming::Welcome {
                     server_ms: now,
                     account: teisync_foundation::AccountId::from_bytes([1; 16]),
@@ -92,6 +119,8 @@ impl Server {
                     }
                     let seq = Seq(log.len() as u64 + 1);
                     log.push((seq, Envelope::Plain(cs.clone())));
+                    self.tick += 1;
+                    self.touched.insert(space, self.tick);
                     results.push((cs.change_id, PushOutcome::Accepted(seq)));
                 }
                 let head = Seq(log.len() as u64);
@@ -541,4 +570,39 @@ fn local_data_never_goes_up() {
     assert_ne!(ops.len(), 0);
     assert!(ops.iter().all(|op| op.record() == Some(note) && op.collection().0 == 1), "{ops:?}");
     assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![]);
+}
+
+#[test]
+fn with_the_account_feed_a_handshake_carries_no_positions_and_hears_only_what_changed() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { feed: true, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let (a, b) = (SpaceId::from_bytes([1; 16]), SpaceId::from_bytes([2; 16]));
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    for space in [a, b] {
+        devs[0].store.write(space, |w| w.create("note", [("body", "first".into())])).unwrap();
+        act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    }
+
+    // The first handshake has no cursor: it lists every space, and the device pulls them.
+    act(&mut devs, &mut server, 1, Event::Start, 1_002);
+    assert_eq!(server.hellos.last(), Some(&(0, Some(vec![]))));
+    assert_eq!(devs[1].store.grants().unwrap().len(), 2);
+    for space in [a, b] {
+        assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
+    }
+
+    // Offline, then back after a write in one space: the handshake carries the cursor and no positions, the
+    // server lists that space only, and the device keeps the other's grant.
+    devs[1].online = false;
+    let d = &mut devs[1];
+    d.engine.handle(&mut d.store, 2_000, Event::Disconnected).unwrap();
+    let (note, _) = devs[0].store.write(a, |w| w.create("note", [("body", "second".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(a), 2_001);
+    devs[1].online = true;
+    act(&mut devs, &mut server, 1, Event::Tick, 10_000);
+    let (positions, cursor) = server.hellos.last().unwrap().clone();
+    assert_eq!((positions, cursor.map(|c| c.len())), (0, Some(8)));
+    assert_eq!(devs[1].store.get(a, "note", note).unwrap().unwrap().get("body"), Value::from("second"));
+    assert_eq!(devs[1].store.grants().unwrap().len(), 2, "the space that didn't change stays");
 }

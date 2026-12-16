@@ -123,6 +123,8 @@ pub struct SyncEngine {
     spaces: BTreeSet<SpaceId>,
     in_flight: BTreeMap<SpaceId, usize>,
     pulling: BTreeSet<SpaceId>,
+    /// The spaces the last `Welcome` listed, until its `AccountFeed` says whether that was all of them.
+    welcomed: Vec<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
@@ -153,6 +155,7 @@ impl SyncEngine {
             spaces: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             pulling: BTreeSet::new(),
+            welcomed: Vec::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
             retry: BTreeMap::new(),
@@ -224,17 +227,25 @@ impl SyncEngine {
                     self.last_heard_ms = now_ms;
                     self.last_ping_ms = now_ms;
                     self.spaces.extend(store.pending_spaces()?);
-                    // Spaces that sync by rules have no log position: their buckets come through subscriptions.
-                    let mut cursors = Vec::with_capacity(self.spaces.len());
-                    for s in &self.spaces {
-                        if !store.syncs_by_rules(*s)? {
-                            cursors.push((*s, store.applied_seq(*s)?));
+                    // With an account-feed cursor the server lists only what changed and pokes it, so the hello
+                    // carries no positions and stays the same size however many spaces the account has (design
+                    // §6.3). Before the first cursor (or from a server without the feed) it says where it is in
+                    // each space. Spaces that sync by rules have no log position: their buckets come through
+                    // subscriptions.
+                    let account = store.account_cursor()?;
+                    let mut cursors = Vec::new();
+                    if account.is_none() {
+                        for s in &self.spaces {
+                            if !store.syncs_by_rules(*s)? {
+                                cursors.push((*s, store.applied_seq(*s)?));
+                            }
                         }
                     }
                     out.push(Action::Send(Outgoing::Hello {
                         device: store.device_id(),
                         schema: store.schema().version,
                         cursors,
+                        account: Some(account.unwrap_or_default()),
                     }));
                 } else {
                     // A link nobody asked for (a stale timer, a stop meanwhile): it never says hello, so close it.
@@ -555,23 +566,59 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// The server accepted the session: the account's spaces (all of them, or with the account feed only those
+    /// that changed), then pushes, subscriptions and pulls of what the device is behind on.
+    fn welcome(
+        &mut self,
+        store: &mut Store,
+        server_ms: u64,
+        account: AccountId,
+        spaces: &[teisync_foundation::SpaceGrant],
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        store.set_server_time(server_ms);
+        // A server that keeps the account feed may list only what changed: merge, and let its AccountFeed say what
+        // goes. The first handshake (no cursor yet) lists everything, as an older server does.
+        if store.account_cursor()?.is_some() {
+            store.merge_grants(account, spaces)?;
+        } else {
+            store.set_grants(account, spaces)?;
+        }
+        self.welcomed = spaces.iter().map(|g| g.space).collect();
+        self.conn = Conn::Live;
+        self.failures = 0;
+        self.spaces.extend(spaces.iter().map(|g| g.space));
+        let known: Vec<_> = self.spaces.iter().copied().collect();
+        for s in known {
+            self.push_next(store, s, out)?;
+        }
+        for sub in store.subscriptions()? {
+            out.push(Action::Send(self.subscribe_msg(sub)));
+        }
+        // Spaces a poke said were ahead that the device never caught up with (it stopped mid-way).
+        for s in store.behind()? {
+            if !store.syncs_by_rules(s)? {
+                self.spaces.insert(s);
+                let have = store.applied_seq(s)?;
+                self.pull(s, have, out);
+            }
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, account, spaces } => {
-                store.set_server_time(server_ms);
-                store.set_grants(account, &spaces)?;
-                self.conn = Conn::Live;
-                self.failures = 0;
-                self.spaces.extend(spaces.iter().map(|g| g.space));
-                let spaces: Vec<_> = self.spaces.iter().copied().collect();
-                for s in spaces {
-                    self.push_next(store, s, out)?;
-                }
-                for sub in store.subscriptions()? {
-                    out.push(Action::Send(self.subscribe_msg(sub)));
-                }
+                self.welcome(store, server_ms, account, &spaces, out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
+            Incoming::AccountFeed { cursor, complete, left } => {
+                let listed = std::mem::take(&mut self.welcomed);
+                store.apply_account_feed(&cursor, complete, &listed, &left)?;
+                for s in &left {
+                    self.spaces.remove(s);
+                }
+            }
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
                 if device != store.device_id() {
                     self.heard(space, channel, device, account, payload, ttl_ms, out);
@@ -635,6 +682,7 @@ impl SyncEngine {
             }
             Incoming::Poke { space, seq } => {
                 self.spaces.insert(space);
+                store.note_head(space, seq)?;
                 let have = store.applied_seq(space)?;
                 if seq > have {
                     self.pull(space, have, out);

@@ -197,6 +197,15 @@ fn frame(body: Body) -> pb::Frame {
     pb::Frame { body: Some(body) }
 }
 
+fn account_feed_from_pb(f: pb::AccountFeed) -> Result<Incoming, ProtoError> {
+    let left = f
+        .left
+        .iter()
+        .map(|s| Ok(SpaceId::from_bytes(id16(s, "account_feed.left")?)))
+        .collect::<Result<_, ProtoError>>()?;
+    Ok(Incoming::AccountFeed { cursor: f.cursor, complete: f.complete, left })
+}
+
 fn cursor_seq(bytes: &[u8]) -> Seq {
     Cursor::decode(bytes).map_or(Seq::ZERO, |c| c.seq)
 }
@@ -280,7 +289,7 @@ fn window_from_pb(w: pb::Window) -> Result<Incoming, ProtoError> {
             Some(pb::snapshot_record::Body::Plain(m)) => Some(Record::try_from(m)),
             _ => None,
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, ProtoError>>()?;
     let space = space_of(w.scope.as_ref())?;
     Ok(Incoming::Window {
         id: w.subscription_id,
@@ -342,7 +351,7 @@ impl ClientCodec {
     /// The frame for a message the client sends.
     pub fn encode(&mut self, msg: Outgoing) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Outgoing::Hello { device, schema, cursors } => Body::Hello(pb::Hello {
+            Outgoing::Hello { device, schema, cursors, account } => Body::Hello(pb::Hello {
                 proto_version: PROTO_VERSION,
                 min_proto: PROTO_VERSION,
                 client_build: self.client_build.clone(),
@@ -355,6 +364,8 @@ impl ClientCodec {
                     .collect(),
                 schema_min: schema,
                 schema_max: schema,
+                account_feed: account.is_some(),
+                account_cursor: account.unwrap_or_default(),
             }),
             Outgoing::Push { space, changes } => {
                 let request_id = self.request(About::Push(space));
@@ -468,6 +479,7 @@ impl ClientCodec {
                 payload: k.payload,
             },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
+            Body::AccountFeed(f) => account_feed_from_pb(f)?,
             Body::Ephemeral(e) => Incoming::Ephemeral {
                 space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
                 channel: e.channel,
@@ -570,6 +582,7 @@ impl ServerCodec {
                         device: DeviceId::from_bytes(id16(&h.device_id, "hello.device_id")?),
                         schema: h.schema_max,
                         cursors,
+                        account: h.account_feed.then_some(h.account_cursor),
                     },
                     auth_token: h.auth_token,
                     backend_epoch,
@@ -659,6 +672,11 @@ impl ServerCodec {
                 })
             }
             Incoming::Poke { space, seq } => Body::Poke(pb::Poke { scope: Some(scope(space)), seq: seq.0 }),
+            Incoming::AccountFeed { cursor, complete, left } => Body::AccountFeed(pb::AccountFeed {
+                cursor,
+                complete,
+                left: left.iter().map(|s| s.as_bytes().to_vec()).collect(),
+            }),
             Incoming::KeyPoke { space, seq } => Body::Poke(pb::Poke { scope: Some(keys_scope(space)), seq: seq.0 }),
             Incoming::KeyEvent { space, seq, prev, payload } => Body::KeyEvent(pb::KeyEvent {
                 space_id: space.as_bytes().to_vec(),

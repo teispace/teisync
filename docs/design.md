@@ -273,6 +273,7 @@ range, so the server tells a too-old client to update rather than letting it cor
 |---|---|---|
 | C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors |
 | S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles |
+| S→C | `AccountFeed` | after `Welcome`, to a `Hello` that asked for it: the next account cursor, whether the list was complete, spaces left (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
 | C→S | `Push` | change sets, ordered per space |
@@ -299,6 +300,21 @@ range, so the server tells a too-old client to update rather than letting it cor
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
   leaves.
+- **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays small with hundreds of
+  them and archived spaces sleep.
+  - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status
+    change, key append and membership change, from the database's clock (not a trigger: MySQL triggers need extra
+    privileges). `SyncStore::account_spaces_since(tenant, account, since)` lists the memberships changed since; its
+    default lists them all, so an adapter without it still works.
+  - `Hello.account_feed` asks for it with `Hello.account_cursor` (empty the first time) and no positions. `Welcome`
+    then lists only the spaces that changed since the cursor, each gets a `Poke` with its head, and `AccountFeed`
+    comes last with the next cursor, `complete`, and the spaces the account left.
+  - The cursor is opaque to the device: version, `backend_epoch`, account, and the database's time. The server reads
+    from five minutes before it, so a commit still in flight at a handshake is listed again next time. A cursor of
+    another database or account, or older than seven days, gets the complete list.
+  - The device merges a partial list into its grants (a complete one replaces them; spaces left go), notes each
+    poked head, and keeps the cursor only once the pokes are noted. A space whose noted head is past what it
+    applied is pulled again after a restart, even if no handshake lists it.
 
 #### 6.3.1 Sync rules (partial replication)
 
@@ -1486,7 +1502,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - history and undo built from the change log.
 - **B2 (server):**
   - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
-  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22).
+  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22; built, §6.3).
   - The outbox feed, with webhooks as one consumer.
   - Three tiers of server mutations (G11):
     - generic schema ops;

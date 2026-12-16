@@ -100,7 +100,12 @@ type Raw = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<
 async fn raw(f: &Fixture) -> (Raw, ClientCodec) {
     let (mut ws, _) = tokio_tungstenite::connect_async(&f.url).await.unwrap();
     let mut codec = ClientCodec::new(f.token.clone(), "test/1");
-    send(&mut ws, &mut codec, Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: Vec::new() }).await;
+    send(
+        &mut ws,
+        &mut codec,
+        Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: Vec::new(), account: None },
+    )
+    .await;
     (ws, codec)
 }
 

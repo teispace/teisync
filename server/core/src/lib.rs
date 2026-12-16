@@ -256,7 +256,7 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         hello: &Outgoing,
     ) -> Result<(Session, Vec<Incoming>), CoreError> {
-        let Outgoing::Hello { device, schema, cursors } = hello else {
+        let Outgoing::Hello { device, schema, cursors, account: feed_cursor } = hello else {
             return Err(CoreError::Protocol("the first message must be hello"));
         };
         if let Some(s) = &self.schema
@@ -296,15 +296,28 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
-        let mut grants = Vec::with_capacity(spaces.len());
+        let backend_epoch = self.store.backend_epoch().await?.0;
+        // The account feed (design §6.3): a client that asks for it gets only the spaces that changed since its
+        // cursor, each with a poke, and pulls what it lacks.
+        let feed = match feed_cursor {
+            Some(cursor) => Some(self.account_feed(tenant, account, cursor, backend_epoch, &spaces).await?),
+            None => None,
+        };
+        let listed: Vec<SpaceId> = match &feed {
+            Some(f) if !f.complete => f.listed.clone(),
+            _ => spaces.clone(),
+        };
+        let mut grants = Vec::with_capacity(listed.len());
+        let mut heads = Vec::with_capacity(listed.len());
         let mut by_rules = HashSet::new();
-        for &space in &spaces {
+        for &space in &listed {
             let Some(info) = self.store.space(tenant, space).await? else { continue };
             if self.syncs_by_rules(&info) {
                 by_rules.insert(space);
             }
             let role =
                 memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
+            heads.push((space, info.seq));
             grants.push(SpaceGrant {
                 space,
                 kind: info.kind,
@@ -315,11 +328,15 @@ impl<S: SyncStore> Server<S> {
             });
         }
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
-        for space in spaces {
+        for (space, head) in heads {
             // A space that syncs by rules is read through subscriptions only.
             if !by_rules.contains(&space) {
-                let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
-                out.extend(self.pull(&session, space, after).await?);
+                if feed_cursor.is_some() {
+                    out.push(Incoming::Poke { space, seq: head });
+                } else {
+                    let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
+                    out.extend(self.pull(&session, space, after).await?);
+                }
             }
             let keys = self.store.key_head(tenant, space).await?;
             if keys > Seq::ZERO {
@@ -333,7 +350,42 @@ impl<S: SyncStore> Server<S> {
                 out.push(Incoming::KeyPoke { space, seq: keys });
             }
         }
+        // Last, so a client has noted every poke above before it keeps the new cursor.
+        if let Some(f) = feed {
+            out.push(Incoming::AccountFeed { cursor: f.cursor, complete: f.complete, left: f.left });
+        }
         Ok((session, out))
+    }
+
+    /// What the account feed lists for a handshake with `cursor`: the spaces whose data or membership changed since
+    /// (all of them for no cursor, a cursor of another server database, or one older than [`FEED_MAX_AGE_MS`]), the
+    /// spaces the account left, and the next cursor. The cursor is the database's time less [`FEED_MARGIN_MS`], so a
+    /// commit still in flight at the handshake is listed again next time.
+    async fn account_feed(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        cursor: &[u8],
+        epoch: [u8; 16],
+        spaces: &[SpaceId],
+    ) -> Result<FeedAnswer, CoreError> {
+        let since = feed_cursor_ms(cursor, epoch, account).map(|ms| ms.saturating_sub(FEED_MARGIN_MS));
+        let feed = self.store.account_spaces_since(tenant, account, since).await?;
+        let next = feed.now_ms.map(|ms| feed_cursor(epoch, account, ms)).unwrap_or_default();
+        let fresh = matches!((since, feed.now_ms), (Some(s), Some(now)) if now.saturating_sub(s) <= FEED_MAX_AGE_MS);
+        if !fresh {
+            return Ok(FeedAnswer { listed: spaces.to_vec(), left: Vec::new(), complete: true, cursor: next });
+        }
+        let mut listed = Vec::new();
+        let mut left = Vec::new();
+        for (space, m) in feed.spaces {
+            match m.state {
+                MemberState::Active if spaces.contains(&space) => listed.push(space),
+                MemberState::Left | MemberState::Removed => left.push(space),
+                _ => {}
+            }
+        }
+        Ok(FeedAnswer { listed, left, complete: false, cursor: next })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -1157,4 +1209,40 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
 
 fn rejected(kind: ErrorKind, message: String) -> PushOutcome {
     PushOutcome::Rejected { kind, message, retryable: false }
+}
+
+/// How far before the database's time at a handshake the next account-feed cursor points: a commit still in flight
+/// then (begun before, visible after) is listed again next time. Commits are bounded well below this.
+pub const FEED_MARGIN_MS: i64 = 5 * 60_000;
+
+/// An account-feed cursor older than this gets the full list again (a week offline), which also catches spaces
+/// deleted meanwhile.
+pub const FEED_MAX_AGE_MS: i64 = 7 * 86_400_000;
+
+/// What a handshake's account feed says.
+struct FeedAnswer {
+    listed: Vec<SpaceId>,
+    left: Vec<SpaceId>,
+    complete: bool,
+    cursor: Vec<u8>,
+}
+
+/// An account-feed cursor: version 1, the server database id, the account, the database's time (Unix ms,
+/// big-endian).
+fn feed_cursor(epoch: [u8; 16], account: AccountId, ms: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(41);
+    out.push(1);
+    out.extend_from_slice(&epoch);
+    out.extend_from_slice(account.as_bytes());
+    out.extend_from_slice(&ms.to_be_bytes());
+    out
+}
+
+/// The time in a cursor this server database made for this account; `None` for anything else.
+fn feed_cursor_ms(cursor: &[u8], epoch: [u8; 16], account: AccountId) -> Option<i64> {
+    let (&[1], rest) = cursor.split_at_checked(1)? else { return None };
+    let (e, rest) = rest.split_at_checked(16)?;
+    let (a, ms) = rest.split_at_checked(16)?;
+    (e == epoch && a == account.as_bytes()).then_some(())?;
+    Some(i64::from_be_bytes(ms.try_into().ok()?))
 }

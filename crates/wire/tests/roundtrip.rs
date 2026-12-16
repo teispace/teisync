@@ -65,12 +65,28 @@ fn snapshot_pages_survive_the_wire() {
 }
 
 #[test]
+fn the_account_feed_survives_the_wire() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let (space, device) = (SpaceId::new_v7(1), DeviceId::new_random());
+    // The account feed: a hello that asks for it (an empty cursor still asks), and the server's answer.
+    for account in [Some(vec![]), Some(vec![1, 2, 3])] {
+        let hello = Outgoing::Hello { device, schema: 3, cursors: vec![], account };
+        match to_server(&mut c, &mut s, hello.clone()) {
+            ClientFrame::Hello { msg, .. } => assert_eq!(msg, hello),
+            other @ ClientFrame::Msg(_) => panic!("{other:?}"),
+        }
+    }
+    let feed = Incoming::AccountFeed { cursor: vec![4, 5], complete: false, left: vec![space, SpaceId::new_v7(9)] };
+    assert_eq!(to_client(&mut c, &mut s, feed.clone()), feed);
+}
+
+#[test]
 fn every_message_survives_the_wire() {
     let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
     let space = SpaceId::new_v7(1);
     let device = DeviceId::new_random();
 
-    let hello = Outgoing::Hello { device, schema: 3, cursors: vec![(space, Seq(4))] };
+    let hello = Outgoing::Hello { device, schema: 3, cursors: vec![(space, Seq(4))], account: None };
     match to_server(&mut c, &mut s, hello.clone()) {
         ClientFrame::Hello { msg, auth_token, .. } => assert_eq!((msg, auth_token.as_str()), (hello, "token")),
         other @ ClientFrame::Msg(_) => panic!("{other:?}"),

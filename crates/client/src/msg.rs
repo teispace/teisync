@@ -109,6 +109,10 @@ pub enum Outgoing {
         schema: u32,
         /// The last seq applied per space.
         cursors: Vec<(SpaceId, Seq)>,
+        /// The account feed (design §6.3): `Some` asks for it, with the cursor from the last
+        /// [`Incoming::AccountFeed`] (empty for none). The server then lists only the spaces that changed and pokes
+        /// them; `cursors` can stay empty.
+        account: Option<Vec<u8>>,
     },
     /// Local change sets of one space, oldest first (sealed in private spaces).
     Push {
@@ -191,6 +195,16 @@ pub enum Incoming {
         account: AccountId,
         /// The spaces this account belongs to.
         spaces: Vec<SpaceGrant>,
+    },
+    /// Right after `Welcome`, to a client that asked for the account feed: what the list was, the spaces the account
+    /// left, and the cursor for the next `Hello`.
+    AccountFeed {
+        /// The cursor to send next time (opaque).
+        cursor: Vec<u8>,
+        /// `Welcome` listed every space of the account; otherwise only those that changed.
+        complete: bool,
+        /// Spaces the account no longer belongs to.
+        left: Vec<SpaceId>,
     },
     /// Results for one `Push`, in the same order.
     PushResult {

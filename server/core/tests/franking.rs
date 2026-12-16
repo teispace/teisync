@@ -65,7 +65,7 @@ impl World {
         let cert = AccountKeys::generate().unwrap().certify(dev.device_id(), &keys.public(), 1);
         let cert = cert.to_bytes().unwrap();
         server.register_device(tenant, alice, Some(dev.device_id()), &cert).await.unwrap();
-        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
         let session = server.hello(tenant, alice, &hello).await.unwrap().0;
         Self { path, server, schema, tenant, alice, keys, dev, session }
     }

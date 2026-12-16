@@ -37,6 +37,7 @@ message Frame {
     BlobPresign blob_presign = 27;
     BlobCommit blob_commit = 28;
     BlobCommitResult blob_commit_result = 29;
+    AccountFeed account_feed = 30;
   }
 }
 
@@ -117,6 +118,11 @@ message Hello {
   uint32 schema_min = 8;
   // The newest schema version the client writes.
   uint32 schema_max = 9;
+  // The client reads the account feed (design §6.3): the server lists only what changed since account_cursor and
+  // pokes the listed spaces instead of sending their changes; the client pulls what it lacks.
+  bool account_feed = 10;
+  // The cursor from the last AccountFeed (opaque; empty for none).
+  bytes account_cursor = 11;
 }
 
 // Session limits the server enforces.
@@ -151,6 +157,16 @@ message SpaceGrant {
   bytes parent_id = 7;
   // The current key epoch.
   uint64 epoch = 8;
+}
+
+// S to C, right after Welcome to a client that asked for it: what Welcome's list is and the next cursor.
+message AccountFeed {
+  // The cursor to send in the next Hello (opaque).
+  bytes cursor = 1;
+  // Welcome listed every space of the account; otherwise only those that changed since the client's cursor.
+  bool complete = 2;
+  // Spaces the account no longer belongs to (left, removed), 16 bytes each.
+  repeated bytes left = 3;
 }
 
 // S to C: accepts a session.
