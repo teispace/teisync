@@ -44,6 +44,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        # macOS runners are scarce (5 at once on the free plan) and swift.yml already builds and tests on macOS for
+        # every pull request that touches Rust; the full workspace runs on macOS on main and with `full-ci`.
+        pr:
+          - ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        exclude:
+          - os: macos-latest
+            pr: true
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
