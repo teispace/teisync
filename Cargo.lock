@@ -1375,6 +1375,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac-sha256"
+version = "1.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31a17b77a21a02f480e364d98169d1ffff4d510db7fbd968bcc1f7a501decef9"
+
+[[package]]
 name = "hpke"
 version = "0.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3515,6 +3521,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "standardwebhooks"
+version = "1.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "438b3776c02ef4529dbee590761d576998854b2dc21b7686ce003d8c83701da8"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "hmac-sha256",
+ "http",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3879,6 +3899,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "standardwebhooks",
  "teisync",
  "teisync-auth",
  "teisync-blobs",

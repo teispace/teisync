@@ -27,6 +27,14 @@ use crate::config::{EventsConfig, FeedConfig};
 pub(crate) const SIGNATURE: &str = "teisync-signature";
 /// The header that names the feed a post is for.
 pub(crate) const FEED: &str = "teisync-feed";
+/// Standard Webhooks (<https://www.standardwebhooks.com>): the post's id, the same on every retry of the same events.
+pub(crate) const WEBHOOK_ID: &str = "webhook-id";
+/// Standard Webhooks: when it was sent, in Unix seconds.
+pub(crate) const WEBHOOK_TIMESTAMP: &str = "webhook-timestamp";
+/// Standard Webhooks: `v1,<base64 HMAC-SHA256 of "<id>.<timestamp>.<body>">`.
+pub(crate) const WEBHOOK_SIGNATURE: &str = "webhook-signature";
+/// The prefix of a Standard Webhooks secret, whose key is the base64 after it.
+const WHSEC: &str = "whsec_";
 /// Events deleted per purge call.
 const PURGE_BATCH: u32 = 10_000;
 /// How often delivered events and dead letters past their retention are deleted.
@@ -73,6 +81,47 @@ pub(crate) fn sign(secret: &[u8], t: u64, body: &[u8]) -> String {
     let sig = mac.finalize().into_bytes();
     let mut out = format!("t={t},v1=");
     for b in sig {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// The Standard Webhooks signing key of a feed secret: the decoded bytes of a `whsec_<base64>` secret, otherwise the
+/// secret's own bytes (a library then takes it as `whsec_` followed by the secret in base64).
+fn standard_key(secret: &str) -> Vec<u8> {
+    use base64::Engine;
+    secret
+        .strip_prefix(WHSEC)
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| secret.as_bytes().to_vec())
+}
+
+/// The Standard Webhooks signature header's value: `v1,<base64 HMAC-SHA256 of "<id>.<t>.<body>">`.
+fn standard_sign(key: &[u8], id: &str, t: u64, body: &[u8]) -> String {
+    use base64::Engine;
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    mac.update(id.as_bytes());
+    mac.update(b".");
+    mac.update(t.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    format!("v1,{}", base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
+}
+
+/// A post's id: a digest of the feed and the events' positions, so a retry of the same events carries the same id
+/// and a receiver can de-duplicate whole posts as well as events.
+fn post_id(feed: &FeedId, events: &[OutboxEvent]) -> String {
+    use sha2::Digest;
+    let mut h = Sha256::new();
+    h.update(feed.0.as_bytes());
+    for e in events {
+        h.update(e.pos.0.to_be_bytes());
+    }
+    let d = h.finalize();
+    let mut out = String::from("msg_");
+    for b in &d[..16] {
         use std::fmt::Write;
         let _ = write!(out, "{b:02x}");
     }
@@ -394,12 +443,16 @@ impl<S: SyncStore> Worker<S> {
         };
         let body = body.map_err(|e| fail(e.to_string()))?;
         let t = self.clock.now_ms() / 1000;
+        let id = post_id(&feed.id, events);
         let started = Instant::now();
         let sent = self
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .header(SIGNATURE, sign(secret.as_bytes(), t, &body))
+            .header(WEBHOOK_ID, &id)
+            .header(WEBHOOK_TIMESTAMP, t.to_string())
+            .header(WEBHOOK_SIGNATURE, standard_sign(&standard_key(secret), &id, t, &body))
             .header(FEED, &feed.id.0)
             .body(body)
             .send()
@@ -447,6 +500,42 @@ mod tests {
         assert_ne!(s, sign(b"a-secret-of-16-bytes", 1_765_000_001, b"{}"));
         assert_ne!(s, sign(b"a-secret-of-16-bytes", 1_765_000_000, b"{ }"));
         assert_ne!(s, sign(b"another-secret-of-16", 1_765_000_000, b"{}"));
+    }
+
+    #[test]
+    fn standard_webhooks_signatures_match_the_spec() {
+        // The Standard Webhooks specification's example: secret, id, timestamp, body and signature.
+        let key = standard_key("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw");
+        let body = br#"{"test": 2432232314}"#;
+        assert_eq!(
+            standard_sign(&key, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1_614_265_330, body),
+            "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+        );
+        // Any other secret is used as it is.
+        assert_eq!(standard_key("a-secret-of-16-bytes"), b"a-secret-of-16-bytes");
+        assert_eq!(standard_key("whsec_not base64!"), b"whsec_not base64!");
+    }
+
+    #[test]
+    fn a_post_id_names_its_events() {
+        let ev = |pos| OutboxEvent {
+            pos: OutboxPos(pos),
+            feed: FeedId("f".into()),
+            tenant: teisync_foundation::TenantId::default(),
+            space: teisync_foundation::SpaceId::default(),
+            seq: teisync_foundation::Seq(0),
+            created_ms: 0,
+            state: teisync_storage::OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            payload: Vec::new(),
+        };
+        let f = FeedId("f".into());
+        let id = post_id(&f, &[ev(1), ev(2)]);
+        assert!(id.starts_with("msg_") && id.len() == 36, "{id}");
+        assert_eq!(id, post_id(&f, &[ev(1), ev(2)]));
+        assert_ne!(id, post_id(&f, &[ev(1), ev(3)]));
+        assert_ne!(id, post_id(&FeedId("g".into()), &[ev(1), ev(2)]));
     }
 
     #[test]
