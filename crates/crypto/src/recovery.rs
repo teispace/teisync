@@ -6,10 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::CryptoError;
+use crate::code;
 use crate::keys::{AccountKeys, SignPublic, sig_serde, verify};
 use crate::prim::{Secret32, derive, open, random, seal, sha256};
-
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// A recovery code. Zeroised on drop; printed only through [`RecoveryCode::display`].
 pub struct RecoveryCode([u8; 16]);
@@ -34,37 +33,40 @@ impl RecoveryCode {
 
     /// The code as the user writes it down: `XXXX-XXXX-…` (26 characters in groups of 4).
     pub fn display(&self) -> String {
-        let mut bits: u128 = u128::from_be_bytes(self.0);
-        let mut chars = [b'0'; 26];
-        for c in chars.iter_mut().rev() {
-            *c = ALPHABET[(bits & 31) as usize];
-            bits >>= 5;
-        }
-        chars.chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect::<Vec<_>>().join("-")
+        code::display(u128::from_be_bytes(self.0), 26)
     }
 
     /// Reads a typed code: case, spaces and dashes don't matter; I and L read as 1, O as 0.
     pub fn parse(s: &str) -> Result<Self, CryptoError> {
-        let mut bits: u128 = 0;
-        let mut n = 0;
-        for ch in s.chars().filter(|c| !matches!(c, '-' | ' ')) {
-            let c = match ch.to_ascii_uppercase() {
-                'I' | 'L' => '1',
-                'O' => '0',
-                c => c,
-            };
-            let v = ALPHABET.iter().position(|a| *a as char == c).ok_or(CryptoError::Malformed("recovery code"))?;
-            if n == 0 && v > 7 {
-                return Err(CryptoError::Malformed("recovery code"));
-            }
-            bits = (bits << 5) | v as u128;
-            n += 1;
-        }
-        if n != 26 {
-            return Err(CryptoError::Malformed("recovery code"));
-        }
-        Ok(Self(bits.to_be_bytes()))
+        code::parse(s, 26, 128, "recovery code").map(|v| Self(v.to_be_bytes()))
     }
+}
+
+/// Seals the account root key of `keys` under `k`: a fresh nonce and the ciphertext.
+fn seal_root(k: &Secret32, aad: &[u8], keys: &AccountKeys) -> Result<([u8; 24], Vec<u8>), CryptoError> {
+    let nonce = random::<24>()?;
+    let ct = seal(k, &nonce, aad, keys.root().expose())?;
+    Ok((nonce, ct))
+}
+
+/// Opens [`seal_root`] and checks the keys it gives are `account`'s.
+fn open_root(
+    k: &Secret32,
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ct: &[u8],
+    account: &SignPublic,
+) -> Result<AccountKeys, CryptoError> {
+    let mut root = open(k, nonce, aad, ct)?;
+    let arr = <[u8; 32]>::try_from(root.as_slice()).map_err(|_| CryptoError::Malformed("root key"));
+    zeroize::Zeroize::zeroize(&mut root);
+    let mut arr = arr?;
+    let keys = AccountKeys::from_root(Secret32::from_bytes(arr));
+    zeroize::Zeroize::zeroize(&mut arr);
+    if keys.identity_public() != *account {
+        return Err(CryptoError::Decrypt);
+    }
+    Ok(keys)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -91,10 +93,9 @@ impl Envelope {
     /// Seals the account's root key under `code`.
     pub fn seal(keys: &AccountKeys, code: &RecoveryCode) -> Result<Self, CryptoError> {
         let salt = random::<16>()?;
-        let nonce = random::<24>()?;
         let k = derive(&code.0, "recovery", &salt);
         let account = keys.identity_public();
-        let ct = seal(&k, &nonce, &aad(&account), keys.root().expose())?;
+        let (nonce, ct) = seal_root(&k, &aad(&account), keys)?;
         let body = Body { account, salt, nonce, ct };
         let bytes = postcard::to_stdvec(&body).map_err(|_| CryptoError::Malformed("envelope"))?;
         Ok(Self { sig: keys.sign("recovery", &bytes), body })
@@ -128,13 +129,7 @@ impl Envelope {
         let bytes = postcard::to_stdvec(&self.body).map_err(|_| CryptoError::Malformed("envelope"))?;
         verify(&self.body.account, "recovery", &bytes, &self.sig)?;
         let k = derive(&code.0, "recovery", &self.body.salt);
-        let root = open(&k, &self.body.nonce, &aad(&self.body.account), &self.body.ct)?;
-        let arr = <[u8; 32]>::try_from(root.as_slice()).map_err(|_| CryptoError::Malformed("root key"))?;
-        let keys = AccountKeys::from_root(Secret32::from_bytes(arr));
-        if keys.identity_public() != self.body.account {
-            return Err(CryptoError::Decrypt);
-        }
-        Ok(keys)
+        open_root(&k, &self.body.nonce, &aad(&self.body.account), &self.body.ct, &self.body.account)
     }
 }
 
@@ -178,9 +173,8 @@ impl PasskeyWrap {
         let account = keys.identity_public();
         let credential = passkey_ref(credential_id);
         let salt = random::<32>()?;
-        let nonce = random::<24>()?;
         let k = Self::key(prf, &salt, &credential, &account);
-        let ct = seal(&k, &nonce, &Self::aad(PASSKEY_WRAP_V1, &account, &credential), keys.root().expose())?;
+        let (nonce, ct) = seal_root(&k, &Self::aad(PASSKEY_WRAP_V1, &account, &credential), keys)?;
         let body = PasskeyBody { v: PASSKEY_WRAP_V1, account, credential, salt, nonce, ct };
         let bytes = postcard::to_stdvec(&body).map_err(|_| CryptoError::Malformed("passkey wrap"))?;
         Ok(Self { sig: keys.sign("passkey", &bytes), body })
@@ -234,13 +228,7 @@ impl PasskeyWrap {
         }
         let b = &self.body;
         let k = Self::key(prf, &b.salt, &b.credential, &b.account);
-        let root = open(&k, &b.nonce, &Self::aad(b.v, &b.account, &b.credential), &b.ct)?;
-        let arr = <[u8; 32]>::try_from(root.as_slice()).map_err(|_| CryptoError::Malformed("root key"))?;
-        let keys = AccountKeys::from_root(Secret32::from_bytes(arr));
-        if keys.identity_public() != b.account {
-            return Err(CryptoError::Decrypt);
-        }
-        Ok(keys)
+        open_root(&k, &b.nonce, &Self::aad(b.v, &b.account, &b.credential), &b.ct, &b.account)
     }
 }
 

@@ -16,6 +16,7 @@
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
 
+mod code;
 pub mod delivery;
 pub mod ephemeral;
 mod error;
