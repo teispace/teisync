@@ -188,7 +188,8 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
         .with_state(admin.clone())
-        .merge(crate::admin_events::routes(admin))
+        .merge(crate::admin_events::routes(admin.clone()))
+        .merge(crate::admin_limits::routes(admin))
 }
 
 #[derive(Deserialize)]
@@ -303,7 +304,7 @@ pub(crate) fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 /// Parses an id given as text (UUID form).
-fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, Response> {
+pub(crate) fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, Response> {
     text.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, format!("{what} is not a valid id")))
 }
 

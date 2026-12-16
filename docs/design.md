@@ -893,6 +893,15 @@ Change capture from an app's existing database (Postgres logical replication, My
   token buckets per connection, account and tenant for pushes, pulls, subscriptions, authenticated HTTP routes
   and invite-code claims (`[limits.invite]`, one a second per account by default), held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
   sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
+  **Space limits** are a space's plan, set by the app's backend through `PUT /v1/admin/spaces/{space}/limits`
+  (`{"tenant", "bytes", "records": {"<collection>": n}}`, replaced whole; `GET` reads them with the bytes stored).
+  `bytes` caps the bytes of changes the space stores, in any mode (with `max_private_space_bytes` the smaller
+  wins): a push past it waits on the device, nothing lost. `records` caps a table collection's live records in a
+  readable or server space (a private space can be held to bytes only, as the server can't count its records): a
+  change that would take a collection past its cap is refused for good with `quota` and a message starting
+  `limit_reached`, while changes that delete records, or keep the count, always go through, even past a lowered cap.
+  Records already stored stay. The backend's own writes (`/changes`) are not limited. A plan that covers several
+  spaces sets each of them.
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
   device's other changes go on. Cluster-wide limits (a Valkey script) are later.
@@ -1519,4 +1528,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
 | 2026-12-13 | §7.4: passkey PRF recovery: one signed `PasskeyWrap` per credential, `/v1/recovery/passkeys/{ref}`, at most 16 per account, audited; the generic route refuses `passkey-*` | Recovery with the passkey a user already signs in with (#220) |
+| 2026-12-16 | §8.3: space limits: the app's backend caps a space's stored bytes (any mode) and a table collection's live records (readable and server spaces) through `/v1/admin/spaces/{space}/limits`; records past a cap are refused with `quota` (`limit_reached`), bytes past it wait | Plan limits for the apps: reminders per plan, storage per plan (#178) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
