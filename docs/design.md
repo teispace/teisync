@@ -734,6 +734,15 @@ signed.
   4. The posting device holds the space until its events are applied (as for a removal, #64, #66), so it seals
      nothing more with the old epoch. A remaining device seals with the old epoch until the rotation reaches it,
      as after any rotation.
+- **A device removed by someone else** (the app's backend, `DELETE /v1/admin/accounts/{subject}/devices/{id}`,
+  or a device leaving itself) gets the same treatment from the account's remaining devices. On removal the server
+  closes the account's other live connections (reason `devices`, retry). After every (re)connect a device reads
+  `GET /v1/devices` and the account box. It runs steps 2 to 4 itself when a device listed as removed can still
+  open the box: there is no random box yet, or the current one has a grant for the removed device. A device behind
+  on the box (a new one waiting for its grant) leaves this to the others. The new box leaves the removed device
+  out, so this happens once per removal, and devices racing to do it converge on one box (`publish_or_adopt`). A
+  device that was offline checks when it next connects. No wire change: the trigger is the reconnect, not a new
+  message.
 
   Devices keep every box generation and every epoch key, so history stays readable. A device that sees a wrap to
   a box key it doesn't hold parks it and fetches the account box (`GET /v1/account/box`); a device that joined
@@ -1993,4 +2002,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
+| 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
