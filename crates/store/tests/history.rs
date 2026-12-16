@@ -162,3 +162,18 @@ fn undo_takes_back_a_create_and_a_delete_and_trash_lists_what_went() {
     let h = s.history(space, "note", note).unwrap();
     assert_eq!(h.iter().map(|e| e.deleted).collect::<Vec<_>>(), [Some(true), Some(false), Some(true), None]);
 }
+
+#[test]
+fn a_refused_or_discarded_change_leaves_the_history() {
+    let (mut s, _) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let ((), refused) = s.write(space, |w| w.set("note", note, "body", "b")).unwrap();
+    let ((), discarded) = s.write(space, |w| w.set("note", note, "body", "c")).unwrap();
+    assert_eq!(s.history(space, "note", note).unwrap().len(), 3);
+    s.reject(refused.unwrap(), "forbidden", "no").unwrap();
+    s.discard_pending(&[discarded.unwrap()]).unwrap();
+    let h = s.history(space, "note", note).unwrap();
+    assert_eq!(h.len(), 1);
+    assert!(h[0].created);
+}

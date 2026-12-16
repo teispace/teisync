@@ -479,6 +479,8 @@ pub(crate) fn unpend(
     }
     let mut tags = rebuild(conn, schema, space, &cs.ops)?;
     series::unwrite(conn, space, &cs.ops, &mut tags)?;
+    // Undone here, so it leaves the records' history too.
+    conn.exec("DELETE FROM _ts_history WHERE change_id = ?1", [change.as_bytes()])?;
     Ok(Some((cs, tags)))
 }
 
