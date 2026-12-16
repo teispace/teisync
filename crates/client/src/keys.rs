@@ -39,6 +39,7 @@ use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice,
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 use teisync_store::{KeyringUpdate, Store, StoreError};
+use zeroize::Zeroizing;
 
 use crate::seal::Keyring;
 
@@ -261,12 +262,16 @@ impl StoreKeyring {
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
         if let Some(sealed) = store.keyring_secret(PREVIOUS_ROOTS)? {
-            let roots = open_at_rest(&vault, "previous-roots", &[], &sealed).map_err(|_| KeysError::OtherAccount)?;
+            let roots = Zeroizing::new(
+                open_at_rest(&vault, "previous-roots", &[], &sealed).map_err(|_| KeysError::OtherAccount)?,
+            );
             st.previous =
                 roots.chunks(32).map(|c| secret32(c).map(AccountKeys::from_root)).collect::<Result<_, _>>()?;
         }
         if let Some(sealed) = store.keyring_secret(PREVIOUS_BOXES)? {
-            let seeds = open_at_rest(&vault, "previous-boxes", &[], &sealed).map_err(|_| KeysError::OtherAccount)?;
+            let seeds = Zeroizing::new(
+                open_at_rest(&vault, "previous-boxes", &[], &sealed).map_err(|_| KeysError::OtherAccount)?,
+            );
             st.previous_boxes =
                 seeds.chunks(32).map(|c| secret32(c).map(BoxKeys::from_seed)).collect::<Result<_, _>>()?;
         }
@@ -401,8 +406,9 @@ impl StoreKeyring {
     /// The root key [`Self::stash_pending_root`] kept, if any.
     pub fn pending_root(&self, store: &Store) -> Result<Option<AccountKeys>, KeysError> {
         let Some(sealed) = store.keyring_secret(PENDING_ROOT)? else { return Ok(None) };
-        let root =
-            open_at_rest(self.account.vault(), "pending-root", &[], &sealed).map_err(|_| KeysError::OtherAccount)?;
+        let root = Zeroizing::new(
+            open_at_rest(self.account.vault(), "pending-root", &[], &sealed).map_err(|_| KeysError::OtherAccount)?,
+        );
         Ok(Some(AccountKeys::from_root(secret32(&root)?)))
     }
 
@@ -417,14 +423,22 @@ impl StoreKeyring {
             return Err(KeysError::Crypto(CryptoError::Chain("the link doesn't lead from this identity to the key")));
         }
         let vault = new.vault();
+        // Copies of secrets, wiped when this returns.
         let (epochs, previous, previous_boxes, chain) = self
             .read(|s| {
-                let epochs =
-                    s.epochs.values().map(|k| (k.space, k.epoch, k.secret().expose().to_vec())).collect::<Vec<_>>();
-                let mut previous: Vec<u8> = s.previous.iter().flat_map(|a| a.root().expose().to_vec()).collect();
-                previous.extend_from_slice(self.account.root().expose());
-                let previous_boxes: Vec<u8> =
-                    s.previous_boxes.iter().chain(&s.boxes).flat_map(|b| b.seed().expose().to_vec()).collect();
+                let epochs = s
+                    .epochs
+                    .values()
+                    .map(|k| (k.space, k.epoch, Zeroizing::new(k.secret().expose().to_vec())))
+                    .collect::<Vec<_>>();
+                let mut previous = Zeroizing::new(Vec::with_capacity(32 * (s.previous.len() + 1)));
+                for a in s.previous.iter().map(AccountKeys::root).chain([self.account.root()]) {
+                    previous.extend_from_slice(a.expose());
+                }
+                let mut previous_boxes = Zeroizing::new(Vec::new());
+                for b in s.previous_boxes.iter().chain(&s.boxes) {
+                    previous_boxes.extend_from_slice(b.seed().expose());
+                }
                 let mut chain = s.chain.clone();
                 chain.push(link.clone());
                 (epochs, previous, previous_boxes, chain)
@@ -438,7 +452,7 @@ impl StoreKeyring {
             .collect::<Result<Vec<_>, KeysError>>()?;
         let ctx = self.device_id.as_bytes().to_vec();
         let (a, b) = self.device.seeds();
-        let seeds = [a.expose().as_slice(), b.expose()].concat();
+        let seeds = Zeroizing::new([a.expose().as_slice(), b.expose()].concat());
         let chain = chain_to_bytes(&chain)?;
         let secrets = [
             (DEVICE_SECRET, Some(seal_at_rest(vault, "device-keys", &ctx, &seeds)?)),

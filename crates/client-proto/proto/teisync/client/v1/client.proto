@@ -185,6 +185,14 @@ enum Method {
   METHOD_PASSKEY_PRF_INPUT = 81;
   // PasskeyRefRequest -> PasskeyRefReply. Local.
   METHOD_PASSKEY_REF = 82;
+  // RotateAccountRequest -> RecoverReply. Locks everything: moves the account to a new root key (design §7.3).
+  // Needs the network, OpenRequest.account_root and api_url. The client stops: open it again with the new key.
+  METHOD_ROTATE_ACCOUNT = 83;
+  // AdoptAccountChangeRequest -> AdoptAccountChangeReply. Takes the new root key another device of the account
+  // moved it to. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_ADOPT_ACCOUNT_CHANGE = 84;
+  // IdentityChangesRequest -> IdentityChangesReply. Members' identity changes in a private space. Local.
+  METHOD_IDENTITY_CHANGES = 85;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1138,6 +1146,45 @@ message PasskeyRefRequest {
 message PasskeyRefReply {
   // 32 bytes.
   bytes ref = 1;
+}
+
+// Locks everything: moves this account to a new root key, so a lost or revoked device that kept the old one can't
+// act as the account or read anything written from now on. The devices in `keep` get the new key (they take it with
+// ADOPT_ACCOUNT_CHANGE); every other device is removed, and every recovery envelope and passkey wrap deleted. This
+// device is always kept. Answers RecoverReply with the new root key: keep it in the platform's key store and open
+// the client again with it; this client stops. Save a new recovery code afterwards.
+message RotateAccountRequest {
+  // Devices of this account to keep (16 bytes each), as DevicesReply lists them.
+  repeated bytes keep = 1;
+}
+
+// Takes the account's new root key after another of its devices locked everything and kept this one (or finishes a
+// move this device started).
+message AdoptAccountChangeRequest {}
+
+message AdoptAccountChangeReply {
+  // The new root key (32 bytes), for OpenRequest.account_root; empty when there is nothing to take. When set, the
+  // client stops: open it again with the new key.
+  bytes account_root = 1;
+}
+
+// The identity changes in a private space (a member locked everything and moved to a new root key), oldest first,
+// from its membership log on this device.
+message IdentityChangesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+message IdentityChangesReply {
+  repeated IdentityChange changes = 1;
+}
+
+// One member's move to a new identity: the same account, with new keys.
+message IdentityChange {
+  // The identity key before (32 bytes).
+  bytes old_identity = 1;
+  // The identity key after (32 bytes).
+  bytes new_identity = 2;
 }
 
 // The account's keys.

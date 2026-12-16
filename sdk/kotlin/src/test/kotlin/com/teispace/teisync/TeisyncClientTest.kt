@@ -426,6 +426,10 @@ class TeisyncClientTest {
         val prf = ByteString.copyFrom(ByteArray(32) { 1 })
         assertInvalid { client.savePasskeyWrap(cred, prf) }
         assertInvalid { client.recoverWithPasskey(cred, prf, "token") }
+        // Locking everything needs an account; so do a private space's identity changes.
+        assertInvalid { client.rotateAccount(listOf(ByteString.copyFrom(ByteArray(16) { 1 }))) }
+        assertInvalid { client.adoptAccountChange() }
+        assertInvalid { client.identityChanges(ByteString.copyFrom(ByteArray(16) { 1 })) }
 
         // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
         val k1 = client.frankingOpeningKey()

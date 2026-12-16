@@ -3635,6 +3635,7 @@ dependencies = [
  "teisync-schema",
  "teisync-store",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

@@ -19,12 +19,12 @@ use teisync_foundation::{
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    IdentityRepin, NewIdentity, StoredIdentityChange,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
+    KnownOutcome, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
+    OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow, SyncStore,
+    feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -1430,9 +1430,12 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
-            tx.execute("DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3", &[&tb, &ab, &db])
-                .await
-                .pg()?;
+            tx.execute(
+                "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                &[&tb, &ab, &db],
+            )
+            .await
+            .pg()?;
             if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
                 insert_events(&tx, t, SpaceId::nil(), events, |_| Seq::ZERO).await?;
             }

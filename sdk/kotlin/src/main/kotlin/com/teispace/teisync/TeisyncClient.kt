@@ -110,6 +110,11 @@ import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
+import com.teispace.teisync.proto.client.v1.AdoptAccountChangeReply
+import com.teispace.teisync.proto.client.v1.IdentityChangesReply
+import com.teispace.teisync.proto.client.v1.adoptAccountChangeRequest
+import com.teispace.teisync.proto.client.v1.identityChangesRequest
+import com.teispace.teisync.proto.client.v1.rotateAccountRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
@@ -168,6 +173,8 @@ public typealias UploadState = com.teispace.teisync.proto.client.v1.UploadState
 public typealias UploadPhase = com.teispace.teisync.proto.client.v1.UploadPhase
 public typealias Role = com.teispace.teisync.proto.client.v1.Role
 public typealias Member = com.teispace.teisync.proto.client.v1.Member
+/** A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys. */
+public typealias IdentityChange = com.teispace.teisync.proto.client.v1.IdentityChange
 public typealias Ephemeral = com.teispace.teisync.proto.client.v1.Ephemeral
 public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
 public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
@@ -677,6 +684,27 @@ public class TeisyncClient(
         call(Method.METHOD_REVOKE_DEVICE, revokeDeviceRequest { this.device = device })
     }
 
+    /**
+     * Locks everything (design §7.3): moves this account to a new root key, so a lost device that kept the old one
+     * can't act as the account or read anything written from now on. The devices in [keep] (as [devices] lists them)
+     * get the new key and take it with [adoptAccountChange]; every other device is removed, and every recovery
+     * envelope and passkey wrap deleted. This device is always kept. Returns the new account root key (32 bytes):
+     * keep it in the Keystore and open the client again with it; this client stops. Save a new recovery code
+     * afterwards.
+     */
+    public suspend fun rotateAccount(keep: List<ByteString>): ByteString =
+        RecoverReply.parseFrom(call(Method.METHOD_ROTATE_ACCOUNT, rotateAccountRequest { this.keep.addAll(keep) })).accountRoot
+
+    /**
+     * Takes the account's new root key after another of its devices locked everything and kept this one: null when
+     * there is nothing to take. When it returns a key, keep it in the Keystore and open the client again with it; this
+     * client stops. Call it when the app starts.
+     */
+    public suspend fun adoptAccountChange(): ByteString? =
+        AdoptAccountChangeReply.parseFrom(call(Method.METHOD_ADOPT_ACCOUNT_CHANGE, adoptAccountChangeRequest {}))
+            .accountRoot
+            .takeUnless { it.isEmpty }
+
     // Outbox
 
     /** The changes waiting to upload, oldest first within each space: [space] null for every space, [limit] per space (0 for all). */
@@ -925,6 +953,14 @@ public class TeisyncClient(
     /** The members of a private space and their roles, from its membership log on this device. */
     public suspend fun members(space: ByteString): List<Member> =
         MembersReply.parseFrom(call(Method.METHOD_MEMBERS, membersRequest { this.space = space })).membersList
+
+    /**
+     * The identity changes in [space] (a member locked everything and moved to a new root key), oldest first, from its
+     * membership log on this device. Show them as a key-change notice: the same account, with new keys.
+     */
+    public suspend fun identityChanges(space: ByteString): List<IdentityChange> =
+        IdentityChangesReply.parseFrom(call(Method.METHOD_IDENTITY_CHANGES, identityChangesRequest { this.space = space }))
+            .changesList
 
     /** Whether this device holds a key for [space] (it can read and write it). */
     public suspend fun hasKey(space: ByteString): Boolean =

@@ -16,6 +16,7 @@ teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-store.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 teisync-store = { workspace = true, features = ["bundled"] }

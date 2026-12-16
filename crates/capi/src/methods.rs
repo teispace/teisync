@@ -43,6 +43,8 @@ macro_rules! remote_methods {
             | Method::PasskeyWraps
             | Method::DeletePasskeyWrap
             | Method::RecoverWithPasskey
+            | Method::RotateAccount
+            | Method::AdoptAccountChange
             | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
@@ -234,6 +236,24 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             }
             let keys = teisync::recover_with_passkey(url, &r.token, &r.credential_id, &prf).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::RotateAccount => {
+            let r: pb::RotateAccountRequest = decode(req)?;
+            let keep = r
+                .keep
+                .iter()
+                .map(|b| {
+                    DeviceId::from_slice(b).ok_or_else(|| invalid(format!("keep has {} bytes, expected 16", b.len())))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let keys = client.rotate_account(&keep).await.map_err(sdk)?;
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::AdoptAccountChange => {
+            decode::<pb::AdoptAccountChangeRequest>(req)?;
+            let keys = client.adopt_account_change().await.map_err(sdk)?;
+            pb::AdoptAccountChangeReply { account_root: keys.map(|k| k.root().expose().to_vec()).unwrap_or_default() }
+                .encode_to_vec()
         }
         Method::AccountHasKeys => {
             let r: pb::AccountHasKeysRequest = decode(req)?;
@@ -551,6 +571,17 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let members = client.members(space).map_err(sdk)?;
             pb::MembersReply { members: members.into_iter().map(|(id, m)| convert::member(id, m)).collect() }
                 .encode_to_vec()
+        }
+        Ok(Method::IdentityChanges) => {
+            let space = convert::space(&decode::<pb::IdentityChangesRequest>(req)?.space)?;
+            let changes = client.identity_changes(space).map_err(sdk)?;
+            pb::IdentityChangesReply {
+                changes: changes
+                    .into_iter()
+                    .map(|(old, new)| pb::IdentityChange { old_identity: old.0.to_vec(), new_identity: new.0.to_vec() })
+                    .collect(),
+            }
+            .encode_to_vec()
         }
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;

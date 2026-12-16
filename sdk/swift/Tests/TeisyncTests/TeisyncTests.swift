@@ -323,6 +323,25 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Locking everything needs an account; so do a private space's identity changes.
+        do {
+            _ = try await client.rotateAccount(keep: [Data(repeating: 1, count: 16)])
+            XCTFail("locking everything needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.adoptAccountChange()
+            XCTFail("taking a new root key needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.identityChanges(space: Data(repeating: 1, count: 16))
+            XCTFail("private spaces need an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         do {
             _ = try await client.recover(code: code, token: "t")
             XCTFail("recovering needs a url")

@@ -682,6 +682,32 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   METHOD_PASSKEY_REF(82),
+  /**
+   * <pre>
+   * RotateAccountRequest -&gt; RecoverReply. Locks everything: moves the account to a new root key (design §7.3).
+   * Needs the network, OpenRequest.account_root and api_url. The client stops: open it again with the new key.
+   * </pre>
+   *
+   * <code>METHOD_ROTATE_ACCOUNT = 83;</code>
+   */
+  METHOD_ROTATE_ACCOUNT(83),
+  /**
+   * <pre>
+   * AdoptAccountChangeRequest -&gt; AdoptAccountChangeReply. Takes the new root key another device of the account
+   * moved it to. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_ADOPT_ACCOUNT_CHANGE = 84;</code>
+   */
+  METHOD_ADOPT_ACCOUNT_CHANGE(84),
+  /**
+   * <pre>
+   * IdentityChangesRequest -&gt; IdentityChangesReply. Members' identity changes in a private space. Local.
+   * </pre>
+   *
+   * <code>METHOD_IDENTITY_CHANGES = 85;</code>
+   */
+  METHOD_IDENTITY_CHANGES(85),
   UNRECOGNIZED(-1),
   ;
 
@@ -1351,6 +1377,32 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   public static final int METHOD_PASSKEY_REF_VALUE = 82;
+  /**
+   * <pre>
+   * RotateAccountRequest -&gt; RecoverReply. Locks everything: moves the account to a new root key (design §7.3).
+   * Needs the network, OpenRequest.account_root and api_url. The client stops: open it again with the new key.
+   * </pre>
+   *
+   * <code>METHOD_ROTATE_ACCOUNT = 83;</code>
+   */
+  public static final int METHOD_ROTATE_ACCOUNT_VALUE = 83;
+  /**
+   * <pre>
+   * AdoptAccountChangeRequest -&gt; AdoptAccountChangeReply. Takes the new root key another device of the account
+   * moved it to. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_ADOPT_ACCOUNT_CHANGE = 84;</code>
+   */
+  public static final int METHOD_ADOPT_ACCOUNT_CHANGE_VALUE = 84;
+  /**
+   * <pre>
+   * IdentityChangesRequest -&gt; IdentityChangesReply. Members' identity changes in a private space. Local.
+   * </pre>
+   *
+   * <code>METHOD_IDENTITY_CHANGES = 85;</code>
+   */
+  public static final int METHOD_IDENTITY_CHANGES_VALUE = 85;
 
 
   @java.lang.Override
@@ -1456,6 +1508,9 @@ public enum Method
       case 80: return METHOD_RECOVER_WITH_PASSKEY;
       case 81: return METHOD_PASSKEY_PRF_INPUT;
       case 82: return METHOD_PASSKEY_REF;
+      case 83: return METHOD_ROTATE_ACCOUNT;
+      case 84: return METHOD_ADOPT_ACCOUNT_CHANGE;
+      case 85: return METHOD_IDENTITY_CHANGES;
       default: return null;
     }
   }
