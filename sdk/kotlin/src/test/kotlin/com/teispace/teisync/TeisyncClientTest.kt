@@ -9,6 +9,7 @@ import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -485,6 +487,20 @@ class TeisyncClientTest {
             assertEquals(1L, info.pending)
             assertTrue(client.conflicts(space, "note", reply.getCreated(0)).isEmpty())
             assertTrue(client.conflicted(space, "note").isEmpty())
+
+            // A live list: now, then after a write that touches it (writes elsewhere don't count).
+            val seen = Channel<Int>(Channel.UNLIMITED)
+            val job = launch { client.observeList(space, "note").collect { seen.send(it.size) } }
+            assertEquals(1, seen.receive())
+            client.write(newSpace(), listOf(Ops.create("note", mapOf("body" to Values.text("elsewhere")))))
+            // The list's change stream opens just after the first list: write until a write is seen.
+            var n = 1
+            while (n == 1) {
+                client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("more")))))
+                n = withTimeoutOrNull(500) { seen.receive() } ?: n
+            }
+            assertTrue(n >= 2)
+            job.cancel()
         }
     }
 

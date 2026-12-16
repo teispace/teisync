@@ -1395,6 +1395,8 @@ lines each.
   - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open
     values of `review` fields, for a "pick one" UI; a resolve op settles them. The changes stream says when to look
     again.
+  - `observeList(space, collection)` (Swift `AsyncThrowingStream`, Kotlin `Flow`): a live list, read again after
+    each change that touches it, built on the changes stream in the runtime (no ABI method).
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs

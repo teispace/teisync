@@ -413,6 +413,21 @@ final class TeisyncTests: XCTestCase {
         XCTAssertTrue(open.isEmpty)
         let records = try await client.conflicted(space: space, collection: "note")
         XCTAssertTrue(records.isEmpty)
+
+        // A live list: now, then after a write that touches it. Its change stream opens just after the first list,
+        // so write until a write is seen.
+        var lists = client.observeList(space: space, collection: "note").makeAsyncIterator()
+        let first = try await lists.next()
+        XCTAssertEqual(first?.count, 1)
+        let writer = Task {
+            for _ in 0..<50 {
+                _ = try await client.write(space: space, [.create("note", ["body": .text("more")])])
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        let next = try await lists.next()
+        writer.cancel()
+        XCTAssertGreaterThanOrEqual(next?.count ?? 0, 2)
     }
 
     func testOutboxAndAttachFromAPath() async throws {

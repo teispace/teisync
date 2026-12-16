@@ -1332,6 +1332,30 @@ public final class TeisyncClient: @unchecked Sendable {
         try stream(.changes, Teisync_Client_V1_ChangesRequest()) { (item: ChangesItem) in item }
     }
 
+    /// A live list: the collection's records in a space now, then again after every change that touches them (or
+    /// when the reader fell behind). Iterate it from the view that shows them; ending the iteration ends it.
+    public func observeList(
+        space: Data, collection: String, trash: Bool = false
+    ) -> AsyncThrowingStream<[Row], Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    continuation.yield(try await self.list(space: space, collection: collection, trash: trash))
+                    for try await item in try self.changes() {
+                        let touched = item.records.contains { $0.space == space && $0.collection == collection }
+                        if touched || item.lagged {
+                            continuation.yield(try await self.list(space: space, collection: collection, trash: trash))
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
     /// Other devices' ephemeral messages as they arrive (a message without a value: that device left).
     public func ephemeral() throws -> TeisyncStream<EphemeralItem> {
         try stream(.ephemeral, Teisync_Client_V1_EphemeralRequest()) { (item: EphemeralItem) in item }
