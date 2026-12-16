@@ -85,6 +85,7 @@ fn every_message_survives_the_wire() {
             grant(SpaceId::new_v7(2), SpaceMode::Server, SpaceStatus::ReadOnly, Some(space)),
             grant(SpaceId::new_v7(3), SpaceMode::Readable, SpaceStatus::Archived, None),
         ],
+        backend_epoch: [9; 16],
     };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
     assert_eq!(c.backend_epoch(), [9; 16]);

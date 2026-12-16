@@ -47,7 +47,12 @@ impl Transport for Stalled {
                     role: 1,
                     parent: None,
                 };
-                let welcome = Incoming::Welcome { server_ms: 1, account: AccountId::new_random(), spaces: vec![grant] };
+                let welcome = Incoming::Welcome {
+                    server_ms: 1,
+                    account: AccountId::new_random(),
+                    spaces: vec![grant],
+                    backend_epoch: [0; 16],
+                };
                 far.tx.send(encode_frame(&codec.encode(welcome, [0; 16]).unwrap())).await.unwrap();
                 open.notified().await;
                 while let Some(bytes) = far.rx.recv().await {

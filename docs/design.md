@@ -397,7 +397,17 @@ who = "members"                    # members (default) | anyone (server spaces o
 - **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
   blind server still detects divergence.
 - **`backend_epoch`:** a random id created with the server database. If it changes (a restore from backup), devices
-  re-push everything the server lost.
+  re-push everything the server lost. **Today** (device side): a device keeps each own change set the server
+  accepted for 14 days (`_ts_acked`) and notes the epoch from every `Welcome`. When it changes, the device:
+  - reads every space again from the start: its applied seqs go to 0, and bucket positions and snapshots in
+    progress are forgotten. What it holds stays and merges with what comes, and changes it has already applied are
+    skipped by change id;
+  - queues the kept change sets (`_ts_repush`) to go again, oldest first, ahead of its outbox. The server answers
+    `duplicate` for those it still has and takes the rest back. A refusal lists the change in "Couldn't sync"
+    without undoing it.
+
+  A device offline for longer than 14 days across a restore can't fill the gap alone. The server must mint a new
+  epoch after any restore; until it does, devices can't tell.
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.

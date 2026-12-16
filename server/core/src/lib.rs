@@ -314,7 +314,9 @@ impl<S: SyncStore> Server<S> {
                 parent: info.parent,
             });
         }
-        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
+        let backend_epoch = self.store.backend_epoch().await?.0;
+        let mut out =
+            vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants, backend_epoch }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
             if !by_rules.contains(&space) {

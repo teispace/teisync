@@ -315,7 +315,12 @@ mod tests {
         let (cmds, rx) = mpsc::unbounded_channel();
         let mailbox = Arc::new(Mailbox::default());
         let task = tokio::spawn(d.run(rx, mailbox.clone()));
-        let welcome = || Incoming::Welcome { server_ms: 0, account: AccountId::new_random(), spaces: vec![] };
+        let welcome = || Incoming::Welcome {
+            server_ms: 0,
+            account: AccountId::new_random(),
+            spaces: vec![],
+            backend_epoch: [0; 16],
+        };
 
         // Stopped: it never wakes.
         tokio::time::sleep(DAY).await;

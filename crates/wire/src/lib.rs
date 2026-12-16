@@ -437,6 +437,11 @@ impl ClientCodec {
                     server_ms: w.server_time_ms,
                     account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
                     spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
+                    backend_epoch: if w.backend_epoch.is_empty() {
+                        [0; 16]
+                    } else {
+                        id16(&w.backend_epoch, "welcome.backend_epoch")?
+                    },
                 }
             }
             Body::PushResult(r) => {
@@ -631,7 +636,7 @@ impl ServerCodec {
     /// The frame for a message the server sends. `backend_epoch` and `server_ms` stamp handshakes and pongs.
     pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Incoming::Welcome { server_ms, account, spaces } => Body::Welcome(pb::Welcome {
+            Incoming::Welcome { server_ms, account, spaces, .. } => Body::Welcome(pb::Welcome {
                 proto_version: PROTO_VERSION,
                 server_time_ms: server_ms,
                 backend_epoch: backend_epoch.to_vec(),

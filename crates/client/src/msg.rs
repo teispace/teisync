@@ -191,6 +191,9 @@ pub enum Incoming {
         account: AccountId,
         /// The spaces this account belongs to.
         spaces: Vec<SpaceGrant>,
+        /// The server database's id (`backend_epoch`); all zeros if the server sent none. A new one means the
+        /// server was restored from a backup.
+        backend_epoch: [u8; 16],
     },
     /// Results for one `Push`, in the same order.
     PushResult {

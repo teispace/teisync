@@ -557,12 +557,13 @@ impl SyncEngine {
 
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
-            Incoming::Welcome { server_ms, account, spaces } => {
+            Incoming::Welcome { server_ms, account, spaces, backend_epoch } => {
                 store.set_server_time(server_ms);
                 store.set_grants(account, &spaces)?;
                 self.conn = Conn::Live;
                 self.failures = 0;
                 self.spaces.extend(spaces.iter().map(|g| g.space));
+                self.restored(store, backend_epoch, out)?;
                 let spaces: Vec<_> = self.spaces.iter().copied().collect();
                 for s in spaces {
                     self.push_next(store, s, out)?;
@@ -718,6 +719,23 @@ impl SyncEngine {
         let (have, have_filter) = sub.have(self.exact_windows.contains(&sub.id));
         let positions = sub.positions;
         Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
+    }
+
+    /// After a handshake: if the server's database id changed (a restore from a backup), every space is read
+    /// again from the start, and the changes this device pushed lately go again ahead of its outbox (design §6.5).
+    fn restored(&mut self, store: &mut Store, epoch: [u8; 16], out: &mut Vec<Action>) -> Result<(), StoreError> {
+        if !store.note_backend_epoch(epoch)? {
+            return Ok(());
+        }
+        self.pulling.clear();
+        self.exact_windows.clear();
+        let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        for s in spaces {
+            if !store.syncs_by_rules(s)? {
+                self.pull(s, Seq::ZERO, out);
+            }
+        }
+        Ok(())
     }
 
     fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {

@@ -236,7 +236,7 @@ impl Store {
         for (seq, cs) in changes {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
-            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance)?);
+            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
         for q in quarantine {
@@ -254,7 +254,10 @@ impl Store {
 
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
-        let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
+        let Some((space, cs)) = outbox_get(&self.conn, change)? else {
+            crate::restore::repushed(&self.conn, change, Ok(seq))?;
+            return Ok(());
+        };
         if self.syncs_by_rules(space)? {
             // In a space that syncs by rules, what this device wrote stays while a subscription selects it (or a
             // window lists it); otherwise until the next stream status, or the window TTL if none comes.
@@ -274,7 +277,11 @@ impl Store {
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((space, cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
+        let Some((space, cs)) = outbox_get(&tx, change)? else {
+            crate::restore::repushed(&tx, change, Err((code, message)))?;
+            tx.commit()?;
+            return Ok(ChangeTags::default());
+        };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
         tx.exec(
             "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -290,8 +297,13 @@ impl Store {
     /// The server accepted one of our changes at `seq` but replaced its ops with its own (a re-run mutation).
     pub fn rewritten(&mut self, change: ChangeId, seq: Seq, ops: Vec<Op>) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
+        let Some((space, mut cs)) = outbox_get(&tx, change)? else {
+            crate::restore::repushed(&tx, change, Ok(seq))?;
+            tx.commit()?;
+            return Ok(ChangeTags::default());
+        };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
         let mut touched = std::mem::replace(&mut cs.ops, ops);
         let mut tags = ChangeTags::default();
         series::unwrite(&tx, space, &touched, &mut tags)?;
@@ -317,7 +329,11 @@ impl Store {
     /// bodies in all, except that the first always comes (so one large change still goes, alone). Rows past the
     /// budget are never read.
     pub fn pending_within(&self, space: SpaceId, limit: usize, max_bytes: usize) -> Result<Vec<ChangeSet>, StoreError> {
-        let mut st = self.conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n LIMIT ?2")?;
+        // Change sets going again after a server restore come first: they are older than the outbox.
+        let mut st = self.conn.prepare_cached(
+            "SELECT body FROM (SELECT 0 AS q, device_seq AS o, body FROM _ts_repush WHERE space = ?1 \
+             UNION ALL SELECT 1, n, body FROM _ts_outbox WHERE space = ?1) ORDER BY q, o LIMIT ?2",
+        )?;
         let mut rows = st.query(params![space.as_bytes(), limit as i64])?;
         let (mut out, mut bytes) = (Vec::new(), 0usize);
         while let Some(row) = rows.next()? {
@@ -333,7 +349,7 @@ impl Store {
 
     /// Spaces with pending changes.
     pub fn pending_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
-        let mut st = self.conn.prepare_cached("SELECT DISTINCT space FROM _ts_outbox")?;
+        let mut st = self.conn.prepare_cached("SELECT space FROM _ts_outbox UNION SELECT space FROM _ts_repush")?;
         let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
     }
@@ -429,6 +445,7 @@ fn apply_one(
     seq: Seq,
     cs: &ChangeSet,
     advance: bool,
+    now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let seen: bool = conn
@@ -442,6 +459,9 @@ fn apply_one(
         return Ok(tags);
     }
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    if own {
+        crate::restore::keep_acked(conn, space, cs, now_ms)?;
+    }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     for op in &cs.ops {
