@@ -20,6 +20,7 @@
 //! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
 //! live subscriptions. A device that reads too slowly is closed for `slow` instead of growing the queue.
 
+mod contacts;
 mod devices;
 mod ephemeral;
 mod ephemeral_http;
@@ -43,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+pub use contacts::contacts_router;
 pub use devices::devices_router;
 pub use ephemeral_http::{MAX_BATCH as MAX_EPHEMERAL_BATCH, ephemeral_router};
 pub use files::{
