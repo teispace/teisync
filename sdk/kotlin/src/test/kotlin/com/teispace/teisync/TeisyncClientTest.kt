@@ -580,6 +580,11 @@ class TeisyncClientTest {
             val back = client.importFrom(zip.path)
             assertEquals(Values.text("draft"), client.get(back, "note", note)!!.fieldsMap["body"])
             zip.parentFile.deleteRecursively()
+
+            // Signing out can keep the local spaces.
+            client.wipeKeepingLocal()
+            assertNull(client.get(space, "note", note))
+            assertEquals(Values.text("draft"), client.get(back, "note", note)!!.fieldsMap["body"])
         }
     }
 }

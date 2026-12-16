@@ -214,6 +214,8 @@ enum Method {
   METHOD_UNDO = 95;
   // TrashRequest -> TrashReply. Deleted records of every table collection. Local.
   METHOD_TRASH = 96;
+  // WipeKeepingLocalRequest -> WipeKeepingLocalReply. Like WIPE, but keeps the local spaces and their files. Local.
+  METHOD_WIPE_KEEPING_LOCAL = 97;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2102,3 +2104,10 @@ message TrashReply {
   // The records.
   repeated TrashedRow rows = 1;
 }
+
+// Erases this device's data and keys for the account like WIPE, but keeps the local spaces (a copy kept with
+// COPY_TO_LOCAL, guest data) and the files their records refer to. The database stays, with a new device id.
+message WipeKeepingLocalRequest {}
+
+// Wiped; the local spaces remain.
+message WipeKeepingLocalReply {}

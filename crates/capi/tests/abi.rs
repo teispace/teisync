@@ -1089,6 +1089,11 @@ fn local_spaces_history_undo_trash_and_export() {
         sp(&e.call::<pb::ImportFromReply>(Method::ImportFrom, &pb::ImportFromRequest { path: zip }).unwrap().space);
     assert_eq!(text(&e.get(back, &note).unwrap(), "body"), Value::from("draft"));
     assert!(e.get(back, &gone).is_none(), "Trash stays out of an export");
+
+    // Signing out can keep the local spaces.
+    let _: pb::WipeKeepingLocalReply = e.call(Method::WipeKeepingLocal, &pb::WipeKeepingLocalRequest {}).unwrap();
+    assert!(e.get(notes, &note).is_none());
+    assert_eq!(text(&e.get(back, &note).unwrap(), "body"), Value::from("draft"));
     drop(e);
     std::fs::remove_dir_all(&dir).unwrap();
 }

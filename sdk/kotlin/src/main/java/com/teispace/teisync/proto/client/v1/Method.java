@@ -795,6 +795,14 @@ public enum Method
    * <code>METHOD_TRASH = 96;</code>
    */
   METHOD_TRASH(96),
+  /**
+   * <pre>
+   * WipeKeepingLocalRequest -&gt; WipeKeepingLocalReply. Like WIPE, but keeps the local spaces and their files. Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE_KEEPING_LOCAL = 97;</code>
+   */
+  METHOD_WIPE_KEEPING_LOCAL(97),
   UNRECOGNIZED(-1),
   ;
 
@@ -1577,6 +1585,14 @@ public enum Method
    * <code>METHOD_TRASH = 96;</code>
    */
   public static final int METHOD_TRASH_VALUE = 96;
+  /**
+   * <pre>
+   * WipeKeepingLocalRequest -&gt; WipeKeepingLocalReply. Like WIPE, but keeps the local spaces and their files. Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE_KEEPING_LOCAL = 97;</code>
+   */
+  public static final int METHOD_WIPE_KEEPING_LOCAL_VALUE = 97;
 
 
   @java.lang.Override
@@ -1696,6 +1712,7 @@ public enum Method
       case 94: return METHOD_HISTORY;
       case 95: return METHOD_UNDO;
       case 96: return METHOD_TRASH;
+      case 97: return METHOD_WIPE_KEEPING_LOCAL;
       default: return null;
     }
   }

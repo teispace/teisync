@@ -165,6 +165,7 @@ import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.unsyncedRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
+import com.teispace.teisync.proto.client.v1.wipeKeepingLocalRequest
 import com.teispace.teisync.proto.client.v1.wipeRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -758,6 +759,14 @@ public class TeisyncClient(
      */
     public suspend fun wipe() {
         call(Method.METHOD_WIPE, wipeRequest {})
+    }
+
+    /**
+     * Like [wipe], but keeps this device's local spaces (a copy kept with [copyToLocal], guest data) and the files
+     * their records refer to. The database stays, with a new device id: a client opened on it later finds them.
+     */
+    public suspend fun wipeKeepingLocal() {
+        call(Method.METHOD_WIPE_KEEPING_LOCAL, wipeKeepingLocalRequest {})
     }
 
     private fun unsyncedOf(reply: UnsyncedReply): Unsynced = Unsynced(reply.changes, reply.uploads)

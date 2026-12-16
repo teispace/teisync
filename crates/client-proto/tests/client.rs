@@ -104,6 +104,7 @@ fn method_ids_are_frozen() {
         (Method::History, 94),
         (Method::Undo, 95),
         (Method::Trash, 96),
+        (Method::WipeKeepingLocal, 97),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

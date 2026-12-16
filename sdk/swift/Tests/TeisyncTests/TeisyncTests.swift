@@ -528,6 +528,13 @@ final class TeisyncTests: XCTestCase {
         let copy = try await client.get(space: restored, collection: "note", id: note)
         XCTAssertEqual(copy?.fields["body"]?.textValue, "draft")
         try? FileManager.default.removeItem(at: dir)
+
+        // Signing out can keep the local spaces.
+        try await client.wipeKeepingLocal()
+        let wiped = try await client.get(space: space, collection: "note", id: note)
+        XCTAssertNil(wiped)
+        let still = try await client.get(space: restored, collection: "note", id: note)
+        XCTAssertEqual(still?.fields["body"]?.textValue, "draft")
         client.close()
     }
 }

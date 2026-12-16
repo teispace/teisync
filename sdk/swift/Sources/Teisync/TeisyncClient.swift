@@ -1399,6 +1399,14 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.rows
     }
 
+    /// Like `wipe()`, but keeps this device's local spaces (a copy kept with `copyToLocal`, guest data) and the
+    /// files their records refer to. The database stays, with a new device id: a client opened on it later finds
+    /// them.
+    public func wipeKeepingLocal() async throws {
+        let _: Teisync_Client_V1_WipeKeepingLocalReply =
+            try await call(.wipeKeepingLocal, Teisync_Client_V1_WipeKeepingLocalRequest())
+    }
+
     /// The changes the server refused for good, with its code and reason.
     public func couldntSync() async throws -> [CouldntSync] {
         let reply: Teisync_Client_V1_CouldntSyncReply =

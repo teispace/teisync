@@ -647,6 +647,11 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             }
             .encode_to_vec()
         }
+        Ok(Method::WipeKeepingLocal) => {
+            decode::<pb::WipeKeepingLocalRequest>(req)?;
+            client.wipe_keeping_local().map_err(sdk)?;
+            pb::WipeKeepingLocalReply {}.encode_to_vec()
+        }
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
