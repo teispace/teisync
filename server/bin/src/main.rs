@@ -4,6 +4,7 @@
 
 mod admin;
 mod admin_events;
+mod admin_limits;
 mod config;
 mod events;
 mod export;

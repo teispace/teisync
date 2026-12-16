@@ -66,7 +66,7 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     let device = c.read(|s| Ok(s.device_id())).unwrap();
     let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
     let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
-    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&postcard::to_stdvec(&cert).unwrap()));
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
     assert_eq!(http(&addr, "POST", "/v1/devices", &token(&user), &cert).await.0, 204);
     let exchange = json!({ "id_token": token(&user), "device": device.to_string() });
     let (status, s1) = post(&addr, "/v1/auth/exchange", &exchange).await;
@@ -97,6 +97,61 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     let (status, kept) = post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": other["refresh_token"] })).await;
     assert_eq!(status, 200, "the other sign-in lives on: {kept}");
 
+    drop(c);
+    drop(server);
+}
+
+/// The app's backend signs one device out (design §8.3): its connection closes, its unexpired access token is refused
+/// over HTTP too, the account's other sign-in is untouched, a second call is a 404, and the audit log and the
+/// device's `device.revoked` event say the admin did it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backend_removes_one_device() {
+    let server = common::start_with(SCHEMA, &Options { extra: SESSIONS, ..Options::default() }).await;
+    let addr = server.addr.clone();
+    let user = subject("evict");
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let c = Client::open(
+        Config::new(schema).path(server.dir.join("device.db")).token(token(&user)),
+        WsTransport::new(format!("ws://{addr}/v1/sync")),
+    )
+    .unwrap();
+    let device = c.read(|s| Ok(s.device_id())).unwrap();
+    let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&user), &cert).await.0, 204);
+    let (status, s1) =
+        post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user), "device": device.to_string() })).await;
+    assert_eq!(status, 200, "{s1}");
+    let access = s1["access_token"].as_str().unwrap().to_owned();
+    c.set_token(access.clone());
+    c.start();
+    live(&c).await;
+    assert_eq!(http(&addr, "GET", "/v1/devices", &access, "").await.0, 200);
+    let (status, other) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    assert_eq!(status, 200, "{other}");
+
+    let path = format!("/v1/admin/accounts/{user}/devices/{device}?issuer=https://auth.test&tenant={TENANT}");
+    assert_eq!(http(&addr, "DELETE", &path, "nope", "").await.0, 401, "admin token required");
+    assert_eq!(http(&addr, "DELETE", &path, ADMIN, "").await.0, 204);
+    tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s != SyncStatus::Live))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(http(&addr, "GET", "/v1/devices", &access, "").await.0, 401, "its unexpired token is refused");
+    assert_eq!(post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": s1["refresh_token"] })).await.0, 401);
+    let (status, kept) = post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": other["refresh_token"] })).await;
+    assert_eq!(status, 200, "the other sign-in lives on: {kept}");
+    assert_eq!(http(&addr, "DELETE", &path, ADMIN, "").await.0, 404, "already gone");
+    let unknown =
+        format!("/v1/admin/accounts/{user}/devices/{}?issuer=https://auth.test", teisync::DeviceId::new_random());
+    assert_eq!(http(&addr, "DELETE", &unknown, ADMIN, "").await.0, 404);
+
+    let (status, audit) = http(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}&limit=1000"), ADMIN, "").await;
+    assert_eq!(status, 200, "{audit}");
+    let audit: Json = serde_json::from_str(&audit).unwrap();
+    let entry = audit["entries"].as_array().unwrap().iter().find(|e| e["target"] == device.to_string().as_str());
+    assert_eq!(entry.map(|e| e["action"].clone()), Some(json!("device_removed")), "{audit}");
     drop(c);
     drop(server);
 }

@@ -15,8 +15,8 @@ use crate::types::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
     OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreCaps, StoredDevice,
-    StoredFeed, StoredWindow,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps,
+    StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -226,6 +226,21 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 
+    /// The limits the app's backend set on a space (empty when none are set, or the space is absent).
+    fn space_limits(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;
+
+    /// Replaces a space's limits; empty limits remove them. [`StoreError::SpaceNotFound`] when absent.
+    fn set_space_limits(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        limits: &SpaceLimits,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// Sets the account's own file quota; `None` falls back to the server's default.
     fn set_account_file_quota(
         &self,
@@ -258,7 +273,9 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Registers a device's signing key (design §7.2). The account's identity key is pinned at its first device;
     /// later devices must be certified by the same identity. `cert` is the certificate as the device sent it.
-    /// `events` go to the outbox (about no space, seq 0) in the same transaction, only when the device is new.
+    /// `events` go to the outbox (about no space, seq 0) in the same transaction, only when the device is new. A
+    /// device registering again with the same key replaces its stored certificate (it re-certified itself, with an
+    /// ML-KEM key say).
     #[allow(clippy::too_many_arguments)]
     fn device_register(
         &self,
@@ -810,6 +827,12 @@ pub trait SpaceWrite {
         &mut self,
         series: &[SeriesKey],
     ) -> impl Future<Output = Result<Vec<SeriesKey>, StoreError>> + Send;
+
+    /// The space's limits, read under the lock (empty when none are set).
+    fn limits(&mut self) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;
+
+    /// How many live (not deleted) materialised records collection `coll` holds in the space.
+    fn live_records(&mut self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Materialised records, one slot per key (readable and server spaces).
     fn read_records(

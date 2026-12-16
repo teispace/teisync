@@ -11,7 +11,7 @@ use teisync_storage::{NewSession, SessionRotation, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 
 fn cert(account: &AccountKeys, device: DeviceId, keys: &DeviceKeys) -> Vec<u8> {
-    postcard::to_stdvec(&account.certify(device, &keys.public(), 1)).unwrap()
+    account.certify(device, &keys.public(), 1).to_bytes().unwrap()
 }
 
 fn refused(r: Result<(), CoreError>) -> ErrorKind {

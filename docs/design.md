@@ -478,10 +478,13 @@ sig = Ed25519(sender's AIK, "teisync/v1/sig/" ‖ sign label ‖ 0 ‖ aad ‖ n
 Account Root Key ARK: 32 random bytes per account; never derived from a password
 ├─ HKDF → AIK  Ed25519  account identity: certifies devices and recovery records
 ├─ HKDF → ABK  X25519   account box: HPKE recipient for invites and epoch keys
-│        (after a device is revoked: a random box key, generation n, sealed to each remaining device)
+│  HKDF → ABK-PQ ML-KEM-768 next to it ("abk-pq"), for hybrid wraps (§7.3)
+│        (after a device is revoked: a random box key, generation n, sealed to each remaining device; its
+│         ML-KEM-768 key derives from the same seed, "box-pq")
 └─ HKDF → AVK  32 B     wraps the account's key-ring backup
-Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient),
-   sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key for the local database
+Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipient) and its ML-KEM-768 key
+   (from the DBK seed, "dbk-pq"), sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key
+   for the local database. ML-KEM keys derive from seeds already kept, so the key store holds nothing new.
 Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
    HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev")
 File: random 32 B file key per blob, carried inside the encrypted change
@@ -557,6 +560,37 @@ signed.
   grant or a rotation (availability, not secrecy), and a server colluding with the revoked device can replay its
   old AIK signatures; members can't tell a box move from the account's own. (d) A recovery code restores the ARK
   only; box keys made after the code was saved come from another device of the account.
+- **Hybrid post-quantum wraps** (#125). A recorded HPKE wrap opens for anyone who later breaks X25519, so keys are
+  wrapped with a hybrid KEM once the recipient has published an ML-KEM-768 key: X25519 and ML-KEM-768 (FIPS 203,
+  libcrux's formally verified implementation), both shared secrets through
+  `HKDF-SHA256(salt = SHA-256("teisync/v2/hybrid-kem" ‖ ct_X ‖ pk_X ‖ SHA-256(ct_M) ‖ SHA-256(pk_M)),
+  ikm = ss_M ‖ ss_X, info = "teisync/v1/" ‖ purpose ‖ context)`, then XChaCha20-Poly1305. The key is safe while
+  either KEM holds; unlike X-Wing the ML-KEM ciphertext and key are bound too.
+  - **Formats.** A `Wrap` is format 1 (classic HPKE, `Sealed`) or format 2 (hybrid, `HybridSealed`). Device
+    certificates, account cards, signed wraps and account boxes have a format 2 that signs the ML-KEM key or the
+    `Wrap` under its own signature purpose (`…-v2`); their bytes start with an 8-byte prefix where format 1 had
+    none (key events use new `KeyPayload` tags). Every format-1 object still reads, verifies and opens. Devices
+    write format 2 only; a wrap inside is hybrid exactly when the recipient published an ML-KEM key, and there is
+    no way to ask for a classic one to such a recipient.
+  - **Publishing.** A device's certificate carries its ML-KEM key; account box grants to a device are hybrid when
+    its listed certificate has one (re-registering replaces the stored certificate), classic otherwise. An
+    account's card carries its box's ML-KEM key, and a membership entry `BindPq { account, boxk, pq }` binds it to
+    the box key in each space: signed by the account (it must match its card; the server checks), or by an admin
+    from the card when it adds or invites the account. A device whose space log names its box without one posts
+    `BindPq` and, as a member, starts an epoch (as after `SetBox`), so the epoch whose key went out classic ends.
+  - **Downgrades.** A box key's binding can't be replaced, and the log is signed and hash-chained, so the server
+    can't take one out. Once bound, a classic wrap to that box is refused by members and by the server. A device
+    that registered its ML-KEM key refuses a classic account box grant (another device re-grants it hybrid). A
+    hybrid wrap can't be turned into a classic one: the signature covers the format, and the combined key needs
+    the ML-KEM secret. Limits: the server can serve an older format-1 card of an account, or withhold a `BindPq`
+    from a member that wraps, which then wraps classic; once the binding is in the log that wrap is refused, so
+    this costs availability, not secrecy. Device links (§7.4) still seal the ARK with classic HPKE (follow-up).
+  - **Sizes.** ML-KEM-768 public key 1184 B, ciphertext 1088 B. A wrap of a 32-byte key: 113 B classic, 1203 B
+    hybrid. A signed epoch wrap: about 260 B classic, 1350 B hybrid, so 1090 B more per member per epoch; an
+    account box grant 1090 B more per device; a card 129 B in format 1, 1323 B in format 2; a device certificate
+    1194 B more; a `BindPq` entry about 1.4 KB per member per space, once per box key. All fit the 3 KiB key event
+    limit. The 48 KiB account box holds about 35 devices with hybrid grants (each grant also carries 32 B per box
+    generation).
 - **Invitations** need an answer. An admin signs `Invite` (account, box key, role) and wraps keys to the invitee
   at once, so no admin has to be online later. The invitee signs `Accept` or `Decline`; an admin can take an
   invitation back with `Remove`. The server mirrors it as an invited membership: the invitee pulls the key log,
@@ -884,6 +918,11 @@ Change capture from an app's existing database (Postgres logical replication, My
   - **Grace window:** a rotated token's successor is an HMAC of it under a key derived from the session key, so a
     device that lost the answer and sends the old token again within 30 s, while the successor is unused, gets the
     same pair back. Later, or after the successor was used, reuse ends the family as above.
+  - **The app's backend removes a device** with `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…`
+    (the addressing of account erasure): the same as below, audited as `device_removed`; `204` when removed, `404`
+    when the account or device is unknown or already gone, so callers retry anything else. A registered device
+    stays removed: a token bound to it is refused on every route from then on, even before it expires (a device
+    that never registered a key loses its sessions, and its current access token lapses when it expires).
   - **Removing a device** (`DELETE /v1/devices/{id}`) ends every session bound to it and closes its connections;
     a removed registered device can't refresh or sign in bound to its id again. A member removed from a space leaves
     its live topic at once on every open connection, and the presence it shared there clears.
@@ -893,6 +932,15 @@ Change capture from an app's existing database (Postgres logical replication, My
   token buckets per connection, account and tenant for pushes, pulls, subscriptions, authenticated HTTP routes
   and invite-code claims (`[limits.invite]`, one a second per account by default), held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
   sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
+  **Space limits** are a space's plan, set by the app's backend through `PUT /v1/admin/spaces/{space}/limits`
+  (`{"tenant", "bytes", "records": {"<collection>": n}}`, replaced whole; `GET` reads them with the bytes stored).
+  `bytes` caps the bytes of changes the space stores, in any mode (with `max_private_space_bytes` the smaller
+  wins): a push past it waits on the device, nothing lost. `records` caps a table collection's live records in a
+  readable or server space (a private space can be held to bytes only, as the server can't count its records): a
+  change that would take a collection past its cap is refused for good with `quota` and a message starting
+  `limit_reached`, while changes that delete records, or keep the count, always go through, even past a lowered cap.
+  Records already stored stay. The backend's own writes (`/changes`) are not limited. A plan that covers several
+  spaces sets each of them.
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
   device's other changes go on. Cluster-wide limits (a Valkey script) are later.
@@ -958,7 +1006,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
   absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
-  account in it was erased); `by` for the last two), `device.registered`, `device.revoked`,
+  account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
+  device's `account` and `device`; `source: "admin"` when the app's backend removed it),
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
@@ -1063,6 +1112,7 @@ export class TeisyncEvents {
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
+  | `_ts_local_space` | spaces that live only on this device |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
 
@@ -1074,6 +1124,16 @@ export class TeisyncEvents {
   - Results cross the FFI as one compact row buffer per call.
 - **Live queries:** each write emits change tags `(space, collection, record ids)`. A watched query re-runs when its
   tags match, throttled to one run per frame, and emits a diff by key. Simple single-record watches take a fast path.
+- **Local-only data** uses the same store and never syncs:
+  - A collection marked `sync = false` applies its writes like any other, but they never enter the outbox. Device
+    settings, peripheral ids and captures go here. A series syncs or not like its parent. The server refuses an op
+    on such a collection.
+  - A **local space** (`create_local_space(kind)`, listed in `_ts_local_space`) keeps everything written to it,
+    mutations included, on the device. It takes no turn in the device sequence. Guest data before sign-in and
+    drafts go here.
+  - `copy_to_local(target, filter)` copies records and kv entries into a local space, each field with its stamp.
+    The filter picks what is pending, some pending changes, or a whole space ("keep a copy" at sign-out).
+  - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
   (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
   and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
@@ -1081,7 +1141,7 @@ export class TeisyncEvents {
   change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
-  store. Keeping a copy in a local space comes with local spaces.
+  store. To keep a copy first, `copy_to_local` what is pending into a local space.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite
@@ -1234,7 +1294,7 @@ teisync/
 │  ├─ schema          schema model, TOML/JSON loader, collection! macro, DDL and type generation
 │  ├─ merge           merge kinds, ops, ChangeSet, canonical encoding (pure, no I/O)
 │  ├─ proto           .proto files, prost types, Frame codec, zstd dictionaries
-│  ├─ crypto          keys, sealed changes, HPKE wraps, membership log, recovery envelopes (feature `e2ee`)
+│  ├─ crypto          keys, sealed changes, HPKE and hybrid ML-KEM wraps, membership log, recovery envelopes (feature `e2ee`)
 │  ├─ store           device store: SQLite tables, outbox, base and overlay, rebase, live queries, kv
 │  ├─ sqlite-sys      sqlite3mc build (feature `cipher`)
 │  ├─ client          sync state machine, scheduler, streams, ports
@@ -1517,6 +1577,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-05 | §9b, §11: series from the SDK and bindings: `AppendSeries` (61), `ReadSeries` (62), `DeleteSeries` (63) in the client proto, C ABI, Swift and Kotlin | Teiride's apps record and show ride tracks through the SDK (#106) |
 | 2026-12-05 | §6.5: retention passes drop logs past the history window; devices behind the floor bootstrap from the space's records (whole-space `SnapshotPage`, continued by `Fetch.page_token`), keeping their outbox | Bounded storage with no lost offline writes (#45) |
 | 2026-12-05 | §8.1, §8.3, §8.5: account erasure (`DELETE /v1/admin/accounts/{subject}`): sole-member spaces deleted, shared memberships ended, account rows erased, connections closed, `account.erased`; token headers carrying keys (`jwk`, `jku`, `x5c`, `x5u`) or `crit` refused; the admin API names accounts as tokens do (`subject_is_account`) | Teiride account deletion after its grace period (#45, B2) |
+| 2026-12-06 | §7.1, §7.3: hybrid X25519 + ML-KEM-768 wraps for epoch keys and account box grants; format 2 of certificates, cards, signed wraps and account boxes; `BindPq` membership entries; classic wraps to a bound box refused | Recorded key traffic stays safe against later quantum attacks (#125) |
 | 2026-12-06 | §8.1, §9b: the admin API reads a series by key range (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}`), paged like a device read; readable and server spaces | A backend shows or exports a recorded series without a device (#117) |
 | 2026-12-06 | §8.1: `teisync-server repair-members` re-maps memberships added by subject for `subject_is_account` issuers before the admin API named them as tokens do; `SyncStore::identities_page` | Clean up members that point at accounts nobody signs in as (#118) |
 | 2026-12-06 | §6.7: sealed notices: `seal_for_space` / `open_sealed` with the `notify` subkey, an app label and context as associated data, signed by the sender's AIK; `SealForSpace` (64), `OpenSealed` (65) | Apps relay alerts for a space's members without reaching into key internals (#123) |
@@ -1527,4 +1588,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
 | 2026-12-13 | §7.4: passkey PRF recovery: one signed `PasskeyWrap` per credential, `/v1/recovery/passkeys/{ref}`, at most 16 per account, audited; the generic route refuses `passkey-*` | Recovery with the passkey a user already signs in with (#220) |
+| 2026-12-16 | §8.3: space limits: the app's backend caps a space's stored bytes (any mode) and a table collection's live records (readable and server spaces) through `/v1/admin/spaces/{space}/limits`; records past a cap are refused with `quota` (`limit_reached`), bytes past it wait | Plan limits for the apps: reminders per plan, storage per plan (#178) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

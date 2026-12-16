@@ -131,10 +131,24 @@ pub(crate) async fn start(schema: &str) -> Running {
 }
 
 /// [`start`] with options.
+///
+/// The ports come from binding port 0 and letting go, so another test can take one before the server binds it: the
+/// server then exits (or, worse, the port answers for someone else's server). A start whose process is gone once its
+/// ports answer is retried on fresh ports.
 pub(crate) async fn start_with(schema: &str, opts: &Options<'_>) -> Running {
     let dir = std::env::temp_dir().join(format!("teisync-bin-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("schema.toml"), schema).unwrap();
+    for _ in 0..5 {
+        if let Some(running) = try_start(&dir, opts).await {
+            return running;
+        }
+    }
+    panic!("teisync-server didn't start in 5 tries (each up to 30 s)");
+}
+
+/// One start on fresh ports; `None` when the process exited (a port was taken) or never listened.
+async fn try_start(dir: &std::path::Path, opts: &Options<'_>) -> Option<Running> {
     let addr = free_addr();
     // Two lookups can hand back the same free port, and the server refuses one address for both.
     let metrics = std::iter::repeat_with(free_addr).find(|m| *m != addr).unwrap();
@@ -180,24 +194,35 @@ listen = "{metrics}"
     if opts.logs {
         cmd.stderr(std::process::Stdio::piped());
     }
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
     // Up to 30 s: a cold start under a full parallel `cargo test` can take well over the usual few hundred ms.
     let mut up = false;
     for _ in 0..600 {
+        if child.try_wait().unwrap().is_some() {
+            return None;
+        }
         if tokio::net::TcpStream::connect(&addr).await.is_ok() {
             up = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(up, "teisync-server didn't listen on {addr} within 30 s");
+    if !up {
+        let _ = child.start_kill();
+        return None;
+    }
     for _ in 0..600 {
         if tokio::net::TcpStream::connect(&metrics).await.is_ok() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Running { addr, metrics, dir, child }
+    // A port that answered for another test's server while ours failed to bind it.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    if child.try_wait().unwrap().is_some() {
+        return None;
+    }
+    Some(Running { addr, metrics, dir: dir.to_path_buf(), child })
 }
 
 /// Polls `f` for up to 5 s.

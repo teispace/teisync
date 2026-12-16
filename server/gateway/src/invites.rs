@@ -78,7 +78,7 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<InviteIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -102,7 +102,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     Path(space): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -131,7 +131,7 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     Path((space, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -150,7 +150,7 @@ async fn claim<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<ClaimIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

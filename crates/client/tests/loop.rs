@@ -15,6 +15,10 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, stars = { tag = 2, type = "i64", merge = "counter" } }
+[collections.capture]
+id = 2
+sync = false
+fields = { peripheral = { tag = 1, type = "text" } }
 "#;
 
 struct Wall(Arc<AtomicU64>);
@@ -504,4 +508,37 @@ fn a_rule_space_syncs_through_bucket_pages_only() {
     engine.handle(&mut store, 60_003, Event::Received(left)).unwrap();
     assert_eq!(store.rule_held(id).unwrap(), vec![]);
     assert_eq!(store.list(team, "task", false).unwrap().len(), 0);
+}
+
+/// Local-only data (#169) never appears in a push: not a `sync = false` collection, not a local space.
+#[test]
+fn local_data_never_goes_up() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 5)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    let guest = devs[0].store.create_local_space("guest").unwrap();
+    let (note, _) = devs[0]
+        .store
+        .write(space, |w| {
+            w.create("capture", [("peripheral", "ble-42".into())])?;
+            w.create("note", [("body", "shared".into())])
+        })
+        .unwrap();
+    devs[0].store.write(guest, |w| w.create("note", [("body", "guest".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    act(&mut devs, &mut server, 0, Event::LocalWrite(guest), 1_002);
+
+    assert_eq!(server.logs.keys().copied().collect::<Vec<_>>(), vec![space], "nothing from the local space");
+    let ops: Vec<_> = server.logs[&space]
+        .iter()
+        .flat_map(|(_, e)| match e {
+            Envelope::Plain(cs) => cs.ops.clone(),
+            Envelope::Sealed(_) => panic!("plain"),
+        })
+        .collect();
+    assert_ne!(ops.len(), 0);
+    assert!(ops.iter().all(|op| op.record() == Some(note) && op.collection().0 == 1), "{ops:?}");
+    assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![]);
 }
