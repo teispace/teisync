@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use teisync_auth::{Authenticator, Principal};
 use teisync_foundation::{Clock, ErrorKind};
 use teisync_server_core::{Limited, Limiter, Refusal};
+use teisync_storage::SyncStore;
 use teisync_telemetry::metrics;
 
 /// A JSON error: `{"error": msg}`.
@@ -29,9 +30,11 @@ pub(crate) fn limited(r: &Refusal) -> Response {
     res
 }
 
-/// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate.
-pub(crate) async fn principal<A: Authenticator>(
+/// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate. A
+/// token bound to a device that was removed is refused, even before it expires.
+pub(crate) async fn principal<A: Authenticator, S: SyncStore>(
     auth: &A,
+    store: &S,
     clock: &dyn Clock,
     limiter: &Limiter,
     headers: &HeaderMap,
@@ -46,6 +49,15 @@ pub(crate) async fn principal<A: Authenticator>(
         .await
         .map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
     limiter.check(Limited::Http, None, p.tenant, Some(p.account)).map_err(|r| limited(&r))?;
+    if let Some(device) = p.device {
+        match store.device(p.tenant, p.account, device).await {
+            Ok(Some(d)) if d.revoked_ms.is_some() => {
+                return Err(fail(StatusCode::UNAUTHORIZED, "this device was removed"));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), "storage unavailable")),
+        }
+    }
     Ok(p)
 }
 

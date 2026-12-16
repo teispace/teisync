@@ -56,7 +56,7 @@ async fn register<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<CertIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -81,7 +81,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -109,7 +109,7 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
     Path(device): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
