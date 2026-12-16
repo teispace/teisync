@@ -104,6 +104,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     blob_lifecycle(&*store).await;
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
+    notify_jobs_lease_once(store.clone()).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -744,6 +745,60 @@ pub async fn push_targets_per_device<S: SyncStore>(store: &S) {
     assert_eq!(left, vec![d2]);
     assert!(store.account_erase(t, a, String::new(), false, vec![]).await.unwrap());
     assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
+}
+
+/// Notifications: queued, leased by one worker at a time, due again after their lease, retried with what is left,
+/// and finished.
+pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
+    let t = TenantId::new_random();
+    let mine =
+        |jobs: Vec<crate::NotifyJob>| -> Vec<crate::NotifyJob> { jobs.into_iter().filter(|j| j.tenant == t).collect() };
+    // Far in the future, so jobs other cases left behind are long due and leased first; take them out of the way.
+    let now = NOW_MS + 10_000_000;
+    while !store.notify_lease(now, 1, 1000).await.unwrap().is_empty() {}
+    let mut ids = Vec::new();
+    for i in 0..12u8 {
+        ids.push(store.notify_enqueue(t, vec![i], now).await.unwrap());
+    }
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "ids are unique");
+
+    // Concurrent leases never hand out one job twice; together they take all twelve.
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move { store.notify_lease(now, 60_000, 3).await.unwrap() })
+        })
+        .collect();
+    let mut leased = Vec::new();
+    for task in tasks {
+        leased.extend(mine(task.await.unwrap()));
+    }
+    let mut got: Vec<u64> = leased.iter().map(|j| j.id).collect();
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got.len(), leased.len(), "no job twice");
+    let rest = mine(store.notify_lease(now, 60_000, 100).await.unwrap());
+    assert_eq!(leased.len() + rest.len(), 12, "every job, once");
+    assert!(leased.iter().chain(&rest).all(|j| j.attempts == 1 && j.created_ms == now && j.payload.len() == 1));
+    assert_eq!(mine(store.notify_lease(now + 59_999, 60_000, 100).await.unwrap()), vec![], "held for the lease");
+
+    // Finished jobs go; a retried one comes back when due, with its new payload and attempts counted.
+    let (first, second) = (ids[0], ids[1]);
+    for &id in &ids[2..] {
+        assert!(store.notify_finish(id).await.unwrap());
+    }
+    assert!(!store.notify_finish(ids[2]).await.unwrap(), "already gone");
+    assert!(store.notify_finish(second).await.unwrap());
+    assert!(store.notify_retry(first, now + 5_000, vec![9, 9]).await.unwrap());
+    assert!(!store.notify_retry(second, now, vec![]).await.unwrap(), "gone jobs aren't retried");
+    assert_eq!(mine(store.notify_lease(now + 4_999, 60_000, 100).await.unwrap()), vec![]);
+    let again = mine(store.notify_lease(now + 5_000, 60_000, 100).await.unwrap());
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
+    assert!(store.notify_finish(first).await.unwrap());
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.

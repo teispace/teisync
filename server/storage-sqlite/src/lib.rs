@@ -14,17 +14,17 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SPACE_COLUMNS, corrupt, session_owner,
-    sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SPACE_COLUMNS, corrupt,
+    session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, outbox_error, plan_commit,
+    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -48,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0016_space_invites.sql"),
     include_str!("0017_space_limits.sql"),
     include_str!("0018_push_targets.sql"),
+    include_str!("0019_notify_jobs.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -985,6 +986,61 @@ impl SyncStore for SqliteStore {
                  ORDER BY device_id, target_id"
             );
             all(&mut *conn.prepare_cached(&sql).db()?, params![t.as_bytes(), a.as_bytes()], |r| row::push_target(r))
+        })
+        .await
+    }
+
+    async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?1, ?2, ?2, ?3)",
+                params![t.as_bytes(), now_ms, payload],
+            )
+            .db()?;
+            u64::try_from(conn.last_insert_rowid()).map_err(|_| corrupt("notify job id"))
+        })
+        .await
+    }
+
+    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let jobs = {
+                let sql = format!(
+                    "UPDATE notify_jobs SET due_ms = ?2, attempts = attempts + 1
+                     WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= ?1 ORDER BY due_ms, job_id
+                                      LIMIT ?3)
+                     RETURNING {NOTIFY_COLUMNS}"
+                );
+                let mut stmt = tx.prepare_cached(&sql).db()?;
+                all(&mut stmt, params![now_ms, now_ms.saturating_add(lease_ms), i64::from(limit)], |r| {
+                    row::notify_job(r)
+                })?
+            };
+            tx.commit().db()?;
+            let mut jobs = jobs;
+            jobs.sort_by_key(|j| j.id);
+            Ok(jobs)
+        })
+        .await
+    }
+
+    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            Ok(conn.execute("DELETE FROM notify_jobs WHERE job_id = ?1", params![sql_u64(id)]).db()? > 0)
+        })
+        .await
+    }
+
+    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE notify_jobs SET due_ms = ?2, payload = ?3 WHERE job_id = ?1",
+                    params![sql_u64(id), due_ms, payload],
+                )
+                .db()?;
+            Ok(n > 0)
         })
         .await
     }

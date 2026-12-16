@@ -14,9 +14,9 @@ use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    StoreCaps, StoredDevice, StoredFeed, StoredWindow,
+    NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord,
+    SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -341,6 +341,34 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<PushTarget>, StoreError>> + Send;
+
+    /// Queues a notification for the notify worker, due at once; returns its id.
+    fn notify_enqueue(
+        &self,
+        tenant: TenantId,
+        payload: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Leases up to `limit` due notifications, oldest due first, across tenants: each one's attempts go up by one and
+    /// it is not due again for `lease_ms`, so concurrent workers (other nodes) never hold the same one.
+    fn notify_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<NotifyJob>, StoreError>> + Send;
+
+    /// Removes a notification: sent, or given up on. Whether it was there.
+    fn notify_finish(&self, id: u64) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Puts a notification back, due at `due_ms`, with `payload` (what is left to send). Whether it was there.
+    fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(

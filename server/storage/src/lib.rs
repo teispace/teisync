@@ -61,8 +61,8 @@ pub use types::{
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
-    NewSpace, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed,
+    NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed,
     StoredKeyEvent, StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
 };

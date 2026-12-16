@@ -11,8 +11,8 @@
 use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, SpaceId, TenantId};
 
 use crate::{
-    DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredKeyEvent,
+    DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -182,6 +182,20 @@ pub fn push_target<B>(r: &impl Columns<B>) -> Result<PushTarget, StoreError> {
         topic: r.opt_text(4)?,
         kind: r.text(5)?,
         updated_ms: r.int(6)?,
+    })
+}
+
+/// The columns [`notify_job`] reads.
+pub const NOTIFY_COLUMNS: &str = "job_id, tenant_id, created_ms, attempts, payload";
+
+/// A leased notification from a row of [`NOTIFY_COLUMNS`].
+pub fn notify_job<B>(r: &impl Columns<B>) -> Result<NotifyJob, StoreError> {
+    Ok(NotifyJob {
+        id: r.int(0)? as u64,
+        tenant: r.id(1, TenantId::from_slice, "tenant id")?,
+        created_ms: r.int(2)?,
+        attempts: r.int_as(3, "attempts")?,
+        payload: r.bytes(4)?,
     })
 }
 

@@ -718,6 +718,22 @@ impl std::fmt::Debug for PushTarget {
     }
 }
 
+/// A notification waiting to be pushed (design §14.2 B6), as the notify worker leased it. Storage keeps its payload
+/// opaque: what to send and to whom is the worker's.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NotifyJob {
+    /// Its id, unique on the server.
+    pub id: u64,
+    /// The tenant it belongs to.
+    pub tenant: TenantId,
+    /// When it was queued (Unix milliseconds).
+    pub created_ms: i64,
+    /// How many times it was leased, this time included.
+    pub attempts: u32,
+    /// What to send, for the worker.
+    pub payload: Vec<u8>,
+}
+
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the
 /// devices it keeps).
 #[derive(Clone, Debug, PartialEq, Eq)]

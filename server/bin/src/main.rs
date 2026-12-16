@@ -8,6 +8,7 @@ mod admin_limits;
 mod config;
 mod events;
 mod export;
+mod notify;
 mod repair;
 mod retention;
 
@@ -242,6 +243,10 @@ async fn serve<S: SyncStore, B: Bus>(
     let body_bytes = config.limits.body_bytes()?;
     let feeds = events::start(&store, &config.events, &clock).await?;
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds));
+    if let Some(n) = &config.notify {
+        notify::start(store.clone(), clock.clone(), n)?;
+        info!("notifications on");
+    }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);

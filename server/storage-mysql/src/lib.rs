@@ -21,16 +21,18 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, corrupt, session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, corrupt, session_owner,
+    sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error,
+    plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -49,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0012_space_invites.sql"),
     include_str!("migrations/0013_space_limits.sql"),
     include_str!("migrations/0014_push_targets.sql"),
+    include_str!("migrations/0015_notify_jobs.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1746,6 +1749,63 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         rows.iter().map(row::push_target).collect()
+    }
+
+    async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?, ?, ?, ?)",
+            (b(t.as_bytes()), int(now_ms), int(now_ms), b(&payload)),
+        )
+        .await
+        .my()?;
+        c.last_insert_id().ok_or_else(|| corrupt("notify job id"))
+    }
+
+    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let ids: Vec<i64> = tx
+            .exec(
+                "SELECT job_id FROM notify_jobs WHERE due_ms <= ? ORDER BY due_ms, job_id LIMIT ?
+                 FOR UPDATE SKIP LOCKED",
+                (int(now_ms), int(limit)),
+            )
+            .await
+            .my()?;
+        if ids.is_empty() {
+            tx.commit().await.my()?;
+            return Ok(Vec::new());
+        }
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        tx.exec_drop(
+            format!("UPDATE notify_jobs SET due_ms = ?, attempts = attempts + 1 WHERE job_id IN ({list})"),
+            (int(now_ms.saturating_add(lease_ms)),),
+        )
+        .await
+        .my()?;
+        let rows: Vec<Row> = tx
+            .query(format!("SELECT {NOTIFY_COLUMNS} FROM notify_jobs WHERE job_id IN ({list}) ORDER BY job_id"))
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        rows.iter().map(row::notify_job).collect()
+    }
+
+    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop("DELETE FROM notify_jobs WHERE job_id = ?", (int(sql_u64(id)),)).await.my()?;
+        Ok(c.affected_rows() > 0)
+    }
+
+    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "UPDATE notify_jobs SET due_ms = ?, payload = ? WHERE job_id = ?",
+            (int(due_ms), b(&payload), int(sql_u64(id))),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() > 0)
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {

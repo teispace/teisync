@@ -11,6 +11,12 @@
 //! - `GET /v1/push/targets?device=`: the device's targets, without their tokens: `{"targets": [{"id", "platform",
 //!   "topic", "kind", "updated_ms"}]}`.
 //!
+//! - `POST /v1/spaces/{space}/notify` `{"to": "members" | ["<account>", …], "class", "collapse_key"?, "sealed":
+//!   "<hex>", "disclosed"?}`: pushes a notification to members of the space (202 `{"id", "recipients"}`); see
+//!   [`teisync_server_core::notify`]. The caller must be an active member, and so must each recipient; `members`
+//!   is every active member but the caller. `class` is `critical`, `time_sensitive`, `normal` or `background`.
+//!   Limited per account (`limits.notify`). 501 when the server sends no notifications.
+//!
 //! The device is the token's own when it is bound to one; otherwise the request names it (`device` in the body or
 //! the query), and it must be an active device of the account. Removing the device or erasing the account removes
 //! its targets. Tokens are never logged or returned.
@@ -26,10 +32,12 @@ use serde::Deserialize;
 use teisync_auth::{Authenticator, Principal};
 use teisync_bus::Bus;
 use teisync_foundation::DeviceId;
+use teisync_foundation::{AccountId, ErrorKind, SpaceId};
+use teisync_server_core::{CoreError, Limited, NotifyClass, NotifyRequest, Recipients};
 use teisync_storage::{PushTarget, SyncStore};
 
 use crate::Gateway;
-use crate::rest::{fail, fail_kind, principal};
+use crate::rest::{fail, fail_kind, limited, principal, unhex_vec};
 
 /// The most targets one device holds.
 pub const MAX_PER_DEVICE: u32 = 8;
@@ -60,9 +68,80 @@ struct DeviceQuery {
     device: Option<String>,
 }
 
+/// A notification request's body, as members and the admin API send it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyIn {
+    /// `"members"`, or a list of account ids.
+    pub to: ToIn,
+    /// How urgent.
+    pub class: NotifyClass,
+    /// Replaces earlier notifications with the same key on the device.
+    #[serde(default)]
+    pub collapse_key: Option<String>,
+    /// The sealed payload, hex (empty for a background notification).
+    #[serde(default)]
+    pub sealed: String,
+    /// Plaintext fields the push shows as they are.
+    #[serde(default)]
+    pub disclosed: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Who a notification goes to, as JSON.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ToIn {
+    /// `"members"`.
+    Word(String),
+    /// Account ids.
+    List(Vec<String>),
+}
+
+impl NotifyIn {
+    /// The request for `space`, or why it is malformed.
+    pub fn request(self, space: SpaceId) -> Result<NotifyRequest, &'static str> {
+        let to = match self.to {
+            ToIn::Word(w) if w == "members" => Recipients::Members,
+            ToIn::Word(_) => return Err("to is \"members\" or a list of account ids"),
+            ToIn::List(l) => Recipients::Accounts(
+                l.iter()
+                    .map(|a| a.parse::<AccountId>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "a recipient is not an account id")?,
+            ),
+        };
+        let sealed = unhex_vec(&self.sealed).ok_or("sealed must be hex")?;
+        Ok(NotifyRequest {
+            space,
+            to,
+            class: self.class,
+            collapse_key: self.collapse_key,
+            sealed,
+            disclosed: self.disclosed,
+        })
+    }
+}
+
+/// The HTTP answer to a refused notification.
+pub fn notify_refusal(e: &CoreError) -> Response {
+    match e {
+        CoreError::Refused(kind, why) => {
+            let status = match kind {
+                ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+                ErrorKind::Unsupported => StatusCode::NOT_IMPLEMENTED,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            fail_kind(status, *kind, why)
+        }
+        e => fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), "try again later"),
+    }
+}
+
 /// The routes, on the gateway's state.
 pub fn push_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> axum::Router {
     axum::Router::new()
+        .route("/v1/spaces/{space}/notify", axum::routing::post(notify::<S, A, B>))
         .route("/v1/push/targets", get(list::<S, A, B>))
         .route("/v1/push/targets/{id}", put(put_target::<S, A, B>).delete(delete_target::<S, A, B>))
         .with_state(gw)
@@ -169,6 +248,30 @@ async fn put_target<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => fail(StatusCode::CONFLICT, "this device has 8 push targets; remove one first"),
         Err(e) => fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), "storage unavailable"),
+    }
+}
+
+async fn notify<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<NotifyIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "space is not a valid id") };
+    let req = match body.request(space) {
+        Ok(r) => r,
+        Err(why) => return fail(StatusCode::BAD_REQUEST, why),
+    };
+    if let Err(r) = gw.server.limiter().check(Limited::Notify, None, p.tenant, Some(p.account)) {
+        return limited(&r);
+    }
+    match gw.server.notify(p.tenant, Some(p.account), req).await {
+        Ok((id, n)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response(),
+        Err(e) => notify_refusal(&e),
     }
 }
 
