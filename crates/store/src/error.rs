@@ -29,6 +29,9 @@ pub enum StoreError {
     /// A file of the database couldn't be removed (a wipe).
     #[error("file: {0}")]
     File(#[from] std::io::Error),
+    /// A document didn't fit the schema or its format (an export read back).
+    #[error(transparent)]
+    Schema(#[from] teisync_schema::SchemaError),
 }
 
 impl StoreError {
@@ -43,7 +46,7 @@ impl StoreError {
             Self::Db(_) | Self::File(_) => ErrorKind::Io,
             Self::Corrupt(_) => ErrorKind::Corrupt,
             Self::Unknown { .. } => ErrorKind::NotFound,
-            Self::Invalid(_) | Self::Apply(_) => ErrorKind::Invalid,
+            Self::Invalid(_) | Self::Apply(_) | Self::Schema(_) => ErrorKind::Invalid,
         }
     }
 }

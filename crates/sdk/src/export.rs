@@ -32,7 +32,7 @@ impl Client {
         let mut zip = ZipWriter::new(Vec::new());
         let mut report = ExportReport { items, ..ExportReport::default() };
         self.pack_files(&mut export, &mut zip, &mut report).await?;
-        zip.add(EXPORT_JSON, &export.to_json()?).map_err(StoreError::File)?;
+        zip.add(EXPORT_JSON, &export.to_json().map_err(StoreError::from)?).map_err(StoreError::File)?;
         let bytes = zip.finish().map_err(StoreError::File)?;
         let mut part = dest.as_os_str().to_owned();
         part.push(".part");
@@ -46,9 +46,9 @@ impl Client {
     /// referring to the account's files; the zip holds their bytes.
     pub fn import_from(&self, src: &Path) -> Result<SpaceId, Error> {
         let zip = std::fs::read(src).map_err(StoreError::File)?;
-        let mut files = read_zip(&zip)?;
+        let mut files = read_zip(&zip).map_err(StoreError::from)?;
         let json = files.remove(EXPORT_JSON).ok_or_else(|| StoreError::Invalid(format!("no {EXPORT_JSON}")))?;
-        let export = Export::from_json(&json)?;
+        let export = Export::from_json(&json).map_err(StoreError::from)?;
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).import_export(&export)?)
     }
 
