@@ -39,6 +39,10 @@ macro_rules! remote_methods {
             | Method::RemoveMember
             | Method::SaveRecovery
             | Method::Recover
+            | Method::SavePasskeyWrap
+            | Method::PasskeyWraps
+            | Method::DeletePasskeyWrap
+            | Method::RecoverWithPasskey
             | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
@@ -200,6 +204,35 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 return Err(invalid("recover needs a url (RecoverRequest.url or OpenRequest.api_url)"));
             }
             let keys = teisync::recover(url, &r.token, &code).await.map_err(sdk)?;
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::SavePasskeyWrap => {
+            let r: pb::SavePasskeyWrapRequest = decode(req)?;
+            let prf = convert::array::<32>(&r.prf, "prf")?;
+            client.save_passkey_wrap(&r.credential_id, &prf).await.map_err(sdk)?;
+            pb::SavePasskeyWrapReply {}.encode_to_vec()
+        }
+        Method::PasskeyWraps => {
+            decode::<pb::PasskeyWrapsRequest>(req)?;
+            let list = client.passkey_wraps().await.map_err(sdk)?;
+            pb::PasskeyWrapsReply { credentials: list.iter().map(|c| c.to_vec()).collect() }.encode_to_vec()
+        }
+        Method::DeletePasskeyWrap => {
+            let r: pb::DeletePasskeyWrapRequest = decode(req)?;
+            let credential = convert::array::<32>(&r.credential, "credential")?;
+            let existed = client.delete_passkey_wrap(&credential).await.map_err(sdk)?;
+            pb::DeletePasskeyWrapReply { existed }.encode_to_vec()
+        }
+        Method::RecoverWithPasskey => {
+            let r: pb::RecoverWithPasskeyRequest = decode(req)?;
+            let prf = convert::array::<32>(&r.prf, "prf")?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid(
+                    "recover_with_passkey needs a url (RecoverWithPasskeyRequest.url or OpenRequest.api_url)",
+                ));
+            }
+            let keys = teisync::recover_with_passkey(url, &r.token, &r.credential_id, &prf).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
         }
         Method::AccountHasKeys => {
@@ -581,6 +614,14 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             decode::<pb::NewRecoveryCodeRequest>(req)?;
             let code = keys::RecoveryCode::generate().map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
             pb::RecoveryCodeReply { code: code.display() }.encode_to_vec()
+        }
+        Ok(Method::PasskeyPrfInput) => {
+            decode::<pb::PasskeyPrfInputRequest>(req)?;
+            pb::PasskeyPrfInputReply { input: keys::passkey_prf_input().to_vec() }.encode_to_vec()
+        }
+        Ok(Method::PasskeyRef) => {
+            let r: pb::PasskeyRefRequest = decode(req)?;
+            pb::PasskeyRefReply { r#ref: keys::passkey_ref(&r.credential_id).to_vec() }.encode_to_vec()
         }
         Ok(Method::ParseRecoveryCode) => {
             let code = recovery_code(&decode::<pb::ParseRecoveryCodeRequest>(req)?.text)?;

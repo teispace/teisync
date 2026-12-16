@@ -25,9 +25,9 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -1402,6 +1402,79 @@ impl SyncStore for MyStore {
         .await
         .my()?;
         Ok(c.affected_rows() == 1)
+    }
+
+    async fn recovery_put_capped(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        identity: [u8; 32],
+        method: &str,
+        envelope: Vec<u8>,
+        prefix: &str,
+        max: u32,
+    ) -> Result<RecoveryPut, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+        // FOR UPDATE: one capped write per account at a time, so the count below holds until the insert.
+        let pinned: Option<Vec<u8>> = tx
+            .exec_first(
+                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+                (tb.clone(), ab.clone()),
+            )
+            .await
+            .my()?;
+        if pinned.as_deref() != Some(identity.as_slice()) {
+            return Ok(RecoveryPut::NotPinned);
+        }
+        let counts: Option<(i64, i64)> = tx
+            .exec_first(
+                "SELECT COUNT(*), COALESCE(SUM(method = ?), 0) FROM account_recovery
+                 WHERE tenant_id = ? AND account_id = ? AND method LIKE ?",
+                (method, tb.clone(), ab.clone(), format!("{prefix}%")),
+            )
+            .await
+            .my()?;
+        let (held, this) = counts.unwrap_or((0, 0));
+        if this == 0 && held >= i64::from(max) {
+            return Ok(RecoveryPut::Full);
+        }
+        tx.exec_drop(
+            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE envelope = new.envelope",
+            (tb, ab, method, Value::Bytes(envelope)),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(RecoveryPut::Stored)
+    }
+
+    async fn recovery_list(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec(
+            "SELECT method, envelope FROM account_recovery
+             WHERE tenant_id = ? AND account_id = ? AND method LIKE ? ORDER BY method",
+            (b(t.as_bytes()), b(a.as_bytes()), format!("{prefix}%")),
+        )
+        .await
+        .my()
+    }
+
+    async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM account_recovery WHERE tenant_id = ? AND account_id = ? AND method = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), method),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() > 0)
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {

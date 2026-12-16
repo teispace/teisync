@@ -99,7 +99,7 @@ pub mod keys {
         DEFAULT_SIGN_LABEL, MAX_CONTEXT, MAX_PLAINTEXT, NoticeHeader, NoticeKey, OVERHEAD, SealPurpose, notice_header,
         open_notice_with,
     };
-    pub use teisync_crypto::recovery::RecoveryCode;
+    pub use teisync_crypto::recovery::{RecoveryCode, passkey_prf_input, passkey_ref};
     /// Reads and writes.
     pub const ROLE_WRITER: u16 = 2;
     /// Reads only.
@@ -113,6 +113,21 @@ pub mod keys {
 #[cfg(feature = "private")]
 pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Result<keys::AccountKeys, Error> {
     private::recover(url, token, code).await
+}
+
+/// Gets an account back on a new device with a passkey (design §7.4): fetches the signed-in account's wrap for
+/// `credential_id` (the WebAuthn credential id of the passkey the user just signed in with) from `url` with the
+/// app's `token`, and opens it with `prf`, that passkey's PRF output for [`keys::passkey_prf_input`]. Fails with a
+/// decrypt error when the output differs (another authenticator that doesn't sync the PRF secret), and with a 404
+/// [`Error::Server`] when the account saved no wrap for that credential.
+#[cfg(feature = "private")]
+pub async fn recover_with_passkey(
+    url: &str,
+    token: &str,
+    credential_id: &[u8],
+    prf: &[u8; 32],
+) -> Result<keys::AccountKeys, Error> {
+    private::recover_with_passkey(url, token, credential_id, prf).await
 }
 
 /// Whether the signed-in account already has keys (a device of it registered its card), asked at `url` with the
@@ -698,6 +713,29 @@ impl Client {
     #[cfg(feature = "private")]
     pub async fn save_recovery(&self, code: &keys::RecoveryCode) -> Result<(), Error> {
         self.keys()?.save_recovery(code).await
+    }
+
+    /// Stores this account's root key on the server sealed under a passkey (design §7.4): `prf` is the PRF output
+    /// of the passkey `credential_id` for [`keys::passkey_prf_input`], so [`recover_with_passkey`] gets the account
+    /// back on a new device that signs in with the same passkey. One wrap per credential (saving again replaces
+    /// it), at most 16 per account; never the only method. The server can't open it. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn save_passkey_wrap(&self, credential_id: &[u8], prf: &[u8; 32]) -> Result<(), Error> {
+        self.keys()?.save_passkey_wrap(credential_id, prf).await
+    }
+
+    /// The credentials ([`keys::passkey_ref`]s) this account keeps a passkey wrap for. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn passkey_wraps(&self) -> Result<Vec<[u8; 32]>, Error> {
+        self.keys()?.passkey_wraps().await
+    }
+
+    /// Removes this account's passkey wrap for `credential`, a [`keys::passkey_ref`] as [`Client::passkey_wraps`]
+    /// lists it (the user removed the passkey, or turned passkey recovery off). Returns whether there was one. Needs
+    /// the network.
+    #[cfg(feature = "private")]
+    pub async fn delete_passkey_wrap(&self, credential: &[u8; 32]) -> Result<bool, Error> {
+        self.keys()?.delete_passkey_wrap(credential).await
     }
 
     #[cfg(feature = "private")]

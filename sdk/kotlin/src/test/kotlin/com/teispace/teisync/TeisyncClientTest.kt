@@ -418,6 +418,14 @@ class TeisyncClientTest {
         assertInvalid { client.saveRecovery(code) }
         assertInvalid { client.recover(code, "token") }
         assertInvalid { client.accountHasKeys("token") }
+        // Passkeys: a fixed PRF input, a stable ref per credential; saving needs an account, recovering a url.
+        assertEquals(32, client.passkeyPrfInput().size())
+        val cred = ByteString.copyFromUtf8("cred")
+        assertEquals(client.passkeyRef(cred), client.passkeyRef(cred))
+        assertNotEquals(client.passkeyRef(cred), client.passkeyRef(ByteString.copyFromUtf8("other")))
+        val prf = ByteString.copyFrom(ByteArray(32) { 1 })
+        assertInvalid { client.savePasskeyWrap(cred, prf) }
+        assertInvalid { client.recoverWithPasskey(cred, prf, "token") }
 
         // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
         val k1 = client.frankingOpeningKey()

@@ -26,7 +26,13 @@
 //! - `PUT /v1/recovery/{method}` `{"envelope": "<hex>"}`: stores the caller's recovery envelope for a method
 //!   (design §7.4): the account root key sealed under a secret the server never sees, signed by the account.
 //! - `GET /v1/recovery/{method}`: the caller's envelope, `{"envelope": "<hex>"}` (404 when it has none). A new
-//!   device signs in, fetches it and opens it with the secret.
+//!   device signs in, fetches it and opens it with the secret. Methods starting `passkey-` are refused here.
+//! - `PUT /v1/recovery/passkeys/{credential}` `{"wrap": "<hex of a postcard PasskeyWrap>"}`: stores the caller's
+//!   passkey wrap for a credential (`credential`: hex of its 32-byte ref, SHA-256 of the WebAuthn credential id).
+//!   400 when the wrap names another credential, 403 when another identity signed it, 403 (quota) at 16.
+//! - `GET /v1/recovery/passkeys/{credential}`: the wrap, `{"wrap": "<hex>"}` (404 when there is none).
+//! - `DELETE /v1/recovery/passkeys/{credential}`: removes it (204; 404 when there was none).
+//! - `GET /v1/recovery/passkeys`: `{"passkeys": ["<credential hex>", …]}`, the credentials holding a wrap.
 //!
 //! The invite-code routes (`/v1/spaces/{space}/invites`, `/v1/invites/{id}/claim`) come with this router; see
 //! `invites.rs`.
@@ -64,6 +70,12 @@ struct EnvelopeIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WrapIn {
+    wrap: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BoxIn {
     card: String,
     #[serde(rename = "box")]
@@ -91,6 +103,11 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
         .route("/v1/account/keys", get(has_keys::<S, A, B>))
+        .route("/v1/recovery/passkeys", get(list_passkeys::<S, A, B>))
+        .route(
+            "/v1/recovery/passkeys/{credential}",
+            put(put_passkey::<S, A, B>).get(get_passkey::<S, A, B>).delete(delete_passkey::<S, A, B>),
+        )
         .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
         .with_state(gw.clone())
         .merge(crate::invites::invites_router(gw))
@@ -272,6 +289,90 @@ async fn get_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     match gw.server.recovery(p.tenant, p.account, &method).await {
         Ok(Some(env)) => Json(serde_json::json!({ "envelope": hex(&env) })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "no recovery envelope for this method"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+/// The 32-byte credential ref in the path, or a 400.
+fn credential(path: &str) -> Result<[u8; 32], Response> {
+    crate::rest::unhex::<32>(path).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "credential must be 64 hex characters"))
+}
+
+async fn put_passkey<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(cred): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<WrapIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let cred = match credential(&cred) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Some(wrap) = unhex_vec(&body.wrap) else {
+        return fail(StatusCode::BAD_REQUEST, "wrap must be hex");
+    };
+    match gw.server.set_passkey_wrap(p.tenant, p.account, cred, &wrap).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn get_passkey<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(cred): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let cred = match credential(&cred) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match gw.server.passkey_wrap(p.tenant, p.account, cred).await {
+        Ok(Some(w)) => Json(serde_json::json!({ "wrap": hex(&w) })).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "no passkey wrap for this credential"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn delete_passkey<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(cred): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let cred = match credential(&cred) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match gw.server.delete_passkey_wrap(p.tenant, p.account, cred).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => fail(StatusCode::NOT_FOUND, "no passkey wrap for this credential"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn list_passkeys<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match gw.server.passkey_wraps(p.tenant, p.account).await {
+        Ok(list) => {
+            Json(serde_json::json!({ "passkeys": list.iter().map(|c| hex(c)).collect::<Vec<_>>() })).into_response()
+        }
         Err(e) => keys_refusal(&e),
     }
 }

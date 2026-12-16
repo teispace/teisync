@@ -633,6 +633,55 @@ public enum Method
    * <code>METHOD_FRANKING_COMMITMENT = 76;</code>
    */
   METHOD_FRANKING_COMMITMENT(76),
+  /**
+   * <pre>
+   * SavePasskeyWrapRequest -&gt; SavePasskeyWrapReply. Recovery by passkey (design §7.4). Needs the network,
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_PASSKEY_WRAP = 77;</code>
+   */
+  METHOD_SAVE_PASSKEY_WRAP(77),
+  /**
+   * <pre>
+   * PasskeyWrapsRequest -&gt; PasskeyWrapsReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_PASSKEY_WRAPS = 78;</code>
+   */
+  METHOD_PASSKEY_WRAPS(78),
+  /**
+   * <pre>
+   * DeletePasskeyWrapRequest -&gt; DeletePasskeyWrapReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_PASSKEY_WRAP = 79;</code>
+   */
+  METHOD_DELETE_PASSKEY_WRAP(79),
+  /**
+   * <pre>
+   * RecoverWithPasskeyRequest -&gt; RecoverReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVER_WITH_PASSKEY = 80;</code>
+   */
+  METHOD_RECOVER_WITH_PASSKEY(80),
+  /**
+   * <pre>
+   * PasskeyPrfInputRequest -&gt; PasskeyPrfInputReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_PASSKEY_PRF_INPUT = 81;</code>
+   */
+  METHOD_PASSKEY_PRF_INPUT(81),
+  /**
+   * <pre>
+   * PasskeyRefRequest -&gt; PasskeyRefReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_PASSKEY_REF = 82;</code>
+   */
+  METHOD_PASSKEY_REF(82),
   UNRECOGNIZED(-1),
   ;
 
@@ -1253,6 +1302,55 @@ public enum Method
    * <code>METHOD_FRANKING_COMMITMENT = 76;</code>
    */
   public static final int METHOD_FRANKING_COMMITMENT_VALUE = 76;
+  /**
+   * <pre>
+   * SavePasskeyWrapRequest -&gt; SavePasskeyWrapReply. Recovery by passkey (design §7.4). Needs the network,
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_PASSKEY_WRAP = 77;</code>
+   */
+  public static final int METHOD_SAVE_PASSKEY_WRAP_VALUE = 77;
+  /**
+   * <pre>
+   * PasskeyWrapsRequest -&gt; PasskeyWrapsReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_PASSKEY_WRAPS = 78;</code>
+   */
+  public static final int METHOD_PASSKEY_WRAPS_VALUE = 78;
+  /**
+   * <pre>
+   * DeletePasskeyWrapRequest -&gt; DeletePasskeyWrapReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_PASSKEY_WRAP = 79;</code>
+   */
+  public static final int METHOD_DELETE_PASSKEY_WRAP_VALUE = 79;
+  /**
+   * <pre>
+   * RecoverWithPasskeyRequest -&gt; RecoverReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVER_WITH_PASSKEY = 80;</code>
+   */
+  public static final int METHOD_RECOVER_WITH_PASSKEY_VALUE = 80;
+  /**
+   * <pre>
+   * PasskeyPrfInputRequest -&gt; PasskeyPrfInputReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_PASSKEY_PRF_INPUT = 81;</code>
+   */
+  public static final int METHOD_PASSKEY_PRF_INPUT_VALUE = 81;
+  /**
+   * <pre>
+   * PasskeyRefRequest -&gt; PasskeyRefReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_PASSKEY_REF = 82;</code>
+   */
+  public static final int METHOD_PASSKEY_REF_VALUE = 82;
 
 
   @java.lang.Override
@@ -1352,6 +1450,12 @@ public enum Method
       case 74: return METHOD_FRANKING;
       case 75: return METHOD_FRANKING_OPENING_KEY;
       case 76: return METHOD_FRANKING_COMMITMENT;
+      case 77: return METHOD_SAVE_PASSKEY_WRAP;
+      case 78: return METHOD_PASSKEY_WRAPS;
+      case 79: return METHOD_DELETE_PASSKEY_WRAP;
+      case 80: return METHOD_RECOVER_WITH_PASSKEY;
+      case 81: return METHOD_PASSKEY_PRF_INPUT;
+      case 82: return METHOD_PASSKEY_REF;
       default: return null;
     }
   }

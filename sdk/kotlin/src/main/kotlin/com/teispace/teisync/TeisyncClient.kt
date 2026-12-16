@@ -112,6 +112,16 @@ import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
+import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
+import com.teispace.teisync.proto.client.v1.PasskeyRefReply
+import com.teispace.teisync.proto.client.v1.PasskeyWrapsReply
+import com.teispace.teisync.proto.client.v1.DeletePasskeyWrapReply
+import com.teispace.teisync.proto.client.v1.passkeyPrfInputRequest
+import com.teispace.teisync.proto.client.v1.passkeyRefRequest
+import com.teispace.teisync.proto.client.v1.savePasskeyWrapRequest
+import com.teispace.teisync.proto.client.v1.passkeyWrapsRequest
+import com.teispace.teisync.proto.client.v1.deletePasskeyWrapRequest
+import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.sendRequest
@@ -527,6 +537,60 @@ public class TeisyncClient(
             this.url = url.orEmpty()
         }
         return RecoverReply.parseFrom(call(Method.METHOD_RECOVER, request)).accountRoot
+    }
+
+    /** The PRF input to ask a passkey to evaluate (WebAuthn `prf.eval.first`, 32 bytes), the same for every account. */
+    public suspend fun passkeyPrfInput(): ByteString =
+        PasskeyPrfInputReply.parseFrom(call(Method.METHOD_PASSKEY_PRF_INPUT, passkeyPrfInputRequest {})).input
+
+    /** A credential's ref on the server (32 bytes), to match [passkeyWraps] with the app's passkeys. */
+    public suspend fun passkeyRef(credentialId: ByteString): ByteString =
+        PasskeyRefReply.parseFrom(call(Method.METHOD_PASSKEY_REF, passkeyRefRequest { this.credentialId = credentialId })).ref
+
+    /**
+     * Stores this account's root key on the server sealed under a passkey: [prf] is the PRF output (32 bytes) of the
+     * passkey [credentialId] for [passkeyPrfInput], so [recoverWithPasskey] gets the account back on a new device
+     * signing in with it. One wrap per credential, at most 16 per account. Needs the network, `accountRoot` and
+     * `apiUrl`.
+     */
+    public suspend fun savePasskeyWrap(credentialId: ByteString, prf: ByteString) {
+        call(Method.METHOD_SAVE_PASSKEY_WRAP, savePasskeyWrapRequest {
+            this.credentialId = credentialId
+            this.prf = prf
+        })
+    }
+
+    /** The refs of the credentials this account keeps a passkey wrap for. Needs the network. */
+    public suspend fun passkeyWraps(): List<ByteString> =
+        PasskeyWrapsReply.parseFrom(call(Method.METHOD_PASSKEY_WRAPS, passkeyWrapsRequest {})).credentialsList
+
+    /**
+     * Removes this account's passkey wrap for [credential], a ref as [passkeyWraps] lists it or [passkeyRef] makes it.
+     * Returns whether there was one. Needs the network.
+     */
+    public suspend fun deletePasskeyWrap(credential: ByteString): Boolean =
+        DeletePasskeyWrapReply.parseFrom(
+            call(Method.METHOD_DELETE_PASSKEY_WRAP, deletePasskeyWrapRequest { this.credential = credential }),
+        ).existed
+
+    /**
+     * Gets an account back on a new device with the passkey [credentialId] the user just signed in with, and its PRF
+     * output [prf]. Returns the account root key (32 bytes). Throws `ERROR_CODE_NOT_FOUND` when the account saved no
+     * wrap for that credential, and an error when the PRF output differs.
+     */
+    public suspend fun recoverWithPasskey(
+        credentialId: ByteString,
+        prf: ByteString,
+        token: String,
+        url: String? = null,
+    ): ByteString {
+        val request = recoverWithPasskeyRequest {
+            this.credentialId = credentialId
+            this.prf = prf
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        return RecoverReply.parseFrom(call(Method.METHOD_RECOVER_WITH_PASSKEY, request)).accountRoot
     }
 
     /**

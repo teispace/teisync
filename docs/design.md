@@ -660,6 +660,22 @@ The server keeps one envelope per account and method (`PUT`/`GET /v1/recovery/{m
 that the account's pinned identity signed the envelope, and can't open it. The SDK ships the recovery code:
 `Client::save_recovery(&code)` on a signed-in device and `teisync::recover(url, token, &code)` on a new one.
 
+**Passkey PRF.** One wrap per passkey, keyed by credential: `ref = SHA-256("teisync/v1/passkey-ref" ‖ credential_id)`.
+The device asks the passkey for its PRF output on the fixed input `SHA-256("teisync/v1/passkey-prf-input")`
+(WebAuthn `prf.eval.first`) and seals the ARK under
+`HKDF(prf, "passkey", salt ‖ ref ‖ AIK)` with XChaCha20-Poly1305, the associated data binding the format version,
+the AIK and the ref; the body is signed by the AIK (`PasskeyWrap`, version 1). A wrap therefore opens only with
+that credential's PRF output and can't be moved to another credential or account. The server stores it as the
+method `passkey-<first 12 bytes of ref in hex>` and checks that the pinned identity signed it and that it names the
+credential in the path: `PUT`/`GET`/`DELETE /v1/recovery/passkeys/{ref}` and `GET /v1/recovery/passkeys` (the refs
+held). At most 16 per account, counted and written in one transaction (`SyncStore::recovery_put_capped`); the
+generic route refuses `passkey-*` methods. Puts and deletes are audited (`recovery.set`, `recovery.delete`, the ref
+only). Re-pinning an account identity (ARK rotation, later work) must delete every recovery row of the account in
+the same transaction, wraps included. The SDK: `Client::save_passkey_wrap(credential_id, &prf)`,
+`Client::passkey_wraps()` (refs), `Client::delete_passkey_wrap(&ref)` and
+`teisync::recover_with_passkey(url, token, credential_id, &prf)`. Never the only method: a PRF output differs between
+authenticators that don't sync the passkey's PRF secret, so apps keep the code and device link beside it.
+
 A new device asks first whether the account has keys at all (`GET /v1/account/keys`,
 `teisync::account_has_keys(url, token)`): true once any device of the account registered its card. It needs no key
 and reveals nothing else, so the app can offer "recover or link" or "create a key" without probing with a made-up
@@ -1537,4 +1553,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
+| 2026-12-13 | §7.4: passkey PRF recovery: one signed `PasskeyWrap` per credential, `/v1/recovery/passkeys/{ref}`, at most 16 per account, audited; the generic route refuses `passkey-*` | Recovery with the passkey a user already signs in with (#220) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -49,7 +49,7 @@ use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::invite::InviteCode;
 use teisync_crypto::keys::DeviceCert;
-use teisync_crypto::recovery::{Envelope, RecoveryCode};
+use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
 use teisync_store::Store;
@@ -691,6 +691,38 @@ impl Keys {
         Ok(())
     }
 
+    pub(crate) async fn save_passkey_wrap(&self, credential_id: &[u8], prf: &[u8; 32]) -> Result<(), Error> {
+        self.ensure_registered().await?;
+        let wrap = PasskeyWrap::seal(self.ring.account(), credential_id, prf).map_err(keys_err)?;
+        let bytes = wrap.to_bytes().map_err(keys_err)?;
+        let url = format!("{}/v1/recovery/passkeys/{}", self.url, hex(&passkey_ref(credential_id)));
+        json(self.http.put(url).bearer_auth(self.token()).json(&json!({ "wrap": hex(&bytes) })).send().await).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn passkey_wraps(&self) -> Result<Vec<[u8; 32]>, Error> {
+        let url = format!("{}/v1/recovery/passkeys", self.url);
+        let out = json(self.http.get(url).bearer_auth(self.token()).send().await).await?;
+        let list = out.get("passkeys").and_then(|p| p.as_array()).ok_or_else(|| no_field("passkeys"))?;
+        list.iter()
+            .map(|c| {
+                c.as_str()
+                    .and_then(unhex)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| no_field("passkeys"))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn delete_passkey_wrap(&self, credential: &[u8; 32]) -> Result<bool, Error> {
+        let url = format!("{}/v1/recovery/passkeys/{}", self.url, hex(credential));
+        match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
+            Ok(_) => Ok(true),
+            Err(Error::Server { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// An account's card, checked.
     pub(crate) async fn card_of(&self, account: AccountId) -> Result<AccountCard, Error> {
         let url = format!("{}/v1/accounts/{account}/card", self.url);
@@ -720,6 +752,24 @@ async fn reconnected(status: &mut watch::Receiver<SyncStatus>) -> bool {
             return true;
         }
     }
+}
+
+fn no_field(what: &str) -> Error {
+    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None }
+}
+
+/// Gets an account back with a passkey: fetches the wrap for `credential_id` and opens it with `prf`.
+pub(crate) async fn recover_with_passkey(
+    url: &str,
+    token: &str,
+    credential_id: &[u8],
+    prf: &[u8; 32],
+) -> Result<teisync_crypto::keys::AccountKeys, Error> {
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/recovery/passkeys/{}", url.trim_end_matches('/'), hex(&passkey_ref(credential_id)));
+    let out = json(http.get(url).bearer_auth(token).send().await).await?;
+    let bytes = out.get("wrap").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| no_field("wrap"))?;
+    PasskeyWrap::from_bytes(&bytes).and_then(|w| w.open(credential_id, prf)).map_err(keys_err)
 }
 
 fn keys_err(e: teisync_crypto::CryptoError) -> Error {

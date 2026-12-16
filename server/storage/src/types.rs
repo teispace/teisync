@@ -1007,3 +1007,14 @@ pub struct BlobGcDue {
     /// The due time this lease set; pass it to [`crate::SyncStore::blob_gc_done`].
     pub leased_until_ms: i64,
 }
+
+/// What [`crate::SyncStore::recovery_put_capped`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecoveryPut {
+    /// Stored (new, or replacing the method's earlier envelope).
+    Stored,
+    /// The account has no pinned identity, or another one.
+    NotPinned,
+    /// The account already holds the most envelopes of this prefix; nothing changed.
+    Full,
+}

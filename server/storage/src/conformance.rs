@@ -22,8 +22,9 @@ use teisync_foundation::{
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
-    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, Rejection,
-    SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, RecoveryPut,
+    Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreError,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -105,6 +106,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
+    recovery_capped_family(&*store).await;
+    recovery_capped_races(store.clone()).await;
     device_links_step_once_and_lapse(&*store).await;
     space_invites_claim_once_and_lapse(&*store).await;
     sessions_rotate_and_end(&*store).await;
@@ -734,6 +737,68 @@ pub async fn recovery_envelopes<S: SyncStore>(store: &S) {
     assert_eq!(store.recovery(t, a, "passkey").await.unwrap(), Some(vec![3]));
     assert_eq!(store.recovery(t, a, "other").await.unwrap(), None);
     assert_eq!(store.recovery(TenantId::new_random(), a, "code").await.unwrap(), None, "per tenant");
+}
+
+/// A capped family of methods (passkey wraps): the cap counts only the prefix, a replacement never counts, the
+/// list is the family by method, and a delete frees a place.
+pub async fn recovery_capped_family<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let id = [5u8; 32];
+    let put = |m: &'static str, v: u8| store.recovery_put_capped(t, a, id, m, vec![v], "pk-", 2);
+    assert_eq!(put("pk-a", 1).await.unwrap(), RecoveryPut::NotPinned, "no pinned identity yet");
+    store.device_register(t, a, id, DeviceId::new_random(), [6; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+    assert_eq!(
+        store.recovery_put_capped(t, a, [9; 32], "pk-a", vec![1], "pk-", 2).await.unwrap(),
+        RecoveryPut::NotPinned,
+        "another identity"
+    );
+    assert!(store.recovery_set(t, a, id, "code", vec![9]).await.unwrap(), "outside the family");
+    assert_eq!(put("pk-a", 1).await.unwrap(), RecoveryPut::Stored);
+    assert_eq!(put("pk-b", 2).await.unwrap(), RecoveryPut::Stored);
+    assert_eq!(put("pk-c", 3).await.unwrap(), RecoveryPut::Full, "the cap");
+    assert_eq!(put("pk-a", 4).await.unwrap(), RecoveryPut::Stored, "a replacement doesn't count");
+    let list = store.recovery_list(t, a, "pk-").await.unwrap();
+    assert_eq!(list, vec![("pk-a".to_owned(), vec![4]), ("pk-b".to_owned(), vec![2])]);
+    assert!(store.recovery_list(TenantId::new_random(), a, "pk-").await.unwrap().is_empty(), "per tenant");
+    assert!(store.recovery_delete(t, a, "pk-b").await.unwrap());
+    assert!(!store.recovery_delete(t, a, "pk-b").await.unwrap(), "gone");
+    assert_eq!(put("pk-c", 5).await.unwrap(), RecoveryPut::Stored, "a delete frees a place");
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), Some(vec![9]), "other methods untouched");
+    // Erasing the account takes the family with it.
+    store.account_erase(t, a, "pk".into(), true, vec![]).await.unwrap();
+    assert_eq!(store.recovery_list(t, a, "pk-").await.unwrap(), vec![], "erased");
+}
+
+/// Racing capped writes never pass the cap, and a write racing a delete of the same method leaves one or none.
+pub async fn recovery_capped_races<S: SyncStore>(store: Arc<S>) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let id = [5u8; 32];
+    store.device_register(t, a, id, DeviceId::new_random(), [6; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+    let tasks: Vec<_> = (0..12u8)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store.recovery_put_capped(t, a, id, &format!("pk-{i}"), vec![i], "pk-", 4).await.unwrap()
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for task in tasks {
+        if task.await.unwrap() == RecoveryPut::Stored {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, 4, "exactly the cap, whatever the order");
+    assert_eq!(store.recovery_list(t, a, "pk-").await.unwrap().len(), 4);
+
+    let first = store.recovery_list(t, a, "pk-").await.unwrap()[0].0.clone();
+    let (s1, s2, m1, m2) = (store.clone(), store.clone(), first.clone(), first.clone());
+    let put = tokio::spawn(async move { s1.recovery_put_capped(t, a, id, &m1, vec![99], "pk-", 4).await.unwrap() });
+    let del = tokio::spawn(async move { s2.recovery_delete(t, a, &m2).await.unwrap() });
+    let (put, _) = (put.await.unwrap(), del.await.unwrap());
+    assert_eq!(put, RecoveryPut::Stored, "a replacement or the freed place");
+    let left = store.recovery_list(t, a, "pk-").await.unwrap();
+    assert!(left.len() <= 4 && left.iter().filter(|(m, _)| *m == first).count() <= 1);
 }
 
 /// Refresh tokens rotate once; a reused one ends its family; sign-out ends it too; expired ones are unknown.
