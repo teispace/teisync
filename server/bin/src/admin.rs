@@ -181,6 +181,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>).get(list_members::<S, A, B>))
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/notify", post(notify_space::<S, A, B>))
         .route("/v1/admin/spaces/{space}/series/{collection}/{parent}", get(read_series::<S, A, B>))
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
@@ -728,6 +729,32 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
     };
     a.audit(rid, Some(tenant), "space.delete", space, detail.clone()).await;
     Json(detail).into_response()
+}
+
+/// `POST /v1/admin/spaces/{space}/notify?tenant=…`: pushes a notification to members of the space from the app's
+/// backend, with the body members send (`teisync_gateway::NotifyIn`); `members` is every active member. 202
+/// `{"id", "recipients"}`. Not audited: it is delivery, like events.
+async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(space): Path<String>,
+    Query(q): Query<TenantQuery>,
+    headers: HeaderMap,
+    Json(body): Json<teisync_gateway::NotifyIn>,
+) -> Response {
+    let parsed = (|| {
+        a.guard(&headers)?;
+        let space = parse::<SpaceId>("space", &space)?;
+        let req = body.request(space).map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
+        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, req))
+    })();
+    let (tenant, req) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match a.gw.server.notify(tenant, None, req).await {
+        Ok((id, n)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response(),
+        Err(e) => teisync_gateway::notify_refusal(&e),
+    }
 }
 
 /// `DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`: erases an account, as the app's backend asks once its

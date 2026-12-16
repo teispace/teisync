@@ -103,6 +103,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
     devices_register_and_revoke(&*store).await;
+    push_targets_per_device(&*store).await;
+    notify_jobs_lease_once(store.clone()).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -696,6 +698,109 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.identities_page(t, Some(first[1]), 2).await.unwrap(), others[2..]);
     assert_eq!(store.identities_page(t, Some(others[2]), 2).await.unwrap(), vec![]);
     assert_eq!(store.identities_page(TenantId::new_random(), None, 10).await.unwrap(), vec![], "per tenant");
+}
+
+/// Push targets: kept per device and id, replaced in place, capped per device, and gone with the device or account.
+pub async fn push_targets_per_device<S: SyncStore>(store: &S) {
+    use crate::PushTarget;
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let (d1, d2) = (DeviceId::new_random(), DeviceId::new_random());
+    for d in [d1, d2] {
+        let r = store.device_register(t, a, [1; 32], d, [d.as_bytes()[0]; 32], vec![], NOW_MS, vec![]).await.unwrap();
+        assert_eq!(r, crate::DeviceRegistration::Registered);
+    }
+    let target = |device, id: &str, token: &str| PushTarget {
+        device,
+        id: id.into(),
+        platform: "apns".into(),
+        token: token.into(),
+        topic: Some("app.example".into()),
+        kind: "device".into(),
+        updated_ms: NOW_MS,
+    };
+    assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
+    assert!(store.push_target_put(t, a, &target(d1, "app", "tok-1"), 2).await.unwrap());
+    assert!(store.push_target_put(t, a, &target(d1, "live", "tok-2"), 2).await.unwrap());
+    assert!(!store.push_target_put(t, a, &target(d1, "third", "tok-3"), 2).await.unwrap(), "capped per device");
+    let replaced =
+        PushTarget { platform: "fcm".into(), topic: None, updated_ms: NOW_MS + 1, ..target(d1, "app", "tok-9") };
+    assert!(store.push_target_put(t, a, &replaced, 2).await.unwrap(), "an existing id is replaced, even when full");
+    let webpush =
+        PushTarget { platform: "webpush".into(), token: "{\"endpoint\":\"x\"}".repeat(100), ..target(d2, "app", "") };
+    assert!(store.push_target_put(t, a, &webpush, 2).await.unwrap(), "the cap is per device; long tokens fit");
+
+    let mut listed = store.push_targets(t, a).await.unwrap();
+    listed.sort_by(|x, y| (x.device, &x.id).cmp(&(y.device, &y.id)));
+    let mut want = vec![replaced.clone(), target(d1, "live", "tok-2"), webpush.clone()];
+    want.sort_by(|x, y| (x.device, &x.id).cmp(&(y.device, &y.id)));
+    assert_eq!(listed, want);
+    assert_eq!(store.push_targets(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.push_targets(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
+    assert!(!format!("{replaced:?}").contains("tok-9"), "Debug leaves the token out");
+
+    assert!(store.push_target_delete(t, a, d1, "live").await.unwrap());
+    assert!(!store.push_target_delete(t, a, d1, "live").await.unwrap());
+    assert!(!store.push_target_delete(t, a, d2, "app-other").await.unwrap());
+    // Revoking a device drops its targets; erasing the account drops the rest.
+    assert!(store.device_revoke(t, a, d1, NOW_MS, vec![]).await.unwrap());
+    let left: Vec<DeviceId> = store.push_targets(t, a).await.unwrap().iter().map(|p| p.device).collect();
+    assert_eq!(left, vec![d2]);
+    assert!(store.account_erase(t, a, String::new(), false, vec![]).await.unwrap());
+    assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
+}
+
+/// Notifications: queued, leased by one worker at a time, due again after their lease, retried with what is left,
+/// and finished.
+pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
+    let t = TenantId::new_random();
+    let mine =
+        |jobs: Vec<crate::NotifyJob>| -> Vec<crate::NotifyJob> { jobs.into_iter().filter(|j| j.tenant == t).collect() };
+    // Far in the future, so jobs other cases left behind are long due and leased first; take them out of the way.
+    let now = NOW_MS + 10_000_000;
+    while !store.notify_lease(now, 1, 1000).await.unwrap().is_empty() {}
+    let mut ids = Vec::new();
+    for i in 0..12u8 {
+        ids.push(store.notify_enqueue(t, vec![i], now).await.unwrap());
+    }
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "ids are unique");
+
+    // Concurrent leases never hand out one job twice; together they take all twelve.
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move { store.notify_lease(now, 60_000, 3).await.unwrap() })
+        })
+        .collect();
+    let mut leased = Vec::new();
+    for task in tasks {
+        leased.extend(mine(task.await.unwrap()));
+    }
+    let mut got: Vec<u64> = leased.iter().map(|j| j.id).collect();
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got.len(), leased.len(), "no job twice");
+    let rest = mine(store.notify_lease(now, 60_000, 100).await.unwrap());
+    assert_eq!(leased.len() + rest.len(), 12, "every job, once");
+    assert!(leased.iter().chain(&rest).all(|j| j.attempts == 1 && j.created_ms == now && j.payload.len() == 1));
+    assert_eq!(mine(store.notify_lease(now + 59_999, 60_000, 100).await.unwrap()), vec![], "held for the lease");
+
+    // Finished jobs go; a retried one comes back when due, with its new payload and attempts counted.
+    let (first, second) = (ids[0], ids[1]);
+    for &id in &ids[2..] {
+        assert!(store.notify_finish(id).await.unwrap());
+    }
+    assert!(!store.notify_finish(ids[2]).await.unwrap(), "already gone");
+    assert!(store.notify_finish(second).await.unwrap());
+    assert!(store.notify_retry(first, now + 5_000, vec![9, 9]).await.unwrap());
+    assert!(!store.notify_retry(second, now, vec![]).await.unwrap(), "gone jobs aren't retried");
+    assert_eq!(mine(store.notify_lease(now + 4_999, 60_000, 100).await.unwrap()), vec![]);
+    let again = mine(store.notify_lease(now + 5_000, 60_000, 100).await.unwrap());
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
+    assert!(store.notify_finish(first).await.unwrap());
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.

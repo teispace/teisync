@@ -47,6 +47,8 @@ pub(crate) struct Config {
     pub metrics: Metrics,
     /// OpenTelemetry trace export (feature `otel`); absent turns it off.
     pub otel: Option<Otel>,
+    /// Push notifications (design §14.2 B6); absent: the server sends none.
+    pub notify: Option<NotifyConfig>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -514,6 +516,7 @@ pub(crate) struct Limits {
     pub subscribe: Option<ScopeRates>,
     pub http: Option<ScopeRates>,
     pub invite: Option<ScopeRates>,
+    pub notify: Option<ScopeRates>,
     pub max_frame_bytes: Option<usize>,
     pub max_change_bytes: Option<usize>,
     pub max_spaces_per_account: Option<usize>,
@@ -570,6 +573,7 @@ impl Limits {
             ("subscribe", &self.subscribe, &mut l.subscribe),
             ("http", &self.http, &mut l.http),
             ("invite", &self.invite, &mut l.invite),
+            ("notify", &self.notify, &mut l.notify),
         ] {
             let Some(r) = rates else { continue };
             for (scope, rate, into) in [
@@ -800,6 +804,86 @@ impl Otel {
     }
 }
 
+/// Push notifications: how the notify worker sends them and how hard it tries.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NotifyConfig {
+    /// Every push is posted to the app's backend, which sends it with its own push credentials.
+    pub relay: Option<RelayConfig>,
+    /// How often each node looks for notifications to send, in milliseconds.
+    #[serde(default = "default_notify_poll_ms")]
+    pub poll_ms: u64,
+    /// How long one send may take, in seconds.
+    #[serde(default = "default_notify_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Attempts at a notification before what is left of it is given up on.
+    #[serde(default = "default_notify_attempts")]
+    pub max_attempts: u32,
+}
+
+/// The relay: each push posted as JSON to `url`, signed like webhooks (`teisync-signature`) with the secret.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RelayConfig {
+    /// Where to post (`https://…`; `http://` only for local development).
+    pub url: String,
+    /// The signing key (16 to 256 bytes); better in the environment variable named by `secret_env`.
+    pub secret: Option<String>,
+    pub secret_env: Option<String>,
+}
+
+const fn default_notify_poll_ms() -> u64 {
+    500
+}
+
+const fn default_notify_timeout_secs() -> u64 {
+    10
+}
+
+const fn default_notify_attempts() -> u32 {
+    8
+}
+
+impl NotifyConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        let bad = |why: &str| Err(ConfigError::Invalid(format!("notify: {why}")));
+        let Some(relay) = &self.relay else {
+            return bad("give a way to send: [notify.relay]");
+        };
+        relay.secret()?;
+        if !(relay.url.starts_with("https://") || relay.url.starts_with("http://")) {
+            return bad("relay.url must be an http(s) URL");
+        }
+        if !(50..=60_000).contains(&self.poll_ms) {
+            return bad("poll_ms: 50 to 60000");
+        }
+        if !(1..=120).contains(&self.timeout_secs) {
+            return bad("timeout_secs: 1 to 120");
+        }
+        if !(1..=100).contains(&self.max_attempts) {
+            return bad("max_attempts: 1 to 100");
+        }
+        Ok(())
+    }
+}
+
+impl RelayConfig {
+    /// The signing key, read from the environment when named there.
+    pub(crate) fn secret(&self) -> Result<String, ConfigError> {
+        let bad = |why: String| ConfigError::Invalid(format!("notify.relay: {why}"));
+        let secret = match (&self.secret, &self.secret_env) {
+            (Some(_), Some(_)) => return Err(bad("give secret or secret_env, not both".into())),
+            (_, Some(var)) => std::env::var(var).map_err(|_| bad(format!("{var} is not set")))?,
+            (Some(s), None) => s.clone(),
+            (None, None) => return Err(bad("a secret is required".into())),
+        };
+        if !(16..=256).contains(&secret.len()) {
+            return Err(bad("the secret is 16 to 256 bytes".into()));
+        }
+        Ok(secret)
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Admin {
@@ -924,6 +1008,7 @@ impl Config {
             pull_bytes: self.sync.pull_bytes,
             max_push_changes: self.sync.max_push_changes,
             franking: self.franking.as_ref().map(FrankingConfig::core).transpose()?,
+            notify: self.notify.is_some(),
             ..teisync_server_core::Config::default()
         })
     }
@@ -965,6 +1050,9 @@ impl Config {
         }
         if let Some(o) = &c.otel {
             o.check()?;
+        }
+        if let Some(n) = &c.notify {
+            n.check()?;
         }
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));

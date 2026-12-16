@@ -17,17 +17,18 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, corrupt, session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, corrupt, session_owner,
+    sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
-    OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
-    feed_stats, outbox_error, plan_commit,
+    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
+    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -53,6 +54,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0016_space_invites.sql"),
     include_str!("migrations/0017_space_limits.sql"),
     include_str!("migrations/0018_identity_changes.sql"),
+    include_str!("migrations/0019_push_targets.sql"),
+    include_str!("migrations/0020_notify_jobs.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1690,6 +1693,12 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
+        tx.execute(
+            "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+            &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
+        )
+        .await
+        .pg()?;
         if n > 0 {
             insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
         }
@@ -1728,6 +1737,126 @@ impl SyncStore for PgStore {
             insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
         }
         tx.commit().await.pg()?;
+        Ok(n > 0)
+    }
+
+    async fn push_target_put(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        p: &PushTarget,
+        max_per_device: u32,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &p.device.as_bytes()[..]);
+        // The device's row serialises puts to its targets, so two can't both pass the cap.
+        tx.execute(
+            "SELECT 1 FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 FOR UPDATE",
+            &[&tb, &ab, &db],
+        )
+        .await
+        .pg()?;
+        let others: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM push_targets
+                 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id <> $4",
+                &[&tb, &ab, &db, &p.id],
+            )
+            .await
+            .pg()?
+            .get(0);
+        if others >= i64::from(max_per_device) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
+                                       updated_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (tenant_id, account_id, device_id, target_id) DO UPDATE SET platform = EXCLUDED.platform,
+                 token = EXCLUDED.token, topic = EXCLUDED.topic, kind = EXCLUDED.kind, updated_ms = EXCLUDED.updated_ms",
+            &[&tb, &ab, &db, &p.id, &p.platform, &p.token, &p.topic, &p.kind, &p.updated_ms],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id = $4",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &id],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {PUSH_COLUMNS} FROM push_targets WHERE tenant_id = $1 AND account_id = $2
+                     ORDER BY device_id, target_id"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::push_target).collect()
+    }
+
+    async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)
+                 RETURNING job_id",
+                &[&&t.as_bytes()[..], &now_ms, &payload],
+            )
+            .await
+            .pg()?;
+        Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
+                     WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
+                                      LIMIT $3 FOR UPDATE SKIP LOCKED)
+                     RETURNING {NOTIFY_COLUMNS}"
+                ),
+                &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
+            )
+            .await
+            .pg()?;
+        let mut jobs = rows.iter().map(row::notify_job).collect::<Result<Vec<_>, _>>()?;
+        jobs.sort_by_key(|j| j.id);
+        Ok(jobs)
+    }
+
+    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client.execute("DELETE FROM notify_jobs WHERE job_id = $1", &[&sql_u64(id)]).await.pg()?;
+        Ok(n > 0)
+    }
+
+    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE notify_jobs SET due_ms = $2, payload = $3 WHERE job_id = $1",
+                &[&sql_u64(id), &due_ms, &payload],
+            )
+            .await
+            .pg()?;
         Ok(n > 0)
     }
 

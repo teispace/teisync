@@ -26,7 +26,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 9] = [
+pub const ACCOUNT_TABLES: [&str; 10] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -36,6 +36,7 @@ pub const ACCOUNT_TABLES: [&str; 9] = [
     "account_quotas",
     "space_invites",
     "identity_changes",
+    "push_targets",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
@@ -61,8 +62,9 @@ pub use types::{
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
     KnownOutcome, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
-    NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
+    RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredChange,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow, feed_stats, outbox_error, window_ids,
+    window_ids_from,
 };
