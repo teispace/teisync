@@ -242,3 +242,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # A CycloneDX SBOM of every crate, from Cargo.lock: no build. Kept 90 days for main, a week for a pull request
+  # (where it only shows the job still works). Releases will attach the same files (docs/supply-chain.md).
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+      - name: Generate
+        run: |
+          cargo cyclonedx --format json --all-features
+          mkdir -p sbom
+          find . -name '*.cdx.json' -not -path './target/*' -not -path './sbom/*' | while read -r f; do
+            mv "$f" sbom/
+          done
+          ls sbom
+          test -n "$(ls sbom)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom/
+          retention-days: ${{ github.event_name == 'push' && 90 || 7 }}

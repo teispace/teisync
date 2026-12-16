@@ -14,6 +14,8 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# One crypto provider: aws-lc-rs (docs/supply-chain.md).
+deny = [{ crate = "ring", reason = "aws-lc-rs is the one crypto provider" }]
 
 [sources]
 unknown-registry = "deny"
