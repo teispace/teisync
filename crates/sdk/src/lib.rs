@@ -534,6 +534,23 @@ impl Client {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)
     }
 
+    /// Pins a record for offline use: time never evicts it from this device (a feed window's TTL, a stream's
+    /// `since` window). Losing access to its space still takes it away.
+    pub fn pin(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).pin(space, coll, id)?)
+    }
+
+    /// Unpins a record; if time would have evicted it already, it goes now.
+    pub fn unpin(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<(), Error> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner).unpin(space, coll, id)?;
+        Ok(())
+    }
+
+    /// The records pinned in `space`, as `(collection, id)`.
+    pub fn pinned(&self, space: SpaceId) -> Result<Vec<(String, RecordId)>, Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).pinned(space)?)
+    }
+
     /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say; design §9b),
     /// in its own transaction, numbered one past the series' last chunk on this device. Returns the chunk's number
     /// and the change. Batch points into chunks of a few hundred (a minute or five of a 1 Hz track).
@@ -1038,6 +1055,16 @@ impl Client {
     pub async fn fetch(&self, value: &Value) -> Result<Vec<u8>, Error> {
         let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
         self.files()?.fetch(b).await
+    }
+
+    /// Frees the space a file (a `blob` field's value) takes on this device: its cached copy goes, and opening it
+    /// later with [`Client::fetch`] downloads it again. Returns the bytes freed (0 for a file kept inside its
+    /// record, or not cached). A file that hasn't uploaded yet is refused (`Invalid`): this device holds its only
+    /// copy.
+    #[cfg(feature = "files")]
+    pub fn offload(&self, value: &Value) -> Result<u64, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.offload(b)
     }
 
     /// Writes a file's bytes (a `blob` field's value) to `dest` without holding the file in memory: downloaded

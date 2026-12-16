@@ -33,6 +33,9 @@ const ENGINE_DDL: &[&str] = &[
     // holds them (a bucket that lets go of one drops it at once).
     "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records a person pinned: time never evicts them (design §6.3).
+    "CREATE TABLE IF NOT EXISTS _ts_pin (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \

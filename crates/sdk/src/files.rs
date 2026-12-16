@@ -217,6 +217,29 @@ impl Files {
         Ok(())
     }
 
+    /// Drops this device's cached copy of a file to free space; [`Client::fetch`](crate::Client::fetch) downloads
+    /// it again when it is opened. Returns the bytes freed. A file still waiting to upload is refused: its staged
+    /// copy is the only one.
+    pub(crate) fn offload(&self, value: &BlobRefBytes) -> Result<u64, Error> {
+        let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+        if !matches!(blob.body, Body::Direct { .. } | Body::Sealed(_) | Body::SealedCdc(_)) {
+            return Ok(0); // inline files live in the record; external ones were never kept here
+        }
+        let id = *blob.blob_id.as_bytes();
+        if self.staging(&id).exists() {
+            return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
+        }
+        let cached = self.cached(&id);
+        match std::fs::metadata(&cached) {
+            Ok(m) => {
+                std::fs::remove_file(&cached).map_err(invalid)?;
+                Ok(m.len())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(invalid(e)),
+        }
+    }
+
     /// The file bytes the account (and `space`, when given) hold on the server, and their quotas.
     pub(crate) async fn usage(&self, space: Option<SpaceId>) -> Result<FileUsage, Error> {
         #[derive(Deserialize)]

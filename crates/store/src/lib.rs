@@ -18,6 +18,7 @@ mod franking;
 mod grants;
 mod keys;
 mod local;
+mod pin;
 mod read;
 mod rules;
 mod series;

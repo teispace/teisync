@@ -175,10 +175,10 @@ impl Store {
         let tx = self.conn.transaction()?;
         let cutoff = i64::try_from(cutoff).unwrap_or(i64::MAX);
         let old: Vec<(Vec<u8>, u32, Vec<u8>)> = {
-            let mut st = tx.prepare_cached("SELECT space, coll, id FROM _ts_own WHERE at_ms <= ?1")?;
+            let mut st = tx.prepare_cached(&format!("SELECT space, coll, id FROM _ts_own o WHERE {OWN_DUE}"))?;
             st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
         };
-        tx.exec("DELETE FROM _ts_own WHERE at_ms <= ?1", [cutoff])?;
+        tx.exec(&format!("DELETE FROM _ts_own AS o WHERE {OWN_DUE}"), [cutoff])?;
         let keys = old
             .into_iter()
             .filter_map(|(s, c, i)| Some((SpaceId::from_slice(&s)?, CollectionId(c), RecordId::from_slice(&i)?)))
@@ -200,6 +200,10 @@ impl Store {
         Ok(tags)
     }
 }
+
+/// Own writes due to go: acknowledged at or before the cutoff, and not pinned.
+const OWN_DUE: &str = "o.at_ms <= ?1 AND NOT EXISTS \
+    (SELECT 1 FROM _ts_pin p WHERE p.space = o.space AND p.coll = o.coll AND p.id = o.id)";
 
 /// Every bucket position of a subscription.
 fn positions(conn: &Connection, id: u64) -> Result<Vec<(SpaceId, BucketId, BucketPos)>, StoreError> {
@@ -328,7 +332,7 @@ fn evict_aged(conn: &Connection, schema: &Schema, now_ms: u64, only: Option<u64>
         for (s, c, i, state) in held {
             let rec: Option<Record> = state.map(|b| dec(&b)).transpose()?;
             let fresh = rec.is_some_and(|r| matches!(r.get(FieldTag(field)), Some(Value::I64(v)) if v >= cutoff));
-            if fresh {
+            if fresh || pinned(conn, &s, c, &i)? {
                 continue;
             }
             conn.exec(
@@ -341,4 +345,13 @@ fn evict_aged(conn: &Connection, schema: &Schema, now_ms: u64, only: Option<u64>
         }
     }
     drop_unheld(conn, schema, drop)
+}
+
+/// Whether a person pinned the record, so time doesn't evict it.
+pub(crate) fn pinned(conn: &Connection, space: &[u8], coll: u32, id: &[u8]) -> Result<bool, StoreError> {
+    Ok(conn.row(
+        "SELECT EXISTS (SELECT 1 FROM _ts_pin WHERE space = ?1 AND coll = ?2 AND id = ?3)",
+        params![space, coll, id],
+        |r| r.get(0),
+    )?)
 }
