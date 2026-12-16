@@ -116,6 +116,10 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 - **Remove one device** (sign-out from your backend):
   `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…` ends its connections and refuses its
   tokens.
+- **Remove many devices** (a fleet clean-up, a lost-device sweep): `POST /v1/admin/devices/remove` with
+  `{"issuer", "tenant"?, "dry_run", "devices": [{"subject", "device"}, …]}`, at most 1000 per call. Each item answers
+  `removed` (or `would_remove` in a dry run), `gone` or `invalid`, with totals; each removal is audited as a single one
+  is. Run it with `"dry_run": true` first.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces).
 - **Audit log**: `GET /v1/admin/audit` lists admin actions and device removals.
 - **Repair memberships** added by subject before `subject_is_account`: `teisync-server repair-members --dry-run`,
