@@ -16,11 +16,11 @@ use teisync_foundation::{
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
+    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
     SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0014_file_lifecycle.sql"),
     include_str!("0015_series.sql"),
     include_str!("0016_space_invites.sql"),
+    include_str!("0017_identity_changes.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1541,6 +1542,121 @@ impl SyncStore for SqliteStore {
             .db()?;
             tx.commit().db()?;
             Ok(RecoveryPut::Stored)
+        })
+        .await
+    }
+
+    async fn identity_repin(&self, t: TenantId, a: AccountId, repin: NewIdentity) -> Result<IdentityRepin, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let key = params![t.as_bytes(), a.as_bytes()];
+            let pinned: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    key,
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            if pinned.as_deref() != Some(repin.old.as_slice()) {
+                return Ok(IdentityRepin::NotPinned);
+            }
+            tx.execute(
+                "UPDATE account_identities SET identity = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
+                params![t.as_bytes(), a.as_bytes(), repin.new],
+            )
+            .db()?;
+            tx.execute(
+                "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
+                params![t.as_bytes(), a.as_bytes(), repin.card],
+            )
+            .db()?;
+            tx.execute("DELETE FROM account_recovery WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
+            let active: Vec<Vec<u8>> = {
+                let mut st = tx
+                    .prepare(
+                        "SELECT device_id FROM devices
+                         WHERE tenant_id = ?1 AND account_id = ?2 AND revoked_ms IS NULL ORDER BY device_id",
+                    )
+                    .db()?;
+                let rows = st.query_map(key, |r| r.get(0)).db()?;
+                rows.collect::<Result<_, _>>().db()?
+            };
+            let mut revoked = Vec::new();
+            for d in active {
+                let device =
+                    DeviceId::from_bytes(<[u8; 16]>::try_from(d.as_slice()).map_err(|_| corrupt("device id"))?);
+                if repin.keep.contains(&device) {
+                    continue;
+                }
+                let k = params![t.as_bytes(), a.as_bytes(), device.as_bytes()];
+                tx.execute(
+                    "UPDATE devices SET revoked_ms = ?4 WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                    params![t.as_bytes(), a.as_bytes(), device.as_bytes(), repin.now_ms],
+                )
+                .db()?;
+                tx.execute("DELETE FROM sessions WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3", k)
+                    .db()?;
+                if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
+                    insert_events(&tx, t, SpaceId::nil(), events, |_| Seq::ZERO)?;
+                }
+                revoked.push(device);
+            }
+            let seq: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_changes WHERE tenant_id = ?1 AND account_id = ?2",
+                    key,
+                    |r| r.get(0),
+                )
+                .db()?;
+            tx.execute(
+                "INSERT INTO identity_changes
+                     (tenant_id, account_id, seq, old_identity, new_identity, statement, signed, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    t.as_bytes(),
+                    a.as_bytes(),
+                    seq,
+                    repin.old,
+                    repin.new,
+                    repin.statement,
+                    repin.signed,
+                    repin.now_ms
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(IdentityRepin::Repinned { revoked })
+        })
+        .await
+    }
+
+    async fn identity_changes(&self, t: TenantId, a: AccountId) -> Result<Vec<StoredIdentityChange>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut st = conn
+                .prepare(
+                    "SELECT old_identity, new_identity, statement, signed, created_ms FROM identity_changes
+                     WHERE tenant_id = ?1 AND account_id = ?2 ORDER BY seq",
+                )
+                .db()?;
+            let rows = st
+                .query_map(params![t.as_bytes(), a.as_bytes()], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .db()?;
+            rows.map(|r| {
+                let (old, new, statement, signed, created_ms) = r.db()?;
+                let key = |b: Vec<u8>| <[u8; 32]>::try_from(b.as_slice()).map_err(|_| corrupt("identity key"));
+                Ok(StoredIdentityChange { old: key(old)?, new: key(new)?, statement, signed, created_ms })
+            })
+            .collect()
         })
         .await
     }

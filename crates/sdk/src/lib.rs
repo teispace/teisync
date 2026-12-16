@@ -903,6 +903,51 @@ impl Client {
         self.keys()?.revoke(device).await
     }
 
+    /// Locks everything (design §7.3): moves this account to a new root key, so a lost or revoked device that kept
+    /// the old one can no longer act as the account or read anything written from now on. Ask the user to prove who
+    /// they are first (the identity provider's step-up), and revoke the old root key's sessions there too.
+    ///
+    /// - A new root key (identity, box and vault keys) is made here.
+    /// - The devices in `keep` (active devices of this account, from [`Client::devices`]) get it, sealed to each
+    ///   one's own box key; they take it with [`Client::adopt_account_change`]. This device is always kept.
+    /// - The server re-pins the account to the new identity (the old one signs the move), removes every other
+    ///   device and deletes every recovery envelope and passkey wrap: each sealed the old root key.
+    /// - This device's keys move to the new root key; then each private space the account is in hears of the move
+    ///   (a `Repin` entry members see in [`Client::identity_changes`]) and starts a new epoch the old key never gets.
+    ///
+    /// Returns the new keys: keep them in the host's key store, then open the client again with them
+    /// ([`Config::account`]); this client stops and does no more key work. Save a new recovery code
+    /// ([`Client::save_recovery`]) and passkey wraps afterwards. Data sealed before stays readable on the devices
+    /// kept. Needs the network. If this device stops after the server took the move, [`Client::adopt_account_change`]
+    /// finishes it.
+    #[cfg(feature = "private")]
+    pub async fn rotate_account(&self, keep: &[DeviceId]) -> Result<keys::AccountKeys, Error> {
+        let keys = self.keys()?.rotate_account(keep).await?;
+        self.stop();
+        Ok(keys)
+    }
+
+    /// Takes this account's new root key when another of its devices locked everything ([`Client::rotate_account`])
+    /// and kept this one, or finishes a move this device started: `None` when the account's newest identity change
+    /// doesn't start at this device's identity (nothing to take). Like [`Client::rotate_account`], this client then
+    /// stops: keep the returned keys in the host's key store and open the client again with them. Call it when the
+    /// app starts, or when the server refuses this device's keys. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn adopt_account_change(&self) -> Result<Option<keys::AccountKeys>, Error> {
+        let keys = self.keys()?.adopt_change().await?;
+        if keys.is_some() {
+            self.stop();
+        }
+        Ok(keys)
+    }
+
+    /// The identity changes members of `space` made (an account locked everything and moved to a new root key),
+    /// oldest first, from its membership log on this device: the identity before, and after. Show them as a
+    /// key-change notice: the account is the same, its keys are new.
+    pub fn identity_changes(&self, space: SpaceId) -> Result<Vec<(keys::SignPublic, keys::SignPublic)>, Error> {
+        Ok(self.ring()?.identity_changes(space))
+    }
+
     /// The open requests to link a new device to this account, oldest first (see [`link_request`]).
     #[cfg(feature = "private")]
     pub async fn link_requests(&self) -> Result<Vec<PendingLink>, Error> {

@@ -20,6 +20,14 @@
 //!   the account keeps (204; 409 when the account already has a newer one).
 //! - `GET /v1/account/box`: the caller's account box, `{"box": "<hex>"}` (404 while the account has none). A
 //!   device takes its grant from it.
+//! - `PUT /v1/account/identity` `{"change": "<hex of a postcard IdentityChange>", "card": "<hex>", "device":
+//!   "<id>"}`: moves the caller's account to a new identity ("lock everything", design §7.3). The change must start
+//!   at the pinned identity and the card be the new identity's; `device` (the caller's, as its token names it) and
+//!   the devices the change hands the new root key to stay, every other device is removed and its connections
+//!   closed, and every recovery envelope goes (200 `{"revoked": ["<id>", …]}`; 403 when the change starts at
+//!   another identity).
+//! - `GET /v1/account/identity`: the caller's newest identity change, `{"change": "<hex>"}` (404 when it has
+//!   none). A device the account kept opens its new root key from it.
 //! - `GET /v1/account/keys`: whether the caller's account has keys yet, `{"keys": true|false}`: true once a
 //!   device of the account registered its card. A new phone asks it before it holds any key, to offer "recover or
 //!   link" or "create a key"; the answer says nothing else about the account.
@@ -47,7 +55,7 @@ use axum::routing::{get, post, put};
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{AccountId, ErrorKind, SpaceId};
+use teisync_foundation::{AccountId, DeviceId, ErrorKind, SpaceId};
 use teisync_server_core::{CoreError, MAX_KEY_EVENTS, ROLE_ADMIN};
 use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
@@ -84,6 +92,14 @@ struct BoxIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct IdentityIn {
+    change: String,
+    card: String,
+    device: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeleteIn {
     entry: String,
 }
@@ -102,6 +118,7 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/spaces/{space}/delete", post(delete::<S, A, B>))
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
+        .route("/v1/account/identity", put(put_identity::<S, A, B>).get(get_identity::<S, A, B>))
         .route("/v1/account/keys", get(has_keys::<S, A, B>))
         .route("/v1/recovery/passkeys", get(list_passkeys::<S, A, B>))
         .route(
@@ -240,6 +257,49 @@ async fn get_box<S: SyncStore, A: Authenticator, B: Bus>(
     match gw.server.account_box(p.tenant, p.account).await {
         Ok(Some(b)) => Json(serde_json::json!({ "box": hex(&b) })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "this account has no account box"),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn put_identity<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+    Json(body): Json<IdentityIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (Some(change), Some(card)) = (unhex_vec(&body.change), unhex_vec(&body.card)) else {
+        return fail(StatusCode::BAD_REQUEST, "change and card must be hex");
+    };
+    let Ok(device) = body.device.parse::<DeviceId>() else { return fail(StatusCode::BAD_REQUEST, "bad device") };
+    if p.device.is_some_and(|d| d != device) {
+        return fail(StatusCode::FORBIDDEN, "the device must be the one the token names");
+    }
+    match gw.server.change_identity(p.tenant, p.account, device, &change, &card).await {
+        Ok(revoked) => {
+            for d in &revoked {
+                gw.publish_device_removed(p.tenant, p.account, *d).await;
+            }
+            let revoked: Vec<String> = revoked.iter().map(ToString::to_string).collect();
+            Json(serde_json::json!({ "revoked": revoked })).into_response()
+        }
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn get_identity<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match gw.server.identity_change(p.tenant, p.account).await {
+        Ok(Some(c)) => Json(serde_json::json!({ "change": hex(&c) })).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "this account never changed its identity"),
         Err(e) => keys_refusal(&e),
     }
 }

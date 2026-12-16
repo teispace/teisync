@@ -1008,6 +1008,54 @@ pub struct BlobGcDue {
     pub leased_until_ms: i64,
 }
 
+/// A new identity for an account (design §7.3, "lock everything"), for [`crate::SyncStore::identity_repin`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewIdentity {
+    /// The pinned identity it replaces: the re-pin happens only while this one is pinned.
+    pub old: [u8; 32],
+    /// The new identity key.
+    pub new: [u8; 32],
+    /// The account's new card, signed by the new identity.
+    pub card: Vec<u8>,
+    /// The statement of the change, as the device sent it (kept for the devices the account keeps).
+    pub statement: Vec<u8>,
+    /// Whether the old identity signed the move.
+    pub signed: bool,
+    /// The devices the account keeps; every other active device is revoked and its sessions end.
+    pub keep: Vec<DeviceId>,
+    /// When (Unix milliseconds).
+    pub now_ms: i64,
+    /// Outbox events (about no space, seq 0) for each device it may revoke, written only for those it does.
+    pub events: Vec<(DeviceId, Vec<NewOutboxEvent>)>,
+}
+
+/// What [`crate::SyncStore::identity_repin`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityRepin {
+    /// Re-pinned: the card replaced, every recovery envelope deleted, and these devices revoked.
+    Repinned {
+        /// The devices revoked.
+        revoked: Vec<DeviceId>,
+    },
+    /// The account has no pinned identity, or another one than [`NewIdentity::old`]; nothing changed.
+    NotPinned,
+}
+
+/// One stored identity change of an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredIdentityChange {
+    /// The identity it replaced.
+    pub old: [u8; 32],
+    /// The identity pinned by it.
+    pub new: [u8; 32],
+    /// The statement, as stored.
+    pub statement: Vec<u8>,
+    /// Whether the old identity signed the move.
+    pub signed: bool,
+    /// When (Unix milliseconds).
+    pub created_ms: i64,
+}
+
 /// What [`crate::SyncStore::recovery_put_capped`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecoveryPut {

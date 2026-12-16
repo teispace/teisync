@@ -10,7 +10,7 @@ use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
+    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, IdentityRepin, NewIdentity, StoredIdentityChange, SeriesChunkRow, SeriesKey,
     SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
     StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
@@ -314,6 +314,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         prefix: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
         timed("recovery_list", self.0.recovery_list(t, a, prefix)).await
+    }
+
+    async fn identity_repin(&self, t: TenantId, a: AccountId, repin: NewIdentity) -> Result<IdentityRepin, StoreError> {
+        timed("identity_repin", self.0.identity_repin(t, a, repin)).await
+    }
+
+    async fn identity_changes(&self, t: TenantId, a: AccountId) -> Result<Vec<StoredIdentityChange>, StoreError> {
+        timed("identity_changes", self.0.identity_changes(t, a)).await
     }
 
     async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {

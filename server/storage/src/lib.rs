@@ -25,7 +25,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 8] = [
+pub const ACCOUNT_TABLES: [&str; 9] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -34,14 +34,15 @@ pub const ACCOUNT_TABLES: [&str; 8] = [
     "device_links",
     "account_quotas",
     "space_invites",
+    "identity_changes",
 ];
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
-    NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
-    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow,
-    feed_stats, outbox_error, window_ids, window_ids_from,
+    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
+    KnownOutcome, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
+    NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
 };

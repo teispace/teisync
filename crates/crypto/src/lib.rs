@@ -10,6 +10,7 @@
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
 //! - [`notice`]: short payloads sealed for a space's members and signed by the sender, for an app to relay.
 //! - [`franking`]: message franking: the server's tag binding a sealed message to its sender, for abuse reports.
+//! - [`identity`]: a new account root key ("lock everything"): identity links and the new key for kept devices.
 //! - [`invite`]: invite codes for private spaces, claimed through the server without exposing account ids.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
@@ -19,6 +20,7 @@ pub mod delivery;
 pub mod ephemeral;
 mod error;
 pub mod franking;
+pub mod identity;
 pub mod invite;
 pub mod keys;
 pub mod link;
