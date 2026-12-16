@@ -185,15 +185,16 @@ enum Method {
   METHOD_PASSKEY_PRF_INPUT = 81;
   // PasskeyRefRequest -> PasskeyRefReply. Local.
   METHOD_PASSKEY_REF = 82;
+  // 83-119 are left to other lanes' methods in flight; the device engine's start at 120.
   // FlushRequest -> UnsyncedReply. Pushes what is pending and waits until the server has it or the timeout passes
   // (sign-out). Needs the network.
-  METHOD_FLUSH = 83;
+  METHOD_FLUSH = 120;
   // UnsyncedRequest -> UnsyncedReply. What hasn't reached the server yet. Local.
-  METHOD_UNSYNCED = 84;
+  METHOD_UNSYNCED = 121;
   // DiscardPendingRequest -> DiscardPendingReply. Discards pending changes at the person's request. Local.
-  METHOD_DISCARD_PENDING = 85;
+  METHOD_DISCARD_PENDING = 122;
   // WipeRequest -> WipeReply. Erases this device's data and keys for the account. Local.
-  METHOD_WIPE = 86;
+  METHOD_WIPE = 123;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.

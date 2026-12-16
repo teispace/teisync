@@ -684,37 +684,38 @@ public enum Method
   METHOD_PASSKEY_REF(82),
   /**
    * <pre>
+   * 83-119 are left to other lanes' methods in flight; the device engine's start at 120.
    * FlushRequest -&gt; UnsyncedReply. Pushes what is pending and waits until the server has it or the timeout passes
    * (sign-out). Needs the network.
    * </pre>
    *
-   * <code>METHOD_FLUSH = 83;</code>
+   * <code>METHOD_FLUSH = 120;</code>
    */
-  METHOD_FLUSH(83),
+  METHOD_FLUSH(120),
   /**
    * <pre>
    * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet. Local.
    * </pre>
    *
-   * <code>METHOD_UNSYNCED = 84;</code>
+   * <code>METHOD_UNSYNCED = 121;</code>
    */
-  METHOD_UNSYNCED(84),
+  METHOD_UNSYNCED(121),
   /**
    * <pre>
    * DiscardPendingRequest -&gt; DiscardPendingReply. Discards pending changes at the person's request. Local.
    * </pre>
    *
-   * <code>METHOD_DISCARD_PENDING = 85;</code>
+   * <code>METHOD_DISCARD_PENDING = 122;</code>
    */
-  METHOD_DISCARD_PENDING(85),
+  METHOD_DISCARD_PENDING(122),
   /**
    * <pre>
    * WipeRequest -&gt; WipeReply. Erases this device's data and keys for the account. Local.
    * </pre>
    *
-   * <code>METHOD_WIPE = 86;</code>
+   * <code>METHOD_WIPE = 123;</code>
    */
-  METHOD_WIPE(86),
+  METHOD_WIPE(123),
   UNRECOGNIZED(-1),
   ;
 
@@ -1386,37 +1387,38 @@ public enum Method
   public static final int METHOD_PASSKEY_REF_VALUE = 82;
   /**
    * <pre>
+   * 83-119 are left to other lanes' methods in flight; the device engine's start at 120.
    * FlushRequest -&gt; UnsyncedReply. Pushes what is pending and waits until the server has it or the timeout passes
    * (sign-out). Needs the network.
    * </pre>
    *
-   * <code>METHOD_FLUSH = 83;</code>
+   * <code>METHOD_FLUSH = 120;</code>
    */
-  public static final int METHOD_FLUSH_VALUE = 83;
+  public static final int METHOD_FLUSH_VALUE = 120;
   /**
    * <pre>
    * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet. Local.
    * </pre>
    *
-   * <code>METHOD_UNSYNCED = 84;</code>
+   * <code>METHOD_UNSYNCED = 121;</code>
    */
-  public static final int METHOD_UNSYNCED_VALUE = 84;
+  public static final int METHOD_UNSYNCED_VALUE = 121;
   /**
    * <pre>
    * DiscardPendingRequest -&gt; DiscardPendingReply. Discards pending changes at the person's request. Local.
    * </pre>
    *
-   * <code>METHOD_DISCARD_PENDING = 85;</code>
+   * <code>METHOD_DISCARD_PENDING = 122;</code>
    */
-  public static final int METHOD_DISCARD_PENDING_VALUE = 85;
+  public static final int METHOD_DISCARD_PENDING_VALUE = 122;
   /**
    * <pre>
    * WipeRequest -&gt; WipeReply. Erases this device's data and keys for the account. Local.
    * </pre>
    *
-   * <code>METHOD_WIPE = 86;</code>
+   * <code>METHOD_WIPE = 123;</code>
    */
-  public static final int METHOD_WIPE_VALUE = 86;
+  public static final int METHOD_WIPE_VALUE = 123;
 
 
   @java.lang.Override
@@ -1522,10 +1524,10 @@ public enum Method
       case 80: return METHOD_RECOVER_WITH_PASSKEY;
       case 81: return METHOD_PASSKEY_PRF_INPUT;
       case 82: return METHOD_PASSKEY_REF;
-      case 83: return METHOD_FLUSH;
-      case 84: return METHOD_UNSYNCED;
-      case 85: return METHOD_DISCARD_PENDING;
-      case 86: return METHOD_WIPE;
+      case 120: return METHOD_FLUSH;
+      case 121: return METHOD_UNSYNCED;
+      case 122: return METHOD_DISCARD_PENDING;
+      case 123: return METHOD_WIPE;
       default: return null;
     }
   }

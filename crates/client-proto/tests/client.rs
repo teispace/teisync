@@ -90,10 +90,10 @@ fn method_ids_are_frozen() {
         (Method::RecoverWithPasskey, 80),
         (Method::PasskeyPrfInput, 81),
         (Method::PasskeyRef, 82),
-        (Method::Flush, 83),
-        (Method::Unsynced, 84),
-        (Method::DiscardPending, 85),
-        (Method::Wipe, 86),
+        (Method::Flush, 120),
+        (Method::Unsynced, 121),
+        (Method::DiscardPending, 122),
+        (Method::Wipe, 123),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");
