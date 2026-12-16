@@ -32,6 +32,7 @@ mod keys;
 pub mod limits;
 mod link;
 mod materialise;
+pub mod notify;
 mod record_limits;
 use record_limits::RecordLimits;
 pub mod rules;
@@ -57,6 +58,7 @@ pub use keys::{
 };
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
+pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
@@ -96,6 +98,9 @@ pub struct Config {
     /// Message franking (design §7.6): which space kinds' sealed messages the server tags, with which secret.
     /// `None` (the default): no change is tagged.
     pub franking: Option<FrankingConfig>,
+    /// Whether the server pushes notifications ([`Server::notify`]): a notify worker runs with at least one way to
+    /// send them. Off (the default): requests are refused as unsupported.
+    pub notify: bool,
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -118,6 +123,7 @@ impl Default for Config {
             personal_space: None,
             limits: Limits::default(),
             franking: None,
+            notify: false,
         }
     }
 }
@@ -761,6 +767,73 @@ impl<S: SyncStore> Server<S> {
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;
         Ok(active || ended > 0)
+    }
+
+    /// Queues a notification to members of a space (design §14.2 B6) for the notify worker. `from` is the member
+    /// sending it, who must be active in an active space; `None` is the app's backend, which may notify any space.
+    /// Recipients must be active members ([`Recipients::Members`]: all but the sender). Returns the notification's
+    /// id and how many accounts it goes to (none queues nothing).
+    pub async fn notify(
+        &self,
+        tenant: TenantId,
+        from: Option<AccountId>,
+        req: NotifyRequest,
+    ) -> Result<(String, usize), CoreError> {
+        let refuse = |kind, why: &str| CoreError::Refused(kind, why.to_owned());
+        if !self.config.notify {
+            return Err(refuse(ErrorKind::Unsupported, "this server sends no notifications"));
+        }
+        notify::check(&req)?;
+        let info =
+            self.store.space(tenant, req.space).await?.ok_or_else(|| refuse(ErrorKind::NotFound, "no such space"))?;
+        if from.is_some() && info.status != teisync_foundation::SpaceStatus::Active {
+            return Err(refuse(ErrorKind::Forbidden, "the space takes no notifications now"));
+        }
+        let active: HashSet<AccountId> = self
+            .store
+            .members(tenant, req.space)
+            .await?
+            .into_iter()
+            .filter(|m| m.state == teisync_storage::MemberState::Active)
+            .map(|m| m.account)
+            .collect();
+        if from.is_some_and(|a| !active.contains(&a)) {
+            return Err(refuse(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        let mut accounts: Vec<AccountId> = match req.to {
+            Recipients::Members => active.iter().copied().filter(|a| Some(*a) != from).collect(),
+            Recipients::Accounts(list) => {
+                if let Some(a) = list.iter().find(|a| !active.contains(a)) {
+                    return Err(refuse(ErrorKind::Forbidden, &format!("{a} is not a member of this space")));
+                }
+                list
+            }
+        };
+        accounts.sort_unstable();
+        accounts.dedup();
+        if accounts.len() > notify::MAX_RECIPIENTS {
+            return Err(refuse(ErrorKind::Invalid, "a notification reaches at most 1000 members"));
+        }
+        let id = uuid::Uuid::now_v7().hyphenated().to_string();
+        if accounts.is_empty() {
+            return Ok((id, 0));
+        }
+        let now_ms = self.clock.now_ms();
+        let notice = Notice {
+            id: id.clone(),
+            space: req.space,
+            from,
+            accounts,
+            class: req.class,
+            collapse_key: req.collapse_key,
+            sealed: json::hex(&req.sealed),
+            disclosed: req.disclosed,
+            created_ms: now_ms,
+            done: Vec::new(),
+        };
+        let n = notice.accounts.len();
+        self.store.notify_enqueue(tenant, notice.to_bytes(), i64::try_from(now_ms).unwrap_or(i64::MAX)).await?;
+        Ok((id, n))
     }
 
     /// The schema, when the server has one.

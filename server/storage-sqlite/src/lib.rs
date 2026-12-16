@@ -14,17 +14,18 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SPACE_COLUMNS, corrupt,
+    session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
-    OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
-    outbox_error, plan_commit,
+    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
+    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -48,6 +49,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0016_space_invites.sql"),
     include_str!("0017_space_limits.sql"),
     include_str!("0018_identity_changes.sql"),
+    include_str!("0019_push_targets.sql"),
+    include_str!("0020_notify_jobs.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -872,6 +875,11 @@ impl SyncStore for SqliteStore {
                     params![t.as_bytes(), a.as_bytes(), d.as_bytes(), now_ms],
                 )
                 .db()?;
+            tx.execute(
+                "DELETE FROM push_targets WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                params![t.as_bytes(), a.as_bytes(), d.as_bytes()],
+            )
+            .db()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }
@@ -905,6 +913,135 @@ impl SyncStore for SqliteStore {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }
             tx.commit().db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn push_target_put(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        p: &PushTarget,
+        max_per_device: u32,
+    ) -> Result<bool, StoreError> {
+        let p = p.clone();
+        call(&self.writer, move |conn| {
+            // One writer, in an immediate transaction: the count and the insert can't interleave with another put.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let others: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM push_targets
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3 AND target_id <> ?4",
+                    params![t.as_bytes(), a.as_bytes(), p.device.as_bytes(), p.id],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if others >= i64::from(max_per_device) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
+                                           updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (tenant_id, account_id, device_id, target_id) DO UPDATE SET platform = excluded.platform,
+                     token = excluded.token, topic = excluded.topic, kind = excluded.kind,
+                     updated_ms = excluded.updated_ms",
+                params![
+                    t.as_bytes(),
+                    a.as_bytes(),
+                    p.device.as_bytes(),
+                    p.id,
+                    p.platform,
+                    p.token,
+                    p.topic,
+                    p.kind,
+                    p.updated_ms
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        let id = id.to_owned();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM push_targets
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3 AND target_id = ?4",
+                    params![t.as_bytes(), a.as_bytes(), d.as_bytes(), id],
+                )
+                .db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT {PUSH_COLUMNS} FROM push_targets WHERE tenant_id = ?1 AND account_id = ?2
+                 ORDER BY device_id, target_id"
+            );
+            all(&mut *conn.prepare_cached(&sql).db()?, params![t.as_bytes(), a.as_bytes()], |r| row::push_target(r))
+        })
+        .await
+    }
+
+    async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?1, ?2, ?2, ?3)",
+                params![t.as_bytes(), now_ms, payload],
+            )
+            .db()?;
+            u64::try_from(conn.last_insert_rowid()).map_err(|_| corrupt("notify job id"))
+        })
+        .await
+    }
+
+    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let jobs = {
+                let sql = format!(
+                    "UPDATE notify_jobs SET due_ms = ?2, attempts = attempts + 1
+                     WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= ?1 ORDER BY due_ms, job_id
+                                      LIMIT ?3)
+                     RETURNING {NOTIFY_COLUMNS}"
+                );
+                let mut stmt = tx.prepare_cached(&sql).db()?;
+                all(&mut stmt, params![now_ms, now_ms.saturating_add(lease_ms), i64::from(limit)], |r| {
+                    row::notify_job(r)
+                })?
+            };
+            tx.commit().db()?;
+            let mut jobs = jobs;
+            jobs.sort_by_key(|j| j.id);
+            Ok(jobs)
+        })
+        .await
+    }
+
+    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            Ok(conn.execute("DELETE FROM notify_jobs WHERE job_id = ?1", params![sql_u64(id)]).db()? > 0)
+        })
+        .await
+    }
+
+    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE notify_jobs SET due_ms = ?2, payload = ?3 WHERE job_id = ?1",
+                    params![sql_u64(id), due_ms, payload],
+                )
+                .db()?;
             Ok(n > 0)
         })
         .await

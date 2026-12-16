@@ -148,6 +148,21 @@ listen = "0.0.0.0:9464"
 # max_pending = 100000
 # on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
 
+# Push notifications (design §14.2 B6). Members ask the server to notify a space (POST /v1/spaces/{space}/notify);
+# the app's backend may too (POST /v1/admin/spaces/{space}/notify). Payloads are sealed on the device and opened by
+# the recipients' notification extensions: the server forwards them, never reads them. Absent: notify requests are
+# refused (501).
+# [notify]
+# poll_ms = 500
+# timeout_secs = 10
+# max_attempts = 8
+# The relay posts every push to your backend, which sends it with its own APNs/FCM/Web Push credentials. It is signed
+# like webhooks (teisync-signature); answer 2xx when sent, 410 when the target is gone (the server forgets it), 429
+# or 5xx to be asked again later.
+# [notify.relay]
+# url = "https://api.example.com/teisync/push"
+# secret_env = "TEISYNC_PUSH_RELAY_SECRET"
+
 [retention]
 # How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the
 # space's records instead of the log, page by page, keeping and pushing what it wrote offline. Applies to readable

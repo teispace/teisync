@@ -67,10 +67,12 @@ pub enum Op {
     Http,
     /// A claim of an invite code (on top of `Http`), kept low so codes can't be guessed in bulk.
     Invite,
+    /// A notification sent to a space's members (on top of `Http`), kept low so nobody floods their phones.
+    Notify,
 }
 
 impl Op {
-    const ALL: [Self; 5] = [Self::Push, Self::Pull, Self::Subscribe, Self::Http, Self::Invite];
+    const ALL: [Self; 6] = [Self::Push, Self::Pull, Self::Subscribe, Self::Http, Self::Invite, Self::Notify];
 
     /// Its name in errors and metrics.
     pub const fn name(self) -> &'static str {
@@ -80,6 +82,7 @@ impl Op {
             Self::Subscribe => "subscribe",
             Self::Http => "http",
             Self::Invite => "invite",
+            Self::Notify => "notify",
         }
     }
 
@@ -90,6 +93,7 @@ impl Op {
             Self::Subscribe => 2,
             Self::Http => 3,
             Self::Invite => 4,
+            Self::Notify => 5,
         }
     }
 }
@@ -107,6 +111,8 @@ pub struct Limits {
     pub http: ScopeRates,
     /// Claims of invite codes (the connection scope doesn't apply).
     pub invite: ScopeRates,
+    /// Notifications sent (the connection scope doesn't apply).
+    pub notify: ScopeRates,
     /// The largest frame a device may send, in bytes.
     pub max_frame_bytes: usize,
     /// The largest change, in stored bytes; a larger one is refused with `too_large`.
@@ -137,6 +143,7 @@ impl Default for Limits {
             subscribe: ScopeRates { connection: r(10, 50), account: r(20, 100), tenant: r(1000, 2000) },
             http: ScopeRates { connection: Rate::OFF, account: r(20, 100), tenant: r(1000, 2000) },
             invite: ScopeRates { connection: Rate::OFF, account: r(1, 10), tenant: r(50, 200) },
+            notify: ScopeRates { connection: Rate::OFF, account: r(1, 20), tenant: r(500, 2000) },
             max_frame_bytes: 8 << 20,
             max_change_bytes: 1 << 20,
             max_spaces_per_account: 10_000,
@@ -158,6 +165,7 @@ impl Limits {
             Op::Subscribe => self.subscribe,
             Op::Http => self.http,
             Op::Invite => self.invite,
+            Op::Notify => self.notify,
         }
     }
 }
@@ -231,7 +239,7 @@ fn cap(rate: Rate) -> u64 {
 
 /// One connection's buckets, one per operation. Owned by the connection, so no locking.
 #[derive(Clone, Debug, Default)]
-pub struct ConnBuckets([Option<Bucket>; 5]);
+pub struct ConnBuckets([Option<Bucket>; 6]);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Key {
@@ -364,7 +372,7 @@ impl Limiter {
 }
 
 /// Every operation, for callers that list them.
-pub const OPS: [Op; 5] = Op::ALL;
+pub const OPS: [Op; 6] = Op::ALL;
 
 #[cfg(test)]
 mod tests {
@@ -448,6 +456,6 @@ mod tests {
             l.check(Op::Push, None, t, Some(AccountId::new_random())).unwrap();
         }
         assert!(l.held() < 250, "full buckets were swept: {}", l.held());
-        assert_eq!(OPS.len(), 5);
+        assert_eq!(OPS.len(), 6);
     }
 }

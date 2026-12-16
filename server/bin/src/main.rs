@@ -8,6 +8,7 @@ mod admin_limits;
 mod config;
 mod events;
 mod export;
+mod notify;
 #[cfg(feature = "otel")]
 mod otel;
 mod repair;
@@ -25,7 +26,7 @@ use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
     Files, Gateway, IdleListener, SessionApi, TlsListener, devices_router, files_router, keys_router, links_router,
-    observe, ops_router, request_timeout, sessions_router,
+    observe, ops_router, push_router, request_timeout, sessions_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -63,7 +64,7 @@ async fn main() -> ExitCode {
     let config = Config::load(&path);
     let telemetry = init_logs(config.as_ref().ok());
     let result = match config {
-        Ok(c) => start(c, mode).await,
+        Ok(c) => Box::pin(start(c, mode)).await,
         Err(e) => Err(e.into()),
     };
     telemetry.shutdown();
@@ -280,6 +281,10 @@ async fn serve<S: SyncStore, B: Bus>(
     let body_bytes = config.limits.body_bytes()?;
     let feeds = events::start(&store, &config.events, &clock).await?;
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds));
+    if let Some(n) = &config.notify {
+        notify::start(store.clone(), clock.clone(), n)?;
+        info!("notifications on");
+    }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);
@@ -390,6 +395,7 @@ fn files_api<S: SyncStore, A: teisync_auth::Authenticator, B: Bus, BS: teisync_b
 fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Gateway<S, A, B>>) -> axum::Router {
     teisync_gateway::router(gw.clone())
         .merge(devices_router(gw.clone()))
+        .merge(push_router(gw.clone()))
         .merge(keys_router(gw.clone()))
         .merge(links_router(gw.clone()))
 }
