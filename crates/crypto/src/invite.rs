@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::SpaceId;
 
 use crate::CryptoError;
+use crate::code;
 use crate::delivery::{AccountCard, open_at_rest, seal_at_rest};
 use crate::keys::EpochKey;
 use crate::prim::{Secret32, derive, hmac16, open, random, seal, sha256};
 
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// How a claim stored in a key log starts: claims aren't `KeyPayload`s (only the server writes them).
 const CLAIM_TAG: &[u8] = b"teisync/v1/invite-claim\0";
 
@@ -54,35 +54,12 @@ impl InviteCode {
     pub fn display(&self) -> String {
         let mut b = [0u8; 16];
         b[6..].copy_from_slice(&self.0);
-        let mut bits = u128::from_be_bytes(b);
-        let mut chars = [b'0'; 16];
-        for c in chars.iter_mut().rev() {
-            *c = ALPHABET[(bits & 31) as usize];
-            bits >>= 5;
-        }
-        chars.chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect::<Vec<_>>().join("-")
+        code::display(u128::from_be_bytes(b), 16)
     }
 
     /// Reads a typed code: case, spaces and dashes don't matter; I and L read as 1, O as 0.
     pub fn parse(s: &str) -> Result<Self, CryptoError> {
-        let mut bits: u128 = 0;
-        let mut n = 0;
-        for ch in s.chars().filter(|c| !matches!(c, '-' | ' ')) {
-            let c = match ch.to_ascii_uppercase() {
-                'I' | 'L' => '1',
-                'O' => '0',
-                c => c,
-            };
-            let v = ALPHABET.iter().position(|a| *a as char == c).ok_or(CryptoError::Malformed("invite code"))?;
-            bits = (bits << 5) | v as u128;
-            n += 1;
-            if n > 16 {
-                return Err(CryptoError::Malformed("invite code"));
-            }
-        }
-        if n != 16 {
-            return Err(CryptoError::Malformed("invite code"));
-        }
+        let bits = code::parse(s, 16, 80, "invite code")?;
         let mut out = [0u8; 10];
         out.copy_from_slice(&bits.to_be_bytes()[6..]);
         Ok(Self(out))
