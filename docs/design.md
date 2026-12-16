@@ -1097,6 +1097,7 @@ export class TeisyncEvents {
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
+  | `_ts_local_space` | spaces that live only on this device |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
 
@@ -1108,6 +1109,16 @@ export class TeisyncEvents {
   - Results cross the FFI as one compact row buffer per call.
 - **Live queries:** each write emits change tags `(space, collection, record ids)`. A watched query re-runs when its
   tags match, throttled to one run per frame, and emits a diff by key. Simple single-record watches take a fast path.
+- **Local-only data** uses the same store and never syncs:
+  - A collection marked `sync = false` applies its writes like any other, but they never enter the outbox. Device
+    settings, peripheral ids and captures go here. A series syncs or not like its parent. The server refuses an op
+    on such a collection.
+  - A **local space** (`create_local_space(kind)`, listed in `_ts_local_space`) keeps everything written to it,
+    mutations included, on the device. It takes no turn in the device sequence. Guest data before sign-in and
+    drafts go here.
+  - `copy_to_local(target, filter)` copies records and kv entries into a local space, each field with its stamp.
+    The filter picks what is pending, some pending changes, or a whole space ("keep a copy" at sign-out).
+  - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite

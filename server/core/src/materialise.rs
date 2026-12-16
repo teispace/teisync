@@ -34,6 +34,9 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
         let coll = schema
             .by_id(op.collection())
             .ok_or_else(|| (ErrorKind::Invalid, format!("unknown collection {}", op.collection().0)))?;
+        if !coll.sync {
+            return invalid(format!("collection {} stays on devices (sync = false)", coll.name));
+        }
         let series = coll.kind == CollectionKind::Append && coll.parent.is_some();
         let fits = match op {
             Op::KvPut { .. } | Op::KvDel { .. } => coll.kind == CollectionKind::Kv,
