@@ -270,12 +270,17 @@ async fn private_spaces_devices_and_personal_spaces_emit_metadata() {
         assert!(last.get(absent).is_none(), "{absent}");
     }
 
-    // Removing the device: one event.
-    assert!(w.server.revoke_device(w.tenant, alice, dev.device_id()).await.unwrap());
+    // Removing the device (the app's backend did): one event, naming the device and the admin.
+    let admin = teisync_server_core::Actor::admin();
+    assert!(w.server.revoke_device_as(w.tenant, alice, dev.device_id(), admin).await.unwrap());
     w.server.revoke_device(w.tenant, alice, dev.device_id()).await.unwrap();
     let ev = w.events_of("all").await;
     assert_eq!(kinds(&ev).iter().filter(|k| k.starts_with("device.")).count(), 2);
-    assert_eq!(ev.last().unwrap()["kind"], "device.revoked");
+    let last = ev.last().unwrap();
+    assert_eq!(last["kind"], "device.revoked");
+    assert_eq!(last["device"], dev.device_id().to_string().as_str());
+    assert_eq!(last["account"], alice.to_string().as_str());
+    assert_eq!(last["source"], "admin", "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

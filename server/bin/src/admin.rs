@@ -185,6 +185,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
         .route("/v1/admin/accounts/{account}", delete(erase_account::<S, A, B>))
+        .route("/v1/admin/accounts/{account}/devices/{device}", delete(remove_device::<S, A, B>))
         .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
         .with_state(admin.clone())
@@ -773,6 +774,53 @@ async fn erase_account<S: SyncStore, A: Authenticator, B: Bus>(
         }
     }
     if erased { StatusCode::NO_CONTENT.into_response() } else { fail(StatusCode::NOT_FOUND, "no such account") }
+}
+
+/// `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…`: signs one device of an account out, as
+/// the app's backend decided (the user revoked it, a session limit evicted it). The device's open connections close,
+/// its server sessions end and its tokens are refused from then on, even unexpired ones; the account's other
+/// devices are untouched. `204` when removed, `404` when the account or device is unknown or already gone.
+async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path((subject, device)): Path<(String, String)>,
+    Query(q): Query<EraseQuery>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Response {
+    let parsed = (|| {
+        a.guard(&headers)?;
+        let device: teisync_foundation::DeviceId = parse("device", &device)?;
+        let tenants: Vec<TenantId> = match (&q.tenant, &q.issuer) {
+            (Some(t), _) => vec![parse("tenant", t)?],
+            (None, Some(iss)) => {
+                a.issuers.iter().filter(|(_, l)| l.iter().any(|i| i.name == *iss)).map(|(t, _)| *t).collect()
+            }
+            (None, None) => return Err(fail(StatusCode::BAD_REQUEST, "give issuer (or tenant)")),
+        };
+        let accounts = tenants
+            .into_iter()
+            .map(|t| Ok((t, a.account(t, q.issuer.as_deref(), &subject)?)))
+            .collect::<Result<Vec<_>, Response>>()?;
+        Ok((accounts, device))
+    })();
+    let (accounts, device) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut removed = false;
+    for (tenant, account) in accounts {
+        match a.gw.server.revoke_device_as(tenant, account, device, Actor::admin()).await {
+            Ok(true) => {
+                removed = true;
+                a.gw.publish_device_removed(tenant, account, device).await;
+                let detail = serde_json::json!({ "account": account.to_string(), "subject": subject });
+                a.audit(rid.clone(), Some(tenant), "device_removed", device, detail).await;
+            }
+            Ok(false) => {}
+            Err(e) => return core_fail(&e),
+        }
+    }
+    if removed { StatusCode::NO_CONTENT.into_response() } else { fail(StatusCode::NOT_FOUND, "no such active device") }
 }
 
 /// `POST /v1/admin/trash/purge`: deletes the tenant's tombstones whose deleting change is older than

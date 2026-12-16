@@ -316,7 +316,7 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: BatchIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, &f.limiter, headers).await {
+    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -401,7 +401,7 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: CommitIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, &f.limiter, headers).await {
+    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -457,7 +457,7 @@ async fn release_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: ReleaseIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, &f.limiter, headers).await {
+    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -490,7 +490,7 @@ async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<UsageIn>,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.clock, &f.limiter, &headers).await {
+    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

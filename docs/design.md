@@ -918,6 +918,11 @@ Change capture from an app's existing database (Postgres logical replication, My
   - **Grace window:** a rotated token's successor is an HMAC of it under a key derived from the session key, so a
     device that lost the answer and sends the old token again within 30 s, while the successor is unused, gets the
     same pair back. Later, or after the successor was used, reuse ends the family as above.
+  - **The app's backend removes a device** with `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…`
+    (the addressing of account erasure): the same as below, audited as `device_removed`; `204` when removed, `404`
+    when the account or device is unknown or already gone, so callers retry anything else. A registered device
+    stays removed: a token bound to it is refused on every route from then on, even before it expires (a device
+    that never registered a key loses its sessions, and its current access token lapses when it expires).
   - **Removing a device** (`DELETE /v1/devices/{id}`) ends every session bound to it and closes its connections;
     a removed registered device can't refresh or sign in bound to its id again. A member removed from a space leaves
     its live topic at once on every open connection, and the presence it shared there clears.
@@ -1001,7 +1006,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
   absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
-  account in it was erased); `by` for the last two), `device.registered`, `device.revoked`,
+  account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
+  device's `account` and `device`; `source: "admin"` when the app's backend removed it),
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which

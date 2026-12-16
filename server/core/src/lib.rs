@@ -724,7 +724,7 @@ impl<S: SyncStore> Server<S> {
         let now_ms = self.clock.now_ms();
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let refused = |why: &str| Err(CoreError::Refused(ErrorKind::Forbidden, why.into()));
-        let events = self.events.device(tenant, account, device, false, now_ms)?;
+        let events = self.events.device(tenant, account, device, Actor::device(account, device), false, now_ms)?;
         match self.store.device_register(tenant, account, identity.0, device, key.0, cert.to_vec(), now, events).await?
         {
             R::Registered => Ok(()),
@@ -743,9 +743,20 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         device: DeviceId,
     ) -> Result<bool, CoreError> {
+        self.revoke_device_as(tenant, account, device, Actor::device(account, device)).await
+    }
+
+    /// [`Server::revoke_device`], with the `device.revoked` event naming `actor` (the app's backend, say).
+    pub async fn revoke_device_as(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        actor: Actor,
+    ) -> Result<bool, CoreError> {
         let now_ms = self.clock.now_ms();
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let events = self.events.device(tenant, account, device, true, now_ms)?;
+        let events = self.events.device(tenant, account, device, actor, true, now_ms)?;
         let active = self.store.device_revoke(tenant, account, device, now, events).await?;
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;

@@ -638,22 +638,28 @@ impl Events {
         self.emit(&d, None, now_ms)
     }
 
-    /// The event for a device registered (`device.registered`) or removed (`device.revoked`).
+    /// The event for `account`'s `device` registered (`device.registered`) or removed (`device.revoked`), by
+    /// `actor`: the device itself, another of the account's devices, or the admin API. The event names the account
+    /// and device whoever acted.
     pub fn device(
         &self,
         tenant: TenantId,
         account: AccountId,
         device: DeviceId,
+        actor: Actor,
         revoked: bool,
         now_ms: u64,
     ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let mut extra = Map::new();
+        extra.insert("account".into(), account.to_string().into());
+        extra.insert("device".into(), device.to_string().into());
         let d = Draft {
             kind: if revoked { "device.revoked" } else { "device.registered" },
             tenant,
             space: None,
-            actor: Actor::device(account, device),
+            actor,
             collection: None,
-            extra: Map::new(),
+            extra,
             values: None,
         };
         self.emit(&d, None, now_ms)
