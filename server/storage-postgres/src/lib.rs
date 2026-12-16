@@ -16,15 +16,17 @@ use deadpool_postgres::{GenericClient, ManagerConfig, Object, Pool, RecyclingMet
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
+use teisync_storage::row::{
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, corrupt, session_owner, sql_u64,
+};
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats,
-    outbox_error, plan_commit,
+    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
+    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
+    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -119,31 +121,40 @@ impl<T> Pg<T> for Result<T, tokio_postgres::Error> {
 /// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
-/// The account and device of a stored session.
-fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId, Option<DeviceId>), StoreError> {
-    let account = AccountId::from_slice(account).ok_or_else(|| corrupt("account id"))?;
-    let device = device.map(|d| DeviceId::from_slice(d).ok_or_else(|| corrupt("device id"))).transpose()?;
-    Ok((account, device))
-}
-
-fn corrupt(what: &str) -> StoreError {
-    StoreError::Corrupt(format!("bad {what}"))
-}
-
 fn get<'a, T: FromSql<'a>>(row: &'a Row, i: usize) -> Result<T, StoreError> {
     row.try_get(i).pg()
 }
 
-fn get_id<T>(row: &Row, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
-    from(get::<&[u8]>(row, i)?).ok_or_else(|| corrupt(what))
-}
+/// This backend's marker for [`Columns`].
+#[derive(Debug)]
+enum Postgres {}
 
-fn get_seq(row: &Row, i: usize) -> Result<Seq, StoreError> {
-    Ok(Seq(get::<i64>(row, i)? as u64))
+/// Integers are read at the column's own width (`SMALLINT`, `INTEGER` or `BIGINT`).
+impl Columns<Postgres> for Row {
+    fn bytes(&self, i: usize) -> Result<Vec<u8>, StoreError> {
+        get(self, i)
+    }
+    fn opt_bytes(&self, i: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        get(self, i)
+    }
+    fn int(&self, i: usize) -> Result<i64, StoreError> {
+        use tokio_postgres::types::Type;
+        match self.columns().get(i).map(tokio_postgres::Column::type_) {
+            Some(t) if *t == Type::INT2 => get::<i16>(self, i).map(i64::from),
+            Some(t) if *t == Type::INT4 => get::<i32>(self, i).map(i64::from),
+            _ => get(self, i),
+        }
+    }
+    fn bool(&self, i: usize) -> Result<bool, StoreError> {
+        get(self, i)
+    }
+    fn text(&self, i: usize) -> Result<String, StoreError> {
+        get(self, i)
+    }
+    fn opt_text(&self, i: usize) -> Result<Option<String>, StoreError> {
+        get(self, i)
+    }
 }
-
-/// The columns an outbox event is read from, in [`outbox_from`]'s order.
-const OUTBOX_COLS: &str = "id, feed, tenant_id, space_id, seq, created_ms, state, attempts, last_error, payload";
 
 /// The pending events of feed `$1` due at `$2` with no earlier pending event of their space that isn't due, at most
 /// `$3`.
@@ -151,21 +162,6 @@ const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = $1 AND o.state
      AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > $2)
      ORDER BY o.id LIMIT $3";
-
-fn outbox_from(r: &Row) -> Result<OutboxEvent, StoreError> {
-    Ok(OutboxEvent {
-        pos: OutboxPos(get::<i64>(r, 0)? as u64),
-        feed: FeedId(get(r, 1)?),
-        tenant: get_id(r, 2, TenantId::from_slice, "tenant id")?,
-        space: get_id(r, 3, SpaceId::from_slice, "space id")?,
-        seq: get_seq(r, 4)?,
-        created_ms: get(r, 5)?,
-        state: OutboxState::from_code(get(r, 6)?).ok_or_else(|| corrupt("outbox state"))?,
-        attempts: get::<i32>(r, 7)? as u32,
-        last_error: get(r, 8)?,
-        payload: get(r, 9)?,
-    })
-}
 
 /// Writes outbox events about space `s` (nil: none); `seq` gives the seq each carries.
 async fn insert_events<C: GenericClient>(
@@ -224,72 +220,7 @@ async fn read_space<C: GenericClient>(
     let Some(r) = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()? else {
         return Ok(None);
     };
-    space_from_at(&r, s, 0).map(Some)
-}
-
-/// A space from columns `at..at + 8`: kind, mode, status, parent, seq, floor, created, bytes.
-fn space_from_at(r: &Row, s: SpaceId, at: usize) -> Result<SpaceInfo, StoreError> {
-    Ok(SpaceInfo {
-        id: s,
-        kind: get(r, at)?,
-        mode: SpaceMode::from_code(get(r, at + 1)?).ok_or_else(|| corrupt("space mode"))?,
-        status: SpaceStatus::from_code(get(r, at + 2)?).ok_or_else(|| corrupt("space status"))?,
-        parent: get::<Option<&[u8]>>(r, at + 3)?
-            .map(|p| SpaceId::from_slice(p).ok_or_else(|| corrupt("parent id")))
-            .transpose()?,
-        seq: get_seq(r, at + 4)?,
-        floor: get_seq(r, at + 5)?,
-        created_ms: get(r, at + 6)?,
-        bytes: u64::try_from(get::<i64>(r, at + 7)?).map_err(|_| corrupt("space bytes"))?,
-    })
-}
-
-const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
-
-/// A device link from a row of [`LINK_COLUMNS`].
-fn link_from(r: &Row) -> Result<DeviceLink, StoreError> {
-    DeviceLink::from_columns(
-        get(r, 0)?,
-        get(r, 1)?,
-        get(r, 2)?,
-        get(r, 3)?,
-        get(r, 4)?,
-        get(r, 5)?,
-        get(r, 6)?,
-        get(r, 7)?,
-    )
-}
-
-const INVITE_COLUMNS: &str =
-    "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
-
-/// An invitation from a row of [`INVITE_COLUMNS`].
-fn invite_from(r: &Row) -> Result<SpaceInvite, StoreError> {
-    let claimed: Option<Vec<u8>> = r.try_get(8).pg()?;
-    SpaceInvite::from_columns(
-        &r.try_get::<_, Vec<u8>>(0).pg()?,
-        &r.try_get::<_, Vec<u8>>(1).pg()?,
-        &r.try_get::<_, Vec<u8>>(2).pg()?,
-        r.try_get(3).pg()?,
-        r.try_get(4).pg()?,
-        r.try_get(5).pg()?,
-        r.try_get(6).pg()?,
-        r.try_get(7).pg()?,
-        claimed.as_deref(),
-    )
-}
-
-fn member_from(row: &Row) -> Result<Member, StoreError> {
-    member_from_at(row, 0)
-}
-
-/// A member from columns `at` (account id), `at + 1` (role) and `at + 2` (state).
-fn member_from_at(row: &Row, at: usize) -> Result<Member, StoreError> {
-    Ok(Member {
-        account: get_id(row, at, AccountId::from_slice, "account id")?,
-        role: u16::try_from(get::<i32>(row, at + 1)?).map_err(|_| corrupt("role"))?,
-        state: MemberState::from_code(get(row, at + 2)?).ok_or_else(|| corrupt("member state"))?,
-    })
+    row::space_at(&r, s, 0).map(Some)
 }
 
 /// Upserts members; the last entry per account wins (one statement can't touch a row twice).
@@ -376,16 +307,6 @@ async fn upsert_bucket_rows<C: GenericClient>(
     .await
     .pg()?;
     Ok(())
-}
-
-fn record_from(row: &Row) -> Result<RecordRow, StoreError> {
-    let coll = u32::try_from(get::<i64>(row, 0)?).map_err(|_| corrupt("collection id"))?;
-    Ok(RecordRow {
-        key: RecordKey { coll: CollectionId(coll), rec: get_id(row, 1, RecordId::from_slice, "record id")? },
-        seq: get_seq(row, 2)?,
-        deleted: get(row, 3)?,
-        body: get(row, 4)?,
-    })
 }
 
 impl SyncStore for PgStore {
@@ -540,9 +461,9 @@ impl SyncStore for PgStore {
                 break;
             }
             changes.push(StoredChange {
-                seq: get_seq(r, 0)?,
-                change_id: get_id(r, 1, ChangeId::from_slice, "change id")?,
-                device_id: get_id(r, 2, DeviceId::from_slice, "device id")?,
+                seq: r.seq(0)?,
+                change_id: r.id(1, ChangeId::from_slice, "change id")?,
+                device_id: r.id(2, DeviceId::from_slice, "device id")?,
                 device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
                 hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
                 body,
@@ -592,7 +513,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         tx.commit().await.pg()?;
-        let mut records = rows.iter().map(record_from).collect::<Result<Vec<_>, _>>()?;
+        let mut records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
         let next = if records.len() > limit as usize {
             records.truncate(limit as usize);
             records.last().map(|r| r.key.rec)
@@ -616,7 +537,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?
             .as_ref()
-            .map(member_from)
+            .map(|r| row::member_at(r, 0))
             .transpose()
     }
 
@@ -664,8 +585,8 @@ impl SyncStore for PgStore {
             .map(|r| {
                 let s: Vec<u8> = r.get(0);
                 let space = SpaceId::from_slice(&s).ok_or_else(|| corrupt("space id"))?;
-                // Columns 1.. are what member_from reads from a members row.
-                Ok((space, member_from_at(r, 1)?))
+                // Columns 1.. are what row::member_at reads from a members row.
+                Ok((space, row::member_at(r, 1)?))
             })
             .collect()
     }
@@ -750,7 +671,7 @@ impl SyncStore for PgStore {
         rows.iter()
             .map(|r| {
                 Ok(BlobHolder {
-                    space: get_id(r, 0, SpaceId::from_slice, "space id")?,
+                    space: r.id(0, SpaceId::from_slice, "space id")?,
                     size: get::<i64>(r, 1)? as u64,
                     account: get::<Option<&[u8]>>(r, 2)?
                         .map(|a| AccountId::from_slice(a).ok_or_else(|| corrupt("account id")))
@@ -810,7 +731,7 @@ impl SyncStore for PgStore {
         rows.iter()
             .map(|r| {
                 Ok(BlobGcDue {
-                    tenant: get_id(r, 0, TenantId::from_slice, "tenant id")?,
+                    tenant: r.id(0, TenantId::from_slice, "tenant id")?,
                     blob: get::<&[u8]>(r, 1)?.try_into().map_err(|_| corrupt("blob id"))?,
                     leased_until_ms: until,
                 })
@@ -1179,7 +1100,7 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
-        rows.iter().map(link_from).collect()
+        rows.iter().map(row::link).collect()
     }
 
     async fn link(
@@ -1201,7 +1122,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?
             .as_ref()
-            .map(link_from)
+            .map(row::link)
             .transpose()
     }
 
@@ -1297,7 +1218,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?
             .as_ref()
-            .map(invite_from)
+            .map(row::invite)
             .transpose()
     }
 
@@ -1326,7 +1247,7 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
-        rows.iter().map(invite_from).collect()
+        rows.iter().map(row::invite).collect()
     }
 
     async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
@@ -1490,7 +1411,7 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
-        rows.iter().map(|r| get_id(r, 0, AccountId::from_slice, "account id")).collect()
+        rows.iter().map(|r| r.id(0, AccountId::from_slice, "account id")).collect()
     }
 
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
@@ -1503,7 +1424,7 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?
-            .map(|r| get_id(&r, 0, AccountId::from_slice, "account id"))
+            .map(|r| r.id(0, AccountId::from_slice, "account id"))
             .transpose()
     }
 
@@ -1604,22 +1525,11 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         tx.commit().await.pg()?;
-        let has_more = rows.len() > limit as usize;
-        let events = rows
-            .iter()
-            .take(limit as usize)
-            .map(|r| {
-                Ok(StoredKeyEvent {
-                    seq: get_seq(r, 0)?,
-                    kind: KeyEventKind::from_code(get(r, 1)?).ok_or_else(|| corrupt("key event kind"))?,
-                    epoch: u32::try_from(get::<i64>(r, 2)?).map_err(|_| corrupt("key epoch"))?,
-                    payload: get(r, 3)?,
-                })
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        let head = Seq((head as u64).max(after.0));
-        let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
-        Ok(KeyPage { events, upto, has_more })
+        Ok(row::key_page(
+            rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
+            limit,
+            Seq((head as u64).max(after.0)),
+        ))
     }
 
     async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
@@ -1639,7 +1549,7 @@ impl SyncStore for PgStore {
 
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         let client = self.client().await?;
-        get_seq(
+        Columns::seq(
             &client
                 .query_one(
                     "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",
@@ -1799,7 +1709,7 @@ impl SyncStore for PgStore {
             .pg()?;
         row.map(|r| {
             Ok(StoredWindow {
-                space: get_id(&r, 0, SpaceId::from_slice, "space id")?,
+                space: r.id(0, SpaceId::from_slice, "space id")?,
                 version: r.get::<_, i64>(1) as u64,
                 ids: teisync_storage::window_ids_from(&r.get::<_, Vec<u8>>(2))?,
             })
@@ -1822,7 +1732,7 @@ impl SyncStore for PgStore {
             .pg()?;
         let mut found: HashMap<RecordKey, RecordRow> = HashMap::with_capacity(rows.len());
         for r in &rows {
-            let row = record_from(r)?;
+            let row = row::record_at(r, 0)?;
             found.insert(row.key, row);
         }
         Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
@@ -1835,7 +1745,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?;
-        rows.iter().map(|r| get_id(r, 0, SpaceId::from_slice, "space id")).collect()
+        rows.iter().map(|r| r.id(0, SpaceId::from_slice, "space id")).collect()
     }
 
     async fn space_blob_bytes(&self, t: TenantId, s: SpaceId) -> Result<u64, StoreError> {
@@ -1875,7 +1785,7 @@ impl SyncStore for PgStore {
             .pg()?;
         let after: &[u8] = after.as_ref().map_or(&[], |a| &a.as_bytes()[..]);
         let rows = client.query(&stmt, &[&&t.as_bytes()[..], &after, &i64::from(limit)]).await.pg()?;
-        rows.iter().map(|r| space_from_at(r, get_id(r, 0, SpaceId::from_slice, "space id")?, 1)).collect()
+        rows.iter().map(|r| row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)).collect()
     }
 
     async fn members_page(
@@ -1896,7 +1806,7 @@ impl SyncStore for PgStore {
         let after: &[u8] = after.as_ref().map_or(&[], |a| &a.as_bytes()[..]);
         let rows =
             client.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &after, &i64::from(limit)]).await.pg()?;
-        rows.iter().map(member_from).collect()
+        rows.iter().map(|r| row::member_at(r, 0)).collect()
     }
 
     async fn space_delete(
@@ -1995,7 +1905,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
-        rows.iter().map(member_from).collect()
+        rows.iter().map(|r| row::member_at(r, 0)).collect()
     }
 
     async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
@@ -2036,11 +1946,12 @@ impl SyncStore for PgStore {
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
         let client = self.client().await?;
-        let sql =
-            format!("SELECT {OUTBOX_COLS} FROM outbox WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4");
+        let sql = format!(
+            "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4"
+        );
         let stmt = client.prepare_cached(&sql).await.pg()?;
         let rows = client.query(&stmt, &[&feed.0, &state.code(), &(after.0 as i64), &i64::from(limit)]).await.pg()?;
-        rows.iter().map(outbox_from).collect()
+        rows.iter().map(row::outbox_event).collect()
     }
 
     async fn outbox_lease(
@@ -2057,13 +1968,13 @@ impl SyncStore for PgStore {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLS}"
+            "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLUMNS}"
         );
         let stmt = tx.prepare_cached(&sql).await.pg()?;
         let until = now_ms.saturating_add(lease_ms);
         let rows = tx.query(&stmt, &[&feed.0, &now_ms, &i64::from(limit), &until]).await.pg()?;
         tx.commit().await.pg()?;
-        let mut out = rows.iter().map(outbox_from).collect::<Result<Vec<_>, _>>()?;
+        let mut out = rows.iter().map(row::outbox_event).collect::<Result<Vec<_>, _>>()?;
         out.sort_unstable_by_key(|e| e.pos);
         Ok(out)
     }
@@ -2213,8 +2124,8 @@ impl SyncStore for PgStore {
             }
             let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
             rows.push(BucketRow {
-                key: RecordKey { coll: CollectionId(coll), rec: get_id(r, 1, RecordId::from_slice, "record id")? },
-                seq: get_seq(r, 2)?,
+                key: RecordKey { coll: CollectionId(coll), rec: r.id(1, RecordId::from_slice, "record id")? },
+                seq: r.seq(2)?,
                 present: present && body.is_some(),
                 sort: get(r, 4)?,
                 body,
@@ -2249,9 +2160,9 @@ impl SyncStore for PgStore {
         rows.iter()
             .map(|r| {
                 Ok(ScannedRecord {
-                    tenant: get_id(r, 5, TenantId::from_slice, "tenant id")?,
-                    space: get_id(r, 6, SpaceId::from_slice, "space id")?,
-                    row: record_from(r)?,
+                    tenant: r.id(5, TenantId::from_slice, "tenant id")?,
+                    space: r.id(6, SpaceId::from_slice, "space id")?,
+                    row: row::record_at(r, 0)?,
                 })
             })
             .collect()
@@ -2316,11 +2227,7 @@ impl SyncStore for PgStore {
             .pg()?;
         rows.iter()
             .map(|r| {
-                Ok(SeriesChunkRow {
-                    seq: get::<i64>(r, 0)? as u64,
-                    change: get_seq(r, 1)?,
-                    bytes: get::<i64>(r, 2)? as u64,
-                })
+                Ok(SeriesChunkRow { seq: get::<i64>(r, 0)? as u64, change: r.seq(1)?, bytes: get::<i64>(r, 2)? as u64 })
             })
             .collect()
     }
@@ -2453,7 +2360,7 @@ impl PgWrite {
             .pg()?;
         let mut last = HashMap::new();
         for r in c.query(&stmt, &[&tb, &sb, &device_bytes]).await.pg()? {
-            last.insert(get_id(&r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(&r, 1)? as u64));
+            last.insert(r.id(0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(&r, 1)? as u64));
         }
         let plan = plan_commit(head, batch, &last, &self.caps)?;
 
@@ -2468,7 +2375,7 @@ impl PgWrite {
                 .await
                 .pg()?;
             if let Some(r) = c.query_opt(&stmt, &[&tb, &sb, &ids]).await.pg()? {
-                return Err(StoreError::DuplicateChange(get_id(&r, 0, ChangeId::from_slice, "change id")?));
+                return Err(StoreError::DuplicateChange(r.id(0, ChangeId::from_slice, "change id")?));
             }
         }
 
@@ -2481,7 +2388,7 @@ impl PgWrite {
             .await
             .pg()?;
         let added = batch.change_bytes() as i64;
-        let new_head = get_seq(&c.query_one(&stmt, &[&tb, &sb, &(plan.accepted as i64), &added]).await.pg()?, 0)?;
+        let new_head = Columns::seq(&c.query_one(&stmt, &[&tb, &sb, &(plan.accepted as i64), &added]).await.pg()?, 0)?;
         if new_head != plan.head {
             return Err(StoreError::backend(ErrorKind::Internal, "space head moved under the write lock"));
         }
@@ -2581,11 +2488,6 @@ impl PgWrite {
     }
 }
 
-/// A chunk number as Postgres stores it (numbers past `i64::MAX` are clamped; devices count from 1).
-fn sql_u64(n: u64) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
-}
-
 /// Indexes the changes that hold only chunks of one series: `(series, first chunk number, change seq, bytes)`.
 async fn index_series(
     c: &Object,
@@ -2669,12 +2571,12 @@ impl SpaceWrite for PgWrite {
         rows.iter()
             .map(|r| {
                 Ok(KnownChange {
-                    change_id: get_id(r, 0, ChangeId::from_slice, "change id")?,
-                    device_id: get_id(r, 1, DeviceId::from_slice, "device id")?,
+                    change_id: r.id(0, ChangeId::from_slice, "change id")?,
+                    device_id: r.id(1, DeviceId::from_slice, "device id")?,
                     device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
                     outcome: match get::<Option<String>>(r, 4)? {
                         Some(code) => KnownOutcome::Rejected(code),
-                        None => KnownOutcome::Accepted(get_seq(r, 3)?),
+                        None => KnownOutcome::Accepted(r.seq(3)?),
                     },
                 })
             })
@@ -2694,7 +2596,7 @@ impl SpaceWrite for PgWrite {
             .pg()?;
         let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
         rows.iter()
-            .map(|r| Ok((get_id(r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
+            .map(|r| Ok((r.id(0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
             .collect()
     }
 
@@ -2715,7 +2617,7 @@ impl SpaceWrite for PgWrite {
         rows.iter()
             .map(|r| {
                 let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
-                Ok(SeriesKey { coll: CollectionId(coll), parent: get_id(r, 1, RecordId::from_slice, "parent id")? })
+                Ok(SeriesKey { coll: CollectionId(coll), parent: r.id(1, RecordId::from_slice, "parent id")? })
             })
             .collect()
     }
@@ -2754,7 +2656,7 @@ impl SpaceWrite for PgWrite {
         let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids]).await.pg()?;
         let mut found: HashMap<RecordKey, RecordRow> = HashMap::with_capacity(rows.len());
         for r in &rows {
-            let row = record_from(r)?;
+            let row = row::record_at(r, 0)?;
             found.insert(row.key, row);
         }
         Ok(keys.iter().map(|k| found.get(k).cloned()).collect())

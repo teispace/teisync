@@ -16,6 +16,7 @@
 pub mod conformance;
 mod error;
 mod plan;
+pub mod row;
 mod store;
 mod types;
 

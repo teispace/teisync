@@ -20,15 +20,17 @@ use mysql_async::{
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
+use teisync_storage::row::{
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, corrupt, session_owner, sql_u64,
+};
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, feed_stats,
-    outbox_error, plan_commit,
+    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
+    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
+    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -142,20 +144,8 @@ type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
 
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
-/// The account and device of a stored session.
-fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId, Option<DeviceId>), StoreError> {
-    let account = AccountId::from_slice(account).ok_or_else(|| StoreError::Corrupt("account id".into()))?;
-    let device =
-        device.map(|d| DeviceId::from_slice(d).ok_or_else(|| StoreError::Corrupt("device id".into()))).transpose()?;
-    Ok((account, device))
-}
-
 fn is_dup(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(s) if s.code == ER_DUP_ENTRY)
-}
-
-fn corrupt(what: &str) -> StoreError {
-    StoreError::Corrupt(format!("bad {what}"))
 }
 
 fn b(bytes: &[u8]) -> Value {
@@ -181,57 +171,34 @@ fn marks(n: usize, per: usize) -> String {
     vec![one; n].join(",")
 }
 
-const INVITE_COLUMNS: &str =
-    "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
-
-/// An invitation from a row of [`INVITE_COLUMNS`].
-fn invite_from(r: &Row) -> Result<SpaceInvite, StoreError> {
-    let claimed: Option<Vec<u8>> = get(r, 8)?;
-    SpaceInvite::from_columns(
-        &get::<Vec<u8>>(r, 0)?,
-        &get::<Vec<u8>>(r, 1)?,
-        &get::<Vec<u8>>(r, 2)?,
-        get(r, 3)?,
-        get(r, 4)?,
-        get(r, 5)?,
-        get(r, 6)?,
-        get(r, 7)?,
-        claimed.as_deref(),
-    )
-}
-
-const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
-
-/// A device link from a row of [`LINK_COLUMNS`].
-fn link_from(r: &Row) -> Result<DeviceLink, StoreError> {
-    let (challenge, reveal): (Option<Vec<u8>>, Option<Vec<u8>>) = (get(r, 5)?, get(r, 6)?);
-    DeviceLink::from_columns(
-        &get::<Vec<u8>>(r, 0)?,
-        &get::<Vec<u8>>(r, 1)?,
-        &get::<Vec<u8>>(r, 2)?,
-        get(r, 3)?,
-        get(r, 4)?,
-        challenge.as_deref(),
-        reveal.as_deref(),
-        get(r, 7)?,
-    )
-}
-
 fn get<T: FromValue>(row: &Row, i: usize) -> Result<T, StoreError> {
     row.get_opt::<T, usize>(i).ok_or_else(|| corrupt("column"))?.map_err(|_| corrupt("column type"))
 }
 
-fn get_id<T>(row: &Row, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
-    from(&get::<Vec<u8>>(row, i)?).ok_or_else(|| corrupt(what))
-}
+/// This backend's marker for [`Columns`].
+#[derive(Debug)]
+enum MySql {}
 
-#[allow(clippy::cast_sign_loss)] // stored from u64
-fn get_seq(row: &Row, i: usize) -> Result<Seq, StoreError> {
-    Ok(Seq(get::<i64>(row, i)? as u64))
+impl Columns<MySql> for Row {
+    fn bytes(&self, i: usize) -> Result<Vec<u8>, StoreError> {
+        get(self, i)
+    }
+    fn opt_bytes(&self, i: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        get(self, i)
+    }
+    fn int(&self, i: usize) -> Result<i64, StoreError> {
+        get(self, i)
+    }
+    fn bool(&self, i: usize) -> Result<bool, StoreError> {
+        get(self, i)
+    }
+    fn text(&self, i: usize) -> Result<String, StoreError> {
+        get(self, i)
+    }
+    fn opt_text(&self, i: usize) -> Result<Option<String>, StoreError> {
+        get(self, i)
+    }
 }
-
-/// The columns an outbox event is read from, in [`outbox_from`]'s order.
-const OUTBOX_COLS: &str = "id, feed, tenant_id, space_id, seq, created_ms, state, attempts, last_error, payload";
 
 /// The pending events of a feed due at a time (given twice) with no earlier pending event of their space that
 /// isn't due, at most a limit.
@@ -239,22 +206,6 @@ const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ? AND o.state 
      AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > ?)
      ORDER BY o.id LIMIT ?";
-
-#[allow(clippy::cast_sign_loss)] // positions and attempts are stored from unsigned numbers
-fn outbox_from(r: &Row) -> Result<OutboxEvent, StoreError> {
-    Ok(OutboxEvent {
-        pos: OutboxPos(get::<i64>(r, 0)? as u64),
-        feed: FeedId(get(r, 1)?),
-        tenant: get_id(r, 2, TenantId::from_slice, "tenant id")?,
-        space: get_id(r, 3, SpaceId::from_slice, "space id")?,
-        seq: get_seq(r, 4)?,
-        created_ms: get(r, 5)?,
-        state: OutboxState::from_code(get(r, 6)?).ok_or_else(|| corrupt("outbox state"))?,
-        attempts: get::<i64>(r, 7)? as u32,
-        last_error: get(r, 8)?,
-        payload: get(r, 9)?,
-    })
-}
 
 /// Writes outbox events about space `s` (nil: none); `seq` gives the seq each carries.
 async fn insert_events(
@@ -337,33 +288,7 @@ async fn read_space<Q: Queryable>(
     let Some(r) = q.exec_first::<Row, _, _>(sql, (b(t.as_bytes()), b(s.as_bytes()))).await.my()? else {
         return Ok(None);
     };
-    space_from_at(&r, s, 0).map(Some)
-}
-
-/// A space from columns `at…at + 7`: kind, mode, status, parent, seq, floor, created, bytes.
-fn space_from_at(r: &Row, id: SpaceId, at: usize) -> Result<SpaceInfo, StoreError> {
-    Ok(SpaceInfo {
-        id,
-        kind: get(r, at)?,
-        mode: SpaceMode::from_code(get(r, at + 1)?).ok_or_else(|| corrupt("space mode"))?,
-        status: SpaceStatus::from_code(get(r, at + 2)?).ok_or_else(|| corrupt("space status"))?,
-        parent: get::<Option<Vec<u8>>>(r, at + 3)?
-            .map(|p| SpaceId::from_slice(&p).ok_or_else(|| corrupt("parent id")))
-            .transpose()?,
-        seq: get_seq(r, at + 4)?,
-        floor: get_seq(r, at + 5)?,
-        created_ms: get(r, at + 6)?,
-        bytes: u64::try_from(get::<i64>(r, at + 7)?).map_err(|_| corrupt("space bytes"))?,
-    })
-}
-
-/// A member from columns `at` (account id), `at + 1` (role) and `at + 2` (state).
-fn member_from_at(row: &Row, at: usize) -> Result<Member, StoreError> {
-    Ok(Member {
-        account: get_id(row, at, AccountId::from_slice, "account id")?,
-        role: u16::try_from(get::<i32>(row, at + 1)?).map_err(|_| corrupt("role"))?,
-        state: MemberState::from_code(get(row, at + 2)?).ok_or_else(|| corrupt("member state"))?,
-    })
+    row::space_at(&r, s, 0).map(Some)
 }
 
 /// Upserts members; the last entry per account wins.
@@ -388,16 +313,6 @@ async fn upsert_members<Q: Queryable>(
         q.exec_drop(sql, p).await.my()?;
     }
     Ok(())
-}
-
-fn record_from(row: &Row) -> Result<RecordRow, StoreError> {
-    let coll = u32::try_from(get::<i64>(row, 0)?).map_err(|_| corrupt("collection id"))?;
-    Ok(RecordRow {
-        key: RecordKey { coll: CollectionId(coll), rec: get_id(row, 1, RecordId::from_slice, "record id")? },
-        seq: get_seq(row, 2)?,
-        deleted: get(row, 3)?,
-        body: get(row, 4)?,
-    })
 }
 
 /// The records at `keys` (missing ones as `None`), in `keys`' order.
@@ -431,7 +346,7 @@ async fn read_records<Q: Queryable>(
             p.extend([int(k.coll.0), b(k.rec.as_bytes())]);
         }
         for r in q.exec::<Row, _, _>(sql, p).await.my()? {
-            let row = record_from(&r)?;
+            let row = row::record_at(&r, 0)?;
             found.insert(row.key, row);
         }
     }
@@ -455,7 +370,7 @@ async fn device_seqs<Q: Queryable>(
         p.extend(chunk.iter().map(|d| b(d.as_bytes())));
         for r in q.exec::<Row, _, _>(sql, p).await.my()? {
             #[allow(clippy::cast_sign_loss)]
-            out.insert(get_id(&r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(&r, 1)? as u64));
+            out.insert(Columns::id(&r, 0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(&r, 1)? as u64));
         }
     }
     Ok(out)
@@ -638,9 +553,9 @@ impl SyncStore for MyStore {
             }
             #[allow(clippy::cast_sign_loss)]
             changes.push(StoredChange {
-                seq: get_seq(r, 0)?,
-                change_id: get_id(r, 1, ChangeId::from_slice, "change id")?,
-                device_id: get_id(r, 2, DeviceId::from_slice, "device id")?,
+                seq: Columns::seq(r, 0)?,
+                change_id: Columns::id(r, 1, ChangeId::from_slice, "change id")?,
+                device_id: Columns::id(r, 2, DeviceId::from_slice, "device id")?,
                 device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
                 hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
                 body,
@@ -677,7 +592,7 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         tx.commit().await.my()?;
-        let mut records = rows.iter().map(record_from).collect::<Result<Vec<_>, _>>()?;
+        let mut records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
         let next = if records.len() > limit as usize {
             records.truncate(limit as usize);
             records.last().map(|r| r.key.rec)
@@ -696,7 +611,7 @@ impl SyncStore for MyStore {
         .await
         .my()?
         .as_ref()
-        .map(|r| member_from_at(r, 0))
+        .map(|r| row::member_at(r, 0))
         .transpose()
     }
 
@@ -734,7 +649,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(|r| Ok((get_id(r, 0, SpaceId::from_slice, "space id")?, member_from_at(r, 1)?))).collect()
+        rows.iter().map(|r| Ok((Columns::id(r, 0, SpaceId::from_slice, "space id")?, row::member_at(r, 1)?))).collect()
     }
 
     async fn blob_attach(
@@ -1268,7 +1183,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        row.as_ref().map(invite_from).transpose()
+        row.as_ref().map(row::invite).transpose()
     }
 
     async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now_ms: i64) -> Result<bool, StoreError> {
@@ -1303,7 +1218,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(invite_from).collect()
+        rows.iter().map(row::invite).collect()
     }
 
     async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
@@ -1367,7 +1282,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(link_from).collect()
+        rows.iter().map(row::link).collect()
     }
 
     async fn link(
@@ -1388,7 +1303,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        row.as_ref().map(link_from).transpose()
+        row.as_ref().map(row::link).transpose()
     }
 
     async fn link_step(
@@ -1565,7 +1480,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(|r| get_id(r, 0, AccountId::from_slice, "account id")).collect()
+        rows.iter().map(|r| Columns::id(r, 0, AccountId::from_slice, "account id")).collect()
     }
 
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
@@ -1578,7 +1493,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        row.map(|r| get_id(&r, 0, AccountId::from_slice, "account id")).transpose()
+        row.map(|r| Columns::id(&r, 0, AccountId::from_slice, "account id")).transpose()
     }
 
     async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
@@ -1656,23 +1571,12 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         tx.commit().await.my()?;
-        let has_more = rows.len() > limit as usize;
-        let events = rows
-            .iter()
-            .take(limit as usize)
-            .map(|r| {
-                Ok(StoredKeyEvent {
-                    seq: get_seq(r, 0)?,
-                    kind: KeyEventKind::from_code(get(r, 1)?).ok_or_else(|| corrupt("key event kind"))?,
-                    epoch: u32::try_from(get::<i64>(r, 2)?).map_err(|_| corrupt("key epoch"))?,
-                    payload: get(r, 3)?,
-                })
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
         #[allow(clippy::cast_sign_loss)]
-        let head = Seq((head as u64).max(after.0));
-        let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
-        Ok(KeyPage { events, upto, has_more })
+        Ok(row::key_page(
+            rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
+            limit,
+            Seq((head as u64).max(after.0)),
+        ))
     }
 
     async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
@@ -1852,7 +1756,7 @@ impl SyncStore for MyStore {
         row.map(|r| {
             #[allow(clippy::cast_sign_loss)]
             Ok(StoredWindow {
-                space: get_id(&r, 0, SpaceId::from_slice, "space id")?,
+                space: Columns::id(&r, 0, SpaceId::from_slice, "space id")?,
                 version: get::<i64>(&r, 1)? as u64,
                 ids: teisync_storage::window_ids_from(&get::<Vec<u8>>(&r, 2)?)?,
             })
@@ -1914,7 +1818,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(|r| member_from_at(r, 0)).collect()
+        rows.iter().map(|r| row::member_at(r, 0)).collect()
     }
 
     async fn spaces_page(&self, t: TenantId, after: Option<SpaceId>, limit: u32) -> Result<Vec<SpaceInfo>, StoreError> {
@@ -1928,7 +1832,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(|r| space_from_at(r, get_id(r, 0, SpaceId::from_slice, "space id")?, 1)).collect()
+        rows.iter().map(|r| row::space_at(r, Columns::id(r, 0, SpaceId::from_slice, "space id")?, 1)).collect()
     }
 
     async fn members_page(
@@ -1948,7 +1852,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(|r| member_from_at(r, 0)).collect()
+        rows.iter().map(|r| row::member_at(r, 0)).collect()
     }
 
     async fn space_delete(
@@ -2082,9 +1986,9 @@ impl SyncStore for MyStore {
     ) -> Result<Vec<OutboxEvent>, StoreError> {
         let mut c = self.conn().await?;
         let sql =
-            format!("SELECT {OUTBOX_COLS} FROM outbox WHERE feed = ? AND state = ? AND id > ? ORDER BY id LIMIT ?");
+            format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE feed = ? AND state = ? AND id > ? ORDER BY id LIMIT ?");
         let rows: Vec<Row> = c.exec(sql, (feed.0.as_str(), int(state.code()), u(after.0), int(limit))).await.my()?;
-        rows.iter().map(outbox_from).collect()
+        rows.iter().map(row::outbox_event).collect()
     }
 
     async fn outbox_lease(
@@ -2114,13 +2018,13 @@ impl SyncStore for MyStore {
             .my()?;
         let rows: Vec<Row> = tx
             .exec(
-                format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id IN ({marks}) ORDER BY id"),
+                format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id IN ({marks}) ORDER BY id"),
                 ids.iter().map(|i| int(*i)).collect::<Vec<_>>(),
             )
             .await
             .my()?;
         tx.commit().await.my()?;
-        rows.iter().map(outbox_from).collect()
+        rows.iter().map(row::outbox_event).collect()
     }
 
     async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
@@ -2246,8 +2150,8 @@ impl SyncStore for MyStore {
             }
             let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
             rows.push(BucketRow {
-                key: RecordKey { coll: CollectionId(coll), rec: get_id(r, 1, RecordId::from_slice, "record id")? },
-                seq: get_seq(r, 2)?,
+                key: RecordKey { coll: CollectionId(coll), rec: Columns::id(r, 1, RecordId::from_slice, "record id")? },
+                seq: Columns::seq(r, 2)?,
                 present: present && body.is_some(),
                 sort: get(r, 4)?,
                 body,
@@ -2284,9 +2188,9 @@ impl SyncStore for MyStore {
         rows.iter()
             .map(|r| {
                 Ok(ScannedRecord {
-                    tenant: get_id(r, 5, TenantId::from_slice, "tenant id")?,
-                    space: get_id(r, 6, SpaceId::from_slice, "space id")?,
-                    row: record_from(r)?,
+                    tenant: Columns::id(r, 5, TenantId::from_slice, "tenant id")?,
+                    space: Columns::id(r, 6, SpaceId::from_slice, "space id")?,
+                    row: row::record_at(r, 0)?,
                 })
             })
             .collect()
@@ -2354,7 +2258,7 @@ impl SyncStore for MyStore {
             .map(|r| {
                 Ok(SeriesChunkRow {
                     seq: get::<i64>(r, 0)? as u64,
-                    change: get_seq(r, 1)?,
+                    change: Columns::seq(r, 1)?,
                     bytes: get::<i64>(r, 2)? as u64,
                 })
             })
@@ -2588,11 +2492,6 @@ impl MyWrite {
     }
 }
 
-/// A chunk number or seq as MySQL stores it (numbers past `i64::MAX` are clamped; devices count from 1).
-fn sql_u64(n: u64) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
-}
-
 /// Drops the indexed changes of `series` from the log and the space's byte count, and remembers the series as
 /// deleted (at `head`).
 async fn delete_series(
@@ -2744,12 +2643,12 @@ impl SpaceWrite for MyWrite {
             for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
                 #[allow(clippy::cast_sign_loss)]
                 out.push(KnownChange {
-                    change_id: get_id(&r, 0, ChangeId::from_slice, "change id")?,
-                    device_id: get_id(&r, 1, DeviceId::from_slice, "device id")?,
+                    change_id: Columns::id(&r, 0, ChangeId::from_slice, "change id")?,
+                    device_id: Columns::id(&r, 1, DeviceId::from_slice, "device id")?,
                     device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
                     outcome: match get::<Option<String>>(&r, 4)? {
                         Some(code) => KnownOutcome::Rejected(code),
-                        None => KnownOutcome::Accepted(get_seq(&r, 3)?),
+                        None => KnownOutcome::Accepted(Columns::seq(&r, 3)?),
                     },
                 });
             }
@@ -2779,7 +2678,7 @@ impl SpaceWrite for MyWrite {
                 let coll = u32::try_from(get::<i64>(&r, 0)?).map_err(|_| corrupt("collection id"))?;
                 out.push(SeriesKey {
                     coll: CollectionId(coll),
-                    parent: get_id(&r, 1, RecordId::from_slice, "parent id")?,
+                    parent: Columns::id(&r, 1, RecordId::from_slice, "parent id")?,
                 });
             }
         }
