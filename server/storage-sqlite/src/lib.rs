@@ -916,7 +916,15 @@ impl SyncStore for SqliteStore {
             let out = match known {
                 Some((_, Some(_))) => DeviceRegistration::Revoked,
                 Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
-                Some(_) => DeviceRegistration::Registered,
+                Some(_) => {
+                    // The same device re-certified itself (with an ML-KEM key, say): keep the newest certificate.
+                    tx.execute(
+                        "UPDATE devices SET cert = ?4 WHERE tenant_id = ?1 AND account_id = ?2 AND device_id = ?3",
+                        params![t.as_bytes(), a.as_bytes(), d.as_bytes(), cert],
+                    )
+                    .db()?;
+                    DeviceRegistration::Registered
+                }
                 None => {
                     tx.execute(
                         "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)

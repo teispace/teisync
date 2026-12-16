@@ -4,12 +4,16 @@
 //! AccountRoot (32 random bytes; never from a password)
 //! ├─ identity: Ed25519, certifies devices, signs recovery and membership records
 //! ├─ box:      X25519 HPKE key pair, receives wrapped epoch keys and invites
+//! ├─ box-pq:   ML-KEM-768 key pair next to the box (from the root: "abk-pq"), for hybrid wraps
 //! └─ vault:    32 bytes, wraps the account's key-ring backup
 //! BoxKeys (after a device is revoked): a random X25519 box key pair that replaces the derived box, delivered
-//!    only to the account's remaining devices
-//! DeviceKeys (per install): Ed25519 signing key, X25519 HPKE key pair
+//!    only to the account's remaining devices; its ML-KEM key pair derives from the same seed ("box-pq")
+//! DeviceKeys (per install): Ed25519 signing key, X25519 HPKE key pair, ML-KEM-768 key pair from the box seed
+//!    ("dbk-pq")
 //! EpochKey (per space epoch): change, snapshot, ephemeral, wrap, prev, push, link subkeys; collection blinding
 //! ```
+//!
+//! The ML-KEM keys derive from seeds the host already keeps, so the key store holds nothing new.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hpke::kem::X25519HkdfSha256;
@@ -18,9 +22,41 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::{DeviceId, SpaceId};
 
 use crate::CryptoError;
+use crate::pq::{PqKeys, PqPublic};
 use crate::prim::{Secret32, derive, hmac16, sha256};
+use crate::wrap::Holder;
 
 pub use crate::prim::Secret32 as Secret;
+
+/// How a format-2 object's bytes start, where format 1 had none (device certificates, account cards and account
+/// boxes). A format-1 object starts with a random id or public key, so it begins with these eight bytes with
+/// probability 2^-64; even then it is read as format 1 when it doesn't read as format 2.
+pub(crate) const V2_PREFIX: [u8; 8] = [0xff, b't', b's', b'y', b'n', b'c', 0, 2];
+
+/// One of the two formats of an object: format 2, or format 1.
+pub(crate) enum Versioned<V2, V1> {
+    V2(V2),
+    V1(V1),
+}
+
+/// Reads `b` as format 2 when it starts with [`V2_PREFIX`] and reads as one, else as format 1.
+pub(crate) fn read_versioned<A: serde::de::DeserializeOwned, B: serde::de::DeserializeOwned>(
+    b: &[u8],
+) -> Option<Versioned<A, B>> {
+    if let Some(rest) = b.strip_prefix(V2_PREFIX.as_slice())
+        && let Ok(v) = postcard::from_bytes::<A>(rest)
+    {
+        return Some(Versioned::V2(v));
+    }
+    postcard::from_bytes::<B>(b).ok().map(Versioned::V1)
+}
+
+/// `V2_PREFIX ‖ postcard(v)`.
+pub(crate) fn write_v2<T: Serialize>(v: &T, what: &'static str) -> Result<Vec<u8>, CryptoError> {
+    let mut out = V2_PREFIX.to_vec();
+    out.extend_from_slice(&postcard::to_stdvec(v).map_err(|_| CryptoError::Malformed(what))?);
+    Ok(out)
+}
 
 /// The HPKE KEM teisync uses (X25519, HKDF-SHA256).
 pub type BoxKem = X25519HkdfSha256;
@@ -89,6 +125,7 @@ pub struct AccountKeys {
     identity: SigningKey,
     box_secret: BoxSecret,
     box_public: BoxPublic,
+    box_pq: PqKeys,
     vault: Secret32,
 }
 
@@ -108,8 +145,23 @@ impl AccountKeys {
     pub fn from_root(root: Secret32) -> Self {
         let identity = SigningKey::from_bytes(derive(root.expose(), "aik", &[]).expose());
         let (box_secret, box_public) = box_pair(&derive(root.expose(), "abk", &[]));
+        let box_pq = PqKeys::derive(&root, "abk-pq");
         let vault = derive(root.expose(), "avk", &[]);
-        Self { root, identity, box_secret, box_public, vault }
+        Self { root, identity, box_secret, box_public, box_pq, vault }
+    }
+
+    /// The ML-KEM-768 key published with the box key derived from the root.
+    pub fn pq_public(&self) -> &PqPublic {
+        self.box_pq.public()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pq_keys(&self) -> &PqKeys {
+        &self.box_pq
+    }
+
+    pub(crate) fn holder(&self) -> Holder<'_> {
+        Holder { sk: &self.box_secret, pk: self.box_public, pq: &self.box_pq }
     }
 
     /// The root key, for the host's key store and recovery envelopes only.
@@ -127,10 +179,6 @@ impl AccountKeys {
         self.box_public
     }
 
-    pub(crate) fn box_secret(&self) -> &BoxSecret {
-        &self.box_secret
-    }
-
     /// The key that wraps the account's key-ring backup.
     pub fn vault(&self) -> &Secret32 {
         &self.vault
@@ -141,11 +189,15 @@ impl AccountKeys {
         sign(&self.identity, purpose, msg)
     }
 
-    /// Certifies a device of this account.
+    /// Certifies a device of this account: format 2, which signs its ML-KEM key with the rest, when `keys` has
+    /// one; format 1 otherwise.
     pub fn certify(&self, device: DeviceId, keys: &DevicePublic, created_ms: u64) -> DeviceCert {
         let body = DeviceCertBody { device, sign: keys.sign, boxk: keys.boxk, created_ms };
-        let sig = self.sign("device-cert", &cert_bytes(&body));
-        DeviceCert { body, account: self.identity_public(), sig }
+        let sig = match &keys.pq {
+            None => self.sign("device-cert", &cert_bytes(&body)),
+            Some(pq) => self.sign("device-cert-v2", &cert_v2_bytes(&body, pq)),
+        };
+        DeviceCert { body, pq: keys.pq.clone(), account: self.identity_public(), sig }
     }
 }
 
@@ -158,6 +210,7 @@ pub struct BoxKeys {
     seed: Secret32,
     secret: BoxSecret,
     public: BoxPublic,
+    pq: PqKeys,
 }
 
 impl std::fmt::Debug for BoxKeys {
@@ -181,7 +234,17 @@ impl BoxKeys {
     /// The box key of a stored seed.
     pub fn from_seed(seed: Secret32) -> Self {
         let (secret, public) = box_pair(&seed);
-        Self { seed, secret, public }
+        let pq = PqKeys::derive(&seed, "box-pq");
+        Self { seed, secret, public, pq }
+    }
+
+    /// The ML-KEM-768 key published with it.
+    pub fn pq_public(&self) -> &PqPublic {
+        self.pq.public()
+    }
+
+    pub(crate) fn holder(&self) -> Holder<'_> {
+        Holder { sk: &self.secret, pk: self.public, pq: &self.pq }
     }
 
     /// The seed, for sealing at rest and to the account's devices only.
@@ -206,21 +269,25 @@ pub struct DeviceKeys {
     signing: SigningKey,
     box_secret: BoxSecret,
     box_public: BoxPublic,
+    box_pq: PqKeys,
 }
 
 impl std::fmt::Debug for DeviceKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeviceKeys").field("sign", &self.public().sign.kid()).finish_non_exhaustive()
+        f.debug_struct("DeviceKeys").field("sign", &self.sign_public().kid()).finish_non_exhaustive()
     }
 }
 
 /// A device's public keys.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DevicePublic {
     /// Signs change sets.
     pub sign: SignPublic,
-    /// Receives wrapped keys (device links).
+    /// Receives wrapped keys (the account box's grants).
     pub boxk: BoxPublic,
+    /// The ML-KEM-768 key published with `boxk` (`None` for a device certified before it had one): grants to a
+    /// device with one are hybrid.
+    pub pq: Option<PqPublic>,
 }
 
 impl DeviceKeys {
@@ -233,7 +300,12 @@ impl DeviceKeys {
     pub fn from_seeds(sign_seed: Secret32, box_seed: Secret32) -> Self {
         let signing = SigningKey::from_bytes(sign_seed.expose());
         let (box_secret, box_public) = box_pair(&box_seed);
-        Self { sign_seed, box_seed, signing, box_secret, box_public }
+        let box_pq = PqKeys::derive(&box_seed, "dbk-pq");
+        Self { sign_seed, box_seed, signing, box_secret, box_public, box_pq }
+    }
+
+    pub(crate) fn holder(&self) -> Holder<'_> {
+        Holder { sk: &self.box_secret, pk: self.box_public, pq: &self.box_pq }
     }
 
     /// The seeds, for the host's key store only.
@@ -243,7 +315,16 @@ impl DeviceKeys {
 
     /// The public keys.
     pub fn public(&self) -> DevicePublic {
-        DevicePublic { sign: SignPublic(self.signing.verifying_key().to_bytes()), boxk: self.box_public }
+        DevicePublic {
+            sign: SignPublic(self.signing.verifying_key().to_bytes()),
+            boxk: self.box_public,
+            pq: Some(self.box_pq.public().clone()),
+        }
+    }
+
+    /// The signing key's public half (cheaper than [`DeviceKeys::public`]).
+    pub fn sign_public(&self) -> SignPublic {
+        SignPublic(self.signing.verifying_key().to_bytes())
     }
 
     pub(crate) fn box_secret(&self) -> &BoxSecret {
@@ -268,35 +349,108 @@ struct DeviceCertBody {
     created_ms: u64,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+struct DeviceCertBodyV2 {
+    device: DeviceId,
+    sign: SignPublic,
+    boxk: BoxPublic,
+    pq: PqPublic,
+    created_ms: u64,
+}
+
 fn cert_bytes(b: &DeviceCertBody) -> Vec<u8> {
     postcard::to_stdvec(b).unwrap_or_default()
 }
 
-/// An account's signed statement that a device belongs to it. Maps a change's device to its author account.
+fn body_v2(b: &DeviceCertBody, pq: &PqPublic) -> DeviceCertBodyV2 {
+    DeviceCertBodyV2 { device: b.device, sign: b.sign, boxk: b.boxk, pq: pq.clone(), created_ms: b.created_ms }
+}
+
+fn cert_v2_bytes(b: &DeviceCertBody, pq: &PqPublic) -> Vec<u8> {
+    postcard::to_stdvec(&body_v2(b, pq)).unwrap_or_default()
+}
+
+/// A device certificate as format 1 encodes it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct DeviceCert {
+pub(crate) struct CertV1 {
     body: DeviceCertBody,
-    /// The certifying account identity.
-    pub account: SignPublic,
+    account: SignPublic,
     #[serde(with = "sig_serde")]
     sig: [u8; 64],
 }
 
+/// A device certificate as format 2 encodes it: the ML-KEM key inside the signed body.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(crate) struct CertV2 {
+    body: DeviceCertBodyV2,
+    account: SignPublic,
+    #[serde(with = "sig_serde")]
+    sig: [u8; 64],
+}
+
+/// An account's signed statement that a device belongs to it. Maps a change's device to its author account.
+///
+/// Format 1 certifies the device's signing and X25519 box keys; format 2 adds its ML-KEM key to the signed body
+/// (signature purpose `device-cert-v2`), so it can't be taken off without breaking the signature.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceCert {
+    body: DeviceCertBody,
+    pq: Option<PqPublic>,
+    /// The certifying account identity.
+    pub account: SignPublic,
+    sig: [u8; 64],
+}
+
 impl DeviceCert {
-    /// The postcard bytes (what `POST /v1/devices` takes).
+    /// The bytes (what `POST /v1/devices` takes): postcard for format 1, [`V2_PREFIX`] and postcard for format 2.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
-        postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("device certificate"))
+        match self.wire() {
+            Versioned::V2(v2) => write_v2(&v2, "device certificate"),
+            Versioned::V1(v1) => postcard::to_stdvec(&v1).map_err(|_| CryptoError::Malformed("device certificate")),
+        }
     }
 
-    /// Reads [`DeviceCert::to_bytes`] (check it with [`DeviceCert::verify`]).
+    /// Reads [`DeviceCert::to_bytes`] in either format (check it with [`DeviceCert::verify`]).
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
-        postcard::from_bytes(b).map_err(|_| CryptoError::Malformed("device certificate"))
+        read_versioned::<CertV2, CertV1>(b).map(Self::from_wire).ok_or(CryptoError::Malformed("device certificate"))
+    }
+
+    pub(crate) fn wire(&self) -> Versioned<CertV2, CertV1> {
+        match &self.pq {
+            Some(pq) => Versioned::V2(CertV2 { body: body_v2(&self.body, pq), account: self.account, sig: self.sig }),
+            None => Versioned::V1(CertV1 { body: self.body.clone(), account: self.account, sig: self.sig }),
+        }
+    }
+
+    pub(crate) fn from_wire(w: Versioned<CertV2, CertV1>) -> Self {
+        match w {
+            Versioned::V2(c) => Self {
+                body: DeviceCertBody {
+                    device: c.body.device,
+                    sign: c.body.sign,
+                    boxk: c.body.boxk,
+                    created_ms: c.body.created_ms,
+                },
+                pq: Some(c.body.pq),
+                account: c.account,
+                sig: c.sig,
+            },
+            Versioned::V1(c) => Self { body: c.body, pq: None, account: c.account, sig: c.sig },
+        }
+    }
+
+    /// The format: 2 when it certifies an ML-KEM key, else 1.
+    pub fn version(&self) -> u8 {
+        if self.pq.is_some() { 2 } else { 1 }
     }
 
     /// Checks the certificate and returns the device's public keys.
     pub fn verify(&self) -> Result<(DeviceId, DevicePublic), CryptoError> {
-        verify(&self.account, "device-cert", &cert_bytes(&self.body), &self.sig)?;
-        Ok((self.body.device, DevicePublic { sign: self.body.sign, boxk: self.body.boxk }))
+        match &self.pq {
+            None => verify(&self.account, "device-cert", &cert_bytes(&self.body), &self.sig)?,
+            Some(pq) => verify(&self.account, "device-cert-v2", &cert_v2_bytes(&self.body, pq), &self.sig)?,
+        }
+        Ok((self.body.device, DevicePublic { sign: self.body.sign, boxk: self.body.boxk, pq: self.pq.clone() }))
     }
 }
 
@@ -371,6 +525,36 @@ mod tests {
         forged.account = AccountKeys::generate().unwrap().identity_public();
         assert_eq!(forged.verify(), Err(CryptoError::Signature));
         assert!(!format!("{a:?}{d:?}").contains(&format!("{:?}", a.root().expose())));
+        assert_eq!(a.pq_public(), b.pq_public(), "every device of an account derives the same ML-KEM key");
+        let (s1, s2) = d.seeds();
+        assert_eq!(DeviceKeys::from_seeds(s1.clone(), s2.clone()).public(), d.public());
+    }
+
+    #[test]
+    fn certs_of_both_formats_round_trip_and_the_pq_key_is_signed() {
+        let a = AccountKeys::generate().unwrap();
+        let d = DeviceKeys::generate().unwrap();
+        let id = DeviceId::new_random();
+        let v2 = a.certify(id, &d.public(), 5);
+        let classic = DevicePublic { pq: None, ..d.public() };
+        let v1 = a.certify(id, &classic, 5);
+        assert_eq!((v1.version(), v2.version()), (1, 2));
+        let (b1, b2) = (v1.to_bytes().unwrap(), v2.to_bytes().unwrap());
+        assert!(b2.starts_with(&V2_PREFIX) && !b1.starts_with(&V2_PREFIX));
+        // Sizes: format 1 is about 150 bytes, format 2 adds the ML-KEM key and the prefix.
+        assert!(b1.len() < 200 && b2.len() == b1.len() + 8 + 2 + crate::pq::PQ_PUBLIC_BYTES, "{}", b2.len());
+        assert_eq!(DeviceCert::from_bytes(&b1).unwrap(), v1);
+        assert_eq!(DeviceCert::from_bytes(&b2).unwrap(), v2);
+        assert_eq!(v1.verify().unwrap().1, classic);
+        assert_eq!(v2.verify().unwrap().1, d.public());
+        // Taking the ML-KEM key off (or swapping it) breaks the signature: no silent downgrade to format 1.
+        let mut stripped = v2.clone();
+        stripped.pq = None;
+        assert_eq!(stripped.verify(), Err(CryptoError::Signature));
+        let mut swapped = v2.clone();
+        swapped.pq = Some(DeviceKeys::generate().unwrap().public().pq.unwrap());
+        assert_eq!(swapped.verify(), Err(CryptoError::Signature));
+        assert!(DeviceCert::from_bytes(&b2[..b2.len() - 1]).map_or(true, |c| c.verify().is_err()));
     }
 
     #[test]

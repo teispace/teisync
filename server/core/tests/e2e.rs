@@ -126,7 +126,7 @@ impl World {
                 &keys[i].public(),
                 1,
             );
-            let cert = postcard::to_stdvec(&cert).unwrap();
+            let cert = cert.to_bytes().unwrap();
             self.server.register_device(self.tenant, account, Some(id), &cert).await.unwrap();
             self.devs[i].engine = SyncEngine::new(i as u64 + 1).with_keyring(ring.clone());
         }

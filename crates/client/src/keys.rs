@@ -32,8 +32,9 @@ use teisync_crypto::CryptoError;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
-use teisync_crypto::membership::{Action, Log, Member, ROLE_ADMIN};
+use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
 use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice, seal_notice};
+use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 use teisync_store::{KeyringUpdate, Store, StoreError};
 
@@ -93,6 +94,9 @@ struct State {
     top_up: bool,
     /// A box key made here that the server doesn't have yet.
     box_pending: bool,
+    /// The server has this device's certificate with its ML-KEM key: a classic grant of the account box to it
+    /// is a downgrade from now on.
+    pq_registered: bool,
     /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet.
     claims: Vec<(SpaceId, Vec<u8>)>,
 }
@@ -141,6 +145,7 @@ const DEVICE_SECRET: &str = "device";
 const BOXES: &str = "boxes";
 const PARKED: &str = "parked";
 const BOX_PENDING: &str = "box-pending";
+const PQ_REGISTERED: &str = "pq-registered";
 const CLAIMS: &str = "claims";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
@@ -238,6 +243,7 @@ impl StoreKeyring {
             st.claims = parked_from(&b)?;
         }
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
+        st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
         st.top_up = !st.boxes.is_empty();
         Ok(Self { account, device: Arc::new(device), device_id, state: RwLock::new(st) })
     }
@@ -262,14 +268,33 @@ impl StoreKeyring {
         self.account.certify(self.device_id, &self.device.public(), now_ms)
     }
 
-    /// This account's card (its identity and current box key), for others to add it to spaces.
+    /// This account's card (its identity, current box key and the ML-KEM key that goes with it), for others to
+    /// add it to spaces.
     pub fn card(&self) -> Result<AccountCard, KeysError> {
-        Ok(AccountCard::with_box(&self.account, self.box_public())?)
+        Ok(AccountCard::with_box(&self.account, &self.box_recipient())?)
     }
 
     /// The account's current box key: the newest random one, or the one derived from the root key.
     pub fn box_public(&self) -> BoxPublic {
         self.read(|s| s.boxes.last().map(BoxKeys::public)).flatten().unwrap_or_else(|| self.account.box_public())
+    }
+
+    /// The account's current box keys: [`Self::box_public`] and its ML-KEM key.
+    pub fn box_recipient(&self) -> Recipient {
+        self.read(|s| s.boxes.last().map(|b| Recipient::hybrid(b.public(), b.pq_public().clone())))
+            .flatten()
+            .unwrap_or_else(|| Recipient::hybrid(self.account.box_public(), self.account.pq_public().clone()))
+    }
+
+    /// Notes that the server has this device's certificate with its ML-KEM key (it registered one), so a classic
+    /// grant of the account box to this device is refused from now on. Survives a restart.
+    pub fn set_pq_registered(&self, store: &mut Store) -> Result<(), StoreError> {
+        if self.read(|s| s.pq_registered).unwrap_or(false) {
+            return Ok(());
+        }
+        store.set_keyring_secret(PQ_REGISTERED, &[1])?;
+        self.write(|s| s.pq_registered = true);
+        Ok(())
     }
 
     /// The generation of the account's box key this device holds (0: the one derived from the root key).
@@ -304,6 +329,23 @@ impl StoreKeyring {
     fn older_box(&self, s: &State, boxk: BoxPublic) -> bool {
         let newest = s.boxes.last().map_or_else(|| self.account.box_public(), BoxKeys::public);
         boxk != newest && self.knows_box(s, boxk)
+    }
+
+    /// Whether `log` names this account at its newest box key without the ML-KEM key that goes with it (the space
+    /// was joined, or the box moved, before the account published one).
+    fn unbound_pq(&self, s: &State, log: &Log) -> bool {
+        let me = self.account.identity_public();
+        let newest = s.boxes.last().map_or_else(|| self.account.box_public(), BoxKeys::public);
+        log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| m.boxk == newest) && log.pq(&me).is_none()
+    }
+
+    /// The entry that binds this account's ML-KEM key to `boxk` in `log`, applied to it.
+    fn bind_pq(&self, log: &mut Log, to: &Recipient) -> Result<Option<Entry>, KeysError> {
+        let Some(pq) = to.pq.clone() else { return Ok(None) };
+        let e =
+            log.sign(&self.account, Action::BindPq { account: self.account.identity_public(), boxk: to.boxk, pq })?;
+        log.apply(e.clone())?;
+        Ok(Some(e))
     }
 
     /// Whether a box key made here still has to reach the server ([`Self::set_box_pending`]).
@@ -344,9 +386,10 @@ impl StoreKeyring {
     }
 
     /// Makes the account's next box key, keeps it here, and returns the [`AccountBox`] that hands every
-    /// generation to `devices` (id and device box key; this device is added). Publish it, then post
-    /// [`Self::rekey_events`] in each space. Until those land, epoch keys are still wrapped to the old box.
-    pub fn rotate_box(&self, store: &mut Store, devices: &[(DeviceId, BoxPublic)]) -> Result<AccountBox, KeysError> {
+    /// generation to `devices` (id and device box keys from its checked certificate; this device is added). Publish
+    /// it, then post [`Self::rekey_events`] in each space. Until those land, epoch keys are still wrapped to the
+    /// old box.
+    pub fn rotate_box(&self, store: &mut Store, devices: &[(DeviceId, Recipient)]) -> Result<AccountBox, KeysError> {
         let mut boxes = self.boxes();
         boxes.push(BoxKeys::generate()?);
         self.save_boxes(store, &boxes)?;
@@ -356,14 +399,15 @@ impl StoreKeyring {
 
     /// The [`AccountBox`] of the current generation for `devices` (this device is added), to hand it to a device
     /// that has none yet. `None` while the account uses the box derived from the root key.
-    pub fn account_box(&self, devices: &[(DeviceId, BoxPublic)]) -> Result<Option<AccountBox>, KeysError> {
+    pub fn account_box(&self, devices: &[(DeviceId, Recipient)]) -> Result<Option<AccountBox>, KeysError> {
         let boxes = self.boxes();
         if boxes.is_empty() {
             return Ok(None);
         }
         let mut to = devices.to_vec();
         if !to.iter().any(|(d, _)| *d == self.device_id) {
-            to.push((self.device_id, self.device.public().boxk));
+            let me = self.device.public();
+            to.push((self.device_id, Recipient { boxk: me.boxk, pq: me.pq }));
         }
         Ok(Some(AccountBox::new(&self.account, &boxes, &to)?))
     }
@@ -371,12 +415,17 @@ impl StoreKeyring {
     /// Takes the account's box keys from `ab` (this device's grant) and opens the wraps that waited for them.
     /// Skipped when it is older than what this device holds, or names the box key it has. The same generation
     /// with another key replaces this device's: two devices rotated at once, and the server kept the other's.
-    /// Returns whether keys changed.
+    /// Also skipped when the grant is classic and this device registered its ML-KEM key (a downgrade; another
+    /// device re-grants it). Returns whether keys changed.
     pub fn add_box(&self, store: &mut Store, ab: &AccountBox) -> Result<bool, KeysError> {
         if ab.generation() < self.box_generation() || ab.boxk() == self.box_public() {
             return Ok(false);
         }
-        let boxes = ab.open(&self.account, self.device_id, &self.device)?;
+        let require_hybrid = self.read(|s| s.pq_registered).unwrap_or(false);
+        if require_hybrid && ab.hybrid_for(self.device_id) == Some(false) {
+            return Ok(false);
+        }
+        let boxes = ab.open(&self.account, self.device_id, &self.device, require_hybrid)?;
         self.save_boxes(store, &boxes)?;
         self.write(|s| s.boxes.clone_from(&boxes));
         let parked = self.read(|s| s.parked.clone()).unwrap_or_default();
@@ -414,23 +463,32 @@ impl StoreKeyring {
         Ok(changed)
     }
 
-    /// The events that move this account to its current box key in `space`, or `None` when the space's log has it
-    /// already. A member also starts a new epoch, wrapped to every member and invitee at the box keys the log
-    /// names (its own new one included), so devices that hold only older box keys can't read what comes next. An
+    /// The events that move this account to its current box keys in `space`, or `None` when the space's log has
+    /// them already: a `SetBox` when the log names an older box key, and a `BindPq` when the log has no ML-KEM key
+    /// for the current one. A member also starts a new epoch, wrapped to every member and invitee at the box keys
+    /// the log names (its own new one included, hybrid where an ML-KEM key is bound), so devices that hold only
+    /// older box keys can't read what comes next, and the epoch whose key went out only in classic wraps ends. An
     /// invitee only moves its box.
     pub fn rekey_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
         let me = self.account.identity_public();
-        let boxk = self.box_public();
+        let to = self.box_recipient();
         let Some(mut log) = self.log(space) else { return Ok(None) };
         let member = log.member(&me);
         let current = member.or_else(|| log.invitation(&me));
         // Only forward: a log that names a box key this device doesn't hold is ahead of it.
-        if !current.is_some_and(|m| self.read(|s| self.older_box(s, m.boxk)).unwrap_or(false)) {
+        let older = current.is_some_and(|m| self.read(|s| self.older_box(s, m.boxk)).unwrap_or(false));
+        if !older && !self.read(|s| self.unbound_pq(s, &log)).unwrap_or(false) {
             return Ok(None);
         }
-        let set = log.sign(&self.account, Action::SetBox { boxk })?;
-        log.apply(set.clone())?;
-        let mut out = vec![KeyPayload::Member(set).to_bytes()?];
+        let mut out = Vec::new();
+        if older {
+            let set = log.sign(&self.account, Action::SetBox { boxk: to.boxk })?;
+            log.apply(set.clone())?;
+            out.push(KeyPayload::Member(set).to_bytes()?);
+        }
+        if let Some(bind) = self.bind_pq(&mut log, &to)? {
+            out.push(KeyPayload::Member(bind).to_bytes()?);
+        }
         if member.is_none() {
             return Ok(Some(out));
         }
@@ -438,11 +496,18 @@ impl StoreKeyring {
         let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
         log.apply(rotate.clone())?;
         out.push(KeyPayload::Member(rotate).to_bytes()?);
-        let key = EpochKey::generate(space, epoch)?;
-        for (identity, m) in log.members().chain(log.invited()) {
-            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
-        }
+        out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
         Ok(Some(out))
+    }
+
+    /// `key` wrapped to every member and invitee of `log`, at the box keys the log names.
+    fn wrap_to_all(&self, log: &Log, key: &EpochKey) -> Result<Vec<Vec<u8>>, KeysError> {
+        let mut out = Vec::new();
+        for (identity, _) in log.members().chain(log.invited()) {
+            let to = log.recipient(&identity).ok_or(KeysError::Membership("not a member"))?;
+            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, key, identity, &to)?).to_bytes()?);
+        }
+        Ok(out)
     }
 
     /// The certificates of this account's devices (`certs`, revoked ones included) that `space`'s key log doesn't
@@ -460,8 +525,8 @@ impl StoreKeyring {
         Ok(out)
     }
 
-    /// The spaces whose log names an older box key of this account than its current one (see
-    /// [`Self::rekey_events`]).
+    /// The spaces whose log names an older box key of this account than its current one, or the current one
+    /// without its ML-KEM key (see [`Self::rekey_events`]).
     pub fn stale_spaces(&self) -> Vec<SpaceId> {
         let me = self.account.identity_public();
         self.read(|s| {
@@ -469,6 +534,7 @@ impl StoreKeyring {
                 .iter()
                 .filter(|(_, log)| {
                     log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| self.older_box(s, m.boxk))
+                        || self.unbound_pq(s, log)
                 })
                 .map(|(space, _)| *space)
                 .collect()
@@ -510,17 +576,20 @@ impl StoreKeyring {
         Ok(KeyPayload::Device(self.cert(now_ms)).to_bytes()?)
     }
 
-    /// The events that start a new private space: the membership log's genesis (this account as admin), this
-    /// device's certificate, and a first epoch key wrapped to this account.
+    /// The events that start a new private space: the membership log's genesis (this account as admin) and the
+    /// binding of its ML-KEM key, this device's certificate, and a first epoch key wrapped (hybrid) to this account.
     pub fn create_events(&self, space: SpaceId, now_ms: u64) -> Result<Vec<Vec<u8>>, KeysError> {
-        let log = Log::genesis(space, &self.account)?;
+        let mut log = Log::genesis(space, &self.account)?;
+        let to = Recipient::hybrid(self.account.box_public(), self.account.pq_public().clone());
+        let mut out = vec![KeyPayload::Member(log.entries()[0].clone()).to_bytes()?];
+        if let Some(bind) = self.bind_pq(&mut log, &to)? {
+            out.push(KeyPayload::Member(bind).to_bytes()?);
+        }
         let key = EpochKey::generate(space, 0)?;
         let me = self.account.identity_public();
-        Ok(vec![
-            KeyPayload::Member(log.entries()[0].clone()).to_bytes()?,
-            self.device_event(now_ms)?,
-            KeyPayload::Epoch(SignedWrap::new(&self.account, &key, me, self.account.box_public())?).to_bytes()?,
-        ])
+        out.push(self.device_event(now_ms)?);
+        out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, me, &to)?).to_bytes()?);
+        Ok(out)
     }
 
     fn admin_log(&self, space: SpaceId) -> Result<Log, KeysError> {
@@ -540,7 +609,21 @@ impl StoreKeyring {
             return Err(KeysError::Membership("already a member"));
         }
         let entry = log.sign(&self.account, Action::Add { account: card.identity(), boxk: card.boxk(), role })?;
-        self.with_history(space, entry, card)
+        self.with_history(space, log, entry, card)
+    }
+
+    /// `entry` (adding or inviting the account of `card`), applied to `log`, then the entry that binds the card's
+    /// ML-KEM key, if it has one, so every key wrapped to the account from then on is hybrid.
+    fn entries_for(&self, log: &mut Log, entry: Entry, card: &AccountCard) -> Result<Vec<Vec<u8>>, KeysError> {
+        log.apply(entry.clone())?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
+        if let Some(pq) = card.pq() {
+            let bind = log
+                .sign(&self.account, Action::BindPq { account: card.identity(), boxk: card.boxk(), pq: pq.clone() })?;
+            log.apply(bind.clone())?;
+            out.push(KeyPayload::Member(bind).to_bytes()?);
+        }
+        Ok(out)
     }
 
     /// The events that invite the account of `card` with `role`: the log entry, then the space's keys wrapped to
@@ -560,39 +643,39 @@ impl StoreKeyring {
         }
         let entry = log.sign(&self.account, Action::Invite { account: card.identity(), boxk: card.boxk(), role })?;
         if history {
-            return self.with_history(space, entry, card);
+            return self.with_history(space, log, entry, card);
         }
         // No history: a new epoch starts with the invitation. Everyone in the space, and the invitee, gets its key;
         // the invitee gets no earlier one, so it opens nothing written before.
         let mut log = log;
-        log.apply(entry.clone())?;
+        let mut out = self.entries_for(&mut log, entry, card)?;
         let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
         let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
         log.apply(rotate.clone())?;
-        let key = EpochKey::generate(space, epoch)?;
-        let mut out = vec![KeyPayload::Member(entry).to_bytes()?, KeyPayload::Member(rotate).to_bytes()?];
-        for (identity, m) in log.members().chain(log.invited()) {
-            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
-        }
+        out.push(KeyPayload::Member(rotate).to_bytes()?);
+        out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
         Ok(out)
     }
 
-    /// `entry`, then every epoch key this device holds for the space wrapped to the account of `card`.
+    /// `entry` (and the binding of the card's ML-KEM key), then every epoch key this device holds for the space
+    /// wrapped to the account of `card`.
     fn with_history(
         &self,
         space: SpaceId,
-        entry: teisync_crypto::membership::Entry,
+        mut log: Log,
+        entry: Entry,
         card: &AccountCard,
     ) -> Result<Vec<Vec<u8>>, KeysError> {
-        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
         let keys: Vec<EpochKey> = self
             .read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
             .unwrap_or_default();
         if keys.is_empty() {
             return Err(KeysError::Membership("this device has no key for the space yet"));
         }
+        let mut out = self.entries_for(&mut log, entry, card)?;
+        let to = log.recipient(&card.identity()).ok_or(KeysError::Membership("not a member"))?;
         for k in &keys {
-            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, k, card.identity(), card.boxk())?).to_bytes()?);
+            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, k, card.identity(), &to)?).to_bytes()?);
         }
         Ok(out)
     }
@@ -644,12 +727,9 @@ impl StoreKeyring {
         let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
         let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
         log.apply(rotate.clone())?;
-        let key = EpochKey::generate(space, epoch)?;
         let mut out = vec![KeyPayload::Member(remove).to_bytes()?, KeyPayload::Member(rotate).to_bytes()?];
         // Open invitations get the new key too, so they read the space when they accept.
-        for (identity, m) in log.members().chain(log.invited()) {
-            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
-        }
+        out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
         Ok(out)
     }
 
@@ -770,9 +850,7 @@ impl StoreKeyring {
         log.apply(rotate.clone())?;
         let key = EpochKey::generate(space, epoch)?;
         let mut out = vec![KeyPayload::Member(rotate).to_bytes()?];
-        for (identity, m) in log.members().chain(log.invited()) {
-            out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, &key, identity, m.boxk)?).to_bytes()?);
-        }
+        out.extend(self.wrap_to_all(&log, &key)?);
         Ok(Some(out))
     }
 
@@ -877,6 +955,10 @@ impl StoreKeyring {
                 {
                     return None;
                 }
+                // The log bound an ML-KEM key to the box this is wrapped to: a classic wrap is a downgrade.
+                if !w.is_hybrid() && log.requires_hybrid(&w.to(), w.recipient()) {
+                    return None;
+                }
                 let key = if w.recipient() == self.account.box_public() {
                     w.open(&self.account).ok()?
                 } else if let Some(b) = st.boxes.iter().find(|b| b.public() == w.recipient()) {
@@ -941,7 +1023,7 @@ impl Keyring for StoreKeyring {
 
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic> {
         if device == self.device_id {
-            return Some(self.device.public().sign);
+            return Some(self.device.sign_public());
         }
         self.read(|s| s.devices.get(&(space, device)).copied()).flatten()
     }
@@ -1082,7 +1164,9 @@ mod tests {
         let old = d1.current(space).unwrap();
 
         // Alice isn't an admin: she moves her box and starts epoch 1 herself.
-        let ab = d1.rotate_box(&mut s1, &[(s2.device_id(), d2.device.public().boxk)]).unwrap();
+        let p2 = d2.device.public();
+        let ab = d1.rotate_box(&mut s1, &[(s2.device_id(), Recipient { boxk: p2.boxk, pq: p2.pq })]).unwrap();
+        assert_eq!(ab.hybrid_for(s2.device_id()), Some(true), "d2's certificate has an ML-KEM key");
         assert_eq!((ab.generation(), d1.box_generation()), (1, 1));
         assert_eq!(d1.card().unwrap().boxk(), ab.boxk());
         assert_eq!(d1.stale_spaces(), vec![space]);
@@ -1124,6 +1208,96 @@ mod tests {
         assert_eq!(again.current(space).unwrap().epoch, 2);
         let reopened = StoreKeyring::open(&mut s3, alice).unwrap();
         assert!(reopened.wants_box(), "the parked wraps are stored");
+    }
+
+    fn wraps_in(events: &[Vec<u8>]) -> Vec<SignedWrap> {
+        events
+            .iter()
+            .filter_map(|e| match KeyPayload::from_bytes(e) {
+                Ok(KeyPayload::Epoch(w)) => Some(w),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixed_spaces_wrap_hybrid_where_they_can_and_refuse_downgrades() {
+        // Alice (admin) and Bob publish ML-KEM keys; Carol's card is format 1 (no ML-KEM key yet).
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol_keys = Arc::new(AccountKeys::generate().unwrap());
+        let carol = StoreKeyring::open(&mut sc, carol_keys.clone()).unwrap();
+        let carol_card = AccountCard::with_box(&carol_keys, &Recipient::classic(carol_keys.box_public())).unwrap();
+        assert_eq!(carol_card.version(), 1);
+        let (b, c) = (bob.account().identity_public(), carol_keys.identity_public());
+        let space = SpaceId::new_v7(1);
+
+        let mut all = alice.create_events(space, 1).unwrap();
+        assert!(wraps_in(&all).iter().all(SignedWrap::is_hybrid), "the creator's own wrap is hybrid");
+        let mut at = feed(&alice, &mut sa, space, &all, 0);
+        for card in [bob.card().unwrap(), carol_card] {
+            let add = alice.add_events(space, &card, 2).unwrap();
+            at = feed(&alice, &mut sa, space, &add, at);
+            all.extend(add);
+        }
+        let ws = wraps_in(&all);
+        assert!(ws.iter().find(|w| w.to() == b).unwrap().is_hybrid());
+        assert!(!ws.iter().find(|w| w.to() == c).unwrap().is_hybrid(), "classic until Carol publishes one");
+        let mut seq = at;
+        for (k, st) in [(&bob, &mut sb), (&carol, &mut sc)] {
+            feed(k, st, space, &all, 0);
+        }
+        for k in [&alice, &bob, &carol] {
+            assert_eq!(k.current(space).unwrap().epoch, 0, "everyone reads, old and new");
+        }
+        let log = alice.log(space).unwrap();
+        assert!(log.requires_hybrid(&b, bob.box_public()) && !log.requires_hybrid(&c, carol.box_public()));
+
+        // Carol's device upgrades: it binds her ML-KEM key and starts an epoch whose key goes out hybrid to all.
+        assert_eq!((alice.stale_spaces(), bob.stale_spaces(), carol.stale_spaces()), (vec![], vec![], vec![space]));
+        let up = carol.rekey_events(space).unwrap().unwrap();
+        assert!(wraps_in(&up).iter().all(SignedWrap::is_hybrid) && wraps_in(&up).len() == 3);
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb), (&carol, &mut sc)] {
+            feed(k, st, space, &up, seq);
+            assert_eq!(k.current(space).unwrap().epoch, 1);
+        }
+        seq += up.len() as u64;
+        assert!(carol.stale_spaces().is_empty() && carol.rekey_events(space).unwrap().is_none());
+        assert_eq!(carol.current(space).unwrap().secret(), alice.current(space).unwrap().secret());
+        // Carol still opens the epoch whose key reached her classic.
+        assert!(carol.epoch(space, 0).is_some());
+
+        // A classic wrap to a box with a bound ML-KEM key is a downgrade: skipped, though it would open.
+        let key = EpochKey::generate(space, 1).unwrap();
+        let classic = SignedWrap::new(alice.account(), &key, c, &Recipient::classic(carol.box_public())).unwrap();
+        let before = carol.current(space).unwrap();
+        assert!(!carol.receive(&mut sc, space, Seq(seq + 1), &KeyPayload::Epoch(classic).to_bytes().unwrap()).unwrap());
+        assert_eq!(carol.current(space).unwrap().secret(), before.secret());
+        // A hybrid wrap to someone else (the wrong recipient) is skipped too.
+        let to_bob = SignedWrap::new(alice.account(), &key, b, &log.recipient(&b).unwrap()).unwrap();
+        assert!(!carol.receive(&mut sc, space, Seq(seq + 2), &KeyPayload::Epoch(to_bob).to_bytes().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_device_that_registered_its_ml_kem_key_refuses_a_classic_grant() {
+        let (mut s1, mut s2) = (store(), store());
+        let alice = Arc::new(AccountKeys::generate().unwrap());
+        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        let d2 = StoreKeyring::open(&mut s2, alice).unwrap();
+        let p2 = d2.device.public();
+        // A box made from a stale (format-1) certificate of d2: classic grant.
+        let ab = d1.rotate_box(&mut s1, &[(s2.device_id(), Recipient::classic(p2.boxk))]).unwrap();
+        d2.set_pq_registered(&mut s2).unwrap();
+        d2.add_box(&mut s2, &ab).unwrap();
+        assert_eq!(d2.box_generation(), 0, "refused");
+        let again = StoreKeyring::open(&mut s2, Arc::new(AccountKeys::from_root(d2.account().root().clone()))).unwrap();
+        again.add_box(&mut s2, &ab).unwrap();
+        assert_eq!(again.box_generation(), 0, "the flag survives a restart");
+        // Re-granted from its current certificate: hybrid, and taken.
+        let ab = d1.account_box(&[(s2.device_id(), Recipient { boxk: p2.boxk, pq: p2.pq })]).unwrap().unwrap();
+        d2.add_box(&mut s2, &ab).unwrap();
+        assert_eq!((d2.box_generation(), d2.box_public()), (1, d1.box_public()));
     }
 
     #[test]
@@ -1351,7 +1525,7 @@ mod tests {
                 &mallory,
                 &EpochKey::generate(space, 1).unwrap(),
                 alice.account().identity_public(),
-                alice.account().box_public(),
+                &alice.box_recipient(),
             )
             .unwrap(),
         );

@@ -79,6 +79,7 @@ pub use transport::WsTransport;
 /// Events [`Client::changes`] and [`Client::ephemeral`] keep for each receiver that hasn't read them. A receiver
 /// further behind gets `RecvError::Lagged` and goes on from the oldest kept; with no receivers nothing is kept.
 pub const EVENT_BUFFER: usize = 256;
+
 pub use transport::{BoxFuture, Link, Transport};
 
 /// Message franking (design §7.6): a sender writes a fresh [`franking::opening_key`] into the encrypted record and

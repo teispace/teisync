@@ -28,7 +28,9 @@ fn key_events_apply_in_order_and_gaps_pull() {
     let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
     let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
     let space = SpaceId::new_v7(1);
+    // Genesis, the binding of the creator's ML-KEM key, its device certificate, and the first epoch key.
     let events = ring.create_events(space, 1).unwrap();
+    assert_eq!(events.len(), 4);
     let mut step = |store: &mut Store, ev| engine.handle(store, 0, ev).unwrap();
     step(&mut store, Event::Start);
     step(&mut store, Event::Connected);
@@ -45,7 +47,7 @@ fn key_events_apply_in_order_and_gaps_pull() {
     let a = step(&mut store, Event::Received(Incoming::KeyPoke { space, seq: Seq(4) }));
     assert_eq!(sent(&a), vec![Outgoing::PullKeys { space, after: Seq::ZERO }]);
     // A live event that follows seq 3 can't apply yet (and the pull is already out).
-    let live = Incoming::KeyEvent { space, seq: Seq(5), prev: Seq(3), payload: events[2].clone() };
+    let live = Incoming::KeyEvent { space, seq: Seq(5), prev: Seq(3), payload: events[3].clone() };
     assert_eq!(sent(&step(&mut store, Event::Received(live))), NONE);
     assert_eq!(ring.key_cursor(space), Some(Seq::ZERO));
 
@@ -65,7 +67,7 @@ fn key_events_apply_in_order_and_gaps_pull() {
 
     let out = step(
         &mut store,
-        Event::Received(Incoming::KeyEvent { space, seq: Seq(5), prev: Seq(3), payload: events[2].clone() }),
+        Event::Received(Incoming::KeyEvent { space, seq: Seq(5), prev: Seq(3), payload: events[3].clone() }),
     );
     assert_eq!(sent(&out), NONE);
     step(&mut store, Event::Received(Incoming::KeyEvent { space, seq: Seq(5), prev: Seq(5), payload: vec![] }));
