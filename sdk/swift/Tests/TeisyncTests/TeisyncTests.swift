@@ -438,4 +438,24 @@ final class TeisyncTests: XCTestCase {
         }
         client.close()
     }
+
+    func testPinUnpinAndOffload() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let note = try await client.write(space: space, [.create("note", ["body": .text("keep")])]).created[0]
+        try await client.pin(space: space, collection: "note", id: note)
+        let pinned = try await client.pinned(space: space)
+        XCTAssertEqual(pinned.map(\.collection), ["note"])
+        XCTAssertEqual(pinned.map(\.id), [note])
+        try await client.unpin(space: space, collection: "note", id: note)
+        let none = try await client.pinned(space: space)
+        XCTAssertTrue(none.isEmpty)
+        do {
+            _ = try await client.offload(.text("not a file"))
+            XCTFail("expected invalid")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        client.close()
+    }
 }

@@ -37,8 +37,11 @@ import com.teispace.teisync.proto.client.v1.LinkRequestsReply
 import com.teispace.teisync.proto.client.v1.ListReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
+import com.teispace.teisync.proto.client.v1.OffloadReply
 import com.teispace.teisync.proto.client.v1.OpenReply
 import com.teispace.teisync.proto.client.v1.PendingReply
+import com.teispace.teisync.proto.client.v1.PinnedRecord
+import com.teispace.teisync.proto.client.v1.PinnedReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
@@ -96,10 +99,13 @@ import com.teispace.teisync.proto.client.v1.linkRequestsRequest
 import com.teispace.teisync.proto.client.v1.listRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
+import com.teispace.teisync.proto.client.v1.offloadRequest
 import com.teispace.teisync.proto.client.v1.openRequest
 import com.teispace.teisync.proto.client.v1.openSealedRequest
 import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
+import com.teispace.teisync.proto.client.v1.pinRequest
+import com.teispace.teisync.proto.client.v1.pinnedRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
 import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.readSeriesRequest
@@ -136,6 +142,7 @@ import com.teispace.teisync.proto.client.v1.startRequest
 import com.teispace.teisync.proto.client.v1.statusRequest
 import com.teispace.teisync.proto.client.v1.stopRequest
 import com.teispace.teisync.proto.client.v1.subscribeRequest
+import com.teispace.teisync.proto.client.v1.unpinRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
@@ -797,6 +804,39 @@ public class TeisyncClient(
         }
         call(Method.METHOD_FETCH_TO_PATH, request)
     }
+
+    /**
+     * Frees the space a file (a `blob` field's value) takes on this device: its cached copy goes, and [fetch]
+     * downloads it again. Returns the bytes freed (0 for a file kept inside its record, or not cached). Throws
+     * `INVALID` for a file that hasn't uploaded yet: this device holds its only copy.
+     */
+    public suspend fun offload(value: Value): Long =
+        OffloadReply.parseFrom(call(Method.METHOD_OFFLOAD, offloadRequest { this.value = value })).freed
+
+    /**
+     * Pins a record for offline use: time never evicts it from this device (a feed window's TTL, a stream's `since`
+     * window). Losing access to its space still takes it away.
+     */
+    public suspend fun pin(space: ByteString, collection: String, id: ByteString) {
+        call(Method.METHOD_PIN, pinRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        })
+    }
+
+    /** Unpins a record; if time would have evicted it already, it goes now. */
+    public suspend fun unpin(space: ByteString, collection: String, id: ByteString) {
+        call(Method.METHOD_UNPIN, unpinRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        })
+    }
+
+    /** The records pinned in [space], by collection then id. */
+    public suspend fun pinned(space: ByteString): List<PinnedRecord> =
+        PinnedReply.parseFrom(call(Method.METHOD_PINNED, pinnedRequest { this.space = space })).recordsList
 
     /**
      * Says that [space] no longer needs a file (a `blob` field's value): call it when the record holding it is

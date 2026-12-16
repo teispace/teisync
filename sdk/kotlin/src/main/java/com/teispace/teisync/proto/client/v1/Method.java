@@ -682,6 +682,38 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   METHOD_PASSKEY_REF(82),
+  /**
+   * <pre>
+   * PinRequest -&gt; PinReply. Time never evicts the record from this device. Local.
+   * </pre>
+   *
+   * <code>METHOD_PIN = 98;</code>
+   */
+  METHOD_PIN(98),
+  /**
+   * <pre>
+   * UnpinRequest -&gt; UnpinReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNPIN = 99;</code>
+   */
+  METHOD_UNPIN(99),
+  /**
+   * <pre>
+   * PinnedRequest -&gt; PinnedReply. The records pinned in a space. Local.
+   * </pre>
+   *
+   * <code>METHOD_PINNED = 100;</code>
+   */
+  METHOD_PINNED(100),
+  /**
+   * <pre>
+   * OffloadRequest -&gt; OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+   * </pre>
+   *
+   * <code>METHOD_OFFLOAD = 101;</code>
+   */
+  METHOD_OFFLOAD(101),
   UNRECOGNIZED(-1),
   ;
 
@@ -1351,6 +1383,38 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   public static final int METHOD_PASSKEY_REF_VALUE = 82;
+  /**
+   * <pre>
+   * PinRequest -&gt; PinReply. Time never evicts the record from this device. Local.
+   * </pre>
+   *
+   * <code>METHOD_PIN = 98;</code>
+   */
+  public static final int METHOD_PIN_VALUE = 98;
+  /**
+   * <pre>
+   * UnpinRequest -&gt; UnpinReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNPIN = 99;</code>
+   */
+  public static final int METHOD_UNPIN_VALUE = 99;
+  /**
+   * <pre>
+   * PinnedRequest -&gt; PinnedReply. The records pinned in a space. Local.
+   * </pre>
+   *
+   * <code>METHOD_PINNED = 100;</code>
+   */
+  public static final int METHOD_PINNED_VALUE = 100;
+  /**
+   * <pre>
+   * OffloadRequest -&gt; OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+   * </pre>
+   *
+   * <code>METHOD_OFFLOAD = 101;</code>
+   */
+  public static final int METHOD_OFFLOAD_VALUE = 101;
 
 
   @java.lang.Override
@@ -1456,6 +1520,10 @@ public enum Method
       case 80: return METHOD_RECOVER_WITH_PASSKEY;
       case 81: return METHOD_PASSKEY_PRF_INPUT;
       case 82: return METHOD_PASSKEY_REF;
+      case 98: return METHOD_PIN;
+      case 99: return METHOD_UNPIN;
+      case 100: return METHOD_PINNED;
+      case 101: return METHOD_OFFLOAD;
       default: return null;
     }
   }

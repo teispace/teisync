@@ -502,6 +502,33 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 client.attach_path(space, std::path::Path::new(&r.path), mode, &r.media_type, r.name).map_err(sdk)?;
             pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
         }
+        Ok(Method::Pin) => {
+            let r: pb::PinRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            client.pin(space, &r.collection, id).map_err(sdk)?;
+            pb::PinReply {}.encode_to_vec()
+        }
+        Ok(Method::Unpin) => {
+            let r: pb::UnpinRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            client.unpin(space, &r.collection, id).map_err(sdk)?;
+            pb::UnpinReply {}.encode_to_vec()
+        }
+        Ok(Method::Pinned) => {
+            let r: pb::PinnedRequest = decode(req)?;
+            let records = client
+                .pinned(convert::space(&r.space)?)
+                .map_err(sdk)?
+                .into_iter()
+                .map(|(collection, id)| pb::PinnedRecord { collection, id: id.as_bytes().to_vec() })
+                .collect();
+            pb::PinnedReply { records }.encode_to_vec()
+        }
+        Ok(Method::Offload) => {
+            let r: pb::OffloadRequest = decode(req)?;
+            let freed = client.offload(&convert::value(r.value)?).map_err(sdk)?;
+            pb::OffloadReply { freed }.encode_to_vec()
+        }
         Ok(Method::ReleaseFile) => {
             let r: pb::ReleaseFileRequest = decode(req)?;
             let (space, value) = (convert::space(&r.space)?, convert::value(r.value)?);

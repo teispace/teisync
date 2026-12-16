@@ -298,7 +298,10 @@ range, so the server tells a too-old client to update rather than letting it cor
   `on_demand` collections, feeds, one post's comments.
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
-  leaves.
+  leaves with time: `pin(space, collection, id)` (kept in `_ts_pin`) keeps a record through the window TTL, a
+  stream's `since` window and the TTL of an own write in a sync-rule space, until `unpin`, which evicts it at once
+  if its time has passed. A pin never keeps what the account can no longer read (a bucket or space let go of), nor
+  a record the server emptied from Trash.
 
 #### 6.3.1 Sync rules (partial replication)
 
@@ -1176,6 +1179,9 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   conditions don't allow wait without waking the device; releases are tiny and always go. Downloads happen when
   the app asks. Hosts that move bytes themselves (URLSession background sessions, WorkManager) can do so later
   without changing this state.
+- **Offload.** `offload(value)` drops this device's cached copy of a file and returns the bytes freed; `fetch`
+  downloads it again when it is opened. A file still waiting to upload is refused, since its staged copy is the
+  only one.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
