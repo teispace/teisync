@@ -64,6 +64,9 @@ const ENGINE_DDL: &[&str] = &[
     // Spaces that live only on this device (design §8b, local-only data): nothing written in them syncs.
     "CREATE TABLE IF NOT EXISTS _ts_local_space (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, \
      created_ms INTEGER NOT NULL) WITHOUT ROWID",
+    // Fields marked `local = true`: their merge state, kept on this device across merges and rebuilds.
+    "CREATE TABLE IF NOT EXISTS _ts_local_field (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     tag INTEGER NOT NULL, state BLOB NOT NULL, PRIMARY KEY (space, coll, id, tag)) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",

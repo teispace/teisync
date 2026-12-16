@@ -139,13 +139,14 @@ impl Store {
                 "series chunks are written alone: one series per write, no other ops".into(),
             ));
         }
-        // Local-only data is applied above and never enters the outbox: a local space keeps everything, and a
-        // `sync = false` collection keeps its ops.
+        // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
+        // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
+        local::save_local_fields(&tx, &self.schema, space, &ops)?;
         if local::is_local_space(&tx, space)? {
             ops.clear();
             mutation = None;
         } else {
-            ops.retain(|op| local::syncs(&self.schema, op));
+            ops = ops.into_iter().filter_map(|op| local::synced(&self.schema, op)).collect();
         }
         if ops.is_empty() && mutation.is_none() {
             save_clock(&tx, &self.clock)?;
@@ -687,6 +688,7 @@ pub(crate) fn rebuild_records(
         for cs in pending {
             rec.apply_change(cs, &kind_of, policy);
         }
+        local::overlay_local_fields(conn, space, &mut rec)?;
         flush_visible(conn, schema, space, &rec)?;
         tags.record(space, coll, id);
     }

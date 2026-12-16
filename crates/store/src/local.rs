@@ -4,11 +4,11 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{ChangeId, CollectionId, RecordId, SpaceId};
+use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId};
 use teisync_merge::{ChangeSet, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
-use crate::codec::dec;
+use crate::codec::{dec, enc};
 use crate::sql::Cached;
 use crate::store::{flush_visible, load_visible};
 use crate::{ChangeTags, Store, StoreError};
@@ -42,10 +42,62 @@ pub(crate) fn is_local_space(conn: &Connection, space: SpaceId) -> Result<bool, 
     Ok(conn.row("SELECT 1 FROM _ts_local_space WHERE space = ?1", [space.as_bytes()], |_| Ok(())).optional()?.is_some())
 }
 
-/// Whether an op's collection syncs. Collections this schema doesn't know sync (a newer schema's data passes
+/// What of an op syncs: `None` when nothing (a `sync = false` collection, a `local = true` field); a create
+/// without its local fields. Collections and fields this schema doesn't know sync (a newer schema's data passes
 /// through).
-pub(crate) fn syncs(schema: &Schema, op: &Op) -> bool {
-    schema.by_id(op.collection()).is_none_or(|c| c.sync)
+pub(crate) fn synced(schema: &Schema, op: Op) -> Option<Op> {
+    let Some(c) = schema.by_id(op.collection()) else { return Some(op) };
+    let local = |t: FieldTag| c.field_by_tag(t).is_some_and(|f| f.local);
+    match op {
+        _ if !c.sync => None,
+        Op::Create { coll, rec, fields } => {
+            Some(Op::Create { coll, rec, fields: fields.into_iter().filter(|(t, _)| !local(*t)).collect() })
+        }
+        op if op.tag().is_some_and(local) => None,
+        op => Some(op),
+    }
+}
+
+/// Keeps the merge state of the local fields `ops` wrote, as they now stand in the visible records, so a rebuild
+/// from the confirmed base (which never has them) puts them back.
+pub(crate) fn save_local_fields(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    ops: &[Op],
+) -> Result<(), StoreError> {
+    let mut touched: BTreeSet<(CollectionId, RecordId, FieldTag)> = BTreeSet::new();
+    for op in ops {
+        let (Some(c), Some(id)) = (schema.by_id(op.collection()), op.record()) else { continue };
+        let tags: Vec<FieldTag> = match op {
+            Op::Create { fields, .. } => fields.iter().map(|(t, _)| *t).collect(),
+            _ => op.tag().into_iter().collect(),
+        };
+        touched.extend(tags.into_iter().filter(|t| c.field_by_tag(*t).is_some_and(|f| f.local)).map(|t| (c.id, id, t)));
+    }
+    for (coll, id, tag) in touched {
+        let Some(rec) = load_visible(conn, schema, space, coll, id)? else { continue };
+        let Some(state) = rec.fields.get(&tag) else { continue };
+        conn.exec(
+            "INSERT OR REPLACE INTO _ts_local_field (space, coll, id, tag, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![space.as_bytes(), coll.0, id.as_bytes(), tag.0, enc(state)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// Puts a record's local fields back after it was rebuilt from the confirmed base.
+pub(crate) fn overlay_local_fields(conn: &Connection, space: SpaceId, rec: &mut Record) -> Result<(), StoreError> {
+    let mut st =
+        conn.prepare_cached("SELECT tag, state FROM _ts_local_field WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
+    let rows = st.query_map(params![space.as_bytes(), rec.coll.0, rec.id.as_bytes()], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (tag, state) = row?;
+        rec.fields.insert(FieldTag(tag), dec(&state)?);
+    }
+    Ok(())
 }
 
 /// A record or a kv entry, by space and collection.
@@ -109,7 +161,7 @@ impl Store {
                 tags.record(space, c.id, id);
             }
         }
-        for t in ["_ts_kv", "_ts_base", "_ts_series", "_ts_series_deleted", "_ts_local_space"] {
+        for t in ["_ts_kv", "_ts_base", "_ts_series", "_ts_series_deleted", "_ts_local_field", "_ts_local_space"] {
             tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
         }
         tx.commit()?;

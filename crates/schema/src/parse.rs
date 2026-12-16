@@ -123,6 +123,8 @@ struct RawField {
     retired: bool,
     #[serde(default)]
     franking: bool,
+    #[serde(default)]
+    local: bool,
 }
 
 fn default_sync() -> bool {
@@ -526,6 +528,9 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
     if rf.franking && ty != FieldType::Bytes {
         return Err(bad(format!("field `{at}`: a franking field holds the 32-byte commitment: type `bytes`")));
     }
+    if rf.local && (rf.franking || rf.exposed.is_some() || upload.is_some()) {
+        return Err(bad(format!("field `{at}`: a local field is never uploaded: no franking, exposed or blob")));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -537,6 +542,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         variants: rf.variants.clone(),
         retired: rf.retired,
         franking: rf.franking,
+        local: rf.local,
     })
 }
 
@@ -805,6 +811,24 @@ colour="red""#,
                      kind = \"append\"\nparent = \"ride\"";
         assert!(Schema::from_toml(mixed).is_err());
         assert!(Schema::from_toml(&format!("{mixed}\nsync = false")).is_ok());
+    }
+
+    #[test]
+    fn a_local_field_is_never_uploaded() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.memo]\nid = 1\nfields = { cursor = { tag = 1, type = \"i64\", local = true }, \
+             text = { tag = 2, type = \"text\" } }",
+        )
+        .unwrap();
+        assert!(s.collections["memo"].fields["cursor"].local);
+        assert!(!s.collections["memo"].fields["text"].local);
+        for bad in [
+            "c = { tag = 1, type = \"bytes\", local = true, franking = true }",
+            "c = { tag = 1, type = \"text\", local = true, exposed = \"day_bucket\" }",
+            "c = { tag = 1, type = \"blob\", local = true }",
+        ] {
+            assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
+        }
     }
 
     #[test]

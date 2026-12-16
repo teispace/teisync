@@ -163,6 +163,9 @@ pub struct Field {
     /// Bytes fields: holds the message franking commitment (design §7.6). In a private space, a change that
     /// writes it carries the record and the commitment in its sealed header, for the server to tag.
     pub franking: bool,
+    /// Device-only (`local = true`): written and read like any field, never uploaded, and kept on this device
+    /// across merges (in a side table).
+    pub local: bool,
 }
 
 /// One collection.

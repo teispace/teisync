@@ -10,20 +10,6 @@ use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
 use crate::CoreError;
 
 /// The field an op touches, if it names one.
-fn tag(op: &Op) -> Option<FieldTag> {
-    match op {
-        Op::Set { tag, .. }
-        | Op::Resolve { tag, .. }
-        | Op::Add { tag, .. }
-        | Op::SetAdd { tag, .. }
-        | Op::SetRemove { tag, .. }
-        | Op::Put { tag, .. }
-        | Op::Del { tag, .. }
-        | Op::Text { tag, .. } => Some(*tag),
-        _ => None,
-    }
-}
-
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
 /// series and nothing more, and their points must read back.
@@ -36,6 +22,13 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
             .ok_or_else(|| (ErrorKind::Invalid, format!("unknown collection {}", op.collection().0)))?;
         if !coll.sync {
             return invalid(format!("collection {} stays on devices (sync = false)", coll.name));
+        }
+        let mut written = op.tag().into_iter().chain(match op {
+            Op::Create { fields, .. } => fields.iter().map(|(t, _)| *t).collect(),
+            _ => Vec::new(),
+        });
+        if let Some(f) = written.find_map(|t| coll.field_by_tag(t).filter(|f| f.local)) {
+            return invalid(format!("field {}.{} stays on devices (local = true)", coll.name, f.name));
         }
         let series = coll.kind == CollectionKind::Append && coll.parent.is_some();
         let fits = match op {
@@ -56,7 +49,7 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
                 return invalid(format!("a chunk of {}: {e}", coll.name));
             }
         }
-        let mut tags: Vec<FieldTag> = tag(op).into_iter().collect();
+        let mut tags: Vec<FieldTag> = op.tag().into_iter().collect();
         if let Op::Create { fields, .. } = op {
             tags.extend(fields.iter().map(|(t, _)| *t));
         }
