@@ -320,3 +320,67 @@ pub(crate) fn local_change(schema: &Schema, c: &ChangeSet) -> pb::LocalChange {
         kv,
     }
 }
+
+/// A copy filter: exactly one of `pending`, `changes` and `space`.
+pub(crate) fn copy_filter(r: &pb::CopyToLocalRequest) -> Result<teisync::CopyFilter, Fail> {
+    match (r.pending, r.changes.is_empty(), r.space.is_empty()) {
+        (true, true, true) => Ok(teisync::CopyFilter::Pending),
+        (false, false, true) => {
+            Ok(teisync::CopyFilter::Changes(r.changes.iter().map(|c| change(c)).collect::<Result<_, _>>()?))
+        }
+        (false, true, false) => Ok(teisync::CopyFilter::Space(space(&r.space)?)),
+        _ => Err(invalid("give exactly one of pending, changes and space")),
+    }
+}
+
+/// What an import wrote.
+pub(crate) fn imported(i: teisync::Imported) -> pb::ImportLocalReply {
+    pb::ImportLocalReply {
+        records: i.records as u64,
+        entries: i.entries as u64,
+        chunks: i.chunks as u64,
+        duplicates: i
+            .duplicates
+            .into_iter()
+            .map(|d| pb::Duplicate {
+                collection: d.collection,
+                imported: d.imported.as_bytes().to_vec(),
+                existing: d.existing.as_bytes().to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// One history entry.
+pub(crate) fn history_entry(e: teisync::HistoryEntry) -> pb::HistoryEntry {
+    pb::HistoryEntry {
+        change: e.change_id.as_bytes().to_vec(),
+        device: e.device.as_bytes().to_vec(),
+        hlc: e.hlc.as_u64(),
+        created: e.created,
+        deleted: e.deleted == Some(true),
+        restored: e.deleted == Some(false),
+        fields: e
+            .fields
+            .into_iter()
+            .map(|f| pb::FieldChange {
+                field: f.field,
+                before: (f.before != Value::Null).then(|| f.before.into()),
+                after: (f.after != Value::Null).then(|| f.after.into()),
+            })
+            .collect(),
+    }
+}
+
+/// What an undo did.
+pub(crate) fn undone(u: teisync::Undone) -> pb::UndoReply {
+    pb::UndoReply {
+        change: change_id(u.change),
+        space: u.space.filter(|_| u.change.is_some()).map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+        skipped: u
+            .skipped
+            .into_iter()
+            .map(|(collection, id, field)| pb::SkippedField { collection, id: id.as_bytes().to_vec(), field })
+            .collect(),
+    }
+}

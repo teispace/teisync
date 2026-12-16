@@ -66,6 +66,7 @@ macro_rules! remote_methods {
             | Method::RevokeDevice
             | Method::FileUsage
             | Method::Flush
+            | Method::ExportTo
     };
 }
 
@@ -138,6 +139,17 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::Flush => {
             let timeout = std::time::Duration::from_millis(decode::<pb::FlushRequest>(req)?.timeout_ms);
             convert::unsynced(client.flush(timeout).await.map_err(sdk)?).encode_to_vec()
+        }
+        Method::ExportTo => {
+            let r: pb::ExportToRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let out = client.export_to(space, std::path::Path::new(&r.path)).await.map_err(sdk)?;
+            pb::ExportToReply {
+                items: out.items as u64,
+                files: out.files as u64,
+                missing_files: out.missing_files as u64,
+            }
+            .encode_to_vec()
         }
         Method::FileUsage => {
             let r: pb::FileUsageRequest = decode(req)?;
@@ -571,6 +583,69 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             decode::<pb::WipeRequest>(req)?;
             client.wipe().map_err(sdk)?;
             pb::WipeReply {}.encode_to_vec()
+        }
+        Ok(Method::CreateLocalSpace) => {
+            let r: pb::CreateLocalSpaceRequest = decode(req)?;
+            let space = client.create_local_space(&r.kind).map_err(sdk)?;
+            pb::CreateLocalSpaceReply { space: space.as_bytes().to_vec() }.encode_to_vec()
+        }
+        Ok(Method::LocalSpaces) => {
+            decode::<pb::LocalSpacesRequest>(req)?;
+            let spaces = client.local_spaces().map_err(sdk)?;
+            pb::LocalSpacesReply {
+                spaces: spaces
+                    .into_iter()
+                    .map(|l| pb::LocalSpace {
+                        space: l.space.as_bytes().to_vec(),
+                        kind: l.kind,
+                        created_ms: l.created_ms,
+                    })
+                    .collect(),
+            }
+            .encode_to_vec()
+        }
+        Ok(Method::DeleteLocalSpace) => {
+            let space = convert::space(&decode::<pb::DeleteLocalSpaceRequest>(req)?.space)?;
+            client.delete_local_space(space).map_err(sdk)?;
+            pb::DeleteLocalSpaceReply {}.encode_to_vec()
+        }
+        Ok(Method::CopyToLocal) => {
+            let r: pb::CopyToLocalRequest = decode(req)?;
+            let target = convert::space(&r.target)?;
+            let filter = convert::copy_filter(&r)?;
+            let copied = client.copy_to_local(target, &filter).map_err(sdk)?;
+            pb::CopyToLocalReply { copied: copied as u64 }.encode_to_vec()
+        }
+        Ok(Method::ImportLocal) => {
+            let r: pb::ImportLocalRequest = decode(req)?;
+            let out = client.import_local(convert::space(&r.from)?, convert::space(&r.into)?).map_err(sdk)?;
+            convert::imported(out).encode_to_vec()
+        }
+        Ok(Method::ImportFrom) => {
+            let r: pb::ImportFromRequest = decode(req)?;
+            let space = client.import_from(std::path::Path::new(&r.path)).map_err(sdk)?;
+            pb::ImportFromReply { space: space.as_bytes().to_vec() }.encode_to_vec()
+        }
+        Ok(Method::History) => {
+            let r: pb::HistoryRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            let entries = client.history(space, &r.collection, id).map_err(sdk)?;
+            pb::HistoryReply { entries: entries.into_iter().map(convert::history_entry).collect() }.encode_to_vec()
+        }
+        Ok(Method::Undo) => {
+            let change = convert::change(&decode::<pb::UndoRequest>(req)?.change)?;
+            convert::undone(client.undo(change).map_err(sdk)?).encode_to_vec()
+        }
+        Ok(Method::Trash) => {
+            let space = convert::space(&decode::<pb::TrashRequest>(req)?.space)?;
+            let rows = client.trash(space).map_err(sdk)?;
+            pb::TrashReply {
+                rows: rows
+                    .into_iter()
+                    .map(|(collection, r)| pb::TrashedRow { collection, row: Some(convert::row(r)) })
+                    .collect(),
+            }
+            .encode_to_vec()
         }
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;

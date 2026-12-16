@@ -94,6 +94,16 @@ fn method_ids_are_frozen() {
         (Method::Unsynced, 84),
         (Method::DiscardPending, 85),
         (Method::Wipe, 86),
+        (Method::CreateLocalSpace, 87),
+        (Method::LocalSpaces, 88),
+        (Method::DeleteLocalSpace, 89),
+        (Method::CopyToLocal, 90),
+        (Method::ImportLocal, 91),
+        (Method::ExportTo, 92),
+        (Method::ImportFrom, 93),
+        (Method::History, 94),
+        (Method::Undo, 95),
+        (Method::Trash, 96),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

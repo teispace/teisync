@@ -31,6 +31,7 @@ private val schema = """
     version = 1
     [collections.note]
     id = 1
+    history_days = 30
     fields = { body = { tag = 1, type = "text" } }
     [collections.prefs]
     id = 2
@@ -532,6 +533,53 @@ class TeisyncClientTest {
             client.wipe()
             assertNull(client.get(space, "note", two))
             assertTrue(client.unsynced().isEmpty)
+        }
+    }
+
+    @Test
+    fun localSpacesHistoryUndoTrashAndExport() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val note = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("draft"))))).getCreated(0)
+
+            // A local space keeps a copy of what is pending, and imports into an account space.
+            val guest = client.createLocalSpace("guest")
+            assertEquals(listOf("guest"), client.localSpaces().map { it.kind })
+            assertEquals(1L, client.copyToLocal(guest, pending = true))
+            assertTrue(client.get(guest, "note", note) != null)
+            assertInvalid { client.copyToLocal(guest, pending = true, space = space) }
+            val account = newSpace()
+            assertEquals(1L, client.importLocal(guest, account).records)
+            assertTrue(client.get(account, "note", note) != null)
+            client.deleteLocalSpace(guest)
+            assertEquals(0, client.localSpaces().size)
+
+            // History and undo.
+            val edit = client.write(space, listOf(Ops.set("note", note, "body", Values.text("final")))).changeId
+            val history = client.history(space, "note", note)
+            assertEquals(2, history.size)
+            assertEquals(edit, history[0].change)
+            assertEquals("body", history[0].getFields(0).field)
+            assertTrue(history[1].created)
+            val undone = client.undo(edit)
+            assertEquals(16, undone.change.size())
+            assertEquals(0, undone.skippedCount)
+            assertEquals(Values.text("draft"), client.get(space, "note", note)!!.fieldsMap["body"])
+
+            // Trash.
+            val gone = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("gone"))))).getCreated(0)
+            client.write(space, listOf(Ops.delete("note", gone)))
+            val trash = client.trash(space)
+            assertEquals(listOf("note"), trash.map { it.collection })
+            assertEquals(gone, trash[0].row.id)
+
+            // Export to a zip, and back into a new local space.
+            val zip = File(createTempDirectory("teisync-export").toFile(), "notes.zip")
+            val out = client.exportTo(space, zip.path)
+            assertEquals(1L, out.items)
+            val back = client.importFrom(zip.path)
+            assertEquals(Values.text("draft"), client.get(back, "note", note)!!.fieldsMap["body"])
+            zip.parentFile.deleteRecursively()
         }
     }
 }

@@ -194,6 +194,26 @@ enum Method {
   METHOD_DISCARD_PENDING = 85;
   // WipeRequest -> WipeReply. Erases this device's data and keys for the account. Local.
   METHOD_WIPE = 86;
+  // CreateLocalSpaceRequest -> CreateLocalSpaceReply. A space that lives only on this device. Local.
+  METHOD_CREATE_LOCAL_SPACE = 87;
+  // LocalSpacesRequest -> LocalSpacesReply. Local.
+  METHOD_LOCAL_SPACES = 88;
+  // DeleteLocalSpaceRequest -> DeleteLocalSpaceReply. Local.
+  METHOD_DELETE_LOCAL_SPACE = 89;
+  // CopyToLocalRequest -> CopyToLocalReply. Keeps a copy in a local space (sign-out). Local.
+  METHOD_COPY_TO_LOCAL = 90;
+  // ImportLocalRequest -> ImportLocalReply. A local space into a synced one (space.import@1). Local.
+  METHOD_IMPORT_LOCAL = 91;
+  // ExportToRequest -> ExportToReply. A space's data and files to a zip. Remote (downloads files).
+  METHOD_EXPORT_TO = 92;
+  // ImportFromRequest -> ImportFromReply. An export zip into a new local space. Local.
+  METHOD_IMPORT_FROM = 93;
+  // HistoryRequest -> HistoryReply. A record's history. Local.
+  METHOD_HISTORY = 94;
+  // UndoRequest -> UndoReply. Undoes a change in a record's history with a new change. Local.
+  METHOD_UNDO = 95;
+  // TrashRequest -> TrashReply. Deleted records of every table collection. Local.
+  METHOD_TRASH = 96;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1870,3 +1890,215 @@ message WipeRequest {}
 
 // Wiped.
 message WipeReply {}
+
+// Makes a space that lives only on this device: everything written to it stays here (guest data, drafts).
+message CreateLocalSpaceRequest {
+  // What it holds, for the app ("guest", "drafts").
+  string kind = 1;
+}
+
+// The new space.
+message CreateLocalSpaceReply {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// Lists this device's local spaces.
+message LocalSpacesRequest {}
+
+// A local space.
+message LocalSpace {
+  // The space (16 bytes).
+  bytes space = 1;
+  // What it holds.
+  string kind = 2;
+  // When it was made, in Unix milliseconds.
+  uint64 created_ms = 3;
+}
+
+// Oldest first.
+message LocalSpacesReply {
+  // The spaces.
+  repeated LocalSpace spaces = 1;
+}
+
+// Deletes a local space and everything in it. INVALID for a space that syncs.
+message DeleteLocalSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// Deleted.
+message DeleteLocalSpaceReply {}
+
+// Copies records and kv entries into a local space, each field with its stamp. Exactly one of pending, changes
+// and space says what: everything pending, some pending changes, or a whole space.
+message CopyToLocalRequest {
+  // The local space to copy into (16 bytes).
+  bytes target = 1;
+  // Copy what every pending change touches.
+  bool pending = 2;
+  // Copy what these pending changes touch (16 bytes each).
+  repeated bytes changes = 3;
+  // Copy this whole space (16 bytes).
+  bytes space = 4;
+}
+
+// What was copied.
+message CopyToLocalReply {
+  // Records and entries copied.
+  uint64 copied = 1;
+}
+
+// Imports a local space into a space that syncs (space.import@1): records merge by id and stamp, kv entries by
+// stamp, series chunks the target lacks are appended. Idempotent.
+message ImportLocalRequest {
+  // The local space (16 bytes).
+  bytes from = 1;
+  // The space that syncs (16 bytes).
+  bytes into = 2;
+}
+
+// A target record that holds the same values as an imported one under another id.
+message Duplicate {
+  // The collection.
+  string collection = 1;
+  // The imported record (16 bytes).
+  bytes imported = 2;
+  // The record the target already had (16 bytes).
+  bytes existing = 3;
+}
+
+// What the import wrote.
+message ImportLocalReply {
+  // Records created or updated.
+  uint64 records = 1;
+  // kv entries written.
+  uint64 entries = 2;
+  // Series chunks appended.
+  uint64 chunks = 3;
+  // Likely duplicates, for the app to merge or keep.
+  repeated Duplicate duplicates = 4;
+}
+
+// Writes what this device holds of a space to a zip: export.json (format teisync-export v1) and the files the
+// data refers to under files/, decrypted.
+message ExportToRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Where to write the zip.
+  string path = 2;
+}
+
+// What the export holds.
+message ExportToReply {
+  // Records, kv entries and series exported.
+  uint64 items = 1;
+  // Files packed.
+  uint64 files = 2;
+  // Files that couldn't be read (listed in the export without their bytes).
+  uint64 missing_files = 3;
+}
+
+// Reads an export zip into a new local space, keeping record ids.
+message ImportFromRequest {
+  // The zip.
+  string path = 1;
+}
+
+// The new local space.
+message ImportFromReply {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// A record's history, for collections with history_days.
+message HistoryRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// One field a change altered.
+message FieldChange {
+  // The field.
+  string field = 1;
+  // Its value before (absent: none).
+  teisync.sync.v1.ValueMsg before = 2;
+  // Its value after.
+  teisync.sync.v1.ValueMsg after = 3;
+}
+
+// One change to a record.
+message HistoryEntry {
+  // The change (16 bytes).
+  bytes change = 1;
+  // The device that wrote it (16 bytes).
+  bytes device = 2;
+  // Its stamp's hybrid clock reading.
+  uint64 hlc = 3;
+  // It created the record.
+  bool created = 4;
+  // It deleted the record (to Trash).
+  bool deleted = 5;
+  // It restored the record from Trash.
+  bool restored = 6;
+  // The fields it altered.
+  repeated FieldChange fields = 7;
+}
+
+// Newest first.
+message HistoryReply {
+  // The entries.
+  repeated HistoryEntry entries = 1;
+}
+
+// Undoes a change in a record's history with a new change: fields back, a create deleted, a delete restored.
+// NOT_FOUND when the change isn't in any history.
+message UndoRequest {
+  // The change (16 bytes).
+  bytes change = 1;
+}
+
+// A field an undo left alone: changed again since, or a max, min or immutable field.
+message SkippedField {
+  // The collection.
+  string collection = 1;
+  // The record (16 bytes).
+  bytes id = 2;
+  // The field.
+  string field = 3;
+}
+
+// What the undo did.
+message UndoReply {
+  // The change that undoes it (16 bytes; empty when nothing was left to undo).
+  bytes change = 1;
+  // Its space (16 bytes; empty when nothing was written).
+  bytes space = 2;
+  // Fields left alone.
+  repeated SkippedField skipped = 3;
+}
+
+// What is in Trash in a space.
+message TrashRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// A deleted record and its collection.
+message TrashedRow {
+  // The collection.
+  string collection = 1;
+  // The record.
+  Row row = 2;
+}
+
+// By collection.
+message TrashReply {
+  // The records.
+  repeated TrashedRow rows = 1;
+}

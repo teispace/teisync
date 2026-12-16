@@ -6,6 +6,7 @@ private let schema = """
 version = 1
 [collections.note]
 id = 1
+history_days = 30
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
   tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" } }
 [collections.prefs]
@@ -468,6 +469,65 @@ final class TeisyncTests: XCTestCase {
         XCTAssertNil(wiped)
         let none = try await client.unsynced()
         XCTAssertTrue(none.isEmpty)
+        client.close()
+    }
+
+    func testLocalSpacesHistoryUndoTrashAndExport() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let note = try await client.write(space: space, [.create("note", ["body": .text("draft")])]).created[0]
+
+        // A local space keeps a copy of what is pending, and imports into an account space.
+        let guest = try await client.createLocalSpace(kind: "guest")
+        let locals = try await client.localSpaces()
+        XCTAssertEqual(locals.map(\.kind), ["guest"])
+        let copied = try await client.copyToLocal(target: guest, pending: true)
+        XCTAssertEqual(copied, 1)
+        do {
+            _ = try await client.copyToLocal(target: guest, pending: true, space: space)
+            XCTFail("expected invalid")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        let account = newSpace()
+        let imported = try await client.importLocal(from: guest, into: account)
+        XCTAssertEqual(imported.records, 1)
+        let moved = try await client.get(space: account, collection: "note", id: note)
+        XCTAssertNotNil(moved)
+        try await client.deleteLocalSpace(guest)
+        let none = try await client.localSpaces()
+        XCTAssertTrue(none.isEmpty)
+
+        // History and undo.
+        let edit = try await client.write(space: space, [.set("note", id: note, "body", .text("final"))]).changeID
+        let history = try await client.history(space: space, collection: "note", id: note)
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(history[0].change, edit)
+        XCTAssertEqual(history[0].fields[0].field, "body")
+        XCTAssertTrue(history[1].created)
+        let undone = try await client.undo(edit)
+        XCTAssertEqual(undone.change.count, 16)
+        XCTAssertTrue(undone.skipped.isEmpty)
+        let back = try await client.get(space: space, collection: "note", id: note)
+        XCTAssertEqual(back?.fields["body"]?.textValue, "draft")
+
+        // Trash.
+        let gone = try await client.write(space: space, [.create("note", ["body": .text("gone")])]).created[0]
+        _ = try await client.write(space: space, [.delete("note", id: gone)])
+        let trash = try await client.trash(space: space)
+        XCTAssertEqual(trash.map(\.collection), ["note"])
+        XCTAssertEqual(trash[0].row.id, gone)
+
+        // Export to a zip, and back into a new local space.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let zip = dir.appendingPathComponent("notes.zip").path
+        let exported = try await client.exportTo(space: space, path: zip)
+        XCTAssertEqual(exported.items, 1)
+        let restored = try await client.importFrom(path: zip)
+        let copy = try await client.get(space: restored, collection: "note", id: note)
+        XCTAssertEqual(copy?.fields["body"]?.textValue, "draft")
+        try? FileManager.default.removeItem(at: dir)
         client.close()
     }
 }

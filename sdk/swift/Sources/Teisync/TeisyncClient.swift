@@ -46,6 +46,18 @@ public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
 /// A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`.
 public typealias Unsealed = Teisync_Client_V1_OpenSealedReply
+/// A space that lives only on this device.
+public typealias LocalSpace = Teisync_Client_V1_LocalSpace
+/// What an import of a local space wrote, and its likely `duplicates`.
+public typealias Imported = Teisync_Client_V1_ImportLocalReply
+/// What an export holds: `items`, `files` packed and `missingFiles`.
+public typealias Exported = Teisync_Client_V1_ExportToReply
+/// One change to a record: who (`device`), when (`hlc`) and each field from what to what.
+public typealias HistoryEntry = Teisync_Client_V1_HistoryEntry
+/// What an undo did: the new `change` (empty when nothing was left) and the fields it `skipped`.
+public typealias Undone = Teisync_Client_V1_UndoReply
+/// A deleted record and its collection.
+public typealias TrashedRow = Teisync_Client_V1_TrashedRow
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -1289,6 +1301,102 @@ public final class TeisyncClient: @unchecked Sendable {
     /// root key from the Keychain, and open a new client for the next account.
     public func wipe() async throws {
         let _: Teisync_Client_V1_WipeReply = try await call(.wipe, Teisync_Client_V1_WipeRequest())
+    }
+
+    // MARK: Local-only data
+
+    /// Makes a space that lives only on this device (guest data, drafts); returns its id.
+    public func createLocalSpace(kind: String) async throws -> Data {
+        var req = Teisync_Client_V1_CreateLocalSpaceRequest()
+        req.kind = kind
+        let reply: Teisync_Client_V1_CreateLocalSpaceReply = try await call(.createLocalSpace, req)
+        return reply.space
+    }
+
+    /// This device's local spaces, oldest first.
+    public func localSpaces() async throws -> [LocalSpace] {
+        let reply: Teisync_Client_V1_LocalSpacesReply =
+            try await call(.localSpaces, Teisync_Client_V1_LocalSpacesRequest())
+        return reply.spaces
+    }
+
+    /// Deletes a local space and everything in it.
+    public func deleteLocalSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_DeleteLocalSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DeleteLocalSpaceReply = try await call(.deleteLocalSpace, req)
+    }
+
+    /// Copies records and kv entries into the local space `target`, each field with its stamp: what every pending
+    /// change touches (sign-out: "keep a copy"), what `changes` touch, or the whole `space`. Give exactly one.
+    public func copyToLocal(
+        target: Data, pending: Bool = false, changes: [Data] = [], space: Data = Data()
+    ) async throws -> UInt64 {
+        var req = Teisync_Client_V1_CopyToLocalRequest()
+        req.target = target
+        req.pending = pending
+        req.changes = changes
+        req.space = space
+        let reply: Teisync_Client_V1_CopyToLocalReply = try await call(.copyToLocal, req)
+        return reply.copied
+    }
+
+    /// Imports the local space `from` into the space `into`, which syncs (guest data at sign-in): records merge by
+    /// id and stamp, kv entries by stamp, series chunks the target lacks are appended. Running it again writes
+    /// nothing new. The reply lists likely duplicates for the app to merge or keep.
+    public func importLocal(from: Data, into: Data) async throws -> Imported {
+        var req = Teisync_Client_V1_ImportLocalRequest()
+        req.from = from
+        req.into = into
+        return try await call(.importLocal, req)
+    }
+
+    // MARK: Export
+
+    /// Writes what this device holds of `space` to a zip at `path`: export.json (format teisync-export v1) and the
+    /// files the data refers to, decrypted. Files not on this device are downloaded; one that can't be is listed as
+    /// missing.
+    public func exportTo(space: Data, path: String) async throws -> Exported {
+        var req = Teisync_Client_V1_ExportToRequest()
+        req.space = space
+        req.path = path
+        return try await call(.exportTo, req)
+    }
+
+    /// Reads an export zip into a new local space, keeping record ids; returns the space.
+    public func importFrom(path: String) async throws -> Data {
+        var req = Teisync_Client_V1_ImportFromRequest()
+        req.path = path
+        let reply: Teisync_Client_V1_ImportFromReply = try await call(.importFrom, req)
+        return reply.space
+    }
+
+    // MARK: History, undo and Trash
+
+    /// A record's history, newest first (collections with `history_days`).
+    public func history(space: Data, collection: String, id: Data) async throws -> [HistoryEntry] {
+        var req = Teisync_Client_V1_HistoryRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_HistoryReply = try await call(.history, req)
+        return reply.entries
+    }
+
+    /// Undoes a change in a record's history with a new change that syncs: fields back, a create deleted, a delete
+    /// restored. Fields changed again since are left alone and listed in `skipped`.
+    public func undo(_ change: Data) async throws -> Undone {
+        var req = Teisync_Client_V1_UndoRequest()
+        req.change = change
+        return try await call(.undo, req)
+    }
+
+    /// Deleted records of every table collection in `space`, with their collections.
+    public func trash(space: Data) async throws -> [TrashedRow] {
+        var req = Teisync_Client_V1_TrashRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_TrashReply = try await call(.trash, req)
+        return reply.rows
     }
 
     /// The changes the server refused for good, with its code and reason.

@@ -11,13 +11,16 @@ import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
+import com.teispace.teisync.proto.client.v1.CopyToLocalReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
+import com.teispace.teisync.proto.client.v1.CreateLocalSpaceReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
 import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
+import com.teispace.teisync.proto.client.v1.ExportToReply
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
 import com.teispace.teisync.proto.client.v1.FrankingCommitmentReply
@@ -25,6 +28,10 @@ import com.teispace.teisync.proto.client.v1.FrankingOpeningKeyReply
 import com.teispace.teisync.proto.client.v1.FrankingReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
+import com.teispace.teisync.proto.client.v1.HistoryEntry
+import com.teispace.teisync.proto.client.v1.HistoryReply
+import com.teispace.teisync.proto.client.v1.ImportFromReply
+import com.teispace.teisync.proto.client.v1.ImportLocalReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
@@ -35,6 +42,8 @@ import com.teispace.teisync.proto.client.v1.LinkFinishReply
 import com.teispace.teisync.proto.client.v1.LinkRequestReply
 import com.teispace.teisync.proto.client.v1.LinkRequestsReply
 import com.teispace.teisync.proto.client.v1.ListReply
+import com.teispace.teisync.proto.client.v1.LocalSpace
+import com.teispace.teisync.proto.client.v1.LocalSpacesReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OpenReply
@@ -50,6 +59,9 @@ import com.teispace.teisync.proto.client.v1.SealForSpaceReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
+import com.teispace.teisync.proto.client.v1.TrashReply
+import com.teispace.teisync.proto.client.v1.TrashedRow
+import com.teispace.teisync.proto.client.v1.UndoReply
 import com.teispace.teisync.proto.client.v1.UnsyncedReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
@@ -62,16 +74,20 @@ import com.teispace.teisync.proto.client.v1.appendSeriesRequest
 import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
+import com.teispace.teisync.proto.client.v1.copyToLocalRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createInviteRequest
+import com.teispace.teisync.proto.client.v1.createLocalSpaceRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
+import com.teispace.teisync.proto.client.v1.deleteLocalSpaceRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.discardPendingRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
+import com.teispace.teisync.proto.client.v1.exportToRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
 import com.teispace.teisync.proto.client.v1.fileUsageRequest
@@ -82,6 +98,9 @@ import com.teispace.teisync.proto.client.v1.frankingOpeningKeyRequest
 import com.teispace.teisync.proto.client.v1.frankingRequest
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
+import com.teispace.teisync.proto.client.v1.historyRequest
+import com.teispace.teisync.proto.client.v1.importFromRequest
+import com.teispace.teisync.proto.client.v1.importLocalRequest
 import com.teispace.teisync.proto.client.v1.invitationsRequest
 import com.teispace.teisync.proto.client.v1.invitesRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
@@ -97,6 +116,7 @@ import com.teispace.teisync.proto.client.v1.linkFinishRequest
 import com.teispace.teisync.proto.client.v1.linkRequestRequest
 import com.teispace.teisync.proto.client.v1.linkRequestsRequest
 import com.teispace.teisync.proto.client.v1.listRequest
+import com.teispace.teisync.proto.client.v1.localSpacesRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.openRequest
@@ -139,6 +159,8 @@ import com.teispace.teisync.proto.client.v1.startRequest
 import com.teispace.teisync.proto.client.v1.statusRequest
 import com.teispace.teisync.proto.client.v1.stopRequest
 import com.teispace.teisync.proto.client.v1.subscribeRequest
+import com.teispace.teisync.proto.client.v1.trashRequest
+import com.teispace.teisync.proto.client.v1.undoRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.unsyncedRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
@@ -739,6 +761,96 @@ public class TeisyncClient(
     }
 
     private fun unsyncedOf(reply: UnsyncedReply): Unsynced = Unsynced(reply.changes, reply.uploads)
+
+    // Local-only data
+
+    /** Makes a space that lives only on this device (guest data, drafts); returns its id. */
+    public suspend fun createLocalSpace(kind: String): ByteString =
+        CreateLocalSpaceReply.parseFrom(call(Method.METHOD_CREATE_LOCAL_SPACE, createLocalSpaceRequest { this.kind = kind }))
+            .space
+
+    /** This device's local spaces, oldest first. */
+    public suspend fun localSpaces(): List<LocalSpace> =
+        LocalSpacesReply.parseFrom(call(Method.METHOD_LOCAL_SPACES, localSpacesRequest {})).spacesList
+
+    /** Deletes a local space and everything in it. */
+    public suspend fun deleteLocalSpace(space: ByteString) {
+        call(Method.METHOD_DELETE_LOCAL_SPACE, deleteLocalSpaceRequest { this.space = space })
+    }
+
+    /**
+     * Copies records and kv entries into the local space [target], each field with its stamp: what every pending
+     * change touches (sign-out: "keep a copy"), what [changes] touch, or the whole [space]. Give exactly one.
+     */
+    public suspend fun copyToLocal(
+        target: ByteString,
+        pending: Boolean = false,
+        changes: List<ByteString> = emptyList(),
+        space: ByteString = ByteString.EMPTY,
+    ): Long {
+        val request = copyToLocalRequest {
+            this.target = target
+            this.pending = pending
+            this.changes.addAll(changes)
+            this.space = space
+        }
+        return CopyToLocalReply.parseFrom(call(Method.METHOD_COPY_TO_LOCAL, request)).copied
+    }
+
+    /**
+     * Imports the local space [from] into the space [into], which syncs (guest data at sign-in): records merge by id
+     * and stamp, kv entries by stamp, series chunks the target lacks are appended. Running it again writes nothing
+     * new. The reply lists likely duplicates for the app to merge or keep.
+     */
+    public suspend fun importLocal(from: ByteString, into: ByteString): ImportLocalReply =
+        ImportLocalReply.parseFrom(
+            call(Method.METHOD_IMPORT_LOCAL, importLocalRequest {
+                this.from = from
+                this.into = into
+            }),
+        )
+
+    // Export
+
+    /**
+     * Writes what this device holds of [space] to a zip at [path]: export.json (format teisync-export v1) and the
+     * files the data refers to, decrypted. Files not on this device are downloaded; one that can't be is listed as
+     * missing.
+     */
+    public suspend fun exportTo(space: ByteString, path: String): ExportToReply =
+        ExportToReply.parseFrom(
+            call(Method.METHOD_EXPORT_TO, exportToRequest {
+                this.space = space
+                this.path = path
+            }),
+        )
+
+    /** Reads an export zip into a new local space, keeping record ids; returns the space. */
+    public suspend fun importFrom(path: String): ByteString =
+        ImportFromReply.parseFrom(call(Method.METHOD_IMPORT_FROM, importFromRequest { this.path = path })).space
+
+    // History, undo and Trash
+
+    /** A record's history, newest first (collections with `history_days`). */
+    public suspend fun history(space: ByteString, collection: String, id: ByteString): List<HistoryEntry> {
+        val request = historyRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        return HistoryReply.parseFrom(call(Method.METHOD_HISTORY, request)).entriesList
+    }
+
+    /**
+     * Undoes a change in a record's history with a new change that syncs: fields back, a create deleted, a delete
+     * restored. Fields changed again since are left alone and listed in the reply's `skipped`.
+     */
+    public suspend fun undo(change: ByteString): UndoReply =
+        UndoReply.parseFrom(call(Method.METHOD_UNDO, undoRequest { this.change = change }))
+
+    /** Deleted records of every table collection in [space], with their collections. */
+    public suspend fun trash(space: ByteString): List<TrashedRow> =
+        TrashReply.parseFrom(call(Method.METHOD_TRASH, trashRequest { this.space = space })).rowsList
 
     /** The changes the server refused for good, with its code and reason. */
     public suspend fun couldntSync(): List<CouldntSync> =

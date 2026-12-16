@@ -715,6 +715,86 @@ public enum Method
    * <code>METHOD_WIPE = 86;</code>
    */
   METHOD_WIPE(86),
+  /**
+   * <pre>
+   * CreateLocalSpaceRequest -&gt; CreateLocalSpaceReply. A space that lives only on this device. Local.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_LOCAL_SPACE = 87;</code>
+   */
+  METHOD_CREATE_LOCAL_SPACE(87),
+  /**
+   * <pre>
+   * LocalSpacesRequest -&gt; LocalSpacesReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOCAL_SPACES = 88;</code>
+   */
+  METHOD_LOCAL_SPACES(88),
+  /**
+   * <pre>
+   * DeleteLocalSpaceRequest -&gt; DeleteLocalSpaceReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_LOCAL_SPACE = 89;</code>
+   */
+  METHOD_DELETE_LOCAL_SPACE(89),
+  /**
+   * <pre>
+   * CopyToLocalRequest -&gt; CopyToLocalReply. Keeps a copy in a local space (sign-out). Local.
+   * </pre>
+   *
+   * <code>METHOD_COPY_TO_LOCAL = 90;</code>
+   */
+  METHOD_COPY_TO_LOCAL(90),
+  /**
+   * <pre>
+   * ImportLocalRequest -&gt; ImportLocalReply. A local space into a synced one (space.import&#64;1). Local.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_LOCAL = 91;</code>
+   */
+  METHOD_IMPORT_LOCAL(91),
+  /**
+   * <pre>
+   * ExportToRequest -&gt; ExportToReply. A space's data and files to a zip. Remote (downloads files).
+   * </pre>
+   *
+   * <code>METHOD_EXPORT_TO = 92;</code>
+   */
+  METHOD_EXPORT_TO(92),
+  /**
+   * <pre>
+   * ImportFromRequest -&gt; ImportFromReply. An export zip into a new local space. Local.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_FROM = 93;</code>
+   */
+  METHOD_IMPORT_FROM(93),
+  /**
+   * <pre>
+   * HistoryRequest -&gt; HistoryReply. A record's history. Local.
+   * </pre>
+   *
+   * <code>METHOD_HISTORY = 94;</code>
+   */
+  METHOD_HISTORY(94),
+  /**
+   * <pre>
+   * UndoRequest -&gt; UndoReply. Undoes a change in a record's history with a new change. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNDO = 95;</code>
+   */
+  METHOD_UNDO(95),
+  /**
+   * <pre>
+   * TrashRequest -&gt; TrashReply. Deleted records of every table collection. Local.
+   * </pre>
+   *
+   * <code>METHOD_TRASH = 96;</code>
+   */
+  METHOD_TRASH(96),
   UNRECOGNIZED(-1),
   ;
 
@@ -1417,6 +1497,86 @@ public enum Method
    * <code>METHOD_WIPE = 86;</code>
    */
   public static final int METHOD_WIPE_VALUE = 86;
+  /**
+   * <pre>
+   * CreateLocalSpaceRequest -&gt; CreateLocalSpaceReply. A space that lives only on this device. Local.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_LOCAL_SPACE = 87;</code>
+   */
+  public static final int METHOD_CREATE_LOCAL_SPACE_VALUE = 87;
+  /**
+   * <pre>
+   * LocalSpacesRequest -&gt; LocalSpacesReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOCAL_SPACES = 88;</code>
+   */
+  public static final int METHOD_LOCAL_SPACES_VALUE = 88;
+  /**
+   * <pre>
+   * DeleteLocalSpaceRequest -&gt; DeleteLocalSpaceReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_LOCAL_SPACE = 89;</code>
+   */
+  public static final int METHOD_DELETE_LOCAL_SPACE_VALUE = 89;
+  /**
+   * <pre>
+   * CopyToLocalRequest -&gt; CopyToLocalReply. Keeps a copy in a local space (sign-out). Local.
+   * </pre>
+   *
+   * <code>METHOD_COPY_TO_LOCAL = 90;</code>
+   */
+  public static final int METHOD_COPY_TO_LOCAL_VALUE = 90;
+  /**
+   * <pre>
+   * ImportLocalRequest -&gt; ImportLocalReply. A local space into a synced one (space.import&#64;1). Local.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_LOCAL = 91;</code>
+   */
+  public static final int METHOD_IMPORT_LOCAL_VALUE = 91;
+  /**
+   * <pre>
+   * ExportToRequest -&gt; ExportToReply. A space's data and files to a zip. Remote (downloads files).
+   * </pre>
+   *
+   * <code>METHOD_EXPORT_TO = 92;</code>
+   */
+  public static final int METHOD_EXPORT_TO_VALUE = 92;
+  /**
+   * <pre>
+   * ImportFromRequest -&gt; ImportFromReply. An export zip into a new local space. Local.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_FROM = 93;</code>
+   */
+  public static final int METHOD_IMPORT_FROM_VALUE = 93;
+  /**
+   * <pre>
+   * HistoryRequest -&gt; HistoryReply. A record's history. Local.
+   * </pre>
+   *
+   * <code>METHOD_HISTORY = 94;</code>
+   */
+  public static final int METHOD_HISTORY_VALUE = 94;
+  /**
+   * <pre>
+   * UndoRequest -&gt; UndoReply. Undoes a change in a record's history with a new change. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNDO = 95;</code>
+   */
+  public static final int METHOD_UNDO_VALUE = 95;
+  /**
+   * <pre>
+   * TrashRequest -&gt; TrashReply. Deleted records of every table collection. Local.
+   * </pre>
+   *
+   * <code>METHOD_TRASH = 96;</code>
+   */
+  public static final int METHOD_TRASH_VALUE = 96;
 
 
   @java.lang.Override
@@ -1526,6 +1686,16 @@ public enum Method
       case 84: return METHOD_UNSYNCED;
       case 85: return METHOD_DISCARD_PENDING;
       case 86: return METHOD_WIPE;
+      case 87: return METHOD_CREATE_LOCAL_SPACE;
+      case 88: return METHOD_LOCAL_SPACES;
+      case 89: return METHOD_DELETE_LOCAL_SPACE;
+      case 90: return METHOD_COPY_TO_LOCAL;
+      case 91: return METHOD_IMPORT_LOCAL;
+      case 92: return METHOD_EXPORT_TO;
+      case 93: return METHOD_IMPORT_FROM;
+      case 94: return METHOD_HISTORY;
+      case 95: return METHOD_UNDO;
+      case 96: return METHOD_TRASH;
       default: return null;
     }
   }

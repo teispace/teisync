@@ -27,6 +27,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
+history_days = 30
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
 [collections.prefs]
 id = 2
@@ -1006,4 +1007,88 @@ fn two_engines_sync_through_the_gateway() {
         p.push(suffix);
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// Writes one op to `space` and returns the change id.
+fn write_one(e: &Engine, space: SpaceId, op: write_op::Op) -> Vec<u8> {
+    let req =
+        pb::WriteRequest { space: space.as_bytes().to_vec(), ops: vec![pb::WriteOp { op: Some(op) }], mutation: None };
+    e.call::<pb::WriteReply>(Method::Write, &req).unwrap().change_id
+}
+
+#[test]
+fn local_spaces_history_undo_trash_and_export() {
+    let dir = std::env::temp_dir().join(format!("teisync-capi-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = Engine::local();
+    let notes = SpaceId::new_v7(1);
+    let sp = |b: &[u8]| SpaceId::from_slice(b).unwrap();
+
+    // A local space keeps a copy of what is pending.
+    let note = e.create(notes, "draft");
+    let guest = sp(&e
+        .call::<pb::CreateLocalSpaceReply>(
+            Method::CreateLocalSpace,
+            &pb::CreateLocalSpaceRequest { kind: "guest".into() },
+        )
+        .unwrap()
+        .space);
+    let listed = e.call::<pb::LocalSpacesReply>(Method::LocalSpaces, &pb::LocalSpacesRequest {}).unwrap().spaces;
+    assert_eq!((listed.len(), listed[0].kind.as_str()), (1, "guest"));
+    let copy = pb::CopyToLocalRequest { target: guest.as_bytes().to_vec(), pending: true, ..Default::default() };
+    assert_eq!(e.call::<pb::CopyToLocalReply>(Method::CopyToLocal, &copy).unwrap().copied, 1);
+    assert!(e.get(guest, &note).is_some());
+    let both = pb::CopyToLocalRequest { pending: true, space: notes.as_bytes().to_vec(), ..copy };
+    assert_eq!(e.call::<pb::CopyToLocalReply>(Method::CopyToLocal, &both).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Guest data goes into an account space.
+    let account = SpaceId::new_v7(2);
+    let req = pb::ImportLocalRequest { from: guest.as_bytes().to_vec(), into: account.as_bytes().to_vec() };
+    assert_eq!(e.call::<pb::ImportLocalReply>(Method::ImportLocal, &req).unwrap().records, 1);
+    assert!(e.get(account, &note).is_some());
+    let _: pb::DeleteLocalSpaceReply =
+        e.call(Method::DeleteLocalSpace, &pb::DeleteLocalSpaceRequest { space: guest.as_bytes().to_vec() }).unwrap();
+    assert_eq!(
+        e.call::<pb::LocalSpacesReply>(Method::LocalSpaces, &pb::LocalSpacesRequest {}).unwrap().spaces.len(),
+        0
+    );
+
+    // History and undo.
+    let set = write_op::Set {
+        collection: "note".into(),
+        id: note.clone(),
+        field: "body".into(),
+        value: Some(Value::from("final").into()),
+    };
+    let edit = write_one(&e, notes, write_op::Op::Set(set));
+    let req = pb::HistoryRequest { space: notes.as_bytes().to_vec(), collection: "note".into(), id: note.clone() };
+    let h = e.call::<pb::HistoryReply>(Method::History, &req).unwrap().entries;
+    assert_eq!(h.len(), 2);
+    assert_eq!((h[0].change.clone(), h[0].fields[0].field.as_str()), (edit.clone(), "body"));
+    assert!(h[1].created);
+    let undone: pb::UndoReply = e.call(Method::Undo, &pb::UndoRequest { change: edit }).unwrap();
+    assert_eq!((undone.change.len(), undone.space.clone(), undone.skipped.len()), (16, notes.as_bytes().to_vec(), 0));
+    assert_eq!(text(&e.get(notes, &note).unwrap(), "body"), Value::from("draft"));
+    let unknown = pb::UndoRequest { change: vec![7; 16] };
+    assert_eq!(e.call::<pb::UndoReply>(Method::Undo, &unknown).unwrap_err().code(), ErrorCode::NotFound);
+
+    // Trash.
+    let gone = e.create(notes, "gone");
+    write_one(&e, notes, write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: gone.clone() }));
+    let trash =
+        e.call::<pb::TrashReply>(Method::Trash, &pb::TrashRequest { space: notes.as_bytes().to_vec() }).unwrap();
+    assert_eq!((trash.rows.len(), trash.rows[0].collection.as_str()), (1, "note"));
+    assert_eq!(trash.rows[0].row.as_ref().unwrap().id, gone);
+
+    // Export to a zip and back into a new local space.
+    let zip = dir.join("notes.zip").display().to_string();
+    let req = pb::ExportToRequest { space: notes.as_bytes().to_vec(), path: zip.clone() };
+    let out: pb::ExportToReply = e.call(Method::ExportTo, &req).unwrap();
+    assert_eq!((out.items, out.files, out.missing_files), (1, 0, 0));
+    let back =
+        sp(&e.call::<pb::ImportFromReply>(Method::ImportFrom, &pb::ImportFromRequest { path: zip }).unwrap().space);
+    assert_eq!(text(&e.get(back, &note).unwrap(), "body"), Value::from("draft"));
+    assert!(e.get(back, &gone).is_none(), "Trash stays out of an export");
+    drop(e);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
