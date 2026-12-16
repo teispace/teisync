@@ -52,8 +52,8 @@ pub use invites::{
 };
 pub use json::{ops_from_json, value as value_from_json, value_json};
 pub use keys::{
-    KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS,
-    SpaceErased,
+    KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_IDENTITY_CHANGE_BYTES, MAX_KEY_EVENT_BYTES,
+    MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS, SpaceErased,
 };
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};

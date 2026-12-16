@@ -12,11 +12,11 @@ use teisync_foundation::{
 use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps,
-    StoredDevice, StoredFeed, StoredWindow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
+    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut,
+    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -414,14 +414,33 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Deletes an account's recovery envelope for `method`. Returns whether there was one.
     ///
-    /// Re-pinning an account's identity (a new root key, "lock everything", design §7.3: later work) must delete
-    /// every recovery envelope of the account in the same transaction: each one seals the old root key.
+    /// Re-pinning an account's identity ([`SyncStore::identity_repin`]) deletes every recovery envelope of the
+    /// account in the same transaction: each one seals the old root key.
     fn recovery_delete(
         &self,
         tenant: TenantId,
         account: AccountId,
         method: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Moves an account to a new identity (design §7.3, "lock everything"), in one transaction: while
+    /// `repin.old` is pinned, pins `repin.new`, replaces the card, deletes every recovery envelope (the account box
+    /// too: each seals the old root key), revokes every active device not in `repin.keep` and ends its sessions
+    /// (writing its events), and records the change. Serialised per account: of two racing re-pins from the same
+    /// identity, one wins.
+    fn identity_repin(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        repin: NewIdentity,
+    ) -> impl Future<Output = Result<IdentityRepin, StoreError>> + Send;
+
+    /// An account's identity changes, oldest first.
+    fn identity_changes(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<StoredIdentityChange>, StoreError>> + Send;
 
     /// Stores a new session's refresh token (a sign-in), and drops the tenant's expired ones.
     fn session_create(

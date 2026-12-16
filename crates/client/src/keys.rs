@@ -26,10 +26,12 @@
 //! key.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use teisync_crypto::CryptoError;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
+use teisync_crypto::identity::{IdentityLink, chain_from_bytes, chain_to_bytes};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
@@ -37,6 +39,7 @@ use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice,
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 use teisync_store::{KeyringUpdate, Store, StoreError};
+use zeroize::Zeroizing;
 
 use crate::seal::Keyring;
 
@@ -99,6 +102,13 @@ struct State {
     pq_registered: bool,
     /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet.
     claims: Vec<(SpaceId, Vec<u8>)>,
+    /// The account's earlier root keys, oldest first (it moved to a new identity): wraps made to them before a
+    /// space heard of the move still open here.
+    previous: Vec<AccountKeys>,
+    /// The earlier identities' random box keys.
+    previous_boxes: Vec<BoxKeys>,
+    /// The identity links from the earliest identity to this one, oldest first.
+    chain: Vec<IdentityLink>,
 }
 
 /// A new invitation by code, ready to post: the code to hand out and what the server files.
@@ -133,6 +143,9 @@ pub struct StoreKeyring {
     device: Arc<DeviceKeys>,
     device_id: DeviceId,
     state: RwLock<State>,
+    /// The keyring moved to another root key ([`StoreKeyring::adopt_identity`]): it takes no more key events, and
+    /// the client opens again with the new key.
+    retired: AtomicBool,
 }
 
 impl std::fmt::Debug for StoreKeyring {
@@ -147,6 +160,10 @@ const PARKED: &str = "parked";
 const BOX_PENDING: &str = "box-pending";
 const PQ_REGISTERED: &str = "pq-registered";
 const CLAIMS: &str = "claims";
+const PREVIOUS_ROOTS: &str = "previous-roots";
+const PREVIOUS_BOXES: &str = "previous-boxes";
+const IDENTITY_CHAIN: &str = "identity-chain";
+const PENDING_ROOT: &str = "pending-root";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
 /// The most invite claims kept waiting for this device to act on them.
@@ -244,8 +261,31 @@ impl StoreKeyring {
         }
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
+        if let Some(sealed) = store.keyring_secret(PREVIOUS_ROOTS)? {
+            let roots = Zeroizing::new(
+                open_at_rest(&vault, "previous-roots", &[], &sealed).map_err(|_| KeysError::OtherAccount)?,
+            );
+            st.previous =
+                roots.chunks(32).map(|c| secret32(c).map(AccountKeys::from_root)).collect::<Result<_, _>>()?;
+        }
+        if let Some(sealed) = store.keyring_secret(PREVIOUS_BOXES)? {
+            let seeds = Zeroizing::new(
+                open_at_rest(&vault, "previous-boxes", &[], &sealed).map_err(|_| KeysError::OtherAccount)?,
+            );
+            st.previous_boxes =
+                seeds.chunks(32).map(|c| secret32(c).map(BoxKeys::from_seed)).collect::<Result<_, _>>()?;
+        }
+        if let Some(b) = store.keyring_secret(IDENTITY_CHAIN)? {
+            st.chain = chain_from_bytes(&b)?;
+        }
         st.top_up = !st.boxes.is_empty();
-        Ok(Self { account, device: Arc::new(device), device_id, state: RwLock::new(st) })
+        Ok(Self {
+            account,
+            device: Arc::new(device),
+            device_id,
+            state: RwLock::new(st),
+            retired: AtomicBool::new(false),
+        })
     }
 
     fn read<T>(&self, f: impl FnOnce(&State) -> T) -> Option<T> {
@@ -337,6 +377,95 @@ impl StoreKeyring {
         let me = self.account.identity_public();
         let newest = s.boxes.last().map_or_else(|| self.account.box_public(), BoxKeys::public);
         log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| m.boxk == newest) && log.pq(&me).is_none()
+    }
+
+    /// The identity links that move this account in `log` from the earlier identity it names to the current one:
+    /// `None` when the log names the current one, or none of this account's.
+    fn repin_chain(&self, s: &State, log: &Log) -> Option<Vec<IdentityLink>> {
+        let named = |who: &SignPublic| log.member(who).or_else(|| log.invitation(who)).is_some();
+        if named(&self.account.identity_public()) {
+            return None;
+        }
+        let from = s.chain.iter().position(|l| named(&l.old()))?;
+        Some(s.chain[from..].to_vec())
+    }
+
+    /// The identity changes `space`'s log took (an account moved to a new root key), oldest first: the identity
+    /// the log named before, and the one after.
+    pub fn identity_changes(&self, space: SpaceId) -> Vec<(SignPublic, SignPublic)> {
+        self.read(|s| s.logs.get(&space).map(Log::identity_changes)).flatten().unwrap_or_default()
+    }
+
+    /// Keeps `new` (the root key this account is about to move to) sealed here under the current one, before the
+    /// server takes the move: if this device stops part way, [`Self::pending_root`] finds it again.
+    pub fn stash_pending_root(&self, store: &mut Store, new: &AccountKeys) -> Result<(), KeysError> {
+        let sealed = seal_at_rest(self.account.vault(), "pending-root", &[], new.root().expose())?;
+        Ok(store.set_keyring_secret(PENDING_ROOT, &sealed)?)
+    }
+
+    /// The root key [`Self::stash_pending_root`] kept, if any.
+    pub fn pending_root(&self, store: &Store) -> Result<Option<AccountKeys>, KeysError> {
+        let Some(sealed) = store.keyring_secret(PENDING_ROOT)? else { return Ok(None) };
+        let root = Zeroizing::new(
+            open_at_rest(self.account.vault(), "pending-root", &[], &sealed).map_err(|_| KeysError::OtherAccount)?,
+        );
+        Ok(Some(AccountKeys::from_root(secret32(&root)?)))
+    }
+
+    /// Moves this keyring to `new`, the account's new root key, along `link` (from this account's identity to
+    /// `new`'s), in one store transaction: every secret is sealed again under `new`'s vault key, this root key and
+    /// its box keys are kept as earlier ones (wraps made to them before a space hears of the move still open), and
+    /// the link is kept for the `Repin` each space needs ([`Self::rekey_events`]). This keyring takes no more key
+    /// events afterwards: open the store again with `new`.
+    pub fn adopt_identity(&self, store: &mut Store, new: &AccountKeys, link: &IdentityLink) -> Result<(), KeysError> {
+        link.verify()?;
+        if link.old() != self.account.identity_public() || link.new_identity() != new.identity_public() {
+            return Err(KeysError::Crypto(CryptoError::Chain("the link doesn't lead from this identity to the key")));
+        }
+        let vault = new.vault();
+        // Copies of secrets, wiped when this returns.
+        let (epochs, previous, previous_boxes, chain) = self
+            .read(|s| {
+                let epochs = s
+                    .epochs
+                    .values()
+                    .map(|k| (k.space, k.epoch, Zeroizing::new(k.secret().expose().to_vec())))
+                    .collect::<Vec<_>>();
+                let mut previous = Zeroizing::new(Vec::with_capacity(32 * (s.previous.len() + 1)));
+                for a in s.previous.iter().map(AccountKeys::root).chain([self.account.root()]) {
+                    previous.extend_from_slice(a.expose());
+                }
+                let mut previous_boxes = Zeroizing::new(Vec::new());
+                for b in s.previous_boxes.iter().chain(&s.boxes) {
+                    previous_boxes.extend_from_slice(b.seed().expose());
+                }
+                let mut chain = s.chain.clone();
+                chain.push(link.clone());
+                (epochs, previous, previous_boxes, chain)
+            })
+            .ok_or(KeysError::Membership("the keyring is unavailable"))?;
+        let resealed = epochs
+            .iter()
+            .map(|(space, epoch, k)| {
+                Ok((*space, *epoch, seal_at_rest(vault, "epoch-key", &epoch_ctx(*space, *epoch), k)?))
+            })
+            .collect::<Result<Vec<_>, KeysError>>()?;
+        let ctx = self.device_id.as_bytes().to_vec();
+        let (a, b) = self.device.seeds();
+        let seeds = Zeroizing::new([a.expose().as_slice(), b.expose()].concat());
+        let chain = chain_to_bytes(&chain)?;
+        let secrets = [
+            (DEVICE_SECRET, Some(seal_at_rest(vault, "device-keys", &ctx, &seeds)?)),
+            (BOXES, None),
+            (BOX_PENDING, None),
+            (PENDING_ROOT, None),
+            (PREVIOUS_ROOTS, Some(seal_at_rest(vault, "previous-roots", &[], &previous)?)),
+            (PREVIOUS_BOXES, Some(seal_at_rest(vault, "previous-boxes", &[], &previous_boxes)?)),
+            (IDENTITY_CHAIN, Some(chain)),
+        ];
+        store.keyring_reseal(&resealed, &secrets)?;
+        self.retired.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The entry that binds this account's ML-KEM key to `boxk` in `log`, applied to it.
@@ -473,14 +602,20 @@ impl StoreKeyring {
         let me = self.account.identity_public();
         let to = self.box_recipient();
         let Some(mut log) = self.log(space) else { return Ok(None) };
+        let mut out = Vec::new();
+        // The space names an earlier identity of this account: move there first (with the new box key).
+        if let Some(chain) = self.read(|s| self.repin_chain(s, &log)).flatten() {
+            let repin = log.sign(&self.account, Action::Repin { chain, boxk: to.boxk })?;
+            log.apply(repin.clone())?;
+            out.push(KeyPayload::Member(repin).to_bytes()?);
+        }
         let member = log.member(&me);
         let current = member.or_else(|| log.invitation(&me));
         // Only forward: a log that names a box key this device doesn't hold is ahead of it.
         let older = current.is_some_and(|m| self.read(|s| self.older_box(s, m.boxk)).unwrap_or(false));
-        if !older && !self.read(|s| self.unbound_pq(s, &log)).unwrap_or(false) {
+        if out.is_empty() && !older && !self.read(|s| self.unbound_pq(s, &log)).unwrap_or(false) {
             return Ok(None);
         }
-        let mut out = Vec::new();
         if older {
             let set = log.sign(&self.account, Action::SetBox { boxk: to.boxk })?;
             log.apply(set.clone())?;
@@ -535,6 +670,7 @@ impl StoreKeyring {
                 .filter(|(_, log)| {
                     log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| self.older_box(s, m.boxk))
                         || self.unbound_pq(s, log)
+                        || self.repin_chain(s, log).is_some()
                 })
                 .map(|(space, _)| *space)
                 .collect()
@@ -948,8 +1084,9 @@ impl StoreKeyring {
             KeyPayload::Epoch(w) => {
                 let log = st.logs.get(&space)?;
                 // An invitee takes its keys before it accepts; the server sends it the space only once it does.
+                let earlier = st.previous.iter().find(|a| a.identity_public() == w.to());
                 if w.space() != space
-                    || w.to() != self.account.identity_public()
+                    || (w.to() != self.account.identity_public() && earlier.is_none())
                     || !log.may_wrap(&w.author(), w.epoch())
                     || w.epoch() > log.epoch()
                 {
@@ -963,6 +1100,13 @@ impl StoreKeyring {
                     w.open(&self.account).ok()?
                 } else if let Some(b) = st.boxes.iter().find(|b| b.public() == w.recipient()) {
                     w.open_box(b).ok()?
+                } else if let Some(a) = earlier.filter(|a| a.box_public() == w.recipient()) {
+                    w.open(a).ok()?
+                } else if let Some(b) = st.previous_boxes.iter().find(|b| b.public() == w.recipient()) {
+                    w.open_box(b).ok()?
+                } else if earlier.is_some() {
+                    // An earlier identity's box this device never held: nothing will open it.
+                    return None;
                 } else {
                     // Wrapped to a newer box key of this account: it waits for the account box.
                     return (st.parked.len() < MAX_PARKED).then(|| Applied::Parked(KeyPayload::Epoch(w)));
@@ -1008,6 +1152,10 @@ impl Keyring for StoreKeyring {
             if s.logs.get(&space).is_some_and(|l| l.pending_rotation() || l.deleted()) {
                 return None;
             }
+            // The space hasn't heard this account moved to a new root key: the old one holds the current key.
+            if s.logs.get(&space).is_some_and(|l| self.repin_chain(s, l).is_some()) {
+                return None;
+            }
             s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())
         })
         .flatten()
@@ -1033,6 +1181,10 @@ impl Keyring for StoreKeyring {
     }
 
     fn receive(&self, store: &mut Store, space: SpaceId, seq: Seq, payload: &[u8]) -> Result<bool, StoreError> {
+        // Moved to another root key: what arrives now is sealed again under the new one when the client reopens.
+        if self.retired.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let applied = if payload.is_empty() {
             None
         } else if let Some(claim) = InviteClaim::from_bytes(payload) {
@@ -1140,6 +1292,71 @@ mod tests {
             k.receive(store, space, Seq(seq), e).unwrap();
         }
         seq
+    }
+
+    #[test]
+    fn a_new_root_key_moves_the_account_and_the_old_one_reads_nothing_new() {
+        use teisync_crypto::identity::IdentityChange;
+        // Bob's space; Alice is a writer with two devices (d1, d2) and a lost one (d3) that keeps the old root.
+        let (mut sb, mut s1, mut s2, mut s3) = (store(), store(), store(), store());
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let alice = Arc::new(AccountKeys::generate().unwrap());
+        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        let d2 = StoreKeyring::open(&mut s2, alice.clone()).unwrap();
+        let d3 = StoreKeyring::open(&mut s3, alice.clone()).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log: Vec<Vec<u8>> = bob.create_events(space, 1).unwrap();
+        feed(&bob, &mut sb, space, &log, 0);
+        let add = bob.add_events(space, &d1.card().unwrap(), 2).unwrap();
+        feed(&bob, &mut sb, space, &add, log.len() as u64);
+        log.extend(add);
+        for (k, st) in [(&d1, &mut s1), (&d2, &mut s2), (&d3, &mut s3)] {
+            catch_up(k, st, space, &log);
+            assert_eq!(k.current(space).unwrap().epoch, 0);
+        }
+        let old_identity = alice.identity_public();
+
+        // d1 locks everything: a new root, kept for d2 only.
+        let new = AccountKeys::generate().unwrap();
+        let p2 = d2.device.public();
+        let change =
+            IdentityChange::new(&alice, &new, &[(s2.device_id(), Recipient { boxk: p2.boxk, pq: p2.pq })], 7).unwrap();
+        d1.stash_pending_root(&mut s1, &new).unwrap();
+        assert_eq!(d1.pending_root(&s1).unwrap().unwrap().identity_public(), new.identity_public());
+        let bad = IdentityChange::new(&new, &alice, &[], 7).unwrap();
+        assert!(d1.adopt_identity(&mut s1, &new, bad.link()).is_err(), "a link that doesn't start here");
+        d1.adopt_identity(&mut s1, &new, change.link()).unwrap();
+        assert!(!d1.receive(&mut s1, space, Seq(99), &log[0]).unwrap(), "retired: takes nothing more");
+        assert!(StoreKeyring::open(&mut s1, alice.clone()).is_err(), "sealed under the new vault now");
+        let new = Arc::new(new);
+        let d1 = StoreKeyring::open(&mut s1, new.clone()).unwrap();
+        assert!(d1.pending_root(&s1).unwrap().is_none());
+        assert_eq!(d1.epoch(space, 0).unwrap().secret(), d2.epoch(space, 0).unwrap().secret(), "history stays");
+        assert!(d1.current(space).is_none(), "no sealing while the space names the old identity");
+        assert_eq!(d1.stale_spaces(), vec![space]);
+
+        // d2 takes the new root from the change and moves too.
+        let got = change.open(&alice, s2.device_id(), &d2.device).unwrap();
+        d2.adopt_identity(&mut s2, &got, change.link()).unwrap();
+        let d2 = StoreKeyring::open(&mut s2, Arc::new(got)).unwrap();
+        assert!(change.open(&alice, s3.device_id(), &d3.device).is_err(), "nothing for the lost device");
+
+        // In the space: Repin, BindPq, Rotate, and the new epoch's keys.
+        let rekey = d1.rekey_events(space).unwrap().unwrap();
+        let from = log.len() as u64;
+        log.extend(rekey.iter().cloned());
+        for (k, st) in [(&bob, &mut sb), (&d1, &mut s1), (&d2, &mut s2), (&d3, &mut s3)] {
+            feed(k, st, space, &rekey, from);
+        }
+        assert_eq!(bob.identity_changes(space), vec![(old_identity, new.identity_public())]);
+        assert!(d1.rekey_events(space).unwrap().is_none() && d1.stale_spaces().is_empty(), "done");
+        assert!(d2.rekey_events(space).unwrap().is_none(), "the move was d1's; d2 has nothing to do");
+        assert_eq!(d1.current(space).unwrap().epoch, 1);
+        assert_eq!(bob.current(space).unwrap().secret(), d1.current(space).unwrap().secret());
+        assert_eq!(d2.current(space).unwrap().secret(), d1.current(space).unwrap().secret());
+        assert!(d3.epoch(space, 1).is_none(), "the old root opens nothing new");
+        let m = bob.log(space).unwrap().member(&new.identity_public()).unwrap();
+        assert_eq!(m.role, 2);
     }
 
     #[test]

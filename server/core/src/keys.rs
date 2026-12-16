@@ -15,6 +15,11 @@
 //!   device the account keeps. The server checks both are signed by the pinned identity and that the
 //!   generation goes up, and keeps them; from then on a card with another box key doesn't replace it, and a
 //!   member's `SetBox` entry must name it.
+//! - **An account moves to a new identity** ("lock everything", [`Server::change_identity`]): a device posts an
+//!   `IdentityChange` (the old identity names the new one, both sign) and the new card. The server re-pins the
+//!   account, drops every recovery envelope (each seals the old root key), revokes the devices the change doesn't
+//!   keep, and keeps the change for the kept devices ([`Server::identity_change`]). In each space the account then
+//!   posts a `Repin` entry whose links the server must have taken for this account.
 //! - **Members receive them** in key seq order: at the handshake a `KeyPoke` per space, then `PullKeys`
 //!   ([`Server::pull_keys`]), and live after each post ([`KeyPosted::deliveries`]). Each event names the seq it
 //!   follows for its receiver (`prev`), and an empty event closes every run, so a device can tell a skipped event
@@ -24,13 +29,14 @@ use std::collections::HashMap;
 
 use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
+use teisync_crypto::identity::IdentityChange;
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
-use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceId, TenantId};
+use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_storage::{
-    AuditEntry, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewKeyEvent, NewSpace, RecoveryPut, SpaceMode,
-    StoreError, SyncStore,
+    AuditEntry, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewIdentity, NewKeyEvent,
+    NewSpace, RecoveryPut, SpaceMode, StoreError, SyncStore,
 };
 
 use crate::{CoreError, ROLE_ADMIN, Server, Session};
@@ -85,6 +91,9 @@ pub const MAX_ACCOUNT_BOX_BYTES: usize = 48 * 1024;
 /// Where the account box is kept: next to the recovery envelopes, under a name no recovery method can have
 /// (it is the same kind of thing: account keys sealed to secrets the server never sees, signed by the account).
 const ACCOUNT_BOX: &str = "_box";
+
+/// The largest identity change (a hybrid grant of about 1.2 KB per kept device, at most 32).
+pub const MAX_IDENTITY_CHANGE_BYTES: usize = 48 * 1024;
 
 /// A recovery method's name: 1 to 32 of `a-z`, `0-9` and `-` (`code`, `passkey`, …).
 fn check_method(method: &str) -> Result<(), CoreError> {
@@ -268,6 +277,77 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<Option<Vec<u8>>, CoreError> {
         check_method(method)?;
         Ok(self.store.recovery(tenant, account, method).await?)
+    }
+
+    /// Moves `account` to a new identity ("lock everything", design §7.3). `statement` is an `IdentityChange`
+    /// (postcard bytes) from the pinned identity to the identity of `card` (the new `AccountCard`); `device` is the
+    /// device that made it, which stays with the devices the change hands the new root key to. In one transaction
+    /// the server re-pins the account, replaces its card, deletes every recovery envelope and the account box
+    /// (each seals the old root key), revokes every other device and ends its sessions, and records the change.
+    /// Returns the devices it revoked, whose connections the caller closes.
+    pub async fn change_identity(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        statement: &[u8],
+        card: &[u8],
+    ) -> Result<Vec<DeviceId>, CoreError> {
+        if statement.len() > MAX_IDENTITY_CHANGE_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "an identity change is at most 48 KiB"));
+        }
+        let change = IdentityChange::from_bytes(statement)
+            .map_err(|_| invalid("identity change: the signatures don't verify"))?;
+        let c = AccountCard::from_bytes(card).map_err(|_| invalid("account card: the signature doesn't verify"))?;
+        let link = change.link();
+        if c.identity() != link.new_identity() {
+            return Err(invalid("the card isn't the new identity's"));
+        }
+        let mut keep: Vec<DeviceId> = change.devices().collect();
+        keep.push(device);
+        let active = self.store.device(tenant, account, device).await?.is_some_and(|d| d.revoked_ms.is_none());
+        if !active {
+            return Err(refused(ErrorKind::Forbidden, "the device changing the identity must be an active one"));
+        }
+        let now_ms = self.clock.now_ms();
+        let mut events = Vec::new();
+        for d in self.store.account_devices(tenant, account).await? {
+            if d.revoked_ms.is_none() && !keep.contains(&d.device) {
+                events.push((
+                    d.device,
+                    self.events.device(tenant, account, d.device, crate::Actor::account(account), true, now_ms)?,
+                ));
+            }
+        }
+        let repin = NewIdentity {
+            old: link.old().0,
+            new: link.new_identity().0,
+            card: card.to_vec(),
+            statement: statement.to_vec(),
+            signed: true,
+            keep,
+            now_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+            events,
+        };
+        let revoked = match self.store.identity_repin(tenant, account, repin).await? {
+            IdentityRepin::Repinned { revoked } => revoked,
+            IdentityRepin::NotPinned => {
+                return Err(refused(ErrorKind::Forbidden, "the change must start at the account's pinned identity"));
+            }
+        };
+        let detail = serde_json::json!({
+            "old": crate::json::hex(&link.old().kid()),
+            "new": crate::json::hex(&link.new_identity().kid()),
+            "revoked": revoked.len(),
+        });
+        self.audit_recovery(tenant, account, "identity.change", detail).await?;
+        Ok(revoked)
+    }
+
+    /// `account`'s newest identity change (the `IdentityChange` as posted), for the devices it kept to take the new
+    /// root key from.
+    pub async fn identity_change(&self, tenant: TenantId, account: AccountId) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(self.store.identity_changes(tenant, account).await?.pop().map(|c| c.statement))
     }
 
     /// `account`'s devices, active and revoked, oldest first (each with the certificate it registered).
@@ -463,7 +543,8 @@ impl<S: SyncStore> Server<S> {
                 && !matches!(&p, KeyPayload::Device(_))
                 && !matches!(&p, KeyPayload::Member(e)
                     if matches!(e.action(), Action::Accept | Action::Decline | Action::SetBox { .. })
-                        || matches!(e.action(), Action::BindPq { account, .. } if *account == identity))
+                        || matches!(e.action(), Action::BindPq { account, .. } if *account == identity)
+                        || matches!(e.action(), Action::Repin { .. }))
             {
                 return Err(refused(ErrorKind::Forbidden, "an invited account only accepts or declines"));
             }
@@ -480,6 +561,20 @@ impl<S: SyncStore> Server<S> {
                         && *boxk != card.boxk()
                     {
                         return Err(refused(ErrorKind::Forbidden, "a box key the account didn't publish"));
+                    }
+                    // An account moves to its new identity only along changes the server took for it, and only
+                    // to the box key its card publishes.
+                    if let Action::Repin { chain, boxk } = e.action() {
+                        if *boxk != card.boxk() {
+                            return Err(refused(ErrorKind::Forbidden, "a box key the account didn't publish"));
+                        }
+                        let changes = self.store.identity_changes(tenant, account).await?;
+                        let taken = |l: &teisync_crypto::identity::IdentityLink| {
+                            changes.iter().any(|c| c.old == l.old().0 && c.new == l.new_identity().0)
+                        };
+                        if !chain.iter().all(taken) {
+                            return Err(refused(ErrorKind::Forbidden, "an identity change this account didn't make"));
+                        }
                     }
                     // An account binds only the ML-KEM key its card publishes with its current box key.
                     if let Action::BindPq { account, boxk, pq } = e.action()

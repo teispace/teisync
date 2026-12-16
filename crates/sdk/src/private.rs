@@ -47,8 +47,9 @@ use serde_json::json;
 use teisync_client::SyncStatus;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
+use teisync_crypto::identity::{IdentityChange, IdentityLink};
 use teisync_crypto::invite::InviteCode;
-use teisync_crypto::keys::DeviceCert;
+use teisync_crypto::keys::{AccountKeys, DeviceCert};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
@@ -145,6 +146,9 @@ pub(crate) struct Keys {
     passes: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
     received: Arc<watch::Sender<u64>>,
+    /// The account moved to another root key here: this client does no more key work (open it again with the new
+    /// key).
+    retired: AtomicBool,
 }
 
 impl Drop for Keys {
@@ -189,6 +193,7 @@ impl Keys {
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
             passes: AtomicU64::new(0),
             received: p.received,
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -212,7 +217,7 @@ impl Keys {
     }
 
     pub(crate) fn set_on(&self, on: bool) {
-        self.on.store(on, Ordering::Relaxed);
+        self.on.store(on && !self.retired.load(Ordering::Relaxed), Ordering::Relaxed);
         self.changed.notify_one();
     }
 
@@ -327,6 +332,84 @@ impl Keys {
             Err(e) => return Err(e),
         }
         self.rekey(true).await
+    }
+
+    /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
+    /// `keep` (active devices of the account, sealed to each one's own box key), has the server re-pin the account
+    /// to the new identity (every other device is removed, every recovery envelope deleted), and moves this
+    /// device's keyring to it. Returns the new keys; this client is retired (see [`Keys::adopt`]).
+    pub(crate) async fn rotate_account(&self, keep: &[DeviceId]) -> Result<AccountKeys, Error> {
+        let _one = self.rekeying.lock().await;
+        self.ensure_registered().await?;
+        let listed = self.listed().await?;
+        let mut to = Vec::new();
+        for d in keep.iter().filter(|d| **d != self.ring.device_id()) {
+            let (found, _) = listed
+                .iter()
+                .find(|(l, _)| l.device == *d && l.revoked_ms.is_none())
+                .ok_or(Error::NotConfigured("a device to keep must be an active device of this account"))?;
+            to.push((*d, found.to.clone()));
+        }
+        let new = AccountKeys::generate().map_err(keys_err)?;
+        let change = IdentityChange::new(self.ring.account(), &new, &to, self.now_ms()).map_err(keys_err)?;
+        let card = AccountCard::new(&new).map_err(keys_err)?;
+        {
+            // Kept here first: if this device stops after the server took the change, `adopt_change` finishes.
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.stash_pending_root(&mut store, &new)?;
+        }
+        let body = json!({
+            "change": hex(&change.to_bytes().map_err(keys_err)?),
+            "card": hex(&card.to_bytes().map_err(keys_err)?),
+            "device": self.ring.device_id().to_string(),
+        });
+        let url = format!("{}/v1/account/identity", self.url);
+        json(self.http.put(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        self.adopt(&new, change.link())?;
+        Ok(new)
+    }
+
+    /// Takes the account's new root key after another device moved it ([`Keys::rotate_account`]) and kept this
+    /// one, or finishes a move this device started: `None` when the account's newest identity change doesn't start
+    /// at this device's identity.
+    pub(crate) async fn adopt_change(&self) -> Result<Option<AccountKeys>, Error> {
+        let _one = self.rekeying.lock().await;
+        let url = format!("{}/v1/account/identity", self.url);
+        let bytes = match json(self.http.get(url).bearer_auth(self.token()).send().await).await {
+            Ok(out) => out.get("change").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| no_field("change"))?,
+            Err(Error::Server { status: 404, .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let change = IdentityChange::from_bytes(&bytes).map_err(keys_err)?;
+        if change.link().old() != self.ring.account().identity_public() {
+            return Ok(None);
+        }
+        let pending = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.pending_root(&store)?
+        };
+        let new = if let Some(p) = pending.filter(|p| p.identity_public() == change.link().new_identity()) {
+            p
+        } else {
+            let device = self.ring.device_keys().ok_or(Error::NotConfigured("no device keys"))?;
+            change.open(self.ring.account(), self.ring.device_id(), &device).map_err(keys_err)?
+        };
+        self.adopt(&new, change.link())?;
+        Ok(Some(new))
+    }
+
+    /// Moves this device's keyring to `new` along `link`, and retires this client: no more key work, sync stops.
+    /// The app keeps `new` in its key store and opens the client again with it; the background task then moves
+    /// the account in each of its spaces (`Repin`, and a new epoch the old root key never gets).
+    fn adopt(&self, new: &AccountKeys, link: &IdentityLink) -> Result<(), Error> {
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.adopt_identity(&mut store, new, link)?;
+        }
+        self.retired.store(true, Ordering::Relaxed);
+        self.on.store(false, Ordering::Relaxed);
+        let _ = self.cmds.send(Cmd::Stop);
+        Ok(())
     }
 
     /// Moves the account to a new box key that only its active devices get, then rekeys every private space
@@ -452,6 +535,9 @@ impl Keys {
     }
 
     async fn announce(&self) -> Result<(), Error> {
+        if self.retired.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.ensure_registered().await?;
         if self.ring.box_pending() || !self.ring.stale_spaces().is_empty() {
             self.rekey(false).await?;

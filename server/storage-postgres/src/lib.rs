@@ -22,11 +22,12 @@ use teisync_storage::row::{
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
+    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos,
+    OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -51,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_series.sql"),
     include_str!("migrations/0016_space_invites.sql"),
     include_str!("migrations/0017_space_limits.sql"),
+    include_str!("migrations/0018_identity_changes.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1309,6 +1311,115 @@ impl SyncStore for PgStore {
         .pg()?;
         tx.commit().await.pg()?;
         Ok(RecoveryPut::Stored)
+    }
+
+    async fn identity_repin(&self, t: TenantId, a: AccountId, repin: NewIdentity) -> Result<IdentityRepin, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+        // FOR UPDATE: one re-pin (or capped recovery write) per account at a time.
+        let pinned: Option<Vec<u8>> = tx
+            .query_opt(
+                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
+                &[&tb, &ab],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0));
+        if pinned.as_deref() != Some(repin.old.as_slice()) {
+            return Ok(IdentityRepin::NotPinned);
+        }
+        let new = &repin.new[..];
+        tx.execute(
+            "UPDATE account_identities SET identity = $3 WHERE tenant_id = $1 AND account_id = $2",
+            &[&tb, &ab, &new],
+        )
+        .await
+        .pg()?;
+        tx.execute(
+            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
+            &[&tb, &ab, &repin.card],
+        )
+        .await
+        .pg()?;
+        tx.execute("DELETE FROM account_recovery WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab]).await.pg()?;
+        let rows = tx
+            .query(
+                "SELECT device_id FROM devices
+                 WHERE tenant_id = $1 AND account_id = $2 AND revoked_ms IS NULL ORDER BY device_id",
+                &[&tb, &ab],
+            )
+            .await
+            .pg()?;
+        let mut revoked = Vec::new();
+        for r in &rows {
+            let device =
+                DeviceId::from_bytes(<[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("device id"))?);
+            if repin.keep.contains(&device) {
+                continue;
+            }
+            let db = &device.as_bytes()[..];
+            tx.execute(
+                "UPDATE devices SET revoked_ms = $4 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                &[&tb, &ab, &db, &repin.now_ms],
+            )
+            .await
+            .pg()?;
+            tx.execute(
+                "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                &[&tb, &ab, &db],
+            )
+            .await
+            .pg()?;
+            if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
+                insert_events(&tx, t, SpaceId::nil(), events, |_| Seq::ZERO).await?;
+            }
+            revoked.push(device);
+        }
+        let seq: i64 = tx
+            .query_one(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_changes WHERE tenant_id = $1 AND account_id = $2",
+                &[&tb, &ab],
+            )
+            .await
+            .pg()?
+            .get(0);
+        let old = &repin.old[..];
+        tx.execute(
+            "INSERT INTO identity_changes
+                 (tenant_id, account_id, seq, old_identity, new_identity, statement, signed, created_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[&tb, &ab, &seq, &old, &new, &repin.statement, &repin.signed, &repin.now_ms],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(IdentityRepin::Repinned { revoked })
+    }
+
+    async fn identity_changes(&self, t: TenantId, a: AccountId) -> Result<Vec<StoredIdentityChange>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT old_identity, new_identity, statement, signed, created_ms FROM identity_changes
+                 WHERE tenant_id = $1 AND account_id = $2 ORDER BY seq",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        let key = |b: &[u8]| <[u8; 32]>::try_from(b).map_err(|_| corrupt("identity key"));
+        rows.iter()
+            .map(|r| {
+                Ok(StoredIdentityChange {
+                    old: key(get::<&[u8]>(r, 0)?)?,
+                    new: key(get::<&[u8]>(r, 1)?)?,
+                    statement: get(r, 2)?,
+                    signed: get(r, 3)?,
+                    created_ms: get(r, 4)?,
+                })
+            })
+            .collect()
     }
 
     async fn recovery_list(

@@ -157,6 +157,34 @@ impl Store {
         set_meta(&self.conn, &format!("key:{name}"), sealed)
     }
 
+    /// Replaces sealed secrets in one transaction: every epoch key in `epochs` (by space and epoch), and each named
+    /// keyring secret in `secrets` (`None` deletes it). For moving the keyring to another vault key (the account
+    /// changed its root key) without a crash leaving it half moved.
+    pub fn keyring_reseal(
+        &mut self,
+        epochs: &[(SpaceId, u32, Vec<u8>)],
+        secrets: &[(&str, Option<Vec<u8>>)],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for (space, epoch, sealed) in epochs {
+            tx.exec(
+                "UPDATE _ts_key_epoch SET sealed = ?3 WHERE space = ?1 AND epoch = ?2",
+                params![space.as_bytes(), i64::from(*epoch), sealed],
+            )?;
+        }
+        for (name, sealed) in secrets {
+            let k = format!("key:{name}");
+            match sealed {
+                Some(v) => set_meta(&tx, &k, v)?,
+                None => {
+                    tx.exec("DELETE FROM _ts_meta WHERE k = ?1", [k])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The key cursor of `space` (0 when none).
     pub fn key_cursor(&self, space: SpaceId) -> Result<Seq, StoreError> {
         let q: Option<i64> = self

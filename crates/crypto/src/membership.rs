@@ -13,6 +13,12 @@
 //! The leaver keeps the keys it had and gets none after. An admin's `Remove` leaves the same wait until its
 //! rotation (which the admin normally posts with it).
 //!
+//! **Changing identity.** An account that made a new root key ("lock everything", [`crate::identity`]) moves its
+//! place in the log to its new identity with a `Repin` entry it signs with the new one. The entry carries the
+//! [`IdentityLink`]s from the identity the log names to the new one, and the new box key; the account keeps its
+//! role, loses the ML-KEM binding of its old box, and, as a member, starts the next epoch, which the old root key
+//! never gets. Members see the change in the log ([`Log::identity_changes`]).
+//!
 //! **Deleting.** An admin closes the log with a `Delete` entry: nothing applies after it. The server erases the
 //! space when it takes one; members that see it know the delete was an admin's, not the server's.
 
@@ -22,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::SpaceId;
 
 use crate::CryptoError;
+use crate::identity::{IdentityLink, check_chain};
 use crate::keys::{AccountKeys, BoxPublic, SignPublic, sig_serde, verify};
 use crate::pq::PqPublic;
 use crate::prim::sha256;
@@ -99,6 +106,16 @@ pub enum Action {
     Leave,
     /// An admin deletes the space: the log closes, and the server erases the space's data.
     Delete,
+    /// The author (a member or an invitee under its old identity) moves to a new identity: `chain` links the
+    /// identity the log names to the author, which signs the entry. It keeps its role and moves to `boxk`; a
+    /// member then starts the next epoch (as after `SetBox`).
+    Repin {
+        /// The identity links, oldest first: the first starts at the identity the log names, the last ends at the
+        /// author.
+        chain: Vec<IdentityLink>,
+        /// The new identity's box key.
+        boxk: BoxPublic,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -215,19 +232,23 @@ impl Log {
         let answer = matches!(b.action, Action::Accept | Action::Decline);
         let own_box = matches!(b.action, Action::SetBox { .. });
         let own_pq = matches!(&b.action, Action::BindPq { account, .. } if *account == b.author);
+        // Checked in `apply`: the chain names who moves.
+        let repin = matches!(b.action, Action::Repin { .. });
         // A member that isn't an admin rotates only right after moving its own box (it revoked a device) or
         // publishing its ML-KEM key (so the epoch other devices might have recorded classic wraps of ends).
         let after_own_box = self.members.contains_key(&b.author.0)
             && self.entries.last().is_some_and(|l| {
                 l.body.author == b.author
                     && match &l.body.action {
-                        Action::SetBox { .. } => true,
+                        Action::SetBox { .. } | Action::Repin { .. } => true,
                         Action::BindPq { account, .. } => *account == b.author,
                         _ => false,
                     }
             });
         let author_is_member = self.members.contains_key(&b.author.0);
-        if answer {
+        if repin {
+            true
+        } else if answer {
             self.invited.contains_key(&b.author.0)
         } else if own_box || own_pq {
             author_is_member || self.invited.contains_key(&b.author.0)
@@ -323,11 +344,36 @@ impl Log {
                 }
                 self.pq.insert(account.0, (*boxk, pq.clone()));
             }
+            Action::Repin { chain, boxk } => self.repin(b.author, chain, *boxk)?,
         }
         if !self.members.values().any(|m| m.role == ROLE_ADMIN) {
             return Err(CryptoError::Chain("a space needs an admin"));
         }
         self.entries.push(e);
+        Ok(())
+    }
+
+    /// Moves the member or invitee the first of `chain` names to `author`, where the chain ends, at `boxk`.
+    fn repin(&mut self, author: SignPublic, chain: &[IdentityLink], boxk: BoxPublic) -> Result<(), CryptoError> {
+        let (from, to) = check_chain(chain)?;
+        if to != author {
+            return Err(CryptoError::Chain("the identity links don't end at the author"));
+        }
+        if self.members.contains_key(&to.0) || self.invited.contains_key(&to.0) {
+            return Err(CryptoError::Chain("the new identity is in the space already"));
+        }
+        if let Some(mut m) = self.members.remove(&from.0) {
+            m.boxk = boxk;
+            self.members.insert(to.0, m);
+            // The old root key holds the current epoch's key: the next one leaves it out.
+            self.pending = true;
+        } else if let Some(mut m) = self.invited.remove(&from.0) {
+            m.boxk = boxk;
+            self.invited.insert(to.0, m);
+        } else {
+            return Err(CryptoError::Chain("the identity links don't start at a member"));
+        }
+        self.pq.remove(&from.0);
         Ok(())
     }
 
@@ -394,6 +440,18 @@ impl Log {
     /// classic wrap to it is a downgrade.
     pub fn requires_hybrid(&self, account: &SignPublic, boxk: BoxPublic) -> bool {
         self.pq.get(&account.0).is_some_and(|(b, _)| *b == boxk)
+    }
+
+    /// The identity changes the log took (`Repin` entries), oldest first: the identity it named before, and the one
+    /// after.
+    pub fn identity_changes(&self) -> Vec<(SignPublic, SignPublic)> {
+        self.entries
+            .iter()
+            .filter_map(|e| match &e.body.action {
+                Action::Repin { chain, .. } => Some((chain.first()?.old(), chain.last()?.new_identity())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// How many entries it holds (the next entry's index).
@@ -690,5 +748,71 @@ mod tests {
 
         let replayed = Log::replay(space, log.entries().to_vec()).unwrap();
         assert_eq!(replayed.members().count(), 2);
+    }
+
+    #[test]
+    fn an_account_moves_to_its_new_identity_with_its_role() {
+        let space = SpaceId::new_v7(1);
+        let (alice, bob, carol) =
+            (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let e = log.sign(&alice, Action::Add { account: bob.identity_public(), boxk: bob.box_public(), role: 2 });
+        log.apply(e.unwrap()).unwrap();
+        let e = log.sign(
+            &bob,
+            Action::BindPq { account: bob.identity_public(), boxk: bob.box_public(), pq: bob.pq_public().clone() },
+        );
+        log.apply(e.unwrap()).unwrap();
+        let e =
+            log.sign(&alice, Action::Invite { account: carol.identity_public(), boxk: carol.box_public(), role: 2 });
+        log.apply(e.unwrap()).unwrap();
+
+        // Bob locks everything: bob -> bob2 -> bob3 before the space hears of it.
+        let bob2 = AccountKeys::generate().unwrap();
+        let bob3 = AccountKeys::generate().unwrap();
+        let chain = vec![IdentityLink::new(&bob, &bob2, 1).unwrap(), IdentityLink::new(&bob2, &bob3, 2).unwrap()];
+        let repin = |log: &Log, author: &AccountKeys, chain: Vec<IdentityLink>| {
+            log.sign(author, Action::Repin { chain, boxk: author.box_public() }).unwrap()
+        };
+        assert!(
+            log.clone().apply(repin(&log, &bob2, chain.clone())).is_err(),
+            "signed by an identity the chain doesn't end at"
+        );
+        assert!(log.clone().apply(repin(&log, &bob3, chain[1..].to_vec())).is_err(), "bob2 isn't in the space");
+        assert!(
+            log.clone().apply(repin(&log, &bob3, vec![chain[1].clone(), chain[0].clone()])).is_err(),
+            "out of order"
+        );
+        let stolen = IdentityLink::new(&bob, &alice, 3).unwrap();
+        assert!(log.clone().apply(repin(&log, &alice, vec![stolen])).is_err(), "onto a member's identity");
+        log.apply(repin(&log, &bob3, chain.clone())).unwrap();
+
+        let (b, b3) = (bob.identity_public(), bob3.identity_public());
+        assert!(log.member(&b).is_none());
+        assert_eq!(log.member(&b3).unwrap(), Member { boxk: bob3.box_public(), role: 2 });
+        assert!(log.pending_rotation(), "the old root key holds the current epoch's key");
+        assert_eq!(log.pq(&b3), None, "the old box's ML-KEM binding stays behind");
+        assert_eq!(log.identity_changes(), vec![(b, b3)]);
+        // As after `SetBox`: bob3 binds its key and starts the next epoch.
+        let e = log.sign(&bob3, Action::BindPq { account: b3, boxk: bob3.box_public(), pq: bob3.pq_public().clone() });
+        log.apply(e.unwrap()).unwrap();
+        let e = log.sign(&bob3, Action::Rotate { epoch: 1 }).unwrap();
+        log.apply(e).unwrap();
+        assert!(!log.pending_rotation());
+        // The old identity can't act any more, nor move again.
+        let e = log.sign(&bob, Action::Leave).unwrap();
+        assert!(log.clone().apply(e).is_err());
+        assert!(log.clone().apply(repin(&log, &bob3, chain)).is_err(), "bob3 is in the space already");
+
+        // An invitee moves too, and accepts under its new identity.
+        let carol2 = AccountKeys::generate().unwrap();
+        log.apply(repin(&log, &carol2, vec![IdentityLink::new(&carol, &carol2, 4).unwrap()])).unwrap();
+        assert!(log.invitation(&carol.identity_public()).is_none());
+        let e = log.sign(&carol2, Action::Accept).unwrap();
+        log.apply(e).unwrap();
+        assert_eq!(log.member(&carol2.identity_public()).unwrap().role, 2);
+        let replayed = Log::replay(space, log.entries().to_vec()).unwrap();
+        assert_eq!(replayed.identity_changes(), log.identity_changes());
+        assert_eq!(replayed.members().count(), 3);
     }
 }

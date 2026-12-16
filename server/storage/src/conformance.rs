@@ -108,6 +108,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     recovery_envelopes(&*store).await;
     recovery_capped_family(&*store).await;
     recovery_capped_races(store.clone()).await;
+    identity_repin_moves_the_account(&*store).await;
+    identity_repin_races(store.clone()).await;
     device_links_step_once_and_lapse(&*store).await;
     space_invites_claim_once_and_lapse(&*store).await;
     sessions_rotate_and_end(&*store).await;
@@ -800,6 +802,130 @@ pub async fn recovery_capped_races<S: SyncStore>(store: Arc<S>) {
     assert_eq!(put, RecoveryPut::Stored, "a replacement or the freed place");
     let left = store.recovery_list(t, a, "pk-").await.unwrap();
     assert!(left.len() <= 4 && left.iter().filter(|(m, _)| *m == first).count() <= 1);
+}
+
+/// A re-pin moves the account to its new identity only from the pinned one: the card is replaced, every recovery
+/// envelope goes, devices it doesn't keep are revoked (their sessions end, their events written), and the change is
+/// recorded in order.
+pub async fn identity_repin_moves_the_account<S: SyncStore>(store: &S) {
+    use crate::{IdentityRepin, NewIdentity, StoredIdentityChange};
+    let f = feed("repin");
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let (kept, lost, me) = (DeviceId::new_random(), DeviceId::new_random(), DeviceId::new_random());
+    let (old, new, newer) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let repin = |from: [u8; 32], to: [u8; 32], keep: Vec<DeviceId>, at: i64| NewIdentity {
+        old: from,
+        new: to,
+        card: vec![to[0]],
+        statement: vec![9, to[0]],
+        signed: true,
+        keep,
+        now_ms: at,
+        events: vec![(lost, vec![ev(&f, None, 1)]), (kept, vec![ev(&f, None, 2)])],
+    };
+    assert_eq!(
+        store.identity_repin(t, a, repin(old, new, vec![me], NOW_MS)).await.unwrap(),
+        IdentityRepin::NotPinned,
+        "no pinned identity yet"
+    );
+    for (d, k) in [(me, 1u8), (kept, 2), (lost, 3)] {
+        store.device_register(t, a, old, d, [k; 32], vec![k], NOW_MS, vec![]).await.unwrap();
+    }
+    assert!(store.account_card_set(t, a, old, vec![1]).await.unwrap());
+    assert!(store.recovery_set(t, a, old, "code", vec![1]).await.unwrap());
+    assert!(store.recovery_set(t, a, old, "account-box", vec![2]).await.unwrap());
+    let now = NOW_MS.unsigned_abs();
+    for (h, d) in [(1u8, lost), (2, kept)] {
+        let session =
+            NewSession { hash: [h; 32], family: [h; 16], account: a, device: Some(d), expires_at_ms: now + 60_000 };
+        store.session_create(t, session, now).await.unwrap();
+    }
+    assert_eq!(
+        store.identity_repin(t, a, repin(newer, new, vec![me], NOW_MS)).await.unwrap(),
+        IdentityRepin::NotPinned,
+        "from another identity than the pinned one"
+    );
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), Some(vec![1]), "nothing changed");
+
+    let done = store.identity_repin(t, a, repin(old, new, vec![me, kept], NOW_MS + 1)).await.unwrap();
+    assert_eq!(done, IdentityRepin::Repinned { revoked: vec![lost] });
+    assert_eq!(store.account_by_identity(t, new).await.unwrap(), Some(a));
+    assert_eq!(store.account_by_identity(t, old).await.unwrap(), None);
+    assert_eq!(store.account_card(t, a).await.unwrap(), Some(vec![2]));
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), None, "it sealed the old root key");
+    assert_eq!(store.recovery(t, a, "account-box").await.unwrap(), None);
+    assert_eq!(store.device_key(t, a, lost).await.unwrap(), None, "revoked");
+    assert_eq!(store.device_key(t, a, kept).await.unwrap(), Some([2; 32]), "kept");
+    assert_eq!(
+        store.session_rotate(t, [1; 32], [7; 32], now + 60_000, now, 0).await.unwrap(),
+        SessionRotation::Unknown
+    );
+    assert!(matches!(
+        store.session_rotate(t, [2; 32], [8; 32], now + 60_000, now, 0).await.unwrap(),
+        SessionRotation::Rotated { .. }
+    ));
+    assert_eq!(payloads(&pending(store, &f).await), vec![1], "only the revoked device's events");
+    // Devices register under the new identity only.
+    assert_eq!(
+        store.device_register(t, a, old, DeviceId::new_random(), [5; 32], vec![5], NOW_MS, vec![]).await.unwrap(),
+        crate::DeviceRegistration::OtherIdentity
+    );
+    assert_eq!(
+        store.device_register(t, a, new, kept, [2; 32], vec![22], NOW_MS, vec![]).await.unwrap(),
+        crate::DeviceRegistration::Registered,
+        "a kept device re-certifies itself"
+    );
+    assert!(!store.recovery_set(t, a, old, "code", vec![3]).await.unwrap());
+    assert!(store.recovery_set(t, a, new, "code", vec![3]).await.unwrap());
+
+    store.identity_repin(t, a, repin(new, newer, vec![me], NOW_MS + 2)).await.unwrap();
+    let change = |o: [u8; 32], n: [u8; 32], at: i64| StoredIdentityChange {
+        old: o,
+        new: n,
+        statement: vec![9, n[0]],
+        signed: true,
+        created_ms: at,
+    };
+    assert_eq!(
+        store.identity_changes(t, a).await.unwrap(),
+        vec![change(old, new, NOW_MS + 1), change(new, newer, NOW_MS + 2)],
+        "oldest first"
+    );
+    assert_eq!(store.identity_changes(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.identity_changes(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
+    store.account_erase(t, a, "repin".into(), true, vec![]).await.unwrap();
+    assert_eq!(store.identity_changes(t, a).await.unwrap(), vec![], "erased with the account");
+}
+
+/// Of two re-pins racing from the same identity, exactly one wins.
+pub async fn identity_repin_races<S: SyncStore>(store: Arc<S>) {
+    use crate::{IdentityRepin, NewIdentity};
+    let (t, a, d) = (TenantId::new_random(), AccountId::new_random(), DeviceId::new_random());
+    store.device_register(t, a, [1; 32], d, [1; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+    let tasks: Vec<_> = (2..8u8)
+        .map(|i| {
+            let store = store.clone();
+            let repin = NewIdentity {
+                old: [1; 32],
+                new: [i; 32],
+                card: vec![i],
+                statement: vec![i],
+                signed: true,
+                keep: vec![d],
+                now_ms: NOW_MS,
+                events: vec![],
+            };
+            tokio::spawn(async move { store.identity_repin(t, a, repin).await.unwrap() })
+        })
+        .collect();
+    let mut won = 0;
+    for task in tasks {
+        if matches!(task.await.unwrap(), IdentityRepin::Repinned { .. }) {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
+    assert_eq!(store.identity_changes(t, a).await.unwrap().len(), 1);
 }
 
 /// Refresh tokens rotate once; a reused one ends its family; sign-out ends it too; expired ones are unknown.

@@ -20,6 +20,8 @@ public typealias UploadState = Teisync_Client_V1_UploadState
 public typealias UploadPhase = Teisync_Client_V1_UploadPhase
 public typealias Role = Teisync_Client_V1_Role
 public typealias Member = Teisync_Client_V1_Member
+/// A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys.
+public typealias IdentityChange = Teisync_Client_V1_IdentityChange
 /// An account's card (`card`, to add it to a space) and its identity key (`identity`, to remove it).
 public typealias AccountCard = Teisync_Client_V1_AccountCardReply
 public typealias Ephemeral = Teisync_Client_V1_Ephemeral
@@ -960,6 +962,28 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_RevokeDeviceReply = try await call(.revokeDevice, req)
     }
 
+    /// Locks everything (design §7.3): moves this account to a new root key, so a lost device that kept the old one
+    /// can't act as the account or read anything written from now on. The devices in `keep` (as `devices()` lists
+    /// them) get the new key and take it with `adoptAccountChange()`; every other device is removed, and every
+    /// recovery envelope and passkey wrap deleted. This device is always kept. Returns the new account root key
+    /// (32 bytes): keep it in the Keychain and open the client again with it; this client stops. Save a new recovery
+    /// code afterwards.
+    public func rotateAccount(keep: [Data]) async throws -> Data {
+        var req = Teisync_Client_V1_RotateAccountRequest()
+        req.keep = keep
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.rotateAccount, req)
+        return reply.accountRoot
+    }
+
+    /// Takes the account's new root key after another of its devices locked everything and kept this one: nil when
+    /// there is nothing to take. When it returns a key, keep it in the Keychain and open the client again with it;
+    /// this client stops. Call it when the app starts.
+    public func adoptAccountChange() async throws -> Data? {
+        let reply: Teisync_Client_V1_AdoptAccountChangeReply =
+            try await call(.adoptAccountChange, Teisync_Client_V1_AdoptAccountChangeRequest())
+        return reply.accountRoot.isEmpty ? nil : reply.accountRoot
+    }
+
     // MARK: Private spaces
 
     /// An account's card: this account's own when `account` is nil, else the one the server holds for `account`
@@ -976,6 +1000,15 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         let reply: Teisync_Client_V1_MembersReply = try await call(.members, req)
         return reply.members
+    }
+
+    /// The identity changes in `space` (a member locked everything and moved to a new root key), oldest first, from
+    /// its membership log on this device. Show them as a key-change notice: the same account, with new keys.
+    public func identityChanges(space: Data) async throws -> [IdentityChange] {
+        var req = Teisync_Client_V1_IdentityChangesRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_IdentityChangesReply = try await call(.identityChanges, req)
+        return reply.changes
     }
 
     /// Whether this device holds a key for `space` (it can read and write it).

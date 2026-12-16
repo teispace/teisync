@@ -523,7 +523,36 @@ signed.
 - Phase 1 wraps epoch keys to each member account's ABK with HPKE (RFC 9180). Removing a member creates a new epoch.
   Old data is not re-encrypted.
 - A backward key chain gives new members history, if the space's policy allows.
-- A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- **Lock everything** (#151, `Client::rotate_account`): a compromised device kept the ARK, so revoking it (below)
+  can't take the AIK away. The account moves to a **new ARK** (a new AIK, ABK and AVK; the key hierarchy is
+  unchanged):
+  1. The device makes the new ARK and an `IdentityChange`: an `IdentityLink` (old AIK and new AIK, each signing
+     the pair under its own purpose, `identity-old` and `identity-new`) and, for each device the user keeps, the
+     new ARK sealed to that device's own box key (DBK; hybrid when its certificate carries an ML-KEM key; purpose
+     `repin`, context device ‖ new AIK). Ask the user to prove who they are first (the identity provider's
+     step-up).
+  2. `PUT /v1/account/identity` (the change and the new card): the server checks the link starts at the pinned
+     identity and the card is the new one, then in one transaction re-pins the account, stores the card, deletes
+     every recovery envelope and passkey wrap (each sealed the old ARK), removes every device not kept (ending
+     their sessions) and records the change. `GET /v1/account/identity` serves the latest one, so a kept device
+     opens its grant (`Client::adopt_account_change`) and a device that stopped half way finishes.
+  3. In every private space the account is in, it posts `Repin { chain, boxk }` signed by the new AIK: the
+     member (or invitee) entry moves from the chain's first identity to its last, with the new box key and its role,
+     and the space owes a rotation as after `SetBox`; the account then starts it (`Rotate`, wrapped to the new box
+     key). The server takes a `Repin` only along changes it recorded for that account, and only with the box key
+     of its card; members check the chain's signatures and see the move (`Client::identity_changes`) as a
+     key-change notice of the same account.
+  4. The device's keyring moves to the new ARK (device seeds and epoch keys sealed under the new AVK; old epoch
+     wraps open with the old ARK, kept sealed beside them, so history stays readable), and the client stops: the
+     host keeps the new ARK and opens it again. A recovery code and passkey wraps are saved again afterwards.
+
+  *Threat model.* The adversary holds the old ARK and every key it opened. It can't sign as the account (the server
+  pins the new AIK and a member log takes only a chain the server recorded), it gets no new epoch key (each goes to
+  the new box key), and it can't open a kept device's grant (sealed to that device's own key). Limits: the identity
+  provider must also stop its sign-in, or it can't re-pin but can still pull what an account session may (sealed);
+  members see an identity change, not why; a server colluding with the old key could serve a link the old key
+  signed to a key of its own, which the account's own devices would not adopt (the grants don't open) but members
+  would follow, so apps should show the key-change notice. Starting fresh without the old ARK is #151's second part.
 - **Revoking a device** (`Client::revoke_device`) moves the account's keys on, so the device reads nothing
   written afterwards. Every device of an account holds the ARK, and the ABK derives from it, so a new epoch
   wrapped to the ABK would still open on the revoked device. Instead:
@@ -555,7 +584,7 @@ signed.
   whose seed is sealed only to devices it isn't. The server sees seeds and keys only sealed. Limits: (a) it holds
   the AIK, so it must also lose its sign-in: removing the device ends its server sessions (§8.3), and the identity
   provider must stop it too. One that can still sign in as the account can register a new device certificate, which the next grant would include, or
-  publish a box key of its own; only a new ARK ("lock everything") removes the AIK, and that is later work. (b)
+  publish a box key of its own; only a new ARK ("lock everything", above) removes the AIK. (b)
   Writes a remaining device seals before the rotation reaches it use the old epoch. (c) The server can withhold a
   grant or a rotation (availability, not secrecy), and a server colluding with the revoked device can replay its
   old AIK signatures; members can't tell a box move from the account's own. (d) A recovery code restores the ARK
@@ -1581,4 +1610,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
 | 2026-12-13 | §7.4: passkey PRF recovery: one signed `PasskeyWrap` per credential, `/v1/recovery/passkeys/{ref}`, at most 16 per account, audited; the generic route refuses `passkey-*` | Recovery with the passkey a user already signs in with (#220) |
 | 2026-12-16 | §8.3: space limits: the app's backend caps a space's stored bytes (any mode) and a table collection's live records (readable and server spaces) through `/v1/admin/spaces/{space}/limits`; records past a cap are refused with `quota` (`limit_reached`), bytes past it wait | Plan limits for the apps: reminders per plan, storage per plan (#178) |
+| 2026-12-17 | §7.3: lock everything: `IdentityChange` (signed link old → new AIK, new ARK sealed to each kept device), `PUT/GET /v1/account/identity`, membership action `Repin`; the server re-pins, drops recovery wraps and devices not kept, and takes a `Repin` only along changes it recorded | A device that kept the ARK must lose the account, not just its box key (#151) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

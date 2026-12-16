@@ -605,6 +605,17 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     let no_url = pb::RecoverWithPasskeyRequest { prf: vec![1; 32], url: String::new(), ..short };
     let err = e.call::<pb::RecoverReply>(Method::RecoverWithPasskey, &no_url).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Invalid);
+    // Locking everything needs an account (and 16-byte device ids); without one, no identity changes to list.
+    let rotate = pb::RotateAccountRequest { keep: vec![vec![1; 16]] };
+    assert_eq!(e.call::<pb::RecoverReply>(Method::RotateAccount, &rotate).unwrap_err().code(), ErrorCode::Invalid);
+    let bad = pb::RotateAccountRequest { keep: vec![vec![1; 15]] };
+    assert_eq!(e.call::<pb::RecoverReply>(Method::RotateAccount, &bad).unwrap_err().code(), ErrorCode::Invalid);
+    let adopt = pb::AdoptAccountChangeRequest {};
+    let err = e.call::<pb::AdoptAccountChangeReply>(Method::AdoptAccountChange, &adopt).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let changes = pb::IdentityChangesRequest { space: vec![1; 16] };
+    let err = e.call::<pb::IdentityChangesReply>(Method::IdentityChanges, &changes).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "private spaces need an account");
     let has = pb::AccountHasKeysRequest { token: "t".into(), url: String::new() };
     assert_eq!(e.call::<pb::AccountHasKeysReply>(Method::AccountHasKeys, &has).unwrap_err().code(), ErrorCode::Invalid);
 
