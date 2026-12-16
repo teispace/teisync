@@ -110,7 +110,8 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         )
         .route("/v1/recovery/{method}", put(put_recovery::<S, A, B>).get(get_recovery::<S, A, B>))
         .with_state(gw.clone())
-        .merge(crate::invites::invites_router(gw))
+        .merge(crate::invites::invites_router(gw.clone()))
+        .merge(crate::export::export_router(gw))
 }
 
 fn keys_refusal(e: &CoreError) -> Response {

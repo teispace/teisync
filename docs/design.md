@@ -1148,6 +1148,11 @@ export class TeisyncEvents {
     makes it the way out for private spaces, which the server can't read.
   - `import_from(path)` reads an export into a new local space (kind `import`), keeping ids. From there
     `import_local` merges it into a space that syncs.
+  - The server exports readable and server spaces in the same format: `GET /v1/spaces/{space}/export`, for the
+    space's active admins. A space that syncs by rules may show other members less. Records come from the
+    materialised state. kv entries and series are rebuilt from the log, merged as devices merge them. Files are
+    listed by value only. A private space is refused (403): its export is made on a device. The admin API's
+    NDJSON export (`/v1/admin/spaces/{space}/export`) stays the lossless operator backup, with sealed bodies.
 - **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
   (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
   and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's

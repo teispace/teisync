@@ -12,7 +12,7 @@ use teisync_client::{
 use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
 use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceId, TenantId, Value};
 use teisync_schema::Schema;
-use teisync_server_core::{ROLE_ADMIN, ROLE_READER, Server, Session};
+use teisync_server_core::{CoreError, ROLE_ADMIN, ROLE_READER, Server, Session};
 use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
@@ -898,4 +898,45 @@ async fn the_server_refuses_local_fields() {
             "{results:?}"
         );
     }
+}
+
+/// The server's export of a readable space (#174) holds what a device's does: records from the materialised
+/// state, kv entries and series rebuilt from the log. It reads back into a device's local space. A private space
+/// is refused: its export is made on a device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_exports_a_readable_space_as_a_device_does() {
+    let account = AccountId::new_random();
+    let prefs = "[collections.prefs]\nid = 9\nkind = \"kv\"\n";
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{SERIES}{prefs}")).await;
+    let admin = vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let space = w.space(SpaceMode::Readable, admin.clone()).await;
+    w.act(0, Event::Start).await;
+    let s = &mut w.devs[0].store;
+    let (note, _) = s.write(space, |x| x.create("note", [("body", "a".into())])).unwrap();
+    s.write(space, |x| x.add("note", note, "stars", 3)).unwrap();
+    let (gone, _) = s.write(space, |x| x.create("note", [("body", "gone".into())])).unwrap();
+    s.write(space, |x| x.delete("note", gone)).unwrap();
+    s.write(space, |x| x.kv_put("prefs", b"units", "km", None)).unwrap();
+    s.write(space, |x| x.kv_put("prefs", b"theme", "dark", None)).unwrap();
+    s.write(space, |x| x.kv_del("prefs", b"theme")).unwrap();
+    let ride = record_ride(&mut w, space).await;
+
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    let theirs = w.server.export_space(w.tenant, &info).await.unwrap();
+    let mine = w.devs[0].store.export_space(space).unwrap();
+    assert_eq!(theirs.collections, mine.collections);
+    assert_eq!(theirs.collections["track"].series[0].chunks.len(), 24);
+    assert_eq!(theirs.collections["prefs"].entries.len(), 1);
+    assert_eq!(theirs.collections["note"].records.len(), 1);
+
+    let json = theirs.to_json().unwrap();
+    let back = teisync_schema::export::Export::from_json(&json).unwrap();
+    let local = w.devs[0].store.import_export(&back).unwrap();
+    assert_eq!(w.devs[0].store.get(local, "note", note).unwrap().unwrap().get("stars"), Value::I64(3));
+    assert_eq!(series_keys(&w.devs[0].store, local, ride, teisync_store::SeriesRange::default()).len(), 24 * 300);
+
+    let private = w.space(SpaceMode::Private, admin).await;
+    let info = w.server.store().space(w.tenant, private).await.unwrap().unwrap();
+    let refused = w.server.export_space(w.tenant, &info).await.unwrap_err();
+    assert!(matches!(refused, CoreError::Refused(ErrorKind::Forbidden, _)), "{refused:?}");
 }
