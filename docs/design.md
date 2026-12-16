@@ -1134,6 +1134,28 @@ export class TeisyncEvents {
     duplicates: target records with the same synced values under another id. A batch move is an import followed by
     `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
+- **Export** (#174, the person's copy of their data): `export_to(space, path)` writes a zip of stored entries.
+  - `export.json` is format `teisync-export`, version 1, a JSON object:
+    - `format`, `version`, `space` (UUID), `schema` (the app's schema version), `exported_ms`.
+    - `collections`: by name, each with `records` (`{id, fields}`, fields by name, an append record's under
+      `items`), `entries` (kv: `{key, value, expires_at?}`), and `series` (`{parent, columns, chunks}`, each chunk
+      its values row by row).
+    - `files`: `{path, value, name?, media_type, size, missing?}` for each file the data refers to.
+    - Values use the externally tagged form of `Value` (`{"Text": "…"}`, `{"I64": 3}`, `"Null"`).
+  - Each file's decrypted bytes are under `files/<blob id hex>`. A file that is neither on the device nor
+    downloadable is listed with `missing: true`.
+  - The export holds live records, local fields included, but not deleted ones, as this device reads them. That
+    makes it the way out for private spaces, which the server can't read.
+  - `import_from(path)` reads an export into a new local space (kind `import`), keeping ids. From there
+    `import_local` merges it into a space that syncs.
+- **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
+  (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
+  and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
+  request; each keeps its turn in the device sequence as an empty change, so the changes after it still go. A
+  change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
+  table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
+  are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
+  store. Keeping a copy in a local space comes with local spaces.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite

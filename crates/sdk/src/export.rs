@@ -31,7 +31,6 @@ impl Client {
         let items = export.collections.values().map(|c| c.records.len() + c.entries.len() + c.series.len()).sum();
         let mut zip = ZipWriter::new(Vec::new());
         let mut report = ExportReport { items, ..ExportReport::default() };
-        #[cfg(feature = "files")]
         self.pack_files(&mut export, &mut zip, &mut report).await?;
         zip.add(EXPORT_JSON, &export.to_json()?).map_err(StoreError::File)?;
         let bytes = zip.finish().map_err(StoreError::File)?;
@@ -74,19 +73,28 @@ impl Client {
             let Ok(blob) = BlobRef::from_bytes(b) else { continue };
             let path = format!("files/{}", crate::http::hex(blob.blob_id.as_bytes()));
             let mut f = ExportedFile::new(path, value.clone(), blob.name.clone(), blob.media_type.clone(), blob.size);
-            match files.fetch(b).await {
-                Ok(bytes) => {
-                    zip.add(&f.path, &bytes).map_err(StoreError::File)?;
-                    report.files += 1;
-                }
-                Err(_) => {
-                    f.path.clear();
-                    f.missing = true;
-                    report.missing_files += 1;
-                }
+            if let Ok(bytes) = files.fetch(b).await {
+                zip.add(&f.path, &bytes).map_err(StoreError::File)?;
+                report.files += 1;
+            } else {
+                f.path.clear();
+                f.missing = true;
+                report.missing_files += 1;
             }
             export.files.push(f);
         }
         Ok(())
+    }
+
+    /// Without files, there are no files to pack.
+    #[cfg(not(feature = "files"))]
+    #[allow(clippy::unused_self, reason = "the same call as with files")]
+    fn pack_files(
+        &self,
+        _: &mut Export,
+        _: &mut ZipWriter<Vec<u8>>,
+        _: &mut ExportReport,
+    ) -> std::future::Ready<Result<(), Error>> {
+        std::future::ready(Ok(()))
     }
 }

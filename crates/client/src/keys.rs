@@ -258,6 +258,13 @@ impl StoreKeyring {
         }
     }
 
+    /// Drops every key and membership state this keyring holds in memory (a wipe); the epoch and box keys are
+    /// zeroed as they drop. The keyring then knows no space: drop it, and the client that holds it.
+    pub fn forget(&self) {
+        // Even past a panic elsewhere: the keys must go.
+        *self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner) = State::default();
+    }
+
     /// The account's keys.
     pub fn account(&self) -> &AccountKeys {
         &self.account

@@ -152,6 +152,12 @@ impl Store {
         Ok(())
     }
 
+    /// How many file uploads wait to go (sign-out: their bytes are only on this device).
+    pub fn pending_uploads(&self) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.row("SELECT count(*) FROM _ts_blob WHERE state = ?1", [QUEUED], |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Where an upload stands; `None` when it was never queued on this device.
     pub fn upload_state(&self, blob: [u8; 16]) -> Result<Option<UploadState>, StoreError> {
         let row = self

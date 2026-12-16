@@ -256,6 +256,12 @@ impl Store {
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
         let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
+        if is_discarded(&cs) {
+            // The server took its turn. If it had the change itself already (it was on its way when discarded), the
+            // stream brings it here like another device's change: it isn't marked applied.
+            self.conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+            return Ok(());
+        }
         if self.syncs_by_rules(space)? {
             // In a space that syncs by rules, what this device wrote stays while a subscription selects it (or a
             // window lists it); otherwise until the next stream status, or the window TTL if none comes.
@@ -275,14 +281,15 @@ impl Store {
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((space, cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
-        tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
-        tx.exec(
-            "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
-        )?;
-        let mut tags = rebuild(&tx, &self.schema, space, &cs.ops)?;
-        series::unwrite(&tx, space, &cs.ops, &mut tags)?;
+        let Some((cs, tags)) = unpend(&tx, &self.schema, change, false)? else { return Ok(ChangeTags::default()) };
+        // A discarded change the server refused had nothing in it to show.
+        if !is_discarded(&cs) {
+            tx.exec(
+                "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![change.as_bytes(), cs.space_id.as_bytes(), code, message, enc(&cs)?],
+            )?;
+        }
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
@@ -368,6 +375,47 @@ impl Store {
             .flatten())
     }
 
+    /// Erases everything this device holds for the account, keys included: every row of every table (records,
+    /// outbox, "Couldn't sync", cursors, sealed key material, the device id) is deleted with SQLite's
+    /// `secure_delete` on, so the freed pages are overwritten with zeros, the write-ahead log is truncated, and the
+    /// database files are removed. Nothing is uploaded first: call it after the outbox is flushed, or after the
+    /// user chose to discard what it holds.
+    ///
+    /// The store then runs on a fresh in-memory database with a new device id, so a late call (a frame that was
+    /// already on its way) writes nothing to disk. Drop it and open a new store for the next account.
+    pub fn wipe(&mut self) -> Result<(), StoreError> {
+        let path = self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+        self.conn.pragma_update(None, "secure_delete", true)?;
+        let tx = self.conn.transaction()?;
+        let tables: Vec<String> = {
+            let mut st =
+                tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        for t in &tables {
+            tx.exec(&format!("DELETE FROM {}", sqlite::quote(t)), [])?;
+        }
+        tx.commit()?;
+        // Copies the scrubbed pages back and empties the log, so neither file keeps old content.
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        let mut fresh = Self::with_connection(Connection::open_in_memory()?, self.schema.clone(), self.wall.clone())?;
+        fresh.listeners = std::mem::take(&mut self.listeners);
+        fresh.window_ttl_ms = self.window_ttl_ms;
+        let old = std::mem::replace(self, fresh);
+        old.conn.close().map_err(|(_, e)| e)?;
+        if let Some(p) = path {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut f = p.clone().into_os_string();
+                f.push(suffix);
+                match std::fs::remove_file(&f) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stores the cursor of `space`.
     pub fn set_cursor(&mut self, space: SpaceId, cursor: &[u8]) -> Result<(), StoreError> {
         self.conn.exec(
@@ -395,6 +443,48 @@ fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, Ch
     let body: Option<Vec<u8>> =
         conn.row("SELECT body FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
+}
+
+/// Undoes a pending change: the records, kv entries and series it touched are rebuilt from the base and the changes
+/// still pending. A refused change (`keep_turn` false) leaves the outbox. A discarded one (`keep_turn` true) stays
+/// in its place as an empty change (see [`is_discarded`]): the server takes each device's changes in an unbroken
+/// device sequence, so the changes after it would otherwise wait for it for ever. `None` when it isn't pending
+/// (acknowledged, refused, already discarded, or never written).
+pub(crate) fn unpend(
+    conn: &Connection,
+    schema: &Schema,
+    change: ChangeId,
+    keep_turn: bool,
+) -> Result<Option<(ChangeSet, ChangeTags)>, StoreError> {
+    let Some((space, cs)) = outbox_get(conn, change)? else { return Ok(None) };
+    if keep_turn {
+        if is_discarded(&cs) {
+            return Ok(None);
+        }
+        let empty = ChangeSet {
+            change_id: cs.change_id,
+            space_id: cs.space_id,
+            device_id: cs.device_id,
+            device_seq: cs.device_seq,
+            base_seq: cs.base_seq,
+            hlc: cs.hlc,
+            schema: cs.schema,
+            mutation: None,
+            ops: Vec::new(),
+        };
+        conn.exec("UPDATE _ts_outbox SET body = ?2 WHERE change_id = ?1", params![change.as_bytes(), enc(&empty)?])?;
+    } else {
+        conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+    }
+    let mut tags = rebuild(conn, schema, space, &cs.ops)?;
+    series::unwrite(conn, space, &cs.ops, &mut tags)?;
+    Ok(Some((cs, tags)))
+}
+
+/// Whether an outbox change is one the person discarded: no ops and no mutation. A write never makes one (it
+/// commits nothing when `f` changed nothing), so only a discard does.
+pub(crate) fn is_discarded(cs: &ChangeSet) -> bool {
+    cs.ops.is_empty() && cs.mutation.is_none()
 }
 
 fn mark_applied(

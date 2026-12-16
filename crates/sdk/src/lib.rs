@@ -50,6 +50,7 @@ mod link;
 mod mailbox;
 #[cfg(feature = "private")]
 mod private;
+mod signout;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
@@ -65,6 +66,7 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
 pub use private::{AccountDevice, CreatedInvite, OpenInvite, RedeemedInvite};
+pub use signout::Unsynced;
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -72,9 +74,9 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, Export, ExportedCollection, ExportedEntry, ExportedFile, ExportedRecord,
-    ExportedSeries, Franked, Imported, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError,
-    UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, EXPORT_JSON, Export, ExportedCollection, ExportedEntry, ExportedFile,
+    ExportedRecord, ExportedSeries, Franked, Imported, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row,
+    SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer, read_zip,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
