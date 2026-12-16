@@ -84,6 +84,16 @@ fn method_ids_are_frozen() {
         (Method::Franking, 74),
         (Method::FrankingOpeningKey, 75),
         (Method::FrankingCommitment, 76),
+        (Method::SavePasskeyWrap, 77),
+        (Method::PasskeyWraps, 78),
+        (Method::DeletePasskeyWrap, 79),
+        (Method::RecoverWithPasskey, 80),
+        (Method::PasskeyPrfInput, 81),
+        (Method::PasskeyRef, 82),
+        (Method::Flush, 83),
+        (Method::Unsynced, 84),
+        (Method::DiscardPending, 85),
+        (Method::Wipe, 86),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

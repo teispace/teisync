@@ -50,6 +50,7 @@ import com.teispace.teisync.proto.client.v1.SealForSpaceReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
+import com.teispace.teisync.proto.client.v1.UnsyncedReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
 import com.teispace.teisync.proto.client.v1.acceptRequest
@@ -68,12 +69,14 @@ import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
+import com.teispace.teisync.proto.client.v1.discardPendingRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
 import com.teispace.teisync.proto.client.v1.fileUsageRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
+import com.teispace.teisync.proto.client.v1.flushRequest
 import com.teispace.teisync.proto.client.v1.frankingCommitmentRequest
 import com.teispace.teisync.proto.client.v1.frankingOpeningKeyRequest
 import com.teispace.teisync.proto.client.v1.frankingRequest
@@ -137,8 +140,10 @@ import com.teispace.teisync.proto.client.v1.statusRequest
 import com.teispace.teisync.proto.client.v1.stopRequest
 import com.teispace.teisync.proto.client.v1.subscribeRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
+import com.teispace.teisync.proto.client.v1.unsyncedRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
+import com.teispace.teisync.proto.client.v1.wipeRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
@@ -197,6 +202,17 @@ public data class LinkRequest(val id: String, val payload: String, val expiresMs
 
 /** A link request this device began answering: its [id] and the [code] to compare. */
 public data class LinkApproval(val id: String, val code: String)
+
+/** What hasn't reached the server yet ([TeisyncClient.flush], [TeisyncClient.unsynced]). */
+public data class Unsynced(
+    /** Changes waiting in the outbox. */
+    val changes: Long,
+    /** File uploads waiting to go (their bytes are only on this device). */
+    val uploads: Long,
+) {
+    /** Whether everything reached the server. */
+    val isEmpty: Boolean get() = changes == 0L && uploads == 0L
+}
 
 /** A received message's franking ([TeisyncClient.franking]): the sender's commitment and the server's tag. */
 public data class Franking(val commitment: ByteString, val tag: ByteString)
@@ -687,6 +703,42 @@ public class TeisyncClient(
         }
         return PendingReply.parseFrom(call(Method.METHOD_PENDING, request)).changesList
     }
+
+    // Sign-out
+
+    /**
+     * Pushes what is pending and waits until the server has it all or [timeoutMs] passes, whichever comes first;
+     * returns what is left (both zero when everything synced). Sync must be on ([start]). Sign out like this: flush
+     * for a few seconds; if anything is left, show "3 changes not synced" from [pending] and let the person sync
+     * again, discard ([discardPending]) or stay signed in; then [wipe] and remove the account root key from the
+     * Keystore.
+     */
+    public suspend fun flush(timeoutMs: Long): Unsynced =
+        unsyncedOf(UnsyncedReply.parseFrom(call(Method.METHOD_FLUSH, flushRequest { this.timeoutMs = timeoutMs })))
+
+    /** What hasn't reached the server yet; offline too. */
+    public suspend fun unsynced(): Unsynced =
+        unsyncedOf(UnsyncedReply.parseFrom(call(Method.METHOD_UNSYNCED, unsyncedRequest {})))
+
+    /**
+     * Discards pending changes (ids from [pending]) and undoes them on this device, at the person's request. Ids no
+     * longer pending are skipped. A change already on its way may still reach the server: [stop] first to be sure.
+     */
+    public suspend fun discardPending(changes: List<ByteString>) {
+        call(Method.METHOD_DISCARD_PENDING, discardPendingRequest { this.changes.addAll(changes) })
+    }
+
+    /**
+     * Erases everything this device holds for the account, without uploading anything: sync stops, the database
+     * (records, outbox, sealed keys) is scrubbed and its files removed, keys in memory are zeroed, and staged uploads
+     * and cached downloads are deleted. The client is spent afterwards: [close] it, remove the account root key from
+     * the Keystore, and open a new client for the next account.
+     */
+    public suspend fun wipe() {
+        call(Method.METHOD_WIPE, wipeRequest {})
+    }
+
+    private fun unsyncedOf(reply: UnsyncedReply): Unsynced = Unsynced(reply.changes, reply.uploads)
 
     /** The changes the server refused for good, with its code and reason. */
     public suspend fun couldntSync(): List<CouldntSync> =

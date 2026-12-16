@@ -77,7 +77,7 @@ pub use teisync_store::{
     ChangeTags, CopyFilter, Duplicate, EXPORT_JSON, Export, ExportedCollection, ExportedEntry, ExportedFile,
     ExportedRecord, ExportedSeries, FieldChange, Franked, HistoryEntry, Imported, LocalSpace, PendingChange,
     PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, Undone, UploadState,
-    Window, Writer, read_zip,
+    Window, Writer, is_discarded, read_zip,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]

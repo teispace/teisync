@@ -482,9 +482,10 @@ pub(crate) fn unpend(
     Ok(Some((cs, tags)))
 }
 
-/// Whether an outbox change is one the person discarded: no ops and no mutation. A write never makes one (it
-/// commits nothing when `f` changed nothing), so only a discard does.
-pub(crate) fn is_discarded(cs: &ChangeSet) -> bool {
+/// Whether an outbox change is one the person discarded ([`Store::discard_pending`]): no ops and no mutation. A
+/// write never makes one (it commits nothing when `f` changed nothing), so only a discard does. It stays in the
+/// outbox only to keep its turn in the upload order; lists for people leave it out.
+pub fn is_discarded(cs: &ChangeSet) -> bool {
     cs.ops.is_empty() && cs.mutation.is_none()
 }
 

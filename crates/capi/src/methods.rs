@@ -65,6 +65,7 @@ macro_rules! remote_methods {
             | Method::Devices
             | Method::RevokeDevice
             | Method::FileUsage
+            | Method::Flush
     };
 }
 
@@ -133,6 +134,10 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let value = convert::value(r.value)?;
             client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
             pb::FetchToPathReply {}.encode_to_vec()
+        }
+        Method::Flush => {
+            let timeout = std::time::Duration::from_millis(decode::<pb::FlushRequest>(req)?.timeout_ms);
+            convert::unsynced(client.flush(timeout).await.map_err(sdk)?).encode_to_vec()
         }
         Method::FileUsage => {
             let r: pb::FileUsageRequest = decode(req)?;
@@ -552,6 +557,21 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             pb::MembersReply { members: members.into_iter().map(|(id, m)| convert::member(id, m)).collect() }
                 .encode_to_vec()
         }
+        Ok(Method::Unsynced) => {
+            decode::<pb::UnsyncedRequest>(req)?;
+            convert::unsynced(client.unsynced().map_err(sdk)?).encode_to_vec()
+        }
+        Ok(Method::DiscardPending) => {
+            let r: pb::DiscardPendingRequest = decode(req)?;
+            let changes = r.changes.iter().map(|c| convert::change(c)).collect::<Result<Vec<_>, _>>()?;
+            client.discard_pending(&changes).map_err(sdk)?;
+            pb::DiscardPendingReply {}.encode_to_vec()
+        }
+        Ok(Method::Wipe) => {
+            decode::<pb::WipeRequest>(req)?;
+            client.wipe().map_err(sdk)?;
+            pb::WipeReply {}.encode_to_vec()
+        }
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
@@ -672,7 +692,8 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                     };
                     let mut out = Vec::new();
                     for space in spaces {
-                        out.extend(s.pending(space, limit)?);
+                        // A discarded change only keeps its turn in the upload order: nothing to show.
+                        out.extend(s.pending(space, limit)?.into_iter().filter(|c| !teisync::is_discarded(c)));
                     }
                     Ok(out)
                 })

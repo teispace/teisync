@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use teisync::{
     AccountId, ChangeId, ChangeTags, Points, RecordId, Row, Schema, SeriesRead, SpaceGrant, SpaceId, SpaceMode,
-    SpaceStatus, SyncStatus, UploadState, Value, Window, keys,
+    SpaceStatus, SyncStatus, Unsynced, UploadState, Value, Window, keys,
 };
 use teisync_client_proto::ValueMsg;
 use teisync_client_proto::pb::{self, write_op};
@@ -32,6 +32,16 @@ pub(crate) fn record(bytes: &[u8]) -> Result<RecordId, Fail> {
 /// A change id as bytes; empty when there was no change.
 pub(crate) fn change_id(change: Option<ChangeId>) -> Vec<u8> {
     change.map(|c| c.as_bytes().to_vec()).unwrap_or_default()
+}
+
+/// A 16-byte change id.
+pub(crate) fn change(bytes: &[u8]) -> Result<ChangeId, Fail> {
+    ChangeId::from_slice(bytes).ok_or_else(|| invalid(format!("change id has {} bytes, expected 16", bytes.len())))
+}
+
+/// What hasn't reached the server yet, for the host.
+pub(crate) fn unsynced(u: Unsynced) -> pb::UnsyncedReply {
+    pb::UnsyncedReply { changes: u.changes as u64, uploads: u.uploads as u64 }
 }
 
 /// Series points from the host (design §9b).

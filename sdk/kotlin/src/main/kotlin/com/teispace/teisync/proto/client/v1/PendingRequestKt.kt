@@ -12,7 +12,8 @@ public inline fun pendingRequest(block: com.teispace.teisync.proto.client.v1.Pen
   com.teispace.teisync.proto.client.v1.PendingRequestKt.Dsl._create(com.teispace.teisync.proto.client.v1.PendingRequest.newBuilder()).apply { block() }._build()
 /**
  * ```
- * The changes waiting in the outbox to upload.
+ * The changes waiting in the outbox to upload (sign-out: "3 changes not synced"). Changes discarded with
+ * DISCARD_PENDING are not listed.
  * ```
  *
  * Protobuf type `teisync.client.v1.PendingRequest`

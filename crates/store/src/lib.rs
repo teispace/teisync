@@ -43,7 +43,7 @@ pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
 pub use snapshot::SnapshotTook;
-pub use store::{Quarantined, Store, WINDOW_TTL_MS};
+pub use store::{Quarantined, Store, WINDOW_TTL_MS, is_discarded};
 pub use tags::ChangeTags;
 pub use teisync_schema::export::{
     EXPORT_FORMAT, EXPORT_JSON, EXPORT_VERSION, Export, ExportedCollection, ExportedEntry, ExportedFile,
