@@ -205,6 +205,9 @@ pub struct Field {
     pub server_encrypt: Option<ServerEncrypt>,
     /// Who may read its values, within those who see the record (design §6.3.2).
     pub visibility: Visibility,
+    /// Device-only (`local = true`): written and read like any field, never uploaded, and kept on this device
+    /// across merges (in a side table).
+    pub local: bool,
 }
 
 /// One collection.
