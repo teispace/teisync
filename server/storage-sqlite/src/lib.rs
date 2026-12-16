@@ -1686,6 +1686,13 @@ impl SyncStore for SqliteStore {
                 upsert_member(&tx, t, s, m)?;
             }
             insert_events(&tx, t, s, &batch.outbox, |_| space_head)?;
+            // The account feed lists the space again, so an offline member learns of the new key events.
+            tx.execute(
+                "UPDATE spaces SET changed_ms = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+                 WHERE tenant_id = ?1 AND space_id = ?2",
+                params![tb, sb],
+            )
+            .db()?;
             tx.commit().db()?;
             Ok(KeyAppend::Appended(seqs))
         })

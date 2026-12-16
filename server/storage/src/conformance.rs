@@ -144,7 +144,7 @@ pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let cursor = store.account_spaces_since(t, a, None).await.unwrap().now_ms.unwrap();
     assert!(cursor >= all.now_ms.unwrap());
-    assert!(store.account_spaces_since(t, a, Some(cursor + 60_000)).await.unwrap().spaces.is_empty());
+    assert_eq!(store.account_spaces_since(t, a, Some(cursor + 60_000)).await.unwrap().spaces, vec![]);
 
     fill(store, t, written, 1, 8).await;
     store.set_space_status(t, archived, SpaceStatus::Archived).await.unwrap();
@@ -156,7 +156,7 @@ pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
     assert_eq!(feed.spaces, want, "{untouched} and the invitation stay out");
     assert!(feed.now_ms.unwrap() >= cursor);
     let other = store.account_spaces_since(TenantId::new_random(), a, Some(cursor)).await.unwrap();
-    assert!(other.spaces.is_empty());
+    assert_eq!(other.spaces, vec![]);
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.

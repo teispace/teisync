@@ -1523,6 +1523,14 @@ impl SyncStore for PgStore {
         }
         upsert_members(&tx, t, s, &batch.members).await?;
         insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
+        // The account feed lists the space again, so an offline member learns of the new key events.
+        tx.execute(
+            "UPDATE spaces SET changed_ms = (extract(epoch from clock_timestamp()) * 1000)::bigint
+             WHERE tenant_id = $1 AND space_id = $2",
+            &[&&t.as_bytes()[..], &&s.as_bytes()[..]],
+        )
+        .await
+        .pg()?;
         tx.commit().await.pg()?;
         Ok(KeyAppend::Appended(seqs))
     }

@@ -1587,6 +1587,13 @@ impl SyncStore for MyStore {
         }
         upsert_members(&mut tx, t, s, &batch.members).await?;
         insert_events(&mut tx, t, s, &batch.outbox, |_| space_head).await?;
+        // The account feed lists the space again, so an offline member learns of the new key events.
+        tx.exec_drop(
+            format!("UPDATE spaces SET changed_ms = {NOW_MS} WHERE tenant_id = ? AND space_id = ?"),
+            (b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()?;
         tx.commit().await.my()?;
         Ok(KeyAppend::Appended(seqs))
     }
