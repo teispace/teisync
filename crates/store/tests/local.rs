@@ -1,0 +1,137 @@
+//! Local-only data (#169): `sync = false` collections and local spaces never reach the outbox; copies into a local
+//! space keep their stamps.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teisync_foundation::{Clock, Seq, SpaceId, Value};
+use teisync_schema::Schema;
+use teisync_store::{CopyFilter, Store, StoreError};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+[collections.capture]
+id = 2
+sync = false
+fields = { peripheral = { tag = 1, type = "text" } }
+[collections.prefs]
+id = 3
+kind = "kv"
+[collections.device_prefs]
+id = 4
+kind = "kv"
+sync = false
+"#;
+
+struct TestClock(AtomicU64);
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+fn device() -> Store {
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    Store::open_in_memory(schema, Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap()
+}
+
+#[test]
+fn a_sync_false_collection_stays_on_the_device() {
+    let mut s = device();
+    let space = SpaceId::new_v7(1);
+    let (cap, change) = s.write(space, |w| w.create("capture", [("peripheral", "ble-42".into())])).unwrap();
+    assert_eq!(change, None, "nothing to upload");
+    assert_eq!(s.get(space, "capture", cap).unwrap().unwrap().get("peripheral"), Value::from("ble-42"));
+    let ((), change) = s.write(space, |w| w.kv_put("device_prefs", b"pin", "1234", None)).unwrap();
+    assert_eq!(change, None);
+    assert_eq!(s.kv_get(space, "device_prefs", b"pin").unwrap(), Some(Value::from("1234")));
+    assert_eq!(s.pending_spaces().unwrap(), vec![]);
+
+    // A write that touches both uploads only the synced part.
+    let ((note, cap2), change) = s
+        .write(space, |w| {
+            let n = w.create("note", [("body", "hi".into())])?;
+            let c = w.create("capture", [("peripheral", "ble-7".into())])?;
+            w.kv_put("device_prefs", b"theme", "dark", None)?;
+            Ok((n, c))
+        })
+        .unwrap();
+    let pending = s.pending(space, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(Some(pending[0].change_id), change);
+    assert_eq!(pending[0].device_seq.0, 1, "local writes take no turn in the device sequence");
+    assert!(pending[0].ops.iter().all(|op| op.record() == Some(note)), "{:?}", pending[0].ops);
+    assert!(s.get(space, "capture", cap2).unwrap().is_some());
+
+    // The server never names a local record, so the last page of a snapshot doesn't drop it.
+    s.ack(change.unwrap(), Seq(1)).unwrap();
+    s.apply_snapshot(space, Seq(1), true, &[], &[], &[], false).unwrap();
+    assert!(s.get(space, "capture", cap).unwrap().is_some());
+    assert_eq!(s.kv_get(space, "device_prefs", b"pin").unwrap(), Some(Value::from("1234")));
+}
+
+#[test]
+fn a_local_space_keeps_everything_and_can_go() {
+    let mut s = device();
+    let guest = s.create_local_space("guest").unwrap();
+    assert!(s.is_local_space(guest).unwrap());
+    assert!(!s.is_local_space(SpaceId::new_v7(9)).unwrap());
+    let listed = s.local_spaces().unwrap();
+    assert_eq!((listed.len(), listed[0].space, listed[0].kind.as_str()), (1, guest, "guest"));
+
+    let (note, change) = s
+        .write(guest, |w| {
+            w.mutation("note.add", 1, Value::Null);
+            w.create("note", [("body", "before sign-in".into())])
+        })
+        .unwrap();
+    assert_eq!(change, None, "a local space uploads nothing, not even a mutation");
+    assert_eq!(s.pending_spaces().unwrap(), vec![]);
+    assert!(s.get(guest, "note", note).unwrap().is_some());
+
+    let tags = s.delete_local_space(guest).unwrap();
+    assert!(!tags.is_empty());
+    assert!(s.get(guest, "note", note).unwrap().is_none());
+    assert_eq!(s.local_spaces().unwrap(), vec![]);
+    assert!(matches!(s.delete_local_space(SpaceId::new_v7(9)), Err(StoreError::Invalid(_))));
+}
+
+#[test]
+fn copies_into_a_local_space_keep_their_stamps() {
+    let mut s = device();
+    let (synced, other) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let keep = s.create_local_space("kept").unwrap();
+    let (a, ca) = s.write(synced, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let (b, _) = s.write(synced, |w| w.create("note", [("body", "b".into())])).unwrap();
+    let ((), _) = s.write(other, |w| w.kv_put("prefs", b"units", "km", None)).unwrap();
+
+    // Not into a space that syncs.
+    assert!(matches!(s.copy_to_local(other, &CopyFilter::Pending), Err(StoreError::Invalid(_))));
+
+    // One change.
+    assert_eq!(s.copy_to_local(keep, &CopyFilter::Changes(vec![ca.unwrap()])).unwrap(), 1);
+    let copy = s.get(keep, "note", a).unwrap().unwrap();
+    let orig = s.get(synced, "note", a).unwrap().unwrap();
+    assert_eq!(copy.get("body"), Value::from("a"));
+    assert_eq!((copy.created, copy.updated), (orig.created, orig.updated), "the copy keeps the stamps");
+    assert!(s.get(keep, "note", b).unwrap().is_none());
+
+    // Everything pending: both notes and the kv entry; copying again is the same.
+    assert_eq!(s.copy_to_local(keep, &CopyFilter::Pending).unwrap(), 3);
+    assert_eq!(s.copy_to_local(keep, &CopyFilter::Pending).unwrap(), 3);
+    assert_eq!(s.kv_get(keep, "prefs", b"units").unwrap(), Some(Value::from("km")));
+    assert!(s.pending_spaces().unwrap().iter().all(|sp| *sp != keep), "copies don't upload");
+
+    // A whole space, after it synced.
+    let other_keep = s.create_local_space("kept-2").unwrap();
+    for cs in s.pending(synced, 10).unwrap() {
+        let seq = Seq(s.applied_seq(synced).unwrap().0 + 1);
+        s.ack(cs.change_id, seq).unwrap();
+    }
+    assert_eq!(s.copy_to_local(other_keep, &CopyFilter::Space(synced)).unwrap(), 2);
+    assert_eq!(s.get(other_keep, "note", b).unwrap().unwrap().get("body"), Value::from("b"));
+}
