@@ -24,13 +24,13 @@ use teisync_storage::row::{
     self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue,
+    BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
+    DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit,
+    LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
+    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -48,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_series.sql"),
     include_str!("migrations/0012_space_invites.sql"),
     include_str!("migrations/0013_space_limits.sql"),
+    include_str!("migrations/0014_account_feed.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -170,6 +171,15 @@ fn marks(n: usize, per: usize) -> String {
     let one = format!("({})", vec!["?"; per].join(","));
     vec![one; n].join(",")
 }
+
+/// Like [`marks`], with one more column per row set to `last` (an SQL expression, not a parameter).
+fn marks_with(n: usize, per: usize, last: &str) -> String {
+    let one = format!("({},{last})", vec!["?"; per].join(","));
+    vec![one; n].join(",")
+}
+
+/// The database clock in Unix milliseconds: when a space or membership changed (the account feed compares it).
+const NOW_MS: &str = "ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000)";
 
 fn get<T: FromValue>(row: &Row, i: usize) -> Result<T, StoreError> {
     row.get_opt::<T, usize>(i).ok_or_else(|| corrupt("column"))?.map_err(|_| corrupt("column type"))
@@ -302,9 +312,9 @@ async fn upsert_members<Q: Queryable>(
     let last: Vec<_> = last.into_values().collect();
     for chunk in last.chunks(CHUNK) {
         let sql = format!(
-            "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES {} AS new
-             ON DUPLICATE KEY UPDATE role = new.role, state = new.state",
-            marks(chunk.len(), 5)
+            "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms) VALUES {} AS new
+             ON DUPLICATE KEY UPDATE role = new.role, state = new.state, changed_ms = new.changed_ms",
+            marks_with(chunk.len(), 5, NOW_MS)
         );
         let mut p = Vec::with_capacity(chunk.len() * 5);
         for m in chunk {
@@ -475,8 +485,8 @@ impl SyncStore for MyStore {
         let mut tx = self.write_tx().await?;
         let r = tx
             .exec_drop(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)",
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, changed_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000))",
                 vec![
                     b(t.as_bytes()),
                     b(space.id.as_bytes()),
@@ -509,7 +519,7 @@ impl SyncStore for MyStore {
             return Err(StoreError::SpaceNotFound);
         }
         c.exec_drop(
-            "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
+            "UPDATE spaces SET status = ?, changed_ms = ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) WHERE tenant_id = ? AND space_id = ?",
             (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
         )
         .await
@@ -632,6 +642,43 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         Ok(n.unwrap_or(0) as u64)
+    }
+
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        let mut c = self.conn().await?;
+        let now: Option<i64> = c.query_first(format!("SELECT CAST({NOW_MS} AS SIGNED)")).await.my()?;
+        let (active, invited) = (MemberState::Active.code(), MemberState::Invited.code());
+        let rows: Vec<Row> = match since_ms {
+            None => {
+                c.exec(
+                    "SELECT space_id, account_id, role, state FROM members
+                     WHERE tenant_id = ? AND account_id = ? AND state = ? ORDER BY space_id",
+                    (b(t.as_bytes()), b(a.as_bytes()), int(active)),
+                )
+                .await
+            }
+            Some(since) => {
+                c.exec(
+                    "SELECT m.space_id, m.account_id, m.role, m.state FROM members m JOIN spaces s
+                     ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ? AND m.account_id = ? AND m.state <> ?
+                     AND (m.changed_ms >= ? OR s.changed_ms >= ?) ORDER BY m.space_id",
+                    (b(t.as_bytes()), b(a.as_bytes()), int(invited), since, since),
+                )
+                .await
+            }
+        }
+        .my()?;
+        let spaces = rows
+            .iter()
+            .map(|r| Ok((Columns::id(r, 0, SpaceId::from_slice, "space id")?, row::member_at(r, 1)?)))
+            .collect::<Result<_, StoreError>>()?;
+        Ok(AccountFeed { spaces, now_ms: now })
     }
 
     async fn account_spaces_in(
@@ -2371,7 +2418,8 @@ impl MyWrite {
             head.0
         } else {
             tx.exec_drop(
-                "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?), bytes = bytes + ? WHERE tenant_id = ? AND space_id = ?",
+                "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?), bytes = bytes + ?, changed_ms = ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) \
+                 WHERE tenant_id = ? AND space_id = ?",
                 (u(plan.accepted as u64), u(batch.change_bytes()), tb.clone(), sb.clone()),
             )
             .await

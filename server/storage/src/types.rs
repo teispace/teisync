@@ -88,6 +88,15 @@ impl MemberState {
     }
 }
 
+/// What changed for an account since a time (the account feed, design §6.3).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct AccountFeed {
+    /// The memberships whose space or membership changed: active, left or removed.
+    pub spaces: Vec<(SpaceId, Member)>,
+    /// The database's clock now (Unix ms), the next cursor; `None` from a backend without the feed.
+    pub now_ms: Option<i64>,
+}
+
 /// One account's membership of a space. Roles are numbered per space kind (design §14.1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Member {

@@ -17,13 +17,13 @@ use teisync_storage::row::{
     self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, outbox_error, plan_commit,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue,
+    BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
+    DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit,
+    LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
+    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -46,6 +46,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0015_series.sql"),
     include_str!("0016_space_invites.sql"),
     include_str!("0017_space_limits.sql"),
+    include_str!("0018_account_feed.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -275,8 +276,10 @@ fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<Space
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
     conn.prepare_cached(
-        "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state",
+        "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+         changed_ms = excluded.changed_ms",
     )
     .db()?
     .execute(params![t.as_bytes(), s.as_bytes(), m.account.as_bytes(), m.role, m.state.code()])
@@ -351,8 +354,8 @@ impl SyncStore for SqliteStore {
                 return Err(StoreError::SpaceExists);
             }
             tx.execute(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7)",
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, changed_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))",
                 params![
                     t.as_bytes(),
                     space.id.as_bytes(),
@@ -381,7 +384,7 @@ impl SyncStore for SqliteStore {
         call(&self.writer, move |conn| {
             let n = conn
                 .execute(
-                    "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+                    "UPDATE spaces SET status = ?3, changed_ms = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) WHERE tenant_id = ?1 AND space_id = ?2",
                     params![t.as_bytes(), s.as_bytes(), status.code()],
                 )
                 .db()?;
@@ -514,6 +517,33 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        call(&self.reader, move |conn| {
+            let now: i64 = conn
+                .query_row("SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)", [], |r| r.get(0))
+                .db()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT m.space_id, m.account_id, m.role, m.state FROM members m JOIN spaces s
+                     ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND (CASE WHEN ?3 IS NULL THEN m.state = ?4
+                     ELSE m.state <> ?5 AND (m.changed_ms >= ?3 OR s.changed_ms >= ?3) END) ORDER BY m.space_id",
+                )
+                .db()?;
+            let (active, invited) = (MemberState::Active.code(), MemberState::Invited.code());
+            let rows = all(&mut stmt, params![t.as_bytes(), a.as_bytes(), since_ms, active, invited], |r| {
+                Ok((r.id(0, SpaceId::from_slice, "space id")?, row::member_at(r, 1)?))
+            })?;
+            Ok(AccountFeed { spaces: rows, now_ms: Some(now) })
         })
         .await
     }
@@ -2522,7 +2552,8 @@ fn commit_batch(
         freed += delete_series(&tx, t, s, *key, plan.head)?;
     }
     tx.execute(
-        "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0) WHERE tenant_id = ?1 AND space_id = ?2",
+        "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0), changed_ms = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) \
+         WHERE tenant_id = ?1 AND space_id = ?2",
         params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64, freed],
     )
     .db()?;

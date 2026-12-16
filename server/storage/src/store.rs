@@ -11,12 +11,12 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps,
-    StoredDevice, StoredFeed, StoredWindow,
+    AccountDevice, AccountFeed, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage,
+    BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent,
+    NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord,
+    SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -119,6 +119,20 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
         self.account_spaces_in(tenant, account, MemberState::Active)
+    }
+
+    /// The account feed (design §6.3): the account's memberships (active, left or removed; not invitations) whose
+    /// space moved (a commit, a status change) or whose membership changed at or after `since_ms`, in the database's
+    /// clock, with that clock's time now. `None` lists every active membership. A backend without the feed keeps
+    /// this default: every active membership and no time (the handshake then lists everything, every time).
+    fn account_spaces_since(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        since_ms: Option<i64>,
+    ) -> impl Future<Output = Result<AccountFeed, StoreError>> + Send {
+        let _ = since_ms;
+        async move { Ok(AccountFeed { spaces: self.account_spaces(tenant, account).await?, now_ms: None }) }
     }
 
     /// How many spaces of `mode` an account is an active member of with `role` (for quotas: the private spaces it

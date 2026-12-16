@@ -92,6 +92,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     series_index_and_delete(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
+    account_feed_lists_what_changed(&*store).await;
     records_and_snapshot_pages(&*store).await;
     buckets_page_index_and_prune(&*store).await;
     outbox_events_commit_with_writes(&*store).await;
@@ -119,6 +120,43 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     purge_trash_empties_old_tombstones(&*store).await;
     space_limits_and_live_records(&*store).await;
     audit_log_appends_and_pages(&*store).await;
+}
+
+/// The account feed lists the memberships whose space or membership changed since a time in the database's clock:
+/// commits, status changes and membership changes (removals included), never invitations or untouched spaces.
+pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let a = AccountId::new_random();
+    let active = Member { account: a, role: 1, state: MemberState::Active };
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let ns = new_space(SpaceMode::Readable, vec![active]);
+        ids.push(ns.id);
+        store.create_space(t, ns).await.unwrap();
+    }
+    let invited = new_space(SpaceMode::Readable, vec![Member { state: MemberState::Invited, ..active }]);
+    store.create_space(t, invited).await.unwrap();
+    ids.sort();
+    let [left, written, archived, untouched] = [ids[0], ids[1], ids[2], ids[3]];
+
+    let all = store.account_spaces_since(t, a, None).await.unwrap();
+    assert_eq!(all.spaces.iter().map(|(s, _)| *s).collect::<Vec<_>>(), ids, "every active membership");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let cursor = store.account_spaces_since(t, a, None).await.unwrap().now_ms.unwrap();
+    assert!(cursor >= all.now_ms.unwrap());
+    assert!(store.account_spaces_since(t, a, Some(cursor + 60_000)).await.unwrap().spaces.is_empty());
+
+    fill(store, t, written, 1, 8).await;
+    store.set_space_status(t, archived, SpaceStatus::Archived).await.unwrap();
+    let removed = Member { state: MemberState::Removed, ..active };
+    commit(store, t, left, CommitBatch { members: vec![removed], ..CommitBatch::default() }).await.unwrap();
+
+    let feed = store.account_spaces_since(t, a, Some(cursor)).await.unwrap();
+    let want = vec![(left, removed), (written, active), (archived, active)];
+    assert_eq!(feed.spaces, want, "{untouched} and the invitation stay out");
+    assert!(feed.now_ms.unwrap() >= cursor);
+    let other = store.account_spaces_since(TenantId::new_random(), a, Some(cursor)).await.unwrap();
+    assert!(other.spaces.is_empty());
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.

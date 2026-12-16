@@ -56,8 +56,8 @@ pub const SPACE_TABLES: [&str; 15] = [
     "spaces",
 ];
 pub use types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    AccountDevice, AccountFeed, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
+    BucketPage, BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
     NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
