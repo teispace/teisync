@@ -45,6 +45,8 @@ pub(crate) struct Config {
     pub log: Log,
     #[serde(default)]
     pub metrics: Metrics,
+    /// OpenTelemetry trace export (feature `otel`); absent turns it off.
+    pub otel: Option<Otel>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -743,6 +745,57 @@ pub(crate) struct Metrics {
     pub listen: Option<SocketAddr>,
 }
 
+/// OpenTelemetry: traces of requests and sync work, exported over OTLP/HTTP to a collector. Span fields are the
+/// same ids the logs carry (connection and request ids, operations), never private values.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Otel {
+    /// The collector's OTLP/HTTP address, such as `http://otel-collector:4318` (`/v1/traces` is added unless given).
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT` overrides it.
+    pub endpoint: String,
+    /// The `service.name` resource attribute.
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// The share of traces kept, 0 to 1 (a trace started upstream keeps its caller's decision).
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+}
+
+fn default_service_name() -> String {
+    "teisync-server".to_owned()
+}
+
+const fn default_sample_ratio() -> f64 {
+    0.1
+}
+
+impl Otel {
+    fn check(&self) -> Result<(), ConfigError> {
+        if !cfg!(feature = "otel") {
+            return Err(ConfigError::Invalid(
+                "[otel] is set but this server was built without OpenTelemetry (cargo build --features otel)".into(),
+            ));
+        }
+        if !(self.endpoint.starts_with("http://") || self.endpoint.starts_with("https://")) {
+            return Err(ConfigError::Invalid("otel.endpoint must be an http:// or https:// URL".into()));
+        }
+        if !(0.0..=1.0).contains(&self.sample_ratio) {
+            return Err(ConfigError::Invalid("otel.sample_ratio: 0 to 1".into()));
+        }
+        if self.service_name.is_empty() {
+            return Err(ConfigError::Invalid("otel.service_name must not be empty".into()));
+        }
+        Ok(())
+    }
+
+    /// The traces URL: the endpoint with `/v1/traces` added unless it ends with it.
+    #[cfg_attr(not(feature = "otel"), allow(dead_code))]
+    pub(crate) fn traces_url(&self) -> String {
+        let base = self.endpoint.trim_end_matches('/');
+        if base.ends_with("/v1/traces") { base.to_owned() } else { format!("{base}/v1/traces") }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Admin {
@@ -877,6 +930,9 @@ impl Config {
         if let Ok(url) = std::env::var("TEISYNC_DATABASE_URL") {
             c.storage.url = url;
         }
+        if let (Some(o), Ok(endpoint)) = (c.otel.as_mut(), std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")) {
+            o.endpoint = endpoint;
+        }
         if let Ok(url) = std::env::var("TEISYNC_BUS_URL") {
             c.bus.url = Some(url);
         }
@@ -902,6 +958,9 @@ impl Config {
         c.events.check()?;
         if let Some(f) = &c.franking {
             f.core()?;
+        }
+        if let Some(o) = &c.otel {
+            o.check()?;
         }
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
@@ -1161,5 +1220,18 @@ mod tests {
         let set: Connection = toml::from_str("send_queue_bytes = 1048576\nslow_send_secs = 5").unwrap();
         let b = set.core(8 << 20).unwrap();
         assert_eq!((b.send_bytes, b.slow_send), (1 << 20, Duration::from_secs(5)));
+    }
+}
+
+#[cfg(test)]
+mod otel_tests {
+    use super::Otel;
+
+    #[test]
+    fn the_traces_url_gets_its_path_once() {
+        let o = |e: &str| Otel { endpoint: e.into(), service_name: "s".into(), sample_ratio: 0.1 }.traces_url();
+        assert_eq!(o("http://c:4318"), "http://c:4318/v1/traces");
+        assert_eq!(o("http://c:4318/"), "http://c:4318/v1/traces");
+        assert_eq!(o("https://c/v1/traces"), "https://c/v1/traces");
     }
 }

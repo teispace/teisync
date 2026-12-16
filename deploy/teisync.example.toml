@@ -45,6 +45,14 @@ level = "info"
 # listener too.
 listen = "0.0.0.0:9464"
 
+# OpenTelemetry traces over OTLP/HTTP (a server built with `--features otel`; without it, setting this is an error).
+# The spans are the ones the JSON logs show (connections, requests, sync operations), with ids and operation names,
+# never private values. OTEL_EXPORTER_OTLP_ENDPOINT overrides the endpoint.
+# [otel]
+# endpoint = "http://otel-collector:4318"   # /v1/traces is added
+# service_name = "teisync-server"
+# sample_ratio = 0.1                        # share of traces kept; a trace started upstream keeps its caller's choice
+
 [limits]
 # Every value has a safe default; set only what you change. Rates are token buckets held per node:
 # { per_sec, burst }, per_sec = 0 turns one off. Refusals tell the device how long to wait.
