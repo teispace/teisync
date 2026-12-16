@@ -1123,6 +1123,16 @@ export class TeisyncEvents {
     franking, exposed or blob field. The server refuses an op on one.
   - `copy_to_local(target, filter)` copies records and kv entries into a local space, each field with its stamp.
     The filter picks what is pending, some pending changes, or a whole space ("keep a copy" at sign-out).
+  - `import_local(from, into)` (`space.import@1`) imports a local space into a synced one, guest data at
+    sign-in. It is idempotent, so a crash or a second run writes nothing new:
+    - A record the target lacks is created with the same id.
+    - A record it has takes only what this device wrote later: registers and map keys by stamp, plus missing set
+      elements, and counters the target lacks.
+    - kv entries merge by stamp.
+    - Series chunks the target lacks are appended in order, one change each.
+    The writes are ordinary changes named `space.import` v1, at most 100 records each. The result lists likely
+    duplicates: target records with the same synced values under another id. A batch move is an import followed by
+    `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.

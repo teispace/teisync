@@ -70,8 +70,8 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Franked, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError,
-    UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, Franked, Imported, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store,
+    StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -587,6 +587,16 @@ impl Client {
     /// is replaced. Returns how many were copied.
     pub fn copy_to_local(&self, target: SpaceId, filter: &CopyFilter) -> Result<usize, Error> {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_to_local(target, filter)?)
+    }
+
+    /// Imports the local space `from` into the synced space `into` (guest data at sign-in, `space.import@1`): each
+    /// record merges by id and stamp, kv entries by stamp, and series chunks the target lacks are appended. The
+    /// writes sync like any other. Idempotent. Reports likely duplicates (the same values under another id) for the
+    /// app to merge or keep. A batch move is this followed by [`Client::delete_local_space`].
+    pub fn import_local(&self, from: SpaceId, into: SpaceId) -> Result<Imported, Error> {
+        let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).import_local(from, into)?;
+        self.mailbox.wrote(into);
+        Ok(out)
     }
 
     /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.

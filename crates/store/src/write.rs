@@ -98,6 +98,11 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// Applies and records an op made elsewhere in the store (an import).
+    pub(crate) fn push_op(&mut self, op: Op) -> Result<(), StoreError> {
+        self.push(op)
+    }
+
     fn table(&self, coll: &str) -> Result<(&'a Collection, CollectionId), StoreError> {
         let c = self.coll(coll, CollectionKind::Table)?;
         Ok((c, c.id))
