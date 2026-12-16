@@ -14,8 +14,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
 use sha2::Sha256;
 use teisync_foundation::Clock;
-use teisync_server_core::events::{Feed, Origin, render};
-use teisync_server_core::{Events, FeedKind, FeedSpec};
+use teisync_server_core::events::{Feed, Origin, cloud_event, render};
+use teisync_server_core::{Events, FeedKind, FeedSpec, Format};
 use teisync_storage::{FeedId, FeedStats, OutboxEvent, OutboxPos, SyncStore};
 use teisync_telemetry::{FeedBacklog, metrics};
 use tracing::{info, warn};
@@ -385,14 +385,20 @@ impl<S: SyncStore> Worker<S> {
         let (Some(url), Some(secret)) = (&feed.spec.url, &feed.spec.secret) else {
             return Err(fail("the feed has no url or secret".into()));
         };
-        let list: Vec<_> = events.iter().map(|e| render(e, false)).collect();
-        let body = serde_json::to_vec(&json!({ "events": list })).map_err(|e| fail(e.to_string()))?;
+        let (body, content_type) = if feed.spec.format == Format::Cloudevents {
+            let list: Vec<_> = events.iter().map(cloud_event).collect();
+            (serde_json::to_vec(&list), "application/cloudevents-batch+json")
+        } else {
+            let list: Vec<_> = events.iter().map(|e| render(e, false)).collect();
+            (serde_json::to_vec(&json!({ "events": list })), "application/json")
+        };
+        let body = body.map_err(|e| fail(e.to_string()))?;
         let t = self.clock.now_ms() / 1000;
         let started = Instant::now();
         let sent = self
             .client
             .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
             .header(SIGNATURE, sign(secret.as_bytes(), t, &body))
             .header(FEED, &feed.id.0)
             .body(body)

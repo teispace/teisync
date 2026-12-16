@@ -139,6 +139,7 @@ listen = "0.0.0.0:9464"
 # values = ["task"]                        # collections whose field values the events carry ("*": all), readable spaces only
 # max_pending = 100000
 # on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
+# format = "teisync"                       # or "cloudevents": each post a CloudEvents 1.0 batch
 
 [retention]
 # How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the
