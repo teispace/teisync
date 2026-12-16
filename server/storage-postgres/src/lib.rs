@@ -17,16 +17,16 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, corrupt, session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -51,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_series.sql"),
     include_str!("migrations/0016_space_invites.sql"),
     include_str!("migrations/0017_space_limits.sql"),
+    include_str!("migrations/0018_push_targets.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1579,6 +1580,12 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
+        tx.execute(
+            "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+            &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
+        )
+        .await
+        .pg()?;
         if n > 0 {
             insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
         }
@@ -1618,6 +1625,76 @@ impl SyncStore for PgStore {
         }
         tx.commit().await.pg()?;
         Ok(n > 0)
+    }
+
+    async fn push_target_put(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        p: &PushTarget,
+        max_per_device: u32,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &p.device.as_bytes()[..]);
+        // The device's row serialises puts to its targets, so two can't both pass the cap.
+        tx.execute(
+            "SELECT 1 FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 FOR UPDATE",
+            &[&tb, &ab, &db],
+        )
+        .await
+        .pg()?;
+        let others: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM push_targets
+                 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id <> $4",
+                &[&tb, &ab, &db, &p.id],
+            )
+            .await
+            .pg()?
+            .get(0);
+        if others >= i64::from(max_per_device) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
+                                       updated_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (tenant_id, account_id, device_id, target_id) DO UPDATE SET platform = EXCLUDED.platform,
+                 token = EXCLUDED.token, topic = EXCLUDED.topic, kind = EXCLUDED.kind, updated_ms = EXCLUDED.updated_ms",
+            &[&tb, &ab, &db, &p.id, &p.platform, &p.token, &p.topic, &p.kind, &p.updated_ms],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id = $4",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &id],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {PUSH_COLUMNS} FROM push_targets WHERE tenant_id = $1 AND account_id = $2
+                     ORDER BY device_id, target_id"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::push_target).collect()
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {

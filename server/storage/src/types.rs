@@ -683,6 +683,41 @@ pub struct StoredDevice {
     pub revoked_ms: Option<i64>,
 }
 
+/// Where push notifications reach a device (design §14.2 B6): a token of one platform, registered by the device. A
+/// device has a few (its app, a Live Activity). The token is a credential of sorts: never logged, so `Debug` leaves it
+/// out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    /// The device it reaches.
+    pub device: DeviceId,
+    /// Its name, chosen by the device: unique per device.
+    pub id: String,
+    /// The platform: `apns`, `apns_sandbox`, `fcm` or `webpush`.
+    pub platform: String,
+    /// The platform's address for it: a device token, a registration token, or a Web Push subscription (JSON).
+    pub token: String,
+    /// The APNs topic (the app's bundle id, or its `.push-type.liveactivity` form), when the platform needs one.
+    pub topic: Option<String>,
+    /// `device` (the app) or `live_activity`.
+    pub kind: String,
+    /// When it was last registered (Unix milliseconds).
+    pub updated_ms: i64,
+}
+
+impl std::fmt::Debug for PushTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushTarget")
+            .field("device", &self.device)
+            .field("id", &self.id)
+            .field("platform", &self.platform)
+            .field("token", &"<redacted>")
+            .field("topic", &self.topic)
+            .field("kind", &self.kind)
+            .field("updated_ms", &self.updated_ms)
+            .finish()
+    }
+}
+
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the
 /// devices it keeps).
 #[derive(Clone, Debug, PartialEq, Eq)]

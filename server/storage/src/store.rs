@@ -14,9 +14,9 @@ use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps,
-    StoredDevice, StoredFeed, StoredWindow,
+    OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow,
+    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    StoreCaps, StoredDevice, StoredFeed, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -315,6 +315,32 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         device: DeviceId,
     ) -> impl Future<Output = Result<Option<StoredDevice>, StoreError>> + Send;
+
+    /// Registers or replaces a push target of `target.device`. `false`, storing nothing, when the device already has
+    /// `max_per_device` other targets. Revoking the device or erasing the account removes its targets.
+    fn push_target_put(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        target: &PushTarget,
+        max_per_device: u32,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Removes a device's push target; whether it was there.
+    fn push_target_delete(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        id: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An account's push targets, by device and id.
+    fn push_targets(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<PushTarget>, StoreError>> + Send;
 
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(

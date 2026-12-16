@@ -11,8 +11,8 @@
 use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, SpaceId, TenantId};
 
 use crate::{
-    DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredKeyEvent,
+    DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, OutboxEvent, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -167,6 +167,22 @@ pub fn link<B>(r: &impl Columns<B>) -> Result<DeviceLink, StoreError> {
         r.opt_bytes(6)?.as_deref(),
         r.opt_bytes(7)?,
     )
+}
+
+/// The columns [`push_target`] reads.
+pub const PUSH_COLUMNS: &str = "device_id, target_id, platform, token, topic, kind, updated_ms";
+
+/// A push target from a row of [`PUSH_COLUMNS`].
+pub fn push_target<B>(r: &impl Columns<B>) -> Result<PushTarget, StoreError> {
+    Ok(PushTarget {
+        device: r.id(0, DeviceId::from_slice, "device id")?,
+        id: r.text(1)?,
+        platform: r.text(2)?,
+        token: r.text(3)?,
+        topic: r.opt_text(4)?,
+        kind: r.text(5)?,
+        updated_ms: r.int(6)?,
+    })
 }
 
 /// A key event from columns seq, kind, epoch, payload.

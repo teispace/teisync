@@ -103,6 +103,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
     devices_register_and_revoke(&*store).await;
+    push_targets_per_device(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -694,6 +695,55 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.identities_page(t, Some(first[1]), 2).await.unwrap(), others[2..]);
     assert_eq!(store.identities_page(t, Some(others[2]), 2).await.unwrap(), vec![]);
     assert_eq!(store.identities_page(TenantId::new_random(), None, 10).await.unwrap(), vec![], "per tenant");
+}
+
+/// Push targets: kept per device and id, replaced in place, capped per device, and gone with the device or account.
+pub async fn push_targets_per_device<S: SyncStore>(store: &S) {
+    use crate::PushTarget;
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let (d1, d2) = (DeviceId::new_random(), DeviceId::new_random());
+    for d in [d1, d2] {
+        let r = store.device_register(t, a, [1; 32], d, [d.as_bytes()[0]; 32], vec![], NOW_MS, vec![]).await.unwrap();
+        assert_eq!(r, crate::DeviceRegistration::Registered);
+    }
+    let target = |device, id: &str, token: &str| PushTarget {
+        device,
+        id: id.into(),
+        platform: "apns".into(),
+        token: token.into(),
+        topic: Some("app.example".into()),
+        kind: "device".into(),
+        updated_ms: NOW_MS,
+    };
+    assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
+    assert!(store.push_target_put(t, a, &target(d1, "app", "tok-1"), 2).await.unwrap());
+    assert!(store.push_target_put(t, a, &target(d1, "live", "tok-2"), 2).await.unwrap());
+    assert!(!store.push_target_put(t, a, &target(d1, "third", "tok-3"), 2).await.unwrap(), "capped per device");
+    let replaced =
+        PushTarget { platform: "fcm".into(), topic: None, updated_ms: NOW_MS + 1, ..target(d1, "app", "tok-9") };
+    assert!(store.push_target_put(t, a, &replaced, 2).await.unwrap(), "an existing id is replaced, even when full");
+    let webpush =
+        PushTarget { platform: "webpush".into(), token: "{\"endpoint\":\"x\"}".repeat(100), ..target(d2, "app", "") };
+    assert!(store.push_target_put(t, a, &webpush, 2).await.unwrap(), "the cap is per device; long tokens fit");
+
+    let mut listed = store.push_targets(t, a).await.unwrap();
+    listed.sort_by(|x, y| (x.device, &x.id).cmp(&(y.device, &y.id)));
+    let mut want = vec![replaced.clone(), target(d1, "live", "tok-2"), webpush.clone()];
+    want.sort_by(|x, y| (x.device, &x.id).cmp(&(y.device, &y.id)));
+    assert_eq!(listed, want);
+    assert_eq!(store.push_targets(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.push_targets(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
+    assert!(!format!("{replaced:?}").contains("tok-9"), "Debug leaves the token out");
+
+    assert!(store.push_target_delete(t, a, d1, "live").await.unwrap());
+    assert!(!store.push_target_delete(t, a, d1, "live").await.unwrap());
+    assert!(!store.push_target_delete(t, a, d2, "app-other").await.unwrap());
+    // Revoking a device drops its targets; erasing the account drops the rest.
+    assert!(store.device_revoke(t, a, d1, NOW_MS, vec![]).await.unwrap());
+    let left: Vec<DeviceId> = store.push_targets(t, a).await.unwrap().iter().map(|p| p.device).collect();
+    assert_eq!(left, vec![d2]);
+    assert!(store.account_erase(t, a, String::new(), false, vec![]).await.unwrap());
+    assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.

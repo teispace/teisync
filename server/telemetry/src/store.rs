@@ -10,9 +10,9 @@ use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
     KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow,
+    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -394,6 +394,24 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
         timed("set_account_file_quota", self.0.set_account_file_quota(t, a, bytes)).await
+    }
+
+    async fn push_target_put(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        p: &PushTarget,
+        max_per_device: u32,
+    ) -> Result<bool, StoreError> {
+        timed("push_target_put", self.0.push_target_put(t, a, p, max_per_device)).await
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        timed("push_target_delete", self.0.push_target_delete(t, a, d, id)).await
+    }
+
+    async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
+        timed("push_targets", self.0.push_targets(t, a)).await
     }
 
     async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {

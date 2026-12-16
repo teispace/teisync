@@ -21,16 +21,16 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, corrupt, session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, Limit, LinkStep,
-    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey,
-    RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -48,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_series.sql"),
     include_str!("migrations/0012_space_invites.sql"),
     include_str!("migrations/0013_space_limits.sql"),
+    include_str!("migrations/0014_push_targets.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1612,6 +1613,12 @@ impl SyncStore for MyStore {
         .await
         .my()?;
         let revoked = tx.affected_rows() > 0;
+        tx.exec_drop(
+            "DELETE FROM push_targets WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+        )
+        .await
+        .my()?;
         if revoked {
             insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
         }
@@ -1661,6 +1668,84 @@ impl SyncStore for MyStore {
         }
         tx.commit().await.my()?;
         Ok(n > 0)
+    }
+
+    async fn push_target_put(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        p: &PushTarget,
+        max_per_device: u32,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let key = (b(t.as_bytes()), b(a.as_bytes()), b(p.device.as_bytes()));
+        // The device's row serialises puts to its targets, so two can't both pass the cap.
+        let _: Option<i64> = tx
+            .exec_first(
+                "SELECT 1 FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ? FOR UPDATE",
+                key.clone(),
+            )
+            .await
+            .my()?;
+        let others: Option<i64> = tx
+            .exec_first(
+                "SELECT COUNT(*) FROM push_targets
+                 WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND target_id <> ?",
+                (key.0.clone(), key.1.clone(), key.2.clone(), Value::from(p.id.as_str())),
+            )
+            .await
+            .my()?;
+        if others.unwrap_or(0) >= i64::from(max_per_device) {
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
+                                       updated_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE platform = new.platform, token = new.token, topic = new.topic, kind = new.kind,
+                 updated_ms = new.updated_ms",
+            (
+                key.0,
+                key.1,
+                key.2,
+                Value::from(p.id.as_str()),
+                Value::from(p.platform.as_str()),
+                Value::from(p.token.as_str()),
+                Value::from(p.topic.as_deref()),
+                Value::from(p.kind.as_str()),
+                int(p.updated_ms),
+            ),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM push_targets WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND target_id = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()), Value::from(id)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() > 0)
+    }
+
+    async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {PUSH_COLUMNS} FROM push_targets WHERE tenant_id = ? AND account_id = ?
+                     ORDER BY device_id, target_id"
+                ),
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::push_target).collect()
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
