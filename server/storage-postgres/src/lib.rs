@@ -21,10 +21,10 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
     KnownOutcome, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
-    OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow, SyncStore,
-    feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -48,7 +48,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_file_lifecycle.sql"),
     include_str!("migrations/0015_series.sql"),
     include_str!("migrations/0016_space_invites.sql"),
-    include_str!("migrations/0017_identity_changes.sql"),
+    include_str!("migrations/0017_space_limits.sql"),
+    include_str!("migrations/0018_identity_changes.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -260,24 +261,6 @@ fn link_from(r: &Row) -> Result<DeviceLink, StoreError> {
     )
 }
 
-/// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 14] = [
-    "changes",
-    "series",
-    "series_deleted",
-    "dedupe",
-    "device_seqs",
-    "members",
-    "records",
-    "bucket_rows",
-    "key_events",
-    "windows",
-    "outbox",
-    "blobs",
-    "space_invites",
-    "spaces",
-];
-
 const INVITE_COLUMNS: &str =
     "invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow, claimed_by";
 
@@ -311,6 +294,16 @@ fn member_from_at(row: &Row, at: usize) -> Result<Member, StoreError> {
 }
 
 /// Upserts members; the last entry per account wins (one statement can't touch a row twice).
+/// A space's limits (empty when none are set).
+async fn read_limits<C: GenericClient>(c: &C, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+    let stmt =
+        c.prepare_cached("SELECT item, cap FROM space_limits WHERE tenant_id = $1 AND space_id = $2").await.pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
+    SpaceLimits::from_rows(
+        rows.iter().map(|r| Ok((get::<i64>(r, 0)?, get::<i64>(r, 1)?))).collect::<Result<Vec<_>, StoreError>>()?,
+    )
+}
+
 async fn upsert_members<C: GenericClient>(
     c: &C,
     t: TenantId,
@@ -875,6 +868,27 @@ impl SyncStore for PgStore {
             client.execute(&stmt, &[&tb, &ab]).await.pg()?;
         }
         Ok(())
+    }
+
+    async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+        read_limits(&self.client().await?, t, s).await
+    }
+
+    async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
+        tx.execute("DELETE FROM space_limits WHERE tenant_id = $1 AND space_id = $2", &key).await.pg()?;
+        let (items, caps): (Vec<i64>, Vec<i64>) = limits.to_rows().into_iter().unzip();
+        tx.execute(
+            "INSERT INTO space_limits (tenant_id, space_id, item, cap)
+             SELECT $1, $2, i, c FROM UNNEST($3::bigint[], $4::bigint[]) AS l(i, c)",
+            &[&&t.as_bytes()[..], &&s.as_bytes()[..], &items, &caps],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()
     }
 
     async fn device_register(
@@ -2814,6 +2828,24 @@ impl SpaceWrite for PgWrite {
                 Ok(SeriesKey { coll: CollectionId(coll), parent: get_id(r, 1, RecordId::from_slice, "parent id")? })
             })
             .collect()
+    }
+
+    async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
+        let (t, s) = self.key();
+        read_limits(self.tx.conn()?, t, s).await
+    }
+
+    async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let stmt = c
+            .prepare_cached(
+                "SELECT COUNT(*) FROM records WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND NOT deleted",
+            )
+            .await
+            .pg()?;
+        let row = c.query_one(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0)]).await.pg()?;
+        u64::try_from(get::<i64>(&row, 0)?).map_err(|_| corrupt("record count"))
     }
 
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {

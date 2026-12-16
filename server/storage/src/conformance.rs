@@ -23,8 +23,8 @@ use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, RecoveryPut,
-    Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreError,
-    SyncStore,
+    Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -119,6 +119,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     space_delete_removes_everything(&*store).await;
     account_erase_removes_the_account(&*store).await;
     purge_trash_empties_old_tombstones(&*store).await;
+    space_limits_and_live_records(&*store).await;
     audit_log_appends_and_pages(&*store).await;
 }
 
@@ -1811,6 +1812,52 @@ pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
     let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![new, live]);
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
+}
+
+/// A space's limits are replaced whole, read the same in and out of a write, cleared by empty limits and deleted
+/// with the space; a write counts a collection's live records.
+pub async fn space_limits_and_live_records<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    assert_eq!(store.space_limits(t, s).await.unwrap(), SpaceLimits::default());
+    let plan = SpaceLimits {
+        bytes: Some(u64::MAX),
+        records: [(CollectionId(1), 3), (CollectionId(2), 0), (CollectionId(u32::MAX), 7)].into(),
+    };
+    store.set_space_limits(t, s, &plan).await.unwrap();
+    let capped = SpaceLimits { bytes: Some(i64::MAX as u64), ..plan.clone() };
+    assert_eq!(store.space_limits(t, s).await.unwrap(), capped, "bytes past i64::MAX are stored as i64::MAX");
+    assert_eq!(store.begin_write(t, s).await.unwrap().limits().await.unwrap(), capped);
+    assert_eq!(store.space_limits(TenantId::new_random(), s).await.unwrap(), SpaceLimits::default());
+
+    let smaller = SpaceLimits { bytes: None, records: [(CollectionId(2), 5)].into() };
+    store.set_space_limits(t, s, &smaller).await.unwrap();
+    assert_eq!(store.space_limits(t, s).await.unwrap(), smaller, "replaced whole");
+    store.set_space_limits(t, s, &SpaceLimits::default()).await.unwrap();
+    assert_eq!(store.space_limits(t, s).await.unwrap(), SpaceLimits::default());
+    let missing = store.set_space_limits(t, SpaceId::new_v7(1), &plan).await;
+    assert!(matches!(missing, Err(StoreError::SpaceNotFound)));
+
+    let up = |n: u64, coll, deleted| RecordUpsert {
+        key: RecordKey { coll: CollectionId(coll), rec: RecordId::new_v7(n) },
+        deleted,
+        body: vec![1],
+    };
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![1]))],
+        records: vec![up(1, 1, false), up(2, 1, false), up(3, 1, true), up(4, 2, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, batch).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.live_records(CollectionId(1)).await.unwrap(), 2, "tombstones don't count");
+    assert_eq!(w.live_records(CollectionId(2)).await.unwrap(), 1);
+    assert_eq!(w.live_records(CollectionId(3)).await.unwrap(), 0);
+    drop(w);
+
+    store.set_space_limits(t, s, &plan).await.unwrap();
+    store.space_delete(t, s, vec![]).await.unwrap();
+    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    assert_eq!(store.space_limits(t, s).await.unwrap(), SpaceLimits::default(), "deleted with the space");
 }
 
 /// The audit log keeps entries in order, per tenant or all together.

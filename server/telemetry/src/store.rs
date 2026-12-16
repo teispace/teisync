@@ -12,8 +12,8 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut,
     ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange,
-    StoredWindow, SyncStore,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed,
+    StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -66,6 +66,14 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
         timed("series_deleted", self.0.series_deleted(series)).await
+    }
+
+    async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
+        timed("limits", self.0.limits()).await
+    }
+
+    async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {
+        timed("live_records", self.0.live_records(coll)).await
     }
 
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
@@ -395,6 +403,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
         timed("set_account_file_quota", self.0.set_account_file_quota(t, a, bytes)).await
+    }
+
+    async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+        timed("space_limits", self.0.space_limits(t, s)).await
+    }
+
+    async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
+        timed("set_space_limits", self.0.set_space_limits(t, s, limits)).await
     }
 
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {

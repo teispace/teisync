@@ -16,7 +16,7 @@ use crate::types::{
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut,
     ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -225,6 +225,21 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         account: AccountId,
     ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
+
+    /// The limits the app's backend set on a space (empty when none are set, or the space is absent).
+    fn space_limits(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;
+
+    /// Replaces a space's limits; empty limits remove them. [`StoreError::SpaceNotFound`] when absent.
+    fn set_space_limits(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        limits: &SpaceLimits,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Sets the account's own file quota; `None` falls back to the server's default.
     fn set_account_file_quota(
@@ -831,6 +846,12 @@ pub trait SpaceWrite {
         &mut self,
         series: &[SeriesKey],
     ) -> impl Future<Output = Result<Vec<SeriesKey>, StoreError>> + Send;
+
+    /// The space's limits, read under the lock (empty when none are set).
+    fn limits(&mut self) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;
+
+    /// How many live (not deleted) materialised records collection `coll` holds in the space.
+    fn live_records(&mut self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Materialised records, one slot per key (readable and server spaces).
     fn read_records(

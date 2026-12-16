@@ -99,6 +99,8 @@ struct RawCollection {
     parent: Option<String>,
     #[serde(default)]
     on_delete: Option<String>,
+    #[serde(default = "default_sync")]
+    sync: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +125,9 @@ struct RawField {
     franking: bool,
 }
 
+fn default_sync() -> bool {
+    true
+}
 fn default_kind() -> String {
     "table".into()
 }
@@ -141,6 +146,17 @@ fn is_ident(s: &str) -> bool {
         && s.len() <= 48
 }
 
+/// At most one live franking field, and only in a table collection.
+fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Field>) -> Result<(), SchemaError> {
+    if fields.values().filter(|f| f.franking && !f.retired).count() > 1 {
+        return Err(bad(format!("collection `{name}`: at most one live franking field")));
+    }
+    if kind != CollectionKind::Table && fields.values().any(|f| f.franking) {
+        return Err(bad(format!("collection `{name}`: only table collections have a franking field")));
+    }
+    Ok(())
+}
+
 /// An append collection's parent (`parent`, `on_delete`): a table collection of the same schema.
 fn series_parent(
     raw: &RawSchema,
@@ -156,6 +172,9 @@ fn series_parent(
         }
         (Some(p), on_delete) => {
             match raw.collections.get(p) {
+                Some(pc) if pc.kind == "table" && pc.sync != rc.sync => {
+                    return Err(bad(format!("collection `{name}`: syncs or not like its parent `{p}`")));
+                }
                 Some(pc) if pc.kind == "table" => {}
                 _ => return Err(bad(format!("collection `{name}`: parent `{p}` is not a table collection"))),
             }
@@ -226,12 +245,7 @@ impl Schema {
                 }
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
             }
-            if fields.values().filter(|f| f.franking && !f.retired).count() > 1 {
-                return Err(bad(format!("collection `{name}`: at most one live franking field")));
-            }
-            if kind != CollectionKind::Table && fields.values().any(|f| f.franking) {
-                return Err(bad(format!("collection `{name}`: only table collections have a franking field")));
-            }
+            check_franking(name, kind, &fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -257,6 +271,7 @@ impl Schema {
                     fields,
                     indexes: rc.indexes.clone(),
                     parent,
+                    sync: rc.sync,
                 },
             );
         }
@@ -775,6 +790,21 @@ colour="red""#,
         ] {
             assert!(Schema::from_toml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn collections_sync_unless_they_say_not_to() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.note]\nid = 1\n[collections.device_prefs]\nid = 2\nkind = \"kv\"\nsync = false",
+        )
+        .unwrap();
+        assert!(s.collections["note"].sync);
+        assert!(!s.collections["device_prefs"].sync);
+        // A series syncs or not like its parent.
+        let mixed = "version = 1\n[collections.ride]\nid = 1\nsync = false\n[collections.track]\nid = 2\n\
+                     kind = \"append\"\nparent = \"ride\"";
+        assert!(Schema::from_toml(mixed).is_err());
+        assert!(Schema::from_toml(&format!("{mixed}\nsync = false")).is_ok());
     }
 
     #[test]

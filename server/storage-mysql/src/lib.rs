@@ -25,10 +25,10 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
     KnownOutcome, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
-    OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow, SyncStore,
-    feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey,
+    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -45,25 +45,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0010_file_lifecycle.sql"),
     include_str!("migrations/0011_series.sql"),
     include_str!("migrations/0012_space_invites.sql"),
-    include_str!("migrations/0013_identity_changes.sql"),
-];
-
-/// Every table with a row per space; deleting a space deletes from each.
-const SPACE_TABLES: [&str; 14] = [
-    "changes",
-    "series",
-    "series_deleted",
-    "dedupe",
-    "device_seqs",
-    "members",
-    "records",
-    "bucket_rows",
-    "key_events",
-    "windows",
-    "outbox",
-    "blobs",
-    "space_invites",
-    "spaces",
+    include_str!("migrations/0013_space_limits.sql"),
+    include_str!("migrations/0014_identity_changes.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -419,6 +402,18 @@ fn record_from(row: &Row) -> Result<RecordRow, StoreError> {
 }
 
 /// The records at `keys` (missing ones as `None`), in `keys`' order.
+/// A space's limits (empty when none are set).
+async fn read_limits<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+    let rows: Vec<(i64, i64)> = q
+        .exec(
+            "SELECT item, cap FROM space_limits WHERE tenant_id = ? AND space_id = ?",
+            (b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()?;
+    SpaceLimits::from_rows(rows)
+}
+
 async fn read_records<Q: Queryable>(
     q: &mut Q,
     t: TenantId,
@@ -963,6 +958,32 @@ impl SyncStore for MyStore {
             }
         }
         .my()
+    }
+
+    async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+        read_limits(&mut self.conn().await?, t, s).await
+    }
+
+    async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
+        let mut tx = self.write_tx().await?;
+        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        tx.exec_drop(
+            "DELETE FROM space_limits WHERE tenant_id = ? AND space_id = ?",
+            (b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()?;
+        let rows = limits.to_rows();
+        if !rows.is_empty() {
+            let sql =
+                format!("INSERT INTO space_limits (tenant_id, space_id, item, cap) VALUES {}", marks(rows.len(), 4));
+            let mut p = Vec::with_capacity(rows.len() * 4);
+            for (item, cap) in rows {
+                p.extend([b(t.as_bytes()), b(s.as_bytes()), int(item), int(cap)]);
+            }
+            tx.exec_drop(sql, p).await.my()?;
+        }
+        tx.commit().await.my()
     }
 
     async fn device_register(
@@ -2873,6 +2894,24 @@ impl SpaceWrite for MyWrite {
             }
         }
         Ok(out)
+    }
+
+    async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        read_limits(self.tx()?, t, s).await
+    }
+
+    async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let n: Option<i64> = self
+            .tx()?
+            .exec_first(
+                "SELECT COUNT(*) FROM records WHERE tenant_id = ? AND space_id = ? AND coll = ? AND NOT deleted",
+                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0)),
+            )
+            .await
+            .my()?;
+        u64::try_from(n.unwrap_or(0)).map_err(|_| corrupt("record count"))
     }
 
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
