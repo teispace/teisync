@@ -13,6 +13,7 @@ cargo-fuzz targets (libFuzzer, nightly). They live outside the workspace, so `ca
 | `schema` | schema TOML and JSON, then the SQLite DDL |
 | `json_ops` | ops as JSON (the backend API) |
 | `key_payload` | key events and account cards members post |
+| `recovery` | recovery envelopes, passkey wraps, invite claims, notice headers, and typed recovery and invite codes |
 | `series` | packed series points (ride tracks); what reads packs back the same |
 
 ```sh
