@@ -631,7 +631,27 @@ impl Keys {
         space: SpaceId,
         build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
     ) -> Result<(), Error> {
-        self.caught_up(|| async { self.post(space, build()?).await }).await
+        self.caught_up(|| async {
+            self.settled(space).await;
+            self.post(space, build()?).await
+        })
+        .await
+    }
+
+    /// Waits (up to [`CATCH_UP`]) until this device applied the key events it posted to `space` itself. A change
+    /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
+    /// rotation, and the new member couldn't read what is sealed with the new one.
+    async fn settled(&self, space: SpaceId) {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        loop {
+            let mut moved = self.received.subscribe();
+            if !self.ring.holding(space) {
+                return;
+            }
+            if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 
     /// Posts key events to `space` and applies them here at once when nothing came between (the server relays

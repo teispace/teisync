@@ -1055,6 +1055,16 @@ impl StoreKeyring {
         store.set_key_hold(space, held)
     }
 
+    /// Whether this device posted key events to `space` that it hasn't applied yet ([`Self::hold`]): until they
+    /// arrive, its copy of the space's keys is behind its own change (a rotation's new epoch, say).
+    pub fn holding(&self, space: SpaceId) -> bool {
+        self.read(|s| {
+            let cursor = s.cursors.get(&space).copied().unwrap_or(Seq::ZERO);
+            s.holds.get(&space).is_some_and(|&upto| cursor < upto)
+        })
+        .unwrap_or(false)
+    }
+
     /// The members of a space, by identity.
     pub fn members(&self, space: SpaceId) -> Vec<(SignPublic, Member)> {
         self.log(space).map(|l| l.members().collect()).unwrap_or_default()
