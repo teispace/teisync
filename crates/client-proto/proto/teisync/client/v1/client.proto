@@ -185,6 +185,15 @@ enum Method {
   METHOD_PASSKEY_PRF_INPUT = 81;
   // PasskeyRefRequest -> PasskeyRefReply. Local.
   METHOD_PASSKEY_REF = 82;
+  // FlushRequest -> UnsyncedReply. Pushes what is pending and waits until the server has it or the timeout passes
+  // (sign-out). Needs the network.
+  METHOD_FLUSH = 83;
+  // UnsyncedRequest -> UnsyncedReply. What hasn't reached the server yet. Local.
+  METHOD_UNSYNCED = 84;
+  // DiscardPendingRequest -> DiscardPendingReply. Discards pending changes at the person's request. Local.
+  METHOD_DISCARD_PENDING = 85;
+  // WipeRequest -> WipeReply. Erases this device's data and keys for the account. Local.
+  METHOD_WIPE = 86;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1532,7 +1541,8 @@ message Quarantined {
   string reason = 4;
 }
 
-// The changes waiting in the outbox to upload.
+// The changes waiting in the outbox to upload (sign-out: "3 changes not synced"). Changes discarded with
+// DISCARD_PENDING are not listed.
 message PendingRequest {
   // The space (16 bytes); empty for every space.
   bytes space = 1;
@@ -1824,3 +1834,39 @@ message FrankingCommitmentReply {
   // 32 bytes.
   bytes commitment = 1;
 }
+
+// Sign-out (design §8b): push what is pending and wait, at most timeout_ms. Sync must be on (START).
+message FlushRequest {
+  // How long to wait, in milliseconds.
+  uint64 timeout_ms = 1;
+}
+
+// What hasn't reached the server yet.
+message UnsyncedRequest {}
+
+// What hasn't reached the server yet: both zero when everything synced.
+message UnsyncedReply {
+  // Changes waiting in the outbox.
+  uint64 changes = 1;
+  // File uploads waiting to go (their bytes are only on this device).
+  uint64 uploads = 2;
+}
+
+// Discards pending changes and undoes them on this device. Ids no longer pending are skipped. A change already on
+// its way may still reach the server: STOP first to be sure.
+message DiscardPendingRequest {
+  // Change ids (16 bytes each), from PENDING.
+  repeated bytes changes = 1;
+}
+
+// Discarded.
+message DiscardPendingReply {}
+
+// Erases everything this device holds for the account, without uploading anything: sync stops, the database
+// (records, outbox, sealed keys) is scrubbed and its files removed, keys in memory are zeroed, staged uploads and
+// cached downloads are deleted. The engine is spent afterwards: CLOSE it, remove the account root key from the
+// platform key store, and OPEN a new engine for the next account.
+message WipeRequest {}
+
+// Wiped.
+message WipeReply {}

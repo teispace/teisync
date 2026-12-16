@@ -7,7 +7,8 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * The changes waiting in the outbox to upload.
+ * The changes waiting in the outbox to upload (sign-out: "3 changes not synced"). Changes discarded with
+ * DISCARD_PENDING are not listed.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.PendingRequest}
@@ -183,7 +184,8 @@ public  final class PendingRequest extends
 
   /**
    * <pre>
-   * The changes waiting in the outbox to upload.
+   * The changes waiting in the outbox to upload (sign-out: "3 changes not synced"). Changes discarded with
+   * DISCARD_PENDING are not listed.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.PendingRequest}

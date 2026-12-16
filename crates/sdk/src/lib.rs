@@ -73,7 +73,7 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::{
     ChangeTags, Franked, PendingChange, PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store,
-    StoreError, UploadState, Window, Writer,
+    StoreError, UploadState, Window, Writer, is_discarded,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]

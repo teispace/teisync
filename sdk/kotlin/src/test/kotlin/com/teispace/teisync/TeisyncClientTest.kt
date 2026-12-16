@@ -506,4 +506,32 @@ class TeisyncClientTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun signOutFlushDiscardAndWipe() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val one = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("one"))))).getCreated(0)
+            val two = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("two"))))).getCreated(0)
+            assertEquals(Unsynced(2, 0), client.unsynced())
+
+            // Never started: a flush waits out its timeout and says what is left.
+            val left = client.flush(20)
+            assertEquals(2L, left.changes)
+            assertFalse(left.isEmpty)
+
+            // "2 changes not synced": discard the first; it is undone here and no longer listed.
+            val pending = client.pending()
+            client.discardPending(listOf(pending[0].changeId))
+            assertNull(client.get(space, "note", one))
+            assertTrue(client.get(space, "note", two) != null)
+            assertEquals(listOf(pending[1].changeId), client.pending().map { it.changeId })
+            assertInvalid { client.discardPending(listOf(ByteString.copyFrom(ByteArray(3)))) }
+
+            // A wipe leaves nothing.
+            client.wipe()
+            assertNull(client.get(space, "note", two))
+            assertTrue(client.unsynced().isEmpty)
+        }
+    }
 }

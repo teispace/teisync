@@ -682,6 +682,39 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   METHOD_PASSKEY_REF(82),
+  /**
+   * <pre>
+   * FlushRequest -&gt; UnsyncedReply. Pushes what is pending and waits until the server has it or the timeout passes
+   * (sign-out). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_FLUSH = 83;</code>
+   */
+  METHOD_FLUSH(83),
+  /**
+   * <pre>
+   * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNSYNCED = 84;</code>
+   */
+  METHOD_UNSYNCED(84),
+  /**
+   * <pre>
+   * DiscardPendingRequest -&gt; DiscardPendingReply. Discards pending changes at the person's request. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISCARD_PENDING = 85;</code>
+   */
+  METHOD_DISCARD_PENDING(85),
+  /**
+   * <pre>
+   * WipeRequest -&gt; WipeReply. Erases this device's data and keys for the account. Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE = 86;</code>
+   */
+  METHOD_WIPE(86),
   UNRECOGNIZED(-1),
   ;
 
@@ -1351,6 +1384,39 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   public static final int METHOD_PASSKEY_REF_VALUE = 82;
+  /**
+   * <pre>
+   * FlushRequest -&gt; UnsyncedReply. Pushes what is pending and waits until the server has it or the timeout passes
+   * (sign-out). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_FLUSH = 83;</code>
+   */
+  public static final int METHOD_FLUSH_VALUE = 83;
+  /**
+   * <pre>
+   * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNSYNCED = 84;</code>
+   */
+  public static final int METHOD_UNSYNCED_VALUE = 84;
+  /**
+   * <pre>
+   * DiscardPendingRequest -&gt; DiscardPendingReply. Discards pending changes at the person's request. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISCARD_PENDING = 85;</code>
+   */
+  public static final int METHOD_DISCARD_PENDING_VALUE = 85;
+  /**
+   * <pre>
+   * WipeRequest -&gt; WipeReply. Erases this device's data and keys for the account. Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE = 86;</code>
+   */
+  public static final int METHOD_WIPE_VALUE = 86;
 
 
   @java.lang.Override
@@ -1456,6 +1522,10 @@ public enum Method
       case 80: return METHOD_RECOVER_WITH_PASSKEY;
       case 81: return METHOD_PASSKEY_PRF_INPUT;
       case 82: return METHOD_PASSKEY_REF;
+      case 83: return METHOD_FLUSH;
+      case 84: return METHOD_UNSYNCED;
+      case 85: return METHOD_DISCARD_PENDING;
+      case 86: return METHOD_WIPE;
       default: return null;
     }
   }

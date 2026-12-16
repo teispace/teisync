@@ -438,4 +438,36 @@ final class TeisyncTests: XCTestCase {
         }
         client.close()
     }
+
+    func testSignOutFlushDiscardAndWipe() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let one = try await client.write(space: space, [.create("note", ["body": .text("one")])]).created[0]
+        let two = try await client.write(space: space, [.create("note", ["body": .text("two")])]).created[0]
+        let before = try await client.unsynced()
+        XCTAssertEqual(before, Unsynced(changes: 2, uploads: 0))
+
+        // Never started: a flush waits out its timeout and says what is left.
+        let left = try await client.flush(timeoutMs: 20)
+        XCTAssertEqual(left.changes, 2)
+        XCTAssertFalse(left.isEmpty)
+
+        // "2 changes not synced": discard the first; it is undone here and no longer listed.
+        let pending = try await client.pending()
+        try await client.discardPending([pending[0].changeID])
+        let gone = try await client.get(space: space, collection: "note", id: one)
+        XCTAssertNil(gone)
+        let kept = try await client.get(space: space, collection: "note", id: two)
+        XCTAssertNotNil(kept)
+        let after = try await client.pending()
+        XCTAssertEqual(after.map(\.changeID), [pending[1].changeID])
+
+        // A wipe leaves nothing.
+        try await client.wipe()
+        let wiped = try await client.get(space: space, collection: "note", id: two)
+        XCTAssertNil(wiped)
+        let none = try await client.unsynced()
+        XCTAssertTrue(none.isEmpty)
+        client.close()
+    }
 }

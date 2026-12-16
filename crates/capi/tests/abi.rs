@@ -723,6 +723,42 @@ fn the_outbox_and_what_didnt_sync() {
 }
 
 #[test]
+fn sign_out_flush_discard_and_wipe() {
+    let eng = Engine::local();
+    let notes = SpaceId::new_v7(1);
+    let (one, two) = (eng.create(notes, "one"), eng.create(notes, "two"));
+    let unsynced = || eng.call::<pb::UnsyncedReply>(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert_eq!((unsynced().changes, unsynced().uploads), (2, 0));
+
+    // Never started: a flush waits out its timeout and says what is left.
+    let left: pb::UnsyncedReply = eng.call(Method::Flush, &pb::FlushRequest { timeout_ms: 20 }).unwrap();
+    assert_eq!(left.changes, 2);
+
+    // "2 changes not synced": the person discards the first. PENDING no longer lists it.
+    let pending = || {
+        eng.call::<pb::PendingReply>(Method::Pending, &pb::PendingRequest { space: vec![], limit: 0 }).unwrap().changes
+    };
+    let first = pending()[0].change_id.clone();
+    let _: pb::DiscardPendingReply =
+        eng.call(Method::DiscardPending, &pb::DiscardPendingRequest { changes: vec![first.clone()] }).unwrap();
+    assert!(eng.get(notes, &one).is_none());
+    assert!(eng.get(notes, &two).is_some());
+    let left = pending();
+    assert_eq!(left.len(), 1);
+    assert_ne!(left[0].change_id, first);
+    assert_eq!(unsynced().changes, 1);
+    let bad = pb::DiscardPendingRequest { changes: vec![vec![1; 3]] };
+    let err = eng.call::<pb::DiscardPendingReply>(Method::DiscardPending, &bad).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+
+    // A wipe leaves nothing.
+    let _: pb::WipeReply = eng.call(Method::Wipe, &pb::WipeRequest {}).unwrap();
+    assert!(eng.get(notes, &two).is_none());
+    assert_eq!(unsynced().changes, 0);
+    assert_eq!(pending().len(), 0);
+}
+
+#[test]
 fn attach_from_and_fetch_to_a_path() {
     let dir = std::env::temp_dir().join(format!("teisync-capi-files-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
