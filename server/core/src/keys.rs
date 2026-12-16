@@ -20,6 +20,11 @@
 //!   account, drops every recovery envelope (each seals the old root key), revokes the devices the change doesn't
 //!   keep, and keeps the change for the kept devices ([`Server::identity_change`]). In each space the account then
 //!   posts a `Repin` entry whose links the server must have taken for this account.
+//! - **An account starts fresh** ([`Server::reset_identity`]): every device and the recovery code are lost, so
+//!   nothing can sign for the old identity. On the account's sign-in alone (the identity provider's step-up) the
+//!   server re-pins it to a new card, drops its recovery envelopes and every device, records the change as
+//!   unsigned, and puts a `ResetNotice` in each private space the account is in. Members only show it; an admin
+//!   re-adds the new card.
 //! - **Members receive them** in key seq order: at the handshake a `KeyPoke` per space, then `PullKeys`
 //!   ([`Server::pull_keys`]), and live after each post ([`KeyPosted::deliveries`]). Each event names the seq it
 //!   follows for its receiver (`prev`), and an empty event closes every run, so a device can tell a skipped event
@@ -29,7 +34,7 @@ use std::collections::HashMap;
 
 use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
-use teisync_crypto::identity::IdentityChange;
+use teisync_crypto::identity::{IdentityChange, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
@@ -57,6 +62,15 @@ pub struct KeyPosted {
     pub deliveries: Vec<(AccountId, Vec<Incoming>)>,
     /// The membership changes the post made (accounts added, re-roled or removed), for open connections.
     pub members: Vec<Member>,
+}
+
+/// What a fresh start did ([`Server::reset_identity`]).
+#[derive(Clone, PartialEq, Debug)]
+pub struct IdentityReset {
+    /// The devices it revoked, whose connections the caller closes.
+    pub revoked: Vec<DeviceId>,
+    /// The notices it put in the account's private spaces, for the members' connections.
+    pub posted: Vec<KeyPosted>,
 }
 
 /// What a member's delete of a private space did ([`Server::delete_private_space`]).
@@ -346,8 +360,114 @@ impl<S: SyncStore> Server<S> {
 
     /// `account`'s newest identity change (the `IdentityChange` as posted), for the devices it kept to take the new
     /// root key from.
+    /// `None` after a fresh start ([`Server::reset_identity`]): no device holds a grant from it.
     pub async fn identity_change(&self, tenant: TenantId, account: AccountId) -> Result<Option<Vec<u8>>, CoreError> {
-        Ok(self.store.identity_changes(tenant, account).await?.pop().map(|c| c.statement))
+        Ok(self.store.identity_changes(tenant, account).await?.pop().filter(|c| c.signed).map(|c| c.statement))
+    }
+
+    /// Starts `account` fresh on a new identity ("start fresh", design §7.3), on its sign-in alone: every device
+    /// and the recovery code are lost, so nothing signs for the old identity. `card` is the new identity's
+    /// `AccountCard`. In one transaction the server re-pins the account, stores the card, deletes every recovery
+    /// envelope and the account box, revokes every device and ends its sessions, and records the change as
+    /// unsigned. Then it puts a `ResetNotice` in the key log of each private space the account is in or invited to,
+    /// for the members to show. Only the identity provider's step-up guards this: apps call it after one.
+    pub async fn reset_identity(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        card: &[u8],
+    ) -> Result<IdentityReset, CoreError> {
+        // The notice carries the card, the old identity and its own tag: all within one key event.
+        if card.len() + 96 > MAX_KEY_EVENT_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "the card is too large"));
+        }
+        let c = AccountCard::from_bytes(card).map_err(|_| invalid("account card: the signature doesn't verify"))?;
+        let old = self.store.account_identity(tenant, account).await?.ok_or_else(|| {
+            refused(ErrorKind::NotFound, "this account has no keys yet: register the device with its card")
+        })?;
+        if old == c.identity().0 {
+            return Err(refused(ErrorKind::Conflict, "the card is the account's current identity"));
+        }
+        let now_ms = self.clock.now_ms();
+        let mut events = Vec::new();
+        for d in self.store.account_devices(tenant, account).await? {
+            if d.revoked_ms.is_none() {
+                events.push((d.device, self.events.device(tenant, account, d.device, true, now_ms)?));
+            }
+        }
+        let repin = NewIdentity {
+            old,
+            new: c.identity().0,
+            card: card.to_vec(),
+            statement: card.to_vec(),
+            signed: false,
+            keep: Vec::new(),
+            now_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+            events,
+        };
+        let revoked = match self.store.identity_repin(tenant, account, repin).await? {
+            IdentityRepin::Repinned { revoked } => revoked,
+            IdentityRepin::NotPinned => {
+                return Err(refused(ErrorKind::Conflict, "the account's identity changed meanwhile: try again"));
+            }
+        };
+        let detail = serde_json::json!({
+            "old": crate::json::hex(&SignPublic(old).kid()),
+            "new": crate::json::hex(&c.identity().kid()),
+            "revoked": revoked.len(),
+        });
+        self.audit_recovery(tenant, account, "identity.reset", detail).await?;
+        let notice = ResetNotice { old: SignPublic(old), card: card.to_vec(), created_ms: now_ms }
+            .to_bytes()
+            .map_err(|_| CoreError::Refused(ErrorKind::Invalid, "the notice can't be stored".into()))?;
+        let mut spaces = self.store.account_spaces_in(tenant, account, MemberState::Active).await?;
+        spaces.extend(self.store.account_spaces_in(tenant, account, MemberState::Invited).await?);
+        let mut posted = Vec::new();
+        for (space, _) in spaces {
+            if self.store.space(tenant, space).await?.is_some_and(|i| i.mode == SpaceMode::Private) {
+                posted.push(self.post_notice(tenant, account, space, &notice, now_ms).await?);
+            }
+        }
+        Ok(IdentityReset { revoked, posted })
+    }
+
+    /// Appends a server-written notice from `account` to `space`'s key log for every active member.
+    async fn post_notice(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<KeyPosted, CoreError> {
+        let ev = NewKeyEvent {
+            kind: KeyEventKind::Reset,
+            member_index: None,
+            recipient: None,
+            sender: account,
+            epoch: 0,
+            payload: payload.to_vec(),
+            created_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+        };
+        let seqs =
+            match self.store.key_append(tenant, space, KeyBatch { events: vec![ev], ..KeyBatch::default() }).await? {
+                KeyAppend::Appended(seqs) => seqs,
+                KeyAppend::IndexTaken => return Err(refused(ErrorKind::Conflict, "try again")),
+            };
+        let first = seqs.first().map_or(Seq::ZERO, |s| Seq(s.0 - 1));
+        let last = seqs.last().copied().unwrap_or(Seq::ZERO);
+        let deliveries = self
+            .store
+            .members(tenant, space)
+            .await?
+            .into_iter()
+            .filter(|m| m.state == MemberState::Active)
+            .map(|m| {
+                let mine = seqs.iter().map(|s| (*s, payload.to_vec())).collect();
+                (m.account, key_run(space, first, mine, last, false))
+            })
+            .collect();
+        Ok(KeyPosted { space, seqs, deliveries, members: vec![] })
     }
 
     /// `account`'s devices, active and revoked, oldest first (each with the certificate it registered).

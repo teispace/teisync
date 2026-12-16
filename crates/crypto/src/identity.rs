@@ -13,11 +13,17 @@
 //! Limits: whoever holds the old root key can make a link too; the server takes only the first, on the account's
 //! sign-in, and refuses a link from an identity that isn't the pinned one. A device that takes the new root key
 //! checks that the link starts at its own identity and that the key it opens is the link's new identity.
+//!
+//! **Starting fresh** (every device and the recovery code lost): no one can sign with the old identity, so there
+//! is no link. The server re-pins the account on its sign-in alone and puts a [`ResetNotice`] in each of the
+//! account's private spaces. Nothing in it is signed by the old identity, so members never act on it alone: they
+//! show it as a key change, and an admin who confirms it re-adds the account's new card.
 
 use serde::{Deserialize, Serialize};
 use teisync_foundation::DeviceId;
 
 use crate::CryptoError;
+use crate::delivery::AccountCard;
 use crate::keys::{AccountKeys, DeviceKeys, SignPublic, sig_serde, verify};
 use crate::prim::Secret32;
 use crate::wrap::{Recipient, Wrap, open_wrap, seal_wrap};
@@ -29,6 +35,8 @@ const IDENTITY_V1: u8 = 1;
 pub const MAX_CHAIN: usize = 8;
 /// The most devices an [`IdentityChange`] hands the new root key to.
 pub const MAX_KEPT_DEVICES: usize = 32;
+/// What a [`ResetNotice`] starts with in a key log (it isn't a `KeyPayload`).
+const RESET_TAG: &[u8] = b"teisync/v1/identity-reset\0";
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 struct LinkBody {
@@ -234,6 +242,42 @@ impl IdentityChange {
     }
 }
 
+/// The server's notice, in a private space's key log, that an account started fresh: it re-pinned the account
+/// from `old` to the identity of `card` on the account's sign-in alone, as no device held the old root key. The old
+/// identity signed nothing, so the notice proves only that the server says so: members show it, and an admin who
+/// confirms it with the account's owner removes `old` and adds `card`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ResetNotice {
+    /// The identity the space's log names.
+    pub old: SignPublic,
+    /// The account's new card (postcard bytes, signed by the new identity).
+    pub card: Vec<u8>,
+    /// When the server re-pinned the account (Unix milliseconds).
+    pub created_ms: u64,
+}
+
+impl ResetNotice {
+    /// The bytes stored in the key log.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        let body = postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("reset notice"))?;
+        Ok([RESET_TAG, &body].concat())
+    }
+
+    /// Reads [`ResetNotice::to_bytes`]; `None` for any other key event.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        postcard::from_bytes(b.strip_prefix(RESET_TAG)?).ok()
+    }
+
+    /// The new card, checked: its signature verifies and it names another identity than `old`.
+    pub fn new_card(&self) -> Result<AccountCard, CryptoError> {
+        let card = AccountCard::from_bytes(&self.card)?;
+        if card.identity() == self.old {
+            return Err(CryptoError::Chain("a reset to the same identity"));
+        }
+        Ok(card)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +339,21 @@ mod tests {
         moved.grants[0].device = d2;
         assert!(moved.open(&old, d2, &k1).is_err());
         assert!(IdentityChange::new(&old, &new, &vec![(d1, to(&k1)); MAX_KEPT_DEVICES + 1], 1).is_err());
+    }
+
+    #[test]
+    fn a_reset_notice_reads_back_and_names_another_identity() {
+        let (old, new) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let card = AccountCard::new(&new).unwrap().to_bytes().unwrap();
+        let n = ResetNotice { old: old.identity_public(), card: card.clone(), created_ms: 5 };
+        let b = n.to_bytes().unwrap();
+        let back = ResetNotice::from_bytes(&b).unwrap();
+        assert_eq!(back, n);
+        assert_eq!(back.new_card().unwrap().identity(), new.identity_public());
+        assert!(ResetNotice::from_bytes(&b[1..]).is_none(), "another key event");
+        let same = ResetNotice { old: new.identity_public(), card, created_ms: 5 };
+        assert!(same.new_card().is_err());
+        let forged = ResetNotice { card: vec![1, 2, 3], ..n };
+        assert!(forged.new_card().is_err());
     }
 }

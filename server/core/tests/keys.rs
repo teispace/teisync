@@ -432,9 +432,75 @@ async fn an_account_moves_to_a_new_identity_only_from_the_pinned_one() {
         post_and_apply(&server, tenant, &w_bob, space, &mut [(&ring_a, &mut store_a), (&ring_b, &mut store_b)], rekey)
             .await;
     assert_eq!(posted.members, vec![], "the same account: no membership change to mirror");
-    assert_eq!(ring_a.identity_changes(space), vec![(bob_keys.identity_public(), new.identity_public())]);
+    let moved: Vec<_> = ring_a.identity_changes(space).into_iter().map(|m| (m.old, m.new, m.signed)).collect();
+    assert_eq!(moved, vec![(bob_keys.identity_public(), new.identity_public(), true)]);
     assert_eq!(ring_a.current(space).unwrap().epoch, 1);
     assert_eq!(ring_b.current(space).unwrap().secret(), ring_a.current(space).unwrap().secret());
     let m = server.store().membership(tenant, space, bob).await.unwrap().unwrap();
+    assert_eq!((m.role, m.state), (ROLE_WRITER, MemberState::Active));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: start fresh, the notice, an admin re-adds the account
+async fn an_account_starts_fresh_on_its_sign_in_and_members_only_hear_of_it() {
+    let path = std::env::temp_dir().join(format!("teisync-keys-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock));
+    let tenant = TenantId::new_random();
+    let alice = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let bob = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let mut store_a = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let ring_a = StoreKeyring::open(&mut store_a, alice.keys.clone()).unwrap();
+    let code = teisync_crypto::recovery::RecoveryCode::generate().unwrap();
+    let env = teisync_crypto::recovery::Envelope::seal(&bob.keys, &code).unwrap().to_bytes().unwrap();
+    server.set_recovery(tenant, bob.account, "code", &env).await.unwrap();
+
+    let space = SpaceId::new_v7(1);
+    server.create_private_space(tenant, alice.account, space, "notes").await.unwrap();
+    let mut rings = [(&ring_a, &mut store_a)];
+    post_and_apply(&server, tenant, &alice, space, &mut rings, ring_a.create_events(space, 1).unwrap()).await;
+    let bob_card = AccountCard::new(&bob.keys).unwrap();
+    let add = ring_a.add_events(space, &bob_card, ROLE_WRITER).unwrap();
+    post_and_apply(&server, tenant, &alice, space, &mut rings, add).await;
+
+    // Refused: an account with no keys, a card that doesn't verify, the current identity again.
+    let fresh = AccountKeys::generate().unwrap();
+    let card = AccountCard::new(&fresh).unwrap().to_bytes().unwrap();
+    let nobody = AccountId::new_random();
+    assert_eq!(refused(server.reset_identity(tenant, nobody, &card).await), ErrorKind::NotFound);
+    assert_eq!(refused(server.reset_identity(tenant, bob.account, &card[1..]).await), ErrorKind::Invalid);
+    let same = bob_card.to_bytes().unwrap();
+    assert_eq!(refused(server.reset_identity(tenant, bob.account, &same).await), ErrorKind::Conflict);
+
+    // Bob starts fresh: devices and recovery gone, the new card served, a notice in the space for Alice.
+    let reset = server.reset_identity(tenant, bob.account, &card).await.unwrap();
+    assert_eq!(reset.revoked.len(), 1, "his one device");
+    assert_eq!(server.recovery(tenant, bob.account, "code").await.unwrap(), None);
+    assert_eq!(server.account_card(tenant, bob.account).await.unwrap(), Some(card.clone()));
+    assert_eq!(server.identity_change(tenant, bob.account).await.unwrap(), None, "no grant for any device");
+    assert_eq!(reset.posted.len(), 1);
+    let posted = &reset.posted[0];
+    assert!(posted.deliveries.iter().any(|(a, _)| *a == alice.account));
+    let page = server.store().key_events_after(tenant, space, alice.account, Seq::ZERO, 1000).await.unwrap();
+    let notice = page.events.last().unwrap();
+    assert!(ring_a.receive(&mut store_a, space, notice.seq, &notice.payload).unwrap());
+    assert!(!ring_a.receive(&mut store_a, space, Seq(notice.seq.0 + 1), &notice.payload).unwrap(), "once");
+    let moved: Vec<_> = ring_a.identity_changes(space).into_iter().map(|m| (m.old, m.new, m.signed, m.card)).collect();
+    assert_eq!(moved, vec![(bob.keys.identity_public(), fresh.identity_public(), false, Some(card.clone()))]);
+    assert!(ring_a.log(space).unwrap().member(&bob.keys.identity_public()).is_some(), "the log is unchanged");
+
+    // Alice confirms with Bob and re-adds him: the old identity still finds his account, so her removal mirrors.
+    let w_alice = Who { account: alice.account, keys: alice.keys.clone() };
+    let mut rings = [(&ring_a, &mut store_a)];
+    let remove = ring_a.remove_events(space, bob.keys.identity_public()).unwrap();
+    post_and_apply(&server, tenant, &w_alice, space, &mut rings, remove).await;
+    let add = ring_a.add_events(space, &AccountCard::from_bytes(&card).unwrap(), ROLE_WRITER).unwrap();
+    post_and_apply(&server, tenant, &w_alice, space, &mut rings, add).await;
+    let log = ring_a.log(space).unwrap();
+    assert!(log.member(&bob.keys.identity_public()).is_none());
+    assert_eq!(log.member(&fresh.identity_public()).unwrap().role, ROLE_WRITER);
+    let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
     assert_eq!((m.role, m.state), (ROLE_WRITER, MemberState::Active));
 }

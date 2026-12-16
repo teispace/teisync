@@ -92,7 +92,7 @@ pub mod franking {
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
-    pub use teisync_client::{Invitation, Unsealed};
+    pub use teisync_client::{IdentityMove, Invitation, Unsealed};
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
@@ -114,6 +114,20 @@ pub mod keys {
 #[cfg(feature = "private")]
 pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Result<keys::AccountKeys, Error> {
     private::recover(url, token, code).await
+}
+
+/// Starts the signed-in account fresh ("start fresh", design §7.3) when every device and the recovery code are
+/// lost: makes a new root key and has the server at `url` re-pin the account to it on the app's `token` alone.
+/// Every device of the account is removed and every recovery envelope and passkey wrap deleted; each private space
+/// the account is in gets a notice its members see ([`Client::identity_changes`], `signed` false). The new keys
+/// open nothing sealed before: the account rejoins a space when an admin there adds its new card, and gets the
+/// space's history then only if the space hands history to new members. Ask the
+/// identity provider for a step-up first: the sign-in is all the server checks. Returns the new keys: keep the
+/// root key in the host's key store, open the client with them ([`Config::account`]), and save a new recovery
+/// code. Fails with a 404 [`Error::Server`] when the account has no keys yet (create them instead).
+#[cfg(feature = "private")]
+pub async fn reset_account(url: &str, token: &str) -> Result<keys::AccountKeys, Error> {
+    private::reset_account(url, token).await
 }
 
 /// Gets an account back on a new device with a passkey (design §7.4): fetches the signed-in account's wrap for
@@ -966,10 +980,13 @@ impl Client {
         Ok(keys)
     }
 
-    /// The identity changes members of `space` made (an account locked everything and moved to a new root key),
-    /// oldest first, from its membership log on this device: the identity before, and after. Show them as a
-    /// key-change notice: the account is the same, its keys are new.
-    pub fn identity_changes(&self, space: SpaceId) -> Result<Vec<(keys::SignPublic, keys::SignPublic)>, Error> {
+    /// The identity changes of `space`'s members (the account is the same, its keys are new): show each as a
+    /// key-change notice. First the moves its membership log took (an account locked everything, [`Client::rotate_account`],
+    /// signed by its old identity: the space moved it with its role), then the fresh starts the server reported
+    /// ([`reset_account`]: `signed` false). Nothing signed by the old identity backs a fresh start, so the space still
+    /// names the old identity: an admin who confirmed the change with the account's owner (not through the app)
+    /// removes it ([`Client::remove_member`]) and adds the new `card` ([`Client::add_member`]).
+    pub fn identity_changes(&self, space: SpaceId) -> Result<Vec<keys::IdentityMove>, Error> {
         Ok(self.ring()?.identity_changes(space))
     }
 

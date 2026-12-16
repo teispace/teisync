@@ -31,7 +31,7 @@ use std::sync::{Arc, RwLock};
 
 use teisync_crypto::CryptoError;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
-use teisync_crypto::identity::{IdentityLink, chain_from_bytes, chain_to_bytes};
+use teisync_crypto::identity::{IdentityLink, ResetNotice, chain_from_bytes, chain_to_bytes};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
@@ -102,6 +102,8 @@ struct State {
     pq_registered: bool,
     /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet.
     claims: Vec<(SpaceId, Vec<u8>)>,
+    /// Checked notices of members that started fresh ([`ResetNotice`]), in the order they arrived.
+    resets: Vec<(SpaceId, Vec<u8>)>,
     /// The account's earlier root keys, oldest first (it moved to a new identity): wraps made to them before a
     /// space heard of the move still open here.
     previous: Vec<AccountKeys>,
@@ -109,6 +111,23 @@ struct State {
     previous_boxes: Vec<BoxKeys>,
     /// The identity links from the earliest identity to this one, oldest first.
     chain: Vec<IdentityLink>,
+}
+
+/// A member's move to a new identity in a private space ([`StoreKeyring::identity_changes`]): the same account,
+/// with new keys. Show it as a key-change notice.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct IdentityMove {
+    /// The identity before.
+    pub old: SignPublic,
+    /// The identity after.
+    pub new: SignPublic,
+    /// True when the old identity signed the move (the account locked everything): the space moved the member
+    /// with its role. False for a fresh start the server reports: nothing signed by `old` backs it, and the space
+    /// still names `old` until an admin who confirmed it with the account's owner removes `old` and adds `card`.
+    pub signed: bool,
+    /// The new identity's card (postcard bytes), for a fresh start; `None` for a signed move.
+    pub card: Option<Vec<u8>>,
 }
 
 /// A new invitation by code, ready to post: the code to hand out and what the server files.
@@ -164,10 +183,13 @@ const PREVIOUS_ROOTS: &str = "previous-roots";
 const PREVIOUS_BOXES: &str = "previous-boxes";
 const IDENTITY_CHAIN: &str = "identity-chain";
 const PENDING_ROOT: &str = "pending-root";
+const RESETS: &str = "resets";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
 /// The most invite claims kept waiting for this device to act on them.
 const MAX_CLAIMS: usize = 256;
+/// The most fresh-start notices kept.
+const MAX_RESETS: usize = 256;
 
 fn parked_bytes(parked: &[(SpaceId, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -258,6 +280,9 @@ impl StoreKeyring {
         }
         if let Some(b) = store.keyring_secret(CLAIMS)? {
             st.claims = parked_from(&b)?;
+        }
+        if let Some(b) = store.keyring_secret(RESETS)? {
+            st.resets = parked_from(&b)?;
         }
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
@@ -390,10 +415,36 @@ impl StoreKeyring {
         Some(s.chain[from..].to_vec())
     }
 
-    /// The identity changes `space`'s log took (an account moved to a new root key), oldest first: the identity
-    /// the log named before, and the one after.
-    pub fn identity_changes(&self, space: SpaceId) -> Vec<(SignPublic, SignPublic)> {
-        self.read(|s| s.logs.get(&space).map(Log::identity_changes)).flatten().unwrap_or_default()
+    /// The identity changes of `space`'s members, as this device knows them: first the moves its log took (an
+    /// account locked everything, signed by its old identity), then the fresh starts the server reported, in the
+    /// order they arrived.
+    pub fn identity_changes(&self, space: SpaceId) -> Vec<IdentityMove> {
+        self.read(|s| {
+            let mut out: Vec<IdentityMove> = s
+                .logs
+                .get(&space)
+                .map(Log::identity_changes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(old, new)| IdentityMove { old, new, signed: true, card: None })
+                .collect();
+            for (_, b) in s.resets.iter().filter(|(sp, _)| *sp == space) {
+                if let Some((n, card)) = ResetNotice::from_bytes(b).and_then(|n| n.new_card().ok().map(|c| (n, c))) {
+                    out.push(IdentityMove { old: n.old, new: card.identity(), signed: false, card: Some(n.card) });
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    /// Whether `n` is a fresh start of a member or invitee of `space`'s log that this device doesn't hold yet.
+    fn checked_reset(s: &State, space: SpaceId, n: &ResetNotice, bytes: &[u8]) -> bool {
+        let Some(log) = s.logs.get(&space) else { return false };
+        (log.member(&n.old).is_some() || log.invitation(&n.old).is_some())
+            && n.new_card().is_ok()
+            && s.resets.len() < MAX_RESETS
+            && !s.resets.iter().any(|(sp, b)| *sp == space && b == bytes)
     }
 
     /// Keeps `new` (the root key this account is about to move to) sealed here under the current one, before the
@@ -1131,6 +1182,7 @@ enum Applied {
     Epoch(EpochKey, Vec<u8>),
     Parked(KeyPayload),
     Claim(Vec<u8>),
+    Reset(Vec<u8>),
 }
 
 fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
@@ -1187,6 +1239,11 @@ impl Keyring for StoreKeyring {
         }
         let applied = if payload.is_empty() {
             None
+        } else if let Some(n) = ResetNotice::from_bytes(payload) {
+            // A member started fresh, as the server reports it: kept to show, never acted on alone.
+            self.read(|s| Self::checked_reset(s, space, &n, payload))
+                .unwrap_or(false)
+                .then(|| Applied::Reset(payload.to_vec()))
         } else if let Some(claim) = InviteClaim::from_bytes(payload) {
             // An invite code's claim, put in the log by the server: an admin device checks it and acts on it.
             let room = self.read(|s| s.claims.len() < MAX_CLAIMS).unwrap_or(false);
@@ -1212,6 +1269,11 @@ impl Keyring for StoreKeyring {
                 let mut claims = self.read(|s| s.claims.clone()).unwrap_or_default();
                 claims.push((space, b.clone()));
                 store.set_keyring_secret(CLAIMS, &parked_bytes(&claims))?;
+            }
+            Some(Applied::Reset(b)) => {
+                let mut resets = self.read(|s| s.resets.clone()).unwrap_or_default();
+                resets.push((space, b.clone()));
+                store.set_keyring_secret(RESETS, &parked_bytes(&resets))?;
             }
             Some(Applied::Parked(p)) => {
                 let mut parked = self.read(|s| s.parked.clone()).unwrap_or_default();
@@ -1254,6 +1316,7 @@ impl Keyring for StoreKeyring {
                     }
                 }
                 Some(Applied::Claim(b)) => s.claims.push((space, b)),
+                Some(Applied::Reset(b)) => s.resets.push((space, b)),
                 None => {}
             }
         });
@@ -1348,7 +1411,8 @@ mod tests {
         for (k, st) in [(&bob, &mut sb), (&d1, &mut s1), (&d2, &mut s2), (&d3, &mut s3)] {
             feed(k, st, space, &rekey, from);
         }
-        assert_eq!(bob.identity_changes(space), vec![(old_identity, new.identity_public())]);
+        let moved: Vec<_> = bob.identity_changes(space).into_iter().map(|m| (m.old, m.new, m.signed, m.card)).collect();
+        assert_eq!(moved, vec![(old_identity, new.identity_public(), true, None)]);
         assert!(d1.rekey_events(space).unwrap().is_none() && d1.stale_spaces().is_empty(), "done");
         assert!(d2.rekey_events(space).unwrap().is_none(), "the move was d1's; d2 has nothing to do");
         assert_eq!(d1.current(space).unwrap().epoch, 1);

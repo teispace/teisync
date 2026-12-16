@@ -51,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0018_identity_changes.sql"),
     include_str!("0019_push_targets.sql"),
     include_str!("0020_notify_jobs.sql"),
+    include_str!("0021_identity_changes_by_old.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1802,6 +1803,21 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
+        call(&self.reader, move |conn| {
+            let k: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            k.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("identity key"))).transpose()
+        })
+        .await
+    }
+
     async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
         call(&self.reader, move |conn| {
             conn.query_row(
@@ -1850,6 +1866,19 @@ impl SyncStore for SqliteStore {
                 )
                 .optional()
                 .db()?;
+            // An identity the account moved away from still names it.
+            let a = match a {
+                Some(a) => Some(a),
+                None => conn
+                    .query_row(
+                        "SELECT account_id FROM identity_changes WHERE tenant_id = ?1 AND old_identity = ?2
+                         ORDER BY created_ms LIMIT 1",
+                        params![t.as_bytes(), identity],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .db()?,
+            };
             a.map(|a| id(&a, AccountId::from_slice, "account id")).transpose()
         })
         .await

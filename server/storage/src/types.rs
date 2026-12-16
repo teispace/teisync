@@ -799,6 +799,8 @@ pub enum KeyEventKind {
     Epoch,
     /// A claim of an invite code, written by the server for the space's admins.
     Claim,
+    /// A notice that a member account started fresh (a new identity on its sign-in alone), written by the server.
+    Reset,
 }
 
 impl KeyEventKind {
@@ -809,6 +811,7 @@ impl KeyEventKind {
             Self::Device => 2,
             Self::Epoch => 3,
             Self::Claim => 4,
+            Self::Reset => 5,
         }
     }
 
@@ -819,6 +822,7 @@ impl KeyEventKind {
             2 => Some(Self::Device),
             3 => Some(Self::Epoch),
             4 => Some(Self::Claim),
+            5 => Some(Self::Reset),
             _ => None,
         }
     }

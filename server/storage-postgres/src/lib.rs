@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0018_identity_changes.sql"),
     include_str!("migrations/0019_push_targets.sql"),
     include_str!("migrations/0020_notify_jobs.sql"),
+    include_str!("migrations/0021_identity_changes_by_old.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1497,6 +1498,19 @@ impl SyncStore for PgStore {
         Ok(true)
     }
 
+    async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
+        let client = self.client().await?;
+        let k: Option<Vec<u8>> = client
+            .query_opt(
+                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0));
+        k.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("identity key"))).transpose()
+    }
+
     async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
         let client = self.client().await?;
         Ok(client
@@ -1530,10 +1544,16 @@ impl SyncStore for PgStore {
 
     async fn account_by_identity(&self, t: TenantId, identity: [u8; 32]) -> Result<Option<AccountId>, StoreError> {
         let client = self.client().await?;
+        // An identity the account moved away from still names it.
         client
             .query_opt(
-                "SELECT account_id FROM account_identities WHERE tenant_id = $1 AND identity = $2
-                 ORDER BY created_ms LIMIT 1",
+                "SELECT account_id FROM (
+                     SELECT account_id, 0 AS earlier, created_ms FROM account_identities
+                      WHERE tenant_id = $1 AND identity = $2
+                     UNION ALL
+                     SELECT account_id, 1 AS earlier, created_ms FROM identity_changes
+                      WHERE tenant_id = $1 AND old_identity = $2
+                 ) named ORDER BY earlier, created_ms LIMIT 1",
                 &[&&t.as_bytes()[..], &&identity[..]],
             )
             .await

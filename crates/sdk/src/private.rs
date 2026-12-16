@@ -862,6 +862,16 @@ fn keys_err(e: teisync_crypto::CryptoError) -> Error {
     Error::Keys(teisync_client::KeysError::Crypto(e))
 }
 
+/// Starts the signed-in account fresh (see [`crate::reset_account`]).
+pub(crate) async fn reset_account(url: &str, token: &str) -> Result<AccountKeys, Error> {
+    let keys = AccountKeys::generate().map_err(keys_err)?;
+    let card = AccountCard::new(&keys).and_then(|c| c.to_bytes()).map_err(keys_err)?;
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/account/reset", url.trim_end_matches('/'));
+    json(http.put(url).bearer_auth(token).json(&json!({ "card": hex(&card) })).send().await).await?;
+    Ok(keys)
+}
+
 /// The recovery method name of a recovery code.
 const RECOVERY_CODE: &str = "code";
 

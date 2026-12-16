@@ -53,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_identity_changes.sql"),
     include_str!("migrations/0015_push_targets.sql"),
     include_str!("migrations/0016_notify_jobs.sql"),
+    include_str!("migrations/0017_identity_changes_by_old.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1568,6 +1569,18 @@ impl SyncStore for MyStore {
         Ok(true)
     }
 
+    async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
+        let mut c = self.conn().await?;
+        let k: Option<Vec<u8>> = c
+            .exec_first(
+                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+        k.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("identity key"))).transpose()
+    }
+
     async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
         let mut c = self.conn().await?;
         c.exec_first(
@@ -1601,9 +1614,15 @@ impl SyncStore for MyStore {
         let mut c = self.conn().await?;
         let row: Option<Row> = c
             .exec_first(
-                "SELECT account_id FROM account_identities WHERE tenant_id = ? AND identity = ?
-                 ORDER BY created_ms LIMIT 1",
-                (b(t.as_bytes()), b(&identity)),
+                // An identity the account moved away from still names it.
+                "SELECT account_id FROM (
+                     SELECT account_id, 0 AS earlier, created_ms FROM account_identities
+                      WHERE tenant_id = ? AND identity = ?
+                     UNION ALL
+                     SELECT account_id, 1 AS earlier, created_ms FROM identity_changes
+                      WHERE tenant_id = ? AND old_identity = ?
+                 ) named ORDER BY earlier, created_ms LIMIT 1",
+                (b(t.as_bytes()), b(&identity), b(t.as_bytes()), b(&identity)),
             )
             .await
             .my()?;

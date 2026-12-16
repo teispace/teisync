@@ -12,7 +12,7 @@ public inline fun identityChange(block: com.teispace.teisync.proto.client.v1.Ide
   com.teispace.teisync.proto.client.v1.IdentityChangeKt.Dsl._create(com.teispace.teisync.proto.client.v1.IdentityChange.newBuilder()).apply { block() }._build()
 /**
  * ```
- * One member's move to a new identity: the same account, with new keys.
+ * One member's move to a new identity: the same account, with new keys. Show it as a key-change notice.
  * ```
  *
  * Protobuf type `teisync.client.v1.IdentityChange`
@@ -81,6 +81,60 @@ public object IdentityChangeKt {
      */
     public fun clearNewIdentity() {
       _builder.clearNewIdentity()
+    }
+
+    /**
+     * ```
+     * True when the old identity signed the move (the account locked everything): the space moved the member with
+     * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+     * an admin who confirmed it with the account's owner removes it and adds `card`.
+     * ```
+     *
+     * `bool signed = 3;`
+     */
+    public var signed: kotlin.Boolean
+      @kotlin.jvm.JvmName("getSigned")
+        get() = _builder.signed
+      @kotlin.jvm.JvmName("setSigned")
+        set(value) {
+        _builder.signed = value
+      }
+    /**
+     * ```
+     * True when the old identity signed the move (the account locked everything): the space moved the member with
+     * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+     * an admin who confirmed it with the account's owner removes it and adds `card`.
+     * ```
+     *
+     * `bool signed = 3;`
+     */
+    public fun clearSigned() {
+      _builder.clearSigned()
+    }
+
+    /**
+     * ```
+     * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+     * ```
+     *
+     * `bytes card = 4;`
+     */
+    public var card: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getCard")
+        get() = _builder.card
+      @kotlin.jvm.JvmName("setCard")
+        set(value) {
+        _builder.card = value
+      }
+    /**
+     * ```
+     * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+     * ```
+     *
+     * `bytes card = 4;`
+     */
+    public fun clearCard() {
+      _builder.clearCard()
     }
   }
 }

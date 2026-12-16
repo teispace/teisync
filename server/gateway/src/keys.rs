@@ -27,7 +27,12 @@
 //!   closed, and every recovery envelope goes (200 `{"revoked": ["<id>", …]}`; 403 when the change starts at
 //!   another identity).
 //! - `GET /v1/account/identity`: the caller's newest identity change, `{"change": "<hex>"}` (404 when it has
-//!   none). A device the account kept opens its new root key from it.
+//!   none, or when the newest is a fresh start). A device the account kept opens its new root key from it.
+//! - `PUT /v1/account/reset` `{"card": "<hex>"}`: starts the caller's account fresh ("start fresh", design §7.3)
+//!   on its sign-in alone, when every device and the recovery code are lost: the account is re-pinned to the
+//!   card's identity, every device removed and its connections closed, every recovery envelope deleted, and each
+//!   private space the account is in gets a reset notice (200 `{"revoked": ["<id>", …]}`; 404 when the account has
+//!   no keys yet; 409 when the card is the current identity). Only the identity provider's step-up guards it.
 //! - `GET /v1/account/keys`: whether the caller's account has keys yet, `{"keys": true|false}`: true once a
 //!   device of the account registered its card. A new phone asks it before it holds any key, to offer "recover or
 //!   link" or "create a key"; the answer says nothing else about the account.
@@ -100,6 +105,12 @@ struct IdentityIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResetIn {
+    card: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeleteIn {
     entry: String,
 }
@@ -119,6 +130,7 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
         .route("/v1/account/identity", put(put_identity::<S, A, B>).get(get_identity::<S, A, B>))
+        .route("/v1/account/reset", put(put_reset::<S, A, B>))
         .route("/v1/account/keys", get(has_keys::<S, A, B>))
         .route("/v1/recovery/passkeys", get(list_passkeys::<S, A, B>))
         .route(
@@ -135,6 +147,7 @@ fn keys_refusal(e: &CoreError) -> Response {
         CoreError::Refused(ErrorKind::Conflict, why) => fail(StatusCode::CONFLICT, why),
         CoreError::Refused(ErrorKind::TooLarge, why) => fail(StatusCode::PAYLOAD_TOO_LARGE, why),
         CoreError::Refused(ErrorKind::Quota, why) => fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, why),
+        CoreError::Refused(ErrorKind::NotFound, why) => fail(StatusCode::NOT_FOUND, why),
         CoreError::Store(StoreError::SpaceNotFound) => fail(StatusCode::NOT_FOUND, "no such space"),
         e => refusal(e),
     }
@@ -283,6 +296,31 @@ async fn put_identity<S: SyncStore, A: Authenticator, B: Bus>(
                 gw.publish_device_removed(p.tenant, p.account, *d).await;
             }
             let revoked: Vec<String> = revoked.iter().map(ToString::to_string).collect();
+            Json(serde_json::json!({ "revoked": revoked })).into_response()
+        }
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+async fn put_reset<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+    Json(body): Json<ResetIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(card) = unhex_vec(&body.card) else { return fail(StatusCode::BAD_REQUEST, "card must be hex") };
+    match gw.server.reset_identity(p.tenant, p.account, &card).await {
+        Ok(reset) => {
+            for d in &reset.revoked {
+                gw.publish_device_removed(p.tenant, p.account, *d).await;
+            }
+            for posted in reset.posted {
+                gw.publish_keys(p.tenant, posted).await;
+            }
+            let revoked: Vec<String> = reset.revoked.iter().map(ToString::to_string).collect();
             Json(serde_json::json!({ "revoked": revoked })).into_response()
         }
         Err(e) => keys_refusal(&e),

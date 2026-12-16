@@ -29,4 +29,26 @@ public interface IdentityChangeOrBuilder extends
    * @return The newIdentity.
    */
   com.google.protobuf.ByteString getNewIdentity();
+
+  /**
+   * <pre>
+   * True when the old identity signed the move (the account locked everything): the space moved the member with
+   * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+   * an admin who confirmed it with the account's owner removes it and adds `card`.
+   * </pre>
+   *
+   * <code>bool signed = 3;</code>
+   * @return The signed.
+   */
+  boolean getSigned();
+
+  /**
+   * <pre>
+   * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+   * </pre>
+   *
+   * <code>bytes card = 4;</code>
+   * @return The card.
+   */
+  com.google.protobuf.ByteString getCard();
 }

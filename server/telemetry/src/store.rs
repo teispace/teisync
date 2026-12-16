@@ -529,6 +529,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("account_card_set", self.0.account_card_set(t, a, identity, card)).await
     }
 
+    async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
+        timed("account_identity", self.0.account_identity(t, a)).await
+    }
+
     async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
         timed("account_card", self.0.account_card(t, a)).await
     }

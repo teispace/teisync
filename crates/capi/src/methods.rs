@@ -45,6 +45,7 @@ macro_rules! remote_methods {
             | Method::RecoverWithPasskey
             | Method::RotateAccount
             | Method::AdoptAccountChange
+            | Method::ResetAccount
             | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
@@ -247,6 +248,15 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let keys = client.rotate_account(&keep).await.map_err(sdk)?;
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::ResetAccount => {
+            let r: pb::ResetAccountRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid("reset_account needs a url (ResetAccountRequest.url or OpenRequest.api_url)"));
+            }
+            let keys = teisync::reset_account(url, &r.token).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
         }
         Method::AdoptAccountChange => {
@@ -578,7 +588,12 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             pb::IdentityChangesReply {
                 changes: changes
                     .into_iter()
-                    .map(|(old, new)| pb::IdentityChange { old_identity: old.0.to_vec(), new_identity: new.0.to_vec() })
+                    .map(|m| pb::IdentityChange {
+                        old_identity: m.old.0.to_vec(),
+                        new_identity: m.new.0.to_vec(),
+                        signed: m.signed,
+                        card: m.card.unwrap_or_default(),
+                    })
                     .collect(),
             }
             .encode_to_vec()

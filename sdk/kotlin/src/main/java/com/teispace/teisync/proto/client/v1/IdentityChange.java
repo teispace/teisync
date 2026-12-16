@@ -7,7 +7,7 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * One member's move to a new identity: the same account, with new keys.
+ * One member's move to a new identity: the same account, with new keys. Show it as a key-change notice.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.IdentityChange}
@@ -21,6 +21,7 @@ public  final class IdentityChange extends
   private IdentityChange() {
     oldIdentity_ = com.google.protobuf.ByteString.EMPTY;
     newIdentity_ = com.google.protobuf.ByteString.EMPTY;
+    card_ = com.google.protobuf.ByteString.EMPTY;
   }
   public static final int OLD_IDENTITY_FIELD_NUMBER = 1;
   private com.google.protobuf.ByteString oldIdentity_;
@@ -98,6 +99,89 @@ public  final class IdentityChange extends
   private void clearNewIdentity() {
 
     newIdentity_ = getDefaultInstance().getNewIdentity();
+  }
+
+  public static final int SIGNED_FIELD_NUMBER = 3;
+  private boolean signed_;
+  /**
+   * <pre>
+   * True when the old identity signed the move (the account locked everything): the space moved the member with
+   * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+   * an admin who confirmed it with the account's owner removes it and adds `card`.
+   * </pre>
+   *
+   * <code>bool signed = 3;</code>
+   * @return The signed.
+   */
+  @java.lang.Override
+  public boolean getSigned() {
+    return signed_;
+  }
+  /**
+   * <pre>
+   * True when the old identity signed the move (the account locked everything): the space moved the member with
+   * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+   * an admin who confirmed it with the account's owner removes it and adds `card`.
+   * </pre>
+   *
+   * <code>bool signed = 3;</code>
+   * @param value The signed to set.
+   */
+  private void setSigned(boolean value) {
+    
+    signed_ = value;
+  }
+  /**
+   * <pre>
+   * True when the old identity signed the move (the account locked everything): the space moved the member with
+   * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+   * an admin who confirmed it with the account's owner removes it and adds `card`.
+   * </pre>
+   *
+   * <code>bool signed = 3;</code>
+   */
+  private void clearSigned() {
+
+    signed_ = false;
+  }
+
+  public static final int CARD_FIELD_NUMBER = 4;
+  private com.google.protobuf.ByteString card_;
+  /**
+   * <pre>
+   * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+   * </pre>
+   *
+   * <code>bytes card = 4;</code>
+   * @return The card.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getCard() {
+    return card_;
+  }
+  /**
+   * <pre>
+   * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+   * </pre>
+   *
+   * <code>bytes card = 4;</code>
+   * @param value The card to set.
+   */
+  private void setCard(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    card_ = value;
+  }
+  /**
+   * <pre>
+   * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+   * </pre>
+   *
+   * <code>bytes card = 4;</code>
+   */
+  private void clearCard() {
+
+    card_ = getDefaultInstance().getCard();
   }
 
   public static com.teispace.teisync.proto.client.v1.IdentityChange parseFrom(
@@ -185,7 +269,7 @@ public  final class IdentityChange extends
 
   /**
    * <pre>
-   * One member's move to a new identity: the same account, with new keys.
+   * One member's move to a new identity: the same account, with new keys. Show it as a key-change notice.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.IdentityChange}
@@ -281,6 +365,92 @@ public  final class IdentityChange extends
       return this;
     }
 
+    /**
+     * <pre>
+     * True when the old identity signed the move (the account locked everything): the space moved the member with
+     * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+     * an admin who confirmed it with the account's owner removes it and adds `card`.
+     * </pre>
+     *
+     * <code>bool signed = 3;</code>
+     * @return The signed.
+     */
+    @java.lang.Override
+    public boolean getSigned() {
+      return instance.getSigned();
+    }
+    /**
+     * <pre>
+     * True when the old identity signed the move (the account locked everything): the space moved the member with
+     * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+     * an admin who confirmed it with the account's owner removes it and adds `card`.
+     * </pre>
+     *
+     * <code>bool signed = 3;</code>
+     * @param value The signed to set.
+     * @return This builder for chaining.
+     */
+    public Builder setSigned(boolean value) {
+      copyOnWrite();
+      instance.setSigned(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * True when the old identity signed the move (the account locked everything): the space moved the member with
+     * its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+     * an admin who confirmed it with the account's owner removes it and adds `card`.
+     * </pre>
+     *
+     * <code>bool signed = 3;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearSigned() {
+      copyOnWrite();
+      instance.clearSigned();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+     * </pre>
+     *
+     * <code>bytes card = 4;</code>
+     * @return The card.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getCard() {
+      return instance.getCard();
+    }
+    /**
+     * <pre>
+     * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+     * </pre>
+     *
+     * <code>bytes card = 4;</code>
+     * @param value The card to set.
+     * @return This builder for chaining.
+     */
+    public Builder setCard(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setCard(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+     * </pre>
+     *
+     * <code>bytes card = 4;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearCard() {
+      copyOnWrite();
+      instance.clearCard();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.IdentityChange)
   }
   @java.lang.Override
@@ -299,9 +469,12 @@ public  final class IdentityChange extends
           java.lang.Object[] objects = new java.lang.Object[] {
             "oldIdentity_",
             "newIdentity_",
+            "signed_",
+            "card_",
           };
           java.lang.String info =
-              "\u0000\u0002\u0000\u0000\u0001\u0002\u0002\u0000\u0000\u0000\u0001\n\u0002\n";
+              "\u0000\u0004\u0000\u0000\u0001\u0004\u0004\u0000\u0000\u0000\u0001\n\u0002\n\u0003" +
+              "\u0007\u0004\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

@@ -134,7 +134,8 @@ async fn locking_everything_leaves_the_old_root_key_behind() {
 
     // The space hears of the move; Bob sees it as a key change of the same member.
     eventually("bob sees alice's new identity", || {
-        b.identity_changes(space).unwrap() == vec![(alice_keys.identity_public(), new_keys.identity_public())]
+        b.identity_changes(space).unwrap().iter().map(|m| (m.old, m.new, m.signed)).collect::<Vec<_>>()
+            == vec![(alice_keys.identity_public(), new_keys.identity_public(), true)]
     })
     .await;
     eventually("alice's device holds the new epoch's key", || a1.has_key(space).unwrap()).await;
