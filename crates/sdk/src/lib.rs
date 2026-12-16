@@ -40,6 +40,7 @@
 
 mod driver;
 mod ephemeral;
+mod export;
 #[cfg(feature = "files")]
 mod files;
 #[cfg(feature = "http")]
@@ -57,6 +58,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use ephemeral::Ephemeral;
+pub use export::ExportReport;
 #[cfg(feature = "files")]
 pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
 #[cfg(feature = "private")]
@@ -70,8 +72,9 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, Franked, Imported, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store,
-    StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, Export, ExportedCollection, ExportedEntry, ExportedFile, ExportedRecord,
+    ExportedSeries, Franked, Imported, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError,
+    UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]

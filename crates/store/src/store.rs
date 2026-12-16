@@ -43,7 +43,7 @@ pub struct Store {
     pub(crate) schema: Arc<Schema>,
     device: DeviceId,
     clock: HlcClock,
-    wall: Arc<dyn Clock>,
+    pub(crate) wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
     pub(crate) window_ttl_ms: u64,
 }

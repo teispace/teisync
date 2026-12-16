@@ -13,6 +13,7 @@
 mod codec;
 mod engine;
 mod error;
+mod export;
 mod files;
 mod franking;
 mod grants;
@@ -30,6 +31,10 @@ mod windows;
 mod write;
 
 pub use error::StoreError;
+pub use export::{
+    EXPORT_FORMAT, EXPORT_JSON, EXPORT_VERSION, Export, ExportedCollection, ExportedEntry, ExportedFile,
+    ExportedRecord, ExportedSeries, ZipWriter, read_zip,
+};
 pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
 pub use franking::Franked;
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
