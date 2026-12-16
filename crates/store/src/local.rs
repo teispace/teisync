@@ -152,6 +152,9 @@ impl Store {
                 }
                 continue;
             }
+            if c.log_only() {
+                continue; // series: no table, its chunks go with `_ts_series` below
+            }
             let ids: Vec<Vec<u8>> = {
                 let mut st = tx.prepare(&format!("SELECT id FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
                 st.query_map([s], |r| r.get(0))?.collect::<Result<_, _>>()?
@@ -254,7 +257,7 @@ fn space_items(conn: &Connection, schema: &Schema, space: SpaceId) -> Result<BTr
             for k in st.query_map(params![s, c.id.0], |r| r.get::<_, Vec<u8>>(0))? {
                 out.insert(Item::Key(space, c.id, k?));
             }
-        } else {
+        } else if !c.log_only() {
             let mut st = conn.prepare(&format!("SELECT id FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
             for id in st.query_map([s], |r| r.get::<_, Vec<u8>>(0))? {
                 if let Some(id) = RecordId::from_slice(&id?) {
