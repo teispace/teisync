@@ -1,5 +1,6 @@
 //! Rows and batches that cross the storage trait.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -136,6 +137,54 @@ pub struct SpaceInfo {
     pub created_ms: i64,
     /// The bytes of the changes it stores (bodies, below the head and from the floor; files count apart).
     pub bytes: u64,
+}
+
+/// The limits the app's backend set on one space (design §8.3): what its plan allows. An empty value means none
+/// are set and only the server's own `[limits]` apply.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct SpaceLimits {
+    /// The most bytes of changes the space may store (`None`: no limit of its own).
+    pub bytes: Option<u64>,
+    /// The most live (not deleted) records each collection may hold; collections left out have no limit. Only
+    /// readable and server spaces can be held to it: the server can't count a private space's records.
+    pub records: BTreeMap<CollectionId, u64>,
+}
+
+impl SpaceLimits {
+    /// The row item that stands for [`SpaceLimits::bytes`]; any other item is a collection id.
+    pub const BYTES_ITEM: i64 = -1;
+
+    /// Whether no limit is set.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_none() && self.records.is_empty()
+    }
+
+    /// The limits as `(item, max)` rows, the way every backend stores them: [`SpaceLimits::BYTES_ITEM`] for the
+    /// bytes, a collection id for its records. Maxima past `i64::MAX` are stored as `i64::MAX`.
+    pub fn to_rows(&self) -> Vec<(i64, i64)> {
+        let max = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        self.bytes
+            .map(|n| (Self::BYTES_ITEM, max(n)))
+            .into_iter()
+            .chain(self.records.iter().map(|(c, n)| (i64::from(c.0), max(*n))))
+            .collect()
+    }
+
+    /// The limits from stored `(item, max)` rows; [`StoreError::Corrupt`](crate::StoreError::Corrupt) on an item
+    /// or maximum out of range.
+    pub fn from_rows(rows: impl IntoIterator<Item = (i64, i64)>) -> Result<Self, crate::StoreError> {
+        let corrupt = || crate::StoreError::Corrupt("space limit".into());
+        let mut out = Self::default();
+        for (item, max) in rows {
+            let max = u64::try_from(max).map_err(|_| corrupt())?;
+            if item == Self::BYTES_ITEM {
+                out.bytes = Some(max);
+            } else {
+                out.records.insert(CollectionId(u32::try_from(item).map_err(|_| corrupt())?), max);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// A space's head, for cursors and "cursor too old" checks.

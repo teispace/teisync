@@ -18,9 +18,10 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace, OutboxEvent, OutboxPos, OutboxState,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error, plan_commit,
+    RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent, StoredWindow, SyncStore, outbox_error,
+    plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -42,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0014_file_lifecycle.sql"),
     include_str!("0015_series.sql"),
     include_str!("0016_space_invites.sql"),
+    include_str!("0017_space_limits.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -347,24 +349,6 @@ fn space_info(
         bytes: bytes as u64,
     })
 }
-
-/// The tables keyed by (tenant, space) that a space deletion empties, `spaces` last.
-const SPACE_TABLES: [&str; 14] = [
-    "changes",
-    "series",
-    "series_deleted",
-    "dedupe",
-    "device_seqs",
-    "members",
-    "records",
-    "bucket_rows",
-    "key_events",
-    "windows",
-    "outbox",
-    "blobs",
-    "space_invites",
-    "spaces",
-];
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
     conn.prepare_cached(
@@ -870,6 +854,28 @@ impl SyncStore for SqliteStore {
             }
             .db()?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+        call(&self.reader, move |conn| read_limits(conn, t, s)).await
+    }
+
+    async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
+        let rows = limits.to_rows();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let key = params![t.as_bytes(), s.as_bytes()];
+            tx.execute("DELETE FROM space_limits WHERE tenant_id = ?1 AND space_id = ?2", key).db()?;
+            for (item, cap) in rows {
+                tx.prepare_cached("INSERT INTO space_limits (tenant_id, space_id, item, cap) VALUES (?1, ?2, ?3, ?4)")
+                    .db()?
+                    .execute(params![t.as_bytes(), s.as_bytes(), item, cap])
+                    .db()?;
+            }
+            tx.commit().db()
         })
         .await
     }
@@ -2735,6 +2741,18 @@ fn delete_series(tx: &Connection, t: TenantId, s: SpaceId, key: SeriesKey, head:
     Ok(freed)
 }
 
+/// A space's limits (empty when none are set).
+fn read_limits(conn: &Connection, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
+    let rows: Vec<(i64, i64)> = conn
+        .prepare_cached("SELECT item, cap FROM space_limits WHERE tenant_id = ?1 AND space_id = ?2")
+        .db()?
+        .query_map(params![t.as_bytes(), s.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    SpaceLimits::from_rows(rows)
+}
+
 impl SpaceWrite for SqliteWrite {
     fn head(&self) -> Seq {
         self.info.seq
@@ -2784,6 +2802,26 @@ impl SpaceWrite for SqliteWrite {
                 }
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        self.run(move |conn| read_limits(conn, t, s)).await
+    }
+
+    async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        self.run(move |conn| {
+            let n: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM records WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND NOT deleted",
+                )
+                .db()?
+                .query_row(params![t.as_bytes(), s.as_bytes(), coll.0], |r| r.get(0))
+                .db()?;
+            Ok(n as u64)
         })
         .await
     }
