@@ -307,7 +307,7 @@ async fn put_reset<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<ResetIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

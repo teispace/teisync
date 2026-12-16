@@ -392,7 +392,10 @@ impl<S: SyncStore> Server<S> {
         let mut events = Vec::new();
         for d in self.store.account_devices(tenant, account).await? {
             if d.revoked_ms.is_none() {
-                events.push((d.device, self.events.device(tenant, account, d.device, true, now_ms)?));
+                events.push((
+                    d.device,
+                    self.events.device(tenant, account, d.device, crate::Actor::account(account), true, now_ms)?,
+                ));
             }
         }
         let repin = NewIdentity {
