@@ -129,6 +129,8 @@ pub struct SyncEngine {
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
     failures: u32,
+    /// The last error the server ended a session with, until the next handshake succeeds.
+    last_error: Option<(ErrorKind, String)>,
     /// While waiting to reconnect: not before this time (ms), whoever ticks the engine.
     reconnect_at_ms: u64,
     jitter_seed: u64,
@@ -157,6 +159,7 @@ impl SyncEngine {
             key_wanted: BTreeMap::new(),
             retry: BTreeMap::new(),
             failures: 0,
+            last_error: None,
             reconnect_at_ms: 0,
             jitter_seed,
             last_heard_ms: 0,
@@ -178,6 +181,12 @@ impl SyncEngine {
     /// The current status.
     pub fn status(&self) -> SyncStatus {
         self.status
+    }
+
+    /// The last error the server ended a session with (a refused token, an upgrade needed, a rate limit), until a
+    /// handshake succeeds again. Changes the server refused are kept apart, in the store's `couldnt_sync`.
+    pub fn last_error(&self) -> Option<(ErrorKind, &str)> {
+        self.last_error.as_ref().map(|(k, m)| (*k, m.as_str()))
     }
 
     /// When the engine next needs an [`Event::Tick`], in the clock's milliseconds; `None` when nothing is due
@@ -560,6 +569,7 @@ impl SyncEngine {
             Incoming::Welcome { server_ms, account, spaces } => {
                 store.set_server_time(server_ms);
                 store.set_grants(account, &spaces)?;
+                self.last_error = None;
                 self.conn = Conn::Live;
                 self.failures = 0;
                 self.spaces.extend(spaces.iter().map(|g| g.space));
@@ -645,7 +655,8 @@ impl SyncEngine {
             {
                 self.refused(store, about, kind, &message, out)?;
             }
-            Incoming::Error { kind, retry_after_ms, .. } => {
+            Incoming::Error { kind, retry_after_ms, message, .. } => {
+                self.last_error = Some((kind, message));
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
                     // The host must refresh the token or ask for an update; stop until told to start.
                     self.reset_session();

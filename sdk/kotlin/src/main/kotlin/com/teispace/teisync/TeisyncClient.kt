@@ -11,13 +11,17 @@ import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
+import com.teispace.teisync.proto.client.v1.ConflictedReply
+import com.teispace.teisync.proto.client.v1.ConflictsReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
+import com.teispace.teisync.proto.client.v1.DeletePasskeyWrapReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
 import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
+import com.teispace.teisync.proto.client.v1.Error as ErrorMessage
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
 import com.teispace.teisync.proto.client.v1.FrankingCommitmentReply
@@ -38,6 +42,9 @@ import com.teispace.teisync.proto.client.v1.ListReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OpenReply
+import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
+import com.teispace.teisync.proto.client.v1.PasskeyRefReply
+import com.teispace.teisync.proto.client.v1.PasskeyWrapsReply
 import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
@@ -46,10 +53,12 @@ import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
 import com.teispace.teisync.proto.client.v1.RedeemInviteReply
+import com.teispace.teisync.proto.client.v1.SchemaFormat as SchemaFormatMessage
 import com.teispace.teisync.proto.client.v1.SealForSpaceReply
 import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
+import com.teispace.teisync.proto.client.v1.SyncInfoReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
 import com.teispace.teisync.proto.client.v1.acceptRequest
@@ -61,10 +70,13 @@ import com.teispace.teisync.proto.client.v1.appendSeriesRequest
 import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
+import com.teispace.teisync.proto.client.v1.conflictedRequest
+import com.teispace.teisync.proto.client.v1.conflictsRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createInviteRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
+import com.teispace.teisync.proto.client.v1.deletePasskeyWrapRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
@@ -80,8 +92,8 @@ import com.teispace.teisync.proto.client.v1.frankingRequest
 import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
 import com.teispace.teisync.proto.client.v1.invitationsRequest
-import com.teispace.teisync.proto.client.v1.invitesRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
+import com.teispace.teisync.proto.client.v1.invitesRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.leaveRequest
@@ -99,29 +111,24 @@ import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.openRequest
 import com.teispace.teisync.proto.client.v1.openSealedRequest
 import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
+import com.teispace.teisync.proto.client.v1.passkeyPrfInputRequest
+import com.teispace.teisync.proto.client.v1.passkeyRefRequest
+import com.teispace.teisync.proto.client.v1.passkeyWrapsRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
 import com.teispace.teisync.proto.client.v1.quarantinedRequest
-import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
+import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.recoverRequest
+import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
 import com.teispace.teisync.proto.client.v1.redeemInviteRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
-import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
-import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
-import com.teispace.teisync.proto.client.v1.PasskeyRefReply
-import com.teispace.teisync.proto.client.v1.PasskeyWrapsReply
-import com.teispace.teisync.proto.client.v1.DeletePasskeyWrapReply
-import com.teispace.teisync.proto.client.v1.passkeyPrfInputRequest
-import com.teispace.teisync.proto.client.v1.passkeyRefRequest
 import com.teispace.teisync.proto.client.v1.savePasskeyWrapRequest
-import com.teispace.teisync.proto.client.v1.passkeyWrapsRequest
-import com.teispace.teisync.proto.client.v1.deletePasskeyWrapRequest
-import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
+import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.sendRequest
@@ -136,22 +143,11 @@ import com.teispace.teisync.proto.client.v1.startRequest
 import com.teispace.teisync.proto.client.v1.statusRequest
 import com.teispace.teisync.proto.client.v1.stopRequest
 import com.teispace.teisync.proto.client.v1.subscribeRequest
+import com.teispace.teisync.proto.client.v1.syncInfoRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
-import java.util.concurrent.locks.ReentrantReadWriteLock
-import kotlin.concurrent.read
-import kotlin.concurrent.write
-import kotlin.coroutines.cancellation.CancellationException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.suspendCancellableCoroutine
-import com.teispace.teisync.proto.client.v1.Error as ErrorMessage
-import com.teispace.teisync.proto.client.v1.SchemaFormat as SchemaFormatMessage
 
 public typealias SyncStatus = com.teispace.teisync.proto.client.v1.SyncStatus
 public typealias ErrorCode = com.teispace.teisync.proto.client.v1.ErrorCode
@@ -185,6 +181,15 @@ public typealias RedeemedInvite = RedeemInviteReply
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
+
+/**
+ * Where sync stands: `status`, `pending` (changes waiting to reach the server), `couldntSync` (changes it refused),
+ * and `lastError` (when `hasLastError()`) saying why sync last stopped working.
+ */
+public typealias SyncInfo = com.teispace.teisync.proto.client.v1.SyncInfoReply
+
+/** A `review` field's open conflict: the value `shown` and the `others` written concurrently, oldest first. */
+public typealias Conflict = com.teispace.teisync.proto.client.v1.Conflict
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** One of this account's devices (`hasRevokedMs()` once revoked). */
@@ -691,6 +696,34 @@ public class TeisyncClient(
     /** The changes the server refused for good, with its code and reason. */
     public suspend fun couldntSync(): List<CouldntSync> =
         CouldntSyncReply.parseFrom(call(Method.METHOD_COULDNT_SYNC, couldntSyncRequest {})).changesList
+
+    /**
+     * Where sync stands, for an offline badge or a settings screen. Read it again when [status] or [changes] says
+     * something moved.
+     */
+    public suspend fun syncInfo(): SyncInfo = SyncInfoReply.parseFrom(call(Method.METHOD_SYNC_INFO, syncInfoRequest {}))
+
+    /**
+     * A record's open conflicts: `review` fields with values waiting beside the one shown, for a "pick one" UI.
+     * Settle one with a resolve op.
+     */
+    public suspend fun conflicts(space: ByteString, collection: String, id: ByteString): List<Conflict> {
+        val request = conflictsRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        return ConflictsReply.parseFrom(call(Method.METHOD_CONFLICTS, request)).conflictsList
+    }
+
+    /** The records of a collection in a space with open conflicts, oldest first. */
+    public suspend fun conflicted(space: ByteString, collection: String): List<ByteString> {
+        val request = conflictedRequest {
+            this.space = space
+            this.collection = collection
+        }
+        return ConflictedReply.parseFrom(call(Method.METHOD_CONFLICTED, request)).idsList
+    }
 
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
     public suspend fun quarantined(): List<Quarantined> =

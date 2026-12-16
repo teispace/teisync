@@ -185,6 +185,13 @@ enum Method {
   METHOD_PASSKEY_PRF_INPUT = 81;
   // PasskeyRefRequest -> PasskeyRefReply. Local.
   METHOD_PASSKEY_REF = 82;
+  // 83-119 are left to other lanes' methods; the device engine's take 120 and up.
+  // SyncInfoRequest -> SyncInfoReply. Where sync stands: status, pending and refused counts, the last error. Local.
+  METHOD_SYNC_INFO = 139;
+  // ConflictsRequest -> ConflictsReply. A record's open review conflicts. Local.
+  METHOD_CONFLICTS = 140;
+  // ConflictedRequest -> ConflictedReply. The records of a collection with open review conflicts. Local.
+  METHOD_CONFLICTED = 141;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1823,4 +1830,57 @@ message FrankingCommitmentRequest {
 message FrankingCommitmentReply {
   // 32 bytes.
   bytes commitment = 1;
+}
+
+// Where sync stands.
+message SyncInfoRequest {}
+
+// For an offline badge or a settings screen.
+message SyncInfoReply {
+  // Offline, connecting, live or stopped.
+  SyncStatus status = 1;
+  // Local changes waiting to reach the server.
+  uint64 pending = 2;
+  // Changes the server refused (COULDNT_SYNC lists them).
+  uint64 couldnt_sync = 3;
+  // Why sync last stopped working, until it is live again; absent when nothing went wrong.
+  Error last_error = 4;
+}
+
+// A record's open conflicts.
+message ConflictsRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// One review field with values waiting beside the one shown.
+message Conflict {
+  // The field.
+  string field = 1;
+  // The value shown until someone picks (the newest write).
+  teisync.sync.v1.ValueMsg shown = 2;
+  // The other values written concurrently, oldest first.
+  repeated teisync.sync.v1.ValueMsg others = 3;
+}
+
+// The open conflicts, by field (empty when none). Settle one with a resolve op.
+message ConflictsReply {
+  repeated Conflict conflicts = 1;
+}
+
+// The records of a collection with open conflicts.
+message ConflictedRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+}
+
+// Their ids (16 bytes each), oldest first.
+message ConflictedReply {
+  repeated bytes ids = 1;
 }

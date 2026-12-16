@@ -47,6 +47,12 @@ public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
 /// A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`.
 public typealias Unsealed = Teisync_Client_V1_OpenSealedReply
 
+/// Where sync stands: `status`, `pending` (changes waiting to reach the server), `couldntSync` (changes it refused),
+/// and `lastError` (when `hasLastError`) saying why sync last stopped working.
+public typealias SyncInfo = Teisync_Client_V1_SyncInfoReply
+/// A `review` field's open conflict: the value `shown` and the `others` written concurrently, oldest first.
+public typealias Conflict = Teisync_Client_V1_Conflict
+
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
     /// What the caller can do about it.
@@ -1243,6 +1249,32 @@ public final class TeisyncClient: @unchecked Sendable {
         let reply: Teisync_Client_V1_CouldntSyncReply =
             try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
         return reply.changes
+    }
+
+    /// Where sync stands, for an offline badge or a settings screen. Read it again when `status()` or `changes()`
+    /// says something moved.
+    public func syncInfo() async throws -> SyncInfo {
+        try await call(.syncInfo, Teisync_Client_V1_SyncInfoRequest())
+    }
+
+    /// A record's open conflicts: `review` fields with values waiting beside the one shown, for a "pick one" UI.
+    /// Settle one with a `.resolve` op.
+    public func conflicts(space: Data, collection: String, id: Data) async throws -> [Conflict] {
+        var req = Teisync_Client_V1_ConflictsRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_ConflictsReply = try await call(.conflicts, req)
+        return reply.conflicts
+    }
+
+    /// The records of a collection in a space with open conflicts, oldest first.
+    public func conflicted(space: Data, collection: String) async throws -> [Data] {
+        var req = Teisync_Client_V1_ConflictedRequest()
+        req.space = space
+        req.collection = collection
+        let reply: Teisync_Client_V1_ConflictedReply = try await call(.conflicted, req)
+        return reply.ids
     }
 
     /// Changes from the server this device couldn't open (a missing key, a bad signature).

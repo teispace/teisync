@@ -112,3 +112,36 @@ async fn a_receiver_that_does_not_read_lags_instead_of_growing() {
     }
     assert_eq!(kept, EVENT_BUFFER);
 }
+
+/// A server that can't be reached.
+struct Unreachable;
+
+impl Transport for Unreachable {
+    fn connect(&self) -> BoxFuture<'_, std::io::Result<Link>> {
+        Box::pin(async { Err(std::io::ErrorKind::ConnectionRefused.into()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_info_counts_what_waits_and_says_why_sync_stopped() {
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let client = Client::open(Config::new(schema).token("t"), Unreachable).unwrap();
+    let info = client.sync_info().unwrap();
+    assert_eq!((info.status, info.pending, info.couldnt_sync, info.last_error), (SyncStatus::Stopped, 0, 0, None));
+
+    let space = SpaceId::new_v7(1);
+    for _ in 0..3 {
+        client.write(space, |w| w.create("note", [("body", Value::from("offline"))])).unwrap();
+    }
+    client.start();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.sync_info().unwrap().last_error.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let info = client.sync_info().unwrap();
+    assert_eq!((info.status, info.pending), (SyncStatus::Offline, 3));
+    assert_eq!(info.last_error.unwrap().kind, teisync::ErrorKind::Io);
+}

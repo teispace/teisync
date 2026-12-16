@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use teisync_client::{Action, Event, SyncEngine, SyncStatus};
-use teisync_foundation::Clock;
+use teisync_foundation::{Clock, ErrorKind};
 use teisync_store::Store;
 use teisync_wire::{ClientCodec, decode_frame, encode_frame};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -43,6 +43,8 @@ pub(crate) struct Driver {
     presence: Presence,
     /// How many times the task woke (for the tests that prove an idle client sleeps).
     wakes: Arc<AtomicU64>,
+    /// Why sync last stopped working, for [`crate::Client::sync_info`]; cleared once live again.
+    pub(crate) last_error: Arc<Mutex<Option<crate::SyncError>>>,
 }
 
 async fn recv(link: &mut Option<Link>) -> Option<Vec<u8>> {
@@ -82,6 +84,7 @@ impl Driver {
             ephemeral,
             presence,
             wakes: Arc::default(),
+            last_error: Arc::default(),
         }
     }
 
@@ -146,6 +149,11 @@ impl Driver {
         }
     }
 
+    fn note_error(&self, kind: ErrorKind, message: &str) {
+        let e = crate::SyncError { kind, message: message.to_owned() };
+        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+    }
+
     fn drop_link(&mut self) {
         self.link = None;
         self.codec.reset();
@@ -153,12 +161,12 @@ impl Driver {
 
     async fn connect(&mut self) -> Event {
         self.drop_link();
-        match tokio::time::timeout(CONNECT_TIMEOUT, self.transport.connect()).await {
-            Ok(Ok(link)) => {
-                self.link = Some(link);
-                Event::Connected
-            }
-            Ok(Err(_)) | Err(_) => Event::Disconnected,
+        if let Ok(Ok(link)) = tokio::time::timeout(CONNECT_TIMEOUT, self.transport.connect()).await {
+            self.link = Some(link);
+            Event::Connected
+        } else {
+            self.note_error(ErrorKind::Io, "couldn't reach the server");
+            Event::Disconnected
         }
     }
 
@@ -172,9 +180,18 @@ impl Driver {
                 match self.engine.handle(&mut store, now, ev) {
                     Ok(a) => a,
                     // A local database error: drop the connection; the backoff retries.
-                    Err(_) => vec![Action::Close, Action::ConnectAfter(5_000)],
+                    Err(e) => {
+                        self.note_error(e.kind(), "the local database failed");
+                        vec![Action::Close, Action::ConnectAfter(5_000)]
+                    }
                 }
             };
+            if let Some((kind, message)) = self.engine.last_error() {
+                let message = message.to_owned();
+                self.note_error(kind, &message);
+            } else if self.engine.status() == SyncStatus::Live {
+                *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
             for a in actions {
                 match a {
                     Action::Connect => events.push_back(self.connect().await),

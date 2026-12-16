@@ -70,7 +70,7 @@ pub use teisync_foundation::{
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Franked, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError,
+    ChangeTags, Conflict, CopyFilter, Franked, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError,
     UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
@@ -363,6 +363,30 @@ impl teisync_client::Keyring for Ring {
     }
 }
 
+/// Where sync stands ([`Client::sync_info`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct SyncInfo {
+    /// Offline, connecting, live or stopped.
+    pub status: SyncStatus,
+    /// Local changes waiting to reach the server.
+    pub pending: u64,
+    /// Changes the server refused, kept for the app to show.
+    pub couldnt_sync: u64,
+    /// Why sync last stopped working (unreachable server, refused token, rate limit), until it is live again.
+    pub last_error: Option<SyncError>,
+}
+
+/// Why sync stopped working, as [`SyncInfo`] tells it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct SyncError {
+    /// The stable kind (`Unauthorized` asks for a new token, `UpgradeRequired` for an app update).
+    pub kind: ErrorKind,
+    /// The server's message, or a short description of a local failure.
+    pub message: String,
+}
+
 /// A local database that syncs. Cheap to clone; the background task ends when the last clone is dropped.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -370,6 +394,7 @@ pub struct Client {
     cmds: mpsc::UnboundedSender<Cmd>,
     mailbox: Arc<mailbox::Mailbox>,
     status: watch::Receiver<SyncStatus>,
+    last_error: Arc<Mutex<Option<SyncError>>>,
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
@@ -455,12 +480,14 @@ impl Client {
             None => None,
         };
         let mailbox = Arc::new(mailbox::Mailbox::default());
+        let last_error = d.last_error.clone();
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
             store,
             cmds,
             mailbox,
             status,
+            last_error,
             changes,
             ephemeral: eph_tx,
             presence,
@@ -628,6 +655,26 @@ impl Client {
     /// The sync status, live.
     pub fn status(&self) -> watch::Receiver<SyncStatus> {
         self.status.clone()
+    }
+
+    /// A record's open conflicts: `review` fields with values written concurrently waiting beside the one shown,
+    /// for a "pick one" UI. Settle one with `Writer::resolve`; [`Client::changes`] says when to look again.
+    pub fn conflicts(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<Vec<Conflict>, Error> {
+        self.read(|s| s.conflicts(space, coll, id))
+    }
+
+    /// The records of a collection in a space with open conflicts, oldest first.
+    pub fn conflicted(&self, space: SpaceId, coll: &str) -> Result<Vec<RecordId>, Error> {
+        self.read(|s| s.conflicted(space, coll))
+    }
+
+    /// Where sync stands, for an offline badge or a settings screen: the status, how many local changes wait to
+    /// reach the server, how many it refused (see `couldnt_sync`), and why sync last stopped working. Read it
+    /// again when [`Client::status`] or [`Client::changes`] says something moved.
+    pub fn sync_info(&self) -> Result<SyncInfo, Error> {
+        let (pending, couldnt_sync) = self.read(Store::sync_counts)?;
+        let last_error = self.last_error.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Ok(SyncInfo { status: *self.status.borrow(), pending, couldnt_sync, last_error })
     }
 
     /// What changed, after every local write and every applied batch from the server (re-run queries that use

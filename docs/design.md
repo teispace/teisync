@@ -1388,6 +1388,13 @@ lines each.
   | Live data | `AsyncSequence` | `Flow` | `AsyncIterable` | `Stream` | async iterator | `IAsyncEnumerable` |
 
   Errors map to one stable kind enum plus append-only codes (`ErrorKind`, §10).
+- **For app screens:**
+  - `sync_info()` (`SYNC_INFO`): the status, how many local changes wait, how many the server refused, and why
+    sync last stopped working (unreachable server, refused token, rate limit) until it is live again. Re-read it
+    when the status or changes streams say something moved.
+  - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open
+    values of `review` fields, for a "pick one" UI; a resolve op settles them. The changes stream says when to look
+    again.
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs

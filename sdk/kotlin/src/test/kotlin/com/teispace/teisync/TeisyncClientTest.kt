@@ -473,6 +473,22 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun syncInfoAndConflicts() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            var info = client.syncInfo()
+            assertEquals(SyncStatus.SYNC_STATUS_STOPPED, info.status)
+            assertEquals(0L, info.pending)
+            assertFalse(info.hasLastError())
+            val reply = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("waiting")))))
+            info = client.syncInfo()
+            assertEquals(1L, info.pending)
+            assertTrue(client.conflicts(space, "note", reply.getCreated(0)).isEmpty())
+            assertTrue(client.conflicted(space, "note").isEmpty())
+        }
+    }
+
+    @Test
     fun outboxAndAttachFromAPath() = test {
         val dir = createTempDirectory("teisync-kt").toFile()
         try {

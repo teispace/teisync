@@ -338,6 +338,12 @@ impl Store {
         rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
     }
 
+    /// How many local changes wait to reach the server, and how many it refused (kept in `couldnt_sync`).
+    pub fn sync_counts(&self) -> Result<(u64, u64), StoreError> {
+        let n = |sql: &str| self.conn.row(sql, [], |r| r.get::<_, i64>(0)).map(|n| u64::try_from(n).unwrap_or(0));
+        Ok((n("SELECT count(*) FROM _ts_outbox")?, n("SELECT count(*) FROM _ts_couldnt_sync")?))
+    }
+
     /// Changes the server refused: (change, code, message).
     pub fn couldnt_sync(&self) -> Result<Vec<(ChangeSet, String, String)>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body, code, message FROM _ts_couldnt_sync")?;

@@ -971,3 +971,26 @@ fn two_engines_sync_through_the_gateway() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+#[test]
+fn sync_info_and_conflicts_through_the_abi() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let info: pb::SyncInfoReply = e.call(Method::SyncInfo, &pb::SyncInfoRequest {}).unwrap();
+    assert_eq!(
+        (info.status(), info.pending, info.couldnt_sync, info.last_error),
+        (pb::SyncStatus::Stopped, 0, 0, None)
+    );
+    let id = e.create(space, "hi");
+    let info: pb::SyncInfoReply = e.call(Method::SyncInfo, &pb::SyncInfoRequest {}).unwrap();
+    assert_eq!(info.pending, 1);
+
+    let req = pb::ConflictsRequest { space: space.as_bytes().to_vec(), collection: "note".into(), id };
+    let c: pb::ConflictsReply = e.call(Method::Conflicts, &req).unwrap();
+    assert_eq!(c.conflicts, vec![]);
+    let req = pb::ConflictedRequest { space: space.as_bytes().to_vec(), collection: "note".into() };
+    let c: pb::ConflictedReply = e.call(Method::Conflicted, &req).unwrap();
+    assert_eq!(c.ids, Vec::<Vec<u8>>::new());
+    let bad = pb::ConflictedRequest { space: space.as_bytes().to_vec(), collection: "nope".into() };
+    assert!(e.call::<pb::ConflictedReply>(Method::Conflicted, &bad).is_err());
+}

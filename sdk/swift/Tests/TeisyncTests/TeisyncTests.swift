@@ -399,6 +399,22 @@ final class TeisyncTests: XCTestCase {
         plain.close()
     }
 
+    func testSyncInfoAndConflicts() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        var info = try await client.syncInfo()
+        XCTAssertEqual(info.status, .stopped)
+        XCTAssertEqual(info.pending, 0)
+        XCTAssertFalse(info.hasLastError)
+        let reply = try await client.write(space: space, [.create("note", ["body": .text("waiting")])])
+        info = try await client.syncInfo()
+        XCTAssertEqual(info.pending, 1)
+        let open = try await client.conflicts(space: space, collection: "note", id: reply.created[0])
+        XCTAssertTrue(open.isEmpty)
+        let records = try await client.conflicted(space: space, collection: "note")
+        XCTAssertTrue(records.isEmpty)
+    }
+
     func testOutboxAndAttachFromAPath() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

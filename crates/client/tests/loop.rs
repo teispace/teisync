@@ -542,3 +542,22 @@ fn local_data_never_goes_up() {
     assert!(ops.iter().all(|op| op.record() == Some(note) && op.collection().0 == 1), "{ops:?}");
     assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![]);
 }
+
+#[test]
+fn the_last_session_error_stays_until_a_handshake_succeeds() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 3)];
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    assert_eq!(devs[0].engine.last_error(), None);
+
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 500 };
+    let d = &mut devs[0];
+    d.engine.handle(&mut d.store, 1_001, Event::Received(busy)).unwrap();
+    assert_eq!(d.engine.last_error(), Some((ErrorKind::Retry, "draining")));
+    assert_eq!(d.engine.status(), SyncStatus::Offline);
+
+    act(&mut devs, &mut server, 0, Event::Tick, 60_000);
+    assert_eq!(devs[0].engine.status(), SyncStatus::Live);
+    assert_eq!(devs[0].engine.last_error(), None);
+}

@@ -682,6 +682,31 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   METHOD_PASSKEY_REF(82),
+  /**
+   * <pre>
+   * 83-119 are left to other lanes' methods; the device engine's take 120 and up.
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands: status, pending and refused counts, the last error. Local.
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 139;</code>
+   */
+  METHOD_SYNC_INFO(139),
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 140;</code>
+   */
+  METHOD_CONFLICTS(140),
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 141;</code>
+   */
+  METHOD_CONFLICTED(141),
   UNRECOGNIZED(-1),
   ;
 
@@ -1351,6 +1376,31 @@ public enum Method
    * <code>METHOD_PASSKEY_REF = 82;</code>
    */
   public static final int METHOD_PASSKEY_REF_VALUE = 82;
+  /**
+   * <pre>
+   * 83-119 are left to other lanes' methods; the device engine's take 120 and up.
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands: status, pending and refused counts, the last error. Local.
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 139;</code>
+   */
+  public static final int METHOD_SYNC_INFO_VALUE = 139;
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 140;</code>
+   */
+  public static final int METHOD_CONFLICTS_VALUE = 140;
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 141;</code>
+   */
+  public static final int METHOD_CONFLICTED_VALUE = 141;
 
 
   @java.lang.Override
@@ -1456,6 +1506,9 @@ public enum Method
       case 80: return METHOD_RECOVER_WITH_PASSKEY;
       case 81: return METHOD_PASSKEY_PRF_INPUT;
       case 82: return METHOD_PASSKEY_REF;
+      case 139: return METHOD_SYNC_INFO;
+      case 140: return METHOD_CONFLICTS;
+      case 141: return METHOD_CONFLICTED;
       default: return null;
     }
   }
