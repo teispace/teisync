@@ -269,7 +269,14 @@ async fn the_backend_removes_many_devices_once() {
     // Each removal is audited as a single one is.
     let (_, audit) = http(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}&limit=1000"), ADMIN, "").await;
     let audit: Json = serde_json::from_str(&audit).unwrap();
-    let removed = audit["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "device_removed").count();
+    // Other suites share the tenant on MySQL and Postgres, so only this run's devices count.
+    let ours = [a1.to_string(), a2.to_string(), b1.to_string()];
+    let removed = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "device_removed" && ours.iter().any(|d| e["target"] == d.as_str()))
+        .count();
     assert_eq!(removed, 3, "{audit}");
 
     // Limits: an issuer no tenant trusts, and too many devices in one call.
