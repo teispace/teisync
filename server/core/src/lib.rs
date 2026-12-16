@@ -44,7 +44,7 @@ use std::sync::Arc;
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::check_cert;
 pub use error::CoreError;
-pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, OnFull, SpaceRef};
+pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{

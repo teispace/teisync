@@ -25,7 +25,7 @@ use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_gateway::RequestId;
 use teisync_server_core::events::{Origin, render, valid_feed_name};
-use teisync_server_core::{FeedKind, FeedSpec, OnFull};
+use teisync_server_core::{FeedKind, FeedSpec, Format, OnFull};
 use teisync_storage::{FeedId, OutboxEvent, OutboxPos, OutboxState, SyncStore};
 use teisync_telemetry::metrics;
 
@@ -68,6 +68,9 @@ pub(crate) struct FeedIn {
     max_pending: Option<u64>,
     #[serde(default)]
     on_full: OnFull,
+    /// Webhooks: `teisync` (default) or `cloudevents`.
+    #[serde(default)]
+    format: Format,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +250,7 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
             values: body.values,
             max_pending: body.max_pending,
             on_full: body.on_full,
+            format: body.format,
             origin: Origin::Admin,
         };
         spec.validate().map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;

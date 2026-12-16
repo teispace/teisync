@@ -64,6 +64,26 @@ pub enum OnFull {
     Block,
 }
 
+/// How a webhook feed's posts are shaped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Format {
+    /// `{"events": [...]}`, `application/json`.
+    #[default]
+    Teisync,
+    /// A [CloudEvents 1.0](https://cloudevents.io) batch, `application/cloudevents-batch+json`: an array of events
+    /// whose `data` is the teisync event (see [`cloud_event`]).
+    Cloudevents,
+}
+
+impl Format {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+    fn is_default(&self) -> bool {
+        *self == Self::Teisync
+    }
+}
+
 /// Where a feed was defined.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +130,9 @@ pub struct FeedSpec {
     /// What happens when it is full.
     #[serde(default)]
     pub on_full: OnFull,
+    /// Webhooks: how posts are shaped.
+    #[serde(default, skip_serializing_if = "Format::is_default")]
+    pub format: Format,
     /// Where it was defined.
     #[serde(default)]
     pub origin: Origin,
@@ -135,6 +158,9 @@ impl FeedSpec {
             FeedKind::Pull => {
                 if self.url.is_some() || self.secret.is_some() {
                     return Err("a pull feed has no url or secret".into());
+                }
+                if !self.format.is_default() {
+                    return Err("format applies to webhooks only".into());
                 }
             }
         }
@@ -796,6 +822,46 @@ pub fn render(ev: &OutboxEvent, with_pos: bool) -> Json {
     Json::Object(o)
 }
 
+/// An event as a CloudEvents 1.0 event (structured JSON): `id` and `time` from the event, `type` `teisync.<kind>`,
+/// `source` `/teisync/tenants/<tenant>`, `subject` the space when there is one, and the event, with its `seq`, as
+/// `data`.
+pub fn cloud_event(ev: &OutboxEvent) -> Json {
+    let data = render(ev, false);
+    let text = |k: &str| data.get(k).and_then(Json::as_str).map(str::to_owned);
+    let mut o = Map::new();
+    o.insert("specversion".into(), "1.0".into());
+    o.insert("id".into(), text("id").unwrap_or_else(|| format!("{}-{}", ev.feed.0, ev.pos.0)).into());
+    o.insert("source".into(), format!("/teisync/tenants/{}", ev.tenant).into());
+    o.insert("type".into(), format!("teisync.{}", text("kind").unwrap_or_default()).into());
+    let at_ms = data.get("at_ms").and_then(Json::as_u64).or_else(|| u64::try_from(ev.created_ms).ok());
+    if let Some(ms) = at_ms {
+        o.insert("time".into(), rfc3339(ms).into());
+    }
+    if let Some(space) = text("space") {
+        o.insert("subject".into(), space.into());
+    }
+    o.insert("datacontenttype".into(), "application/json".into());
+    o.insert("data".into(), data);
+    Json::Object(o)
+}
+
+/// Unix milliseconds as an RFC 3339 UTC time with milliseconds, such as `2025-12-06T05:46:40.000Z`.
+fn rfc3339(ms: u64) -> String {
+    let (secs, milli) = (ms / 1000, ms % 1000);
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), valid for every u64 day count we see.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{milli:03}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
 /// The JSON name of a space mode.
 pub const fn mode_name(m: SpaceMode) -> &'static str {
     match m {
@@ -814,5 +880,59 @@ pub const fn state_name(s: MemberState) -> &'static str {
         MemberState::Left => "left",
         MemberState::Removed => "removed",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use teisync_storage::{OutboxPos, OutboxState};
+
+    #[test]
+    fn times_are_rfc3339() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(rfc3339(1_765_000_000_123), "2025-12-06T05:46:40.123Z");
+        assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(rfc3339(4_107_542_399_999), "2100-02-28T23:59:59.999Z");
+    }
+
+    #[test]
+    fn a_cloud_event_wraps_the_event() {
+        let tenant = TenantId::default();
+        let payload = json!({"id": "e1", "kind": "record.changed", "at_ms": 1_765_000_000_000u64,
+            "tenant": tenant.to_string(), "space": "s1"});
+        let ev = OutboxEvent {
+            pos: OutboxPos(7),
+            feed: FeedId("f".into()),
+            tenant,
+            space: SpaceId::default(),
+            seq: teisync_foundation::Seq(3),
+            created_ms: 0,
+            state: OutboxState::Pending,
+            attempts: 1,
+            last_error: None,
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let c = cloud_event(&ev);
+        assert_eq!(c["specversion"], "1.0");
+        assert_eq!(c["id"], "e1");
+        assert_eq!(c["type"], "teisync.record.changed");
+        assert_eq!(c["source"], format!("/teisync/tenants/{tenant}"));
+        assert_eq!(c["subject"], "s1");
+        assert_eq!(c["time"], "2025-12-06T05:46:40.000Z");
+        assert_eq!(c["datacontenttype"], "application/json");
+        assert_eq!(c["data"]["seq"], 3);
+        assert_eq!(c["data"]["kind"], "record.changed");
+    }
+
+    #[test]
+    fn only_webhooks_take_a_format() {
+        let pull = FeedSpec { kind: FeedKind::Pull, format: Format::Cloudevents, ..FeedSpec::default() };
+        assert!(pull.validate().is_err());
+        let spec: FeedSpec = serde_json::from_str(r#"{"kind":"webhook","format":"cloudevents"}"#).unwrap();
+        assert_eq!(spec.format, Format::Cloudevents);
+        // The default isn't written, so stored definitions stay as they were.
+        assert!(!serde_json::to_string(&FeedSpec::default()).unwrap().contains("format"));
     }
 }

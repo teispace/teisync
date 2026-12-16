@@ -93,6 +93,7 @@ impl Receiver {
                     _ => (200, ""),
                 }
             }
+            "/ce" => (200, ""),
             _ => (500, ""),
         };
         self.posts.lock().unwrap().push(Post { path, headers, body, status });
@@ -120,7 +121,8 @@ fn verify(post: &Post) {
     assert_eq!(v1, want, "signature of {}", post.body);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     assert!(now.abs_diff(t.parse().unwrap()) < 300, "t={t}");
-    assert_eq!(post.headers.get("content-type").map(String::as_str), Some("application/json"));
+    let json = if post.path == "/ce" { "application/cloudevents-batch+json" } else { "application/json" };
+    assert_eq!(post.headers.get("content-type").map(String::as_str), Some(json));
 }
 
 fn events(post: &Post) -> Vec<Value> {
@@ -150,6 +152,7 @@ async fn webhooks_are_signed_retried_in_order_and_dead_lettered() {
     // run's own.
     let run = uuid::Uuid::new_v4().simple().to_string();
     let (good, bad, dead_kind) = (format!("good-{}", &run[..8]), format!("bad-{}", &run[..8]), format!("dl-{run}"));
+    let run8 = &run[..8];
     let extra = format!(
         r#"
 [events]
@@ -169,6 +172,12 @@ url = "http://{hook}/bad"
 secret_env = "TEISYNC_TEST_HOOK_SECRET"
 kinds = ["space.created"]
 space_kinds = ["{dead_kind}"]
+[[events.feeds]]
+name = "ce-{run8}"
+url = "http://{hook}/ce"
+secret = "{SECRET}"
+kinds = ["space.created"]
+format = "cloudevents"
 "#
     );
     let env = [("TEISYNC_TEST_HOOK_SECRET", SECRET)];
@@ -258,6 +267,28 @@ space_kinds = ["{dead_kind}"]
         .map(|e| e["space"].as_str().unwrap().to_owned())
         .collect();
     assert!(created.contains(&a.to_string()) && created.contains(&b.to_string()), "{created:?}");
+
+    // The CloudEvents feed got the same space.created events, each a CloudEvents 1.0 event wrapping the teisync one.
+    let mut cloud = HashSet::new();
+    assert!(
+        common::eventually(|| {
+            for p in receiver.posts("/ce") {
+                verify(&p);
+                for ce in serde_json::from_str::<Value>(&p.body).unwrap().as_array().unwrap() {
+                    assert_eq!(ce["specversion"], "1.0");
+                    assert_eq!(ce["type"], "teisync.space.created");
+                    assert_eq!(ce["datacontenttype"], "application/json");
+                    assert_eq!(ce["id"], ce["data"]["id"]);
+                    assert_eq!(ce["subject"], ce["data"]["space"]);
+                    assert!(ce["time"].as_str().unwrap().ends_with('Z'), "{ce}");
+                    cloud.insert(ce["subject"].as_str().unwrap().to_owned());
+                }
+            }
+            cloud.contains(&a.to_string()) && cloud.contains(&b.to_string())
+        })
+        .await,
+        "{cloud:?}"
+    );
 
     let delivered = format!("teisync_events_delivered_total{{feed=\"{good}\"}}");
     assert!(metric(&server.metrics, &delivered).await.is_some());

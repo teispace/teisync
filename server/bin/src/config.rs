@@ -224,6 +224,9 @@ pub(crate) struct FeedConfig {
     pub max_pending: Option<u64>,
     #[serde(default)]
     pub on_full: teisync_server_core::OnFull,
+    /// Webhooks: `teisync` (default, `{"events": [...]}`) or `cloudevents` (a CloudEvents 1.0 batch).
+    #[serde(default)]
+    pub format: teisync_server_core::Format,
 }
 
 impl FeedConfig {
@@ -249,6 +252,7 @@ impl FeedConfig {
             values: self.values.clone(),
             max_pending: self.max_pending,
             on_full: self.on_full,
+            format: self.format,
             origin: teisync_server_core::events::Origin::Config,
         };
         spec.validate().map_err(bad)?;

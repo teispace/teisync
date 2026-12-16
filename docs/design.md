@@ -1065,7 +1065,11 @@ from **events**, so it can notify, index, moderate, count and audit.
   jitter, up to `max_backoff_secs` (a `Retry-After` is honoured), and after `max_attempts` it becomes a dead letter.
   After a failure the feed sends one event at a time until one goes through, so a broken receiver costs one request
   per backoff. A post that went through but whose acknowledgement was lost is sent again when its lease ends:
-  delivery is **at least once**, and receivers de-duplicate by `id`.
+  delivery is **at least once**, and receivers de-duplicate by `id`. A feed with `format = "cloudevents"` posts a
+  [CloudEvents 1.0](https://cloudevents.io) batch instead (`application/cloudevents-batch+json`, an array): each
+  element has `specversion` `1.0`, the event's `id`, `type` `teisync.<kind>`, `source` `/teisync/tenants/<tenant>`,
+  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. The
+  headers and signatures are the same.
 - **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
   at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
   and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
