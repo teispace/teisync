@@ -18,6 +18,7 @@ mod franking;
 mod grants;
 mod keys;
 mod local;
+mod pending;
 mod read;
 mod rules;
 mod series;
@@ -33,6 +34,7 @@ pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name
 pub use franking::Franked;
 pub use keys::{KeyringRows, KeyringUpdate};
 pub use local::{CopyFilter, LocalSpace};
+pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
 pub use snapshot::SnapshotTook;

@@ -26,6 +26,9 @@ pub enum StoreError {
     /// A merge refused an op.
     #[error("op refused: {0}")]
     Apply(#[from] teisync_merge::ApplyError),
+    /// A file of the database couldn't be removed (a wipe).
+    #[error("file: {0}")]
+    File(#[from] std::io::Error),
 }
 
 impl StoreError {
@@ -37,7 +40,7 @@ impl StoreError {
             {
                 ErrorKind::Retry
             }
-            Self::Db(_) => ErrorKind::Io,
+            Self::Db(_) | Self::File(_) => ErrorKind::Io,
             Self::Corrupt(_) => ErrorKind::Corrupt,
             Self::Unknown { .. } => ErrorKind::NotFound,
             Self::Invalid(_) | Self::Apply(_) => ErrorKind::Invalid,
