@@ -8,6 +8,8 @@ mod admin_limits;
 mod config;
 mod events;
 mod export;
+#[cfg(feature = "otel")]
+mod otel;
 mod repair;
 mod retention;
 
@@ -59,11 +61,12 @@ async fn main() -> ExitCode {
         .or_else(|| std::env::var("TEISYNC_CONFIG").ok())
         .map_or_else(|| PathBuf::from("teisync.toml"), PathBuf::from);
     let config = Config::load(&path);
-    init_logs(config.as_ref().map_or(&config::Log::default(), |c| &c.log));
+    let telemetry = init_logs(config.as_ref().ok());
     let result = match config {
         Ok(c) => start(c, mode).await,
         Err(e) => Err(e.into()),
     };
+    telemetry.shutdown();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -91,16 +94,51 @@ async fn probe(addr: &str) -> ExitCode {
     }
 }
 
-/// Logs on standard error, as text or JSON lines; `RUST_LOG` overrides the configured level.
-fn init_logs(log: &config::Log) {
-    use tracing_subscriber::EnvFilter;
+/// Logs on standard error, as text or JSON lines; `RUST_LOG` overrides the configured level. With `[otel]` (feature
+/// `otel`), the same spans also go to an OpenTelemetry collector.
+fn init_logs(config: Option<&Config>) -> Telemetry {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{EnvFilter, Layer};
+    let default = config::Log::default();
+    let log = config.map_or(&default, |c| &c.log);
     let filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_new(&log.level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
-    match log.format {
-        config::LogFormat::Json => fmt.json().with_current_span(true).with_span_list(true).init(),
-        config::LogFormat::Text => fmt.init(),
+    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let fmt = match log.format {
+        config::LogFormat::Json => fmt.json().with_current_span(true).with_span_list(true).boxed(),
+        config::LogFormat::Text => fmt.boxed(),
+    };
+    #[cfg(feature = "otel")]
+    let (telemetry, otel) = match config.and_then(|c| c.otel.as_ref()).map(otel::Exporter::start) {
+        Some(Ok((exporter, layer))) => (Telemetry(Some(exporter)), Some(layer)),
+        Some(Err(e)) => {
+            // Logs aren't up yet: say it on standard error and run without traces.
+            eprintln!("OpenTelemetry: {e}; running without trace export");
+            (Telemetry(None), None)
+        }
+        None => (Telemetry(None), None),
+    };
+    #[cfg(not(feature = "otel"))]
+    let (telemetry, otel) = (Telemetry, None::<Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync>>);
+    tracing_subscriber::registry().with(otel).with(fmt).with(filter).init();
+    telemetry
+}
+
+/// Trace export, if any, to flush at exit.
+#[cfg(feature = "otel")]
+struct Telemetry(Option<otel::Exporter>);
+#[cfg(not(feature = "otel"))]
+struct Telemetry;
+
+impl Telemetry {
+    #[cfg_attr(not(feature = "otel"), allow(clippy::unused_self))]
+    fn shutdown(self) {
+        #[cfg(feature = "otel")]
+        if let Some(e) = self.0 {
+            e.shutdown();
+        }
     }
 }
 

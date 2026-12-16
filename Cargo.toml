@@ -54,6 +54,9 @@ jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "reqwest-blocking-client"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 object_store = { version = "0.14.2", default-features = false }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 prometheus-client = "0.26.0"
@@ -79,6 +82,7 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 zeroize = { version = "1.9.2", features = ["derive"] }
 toml = "1.2.3"
 tracing = "0.1.44"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi", "json"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
 zstd = { version = "0.14.5", default-features = false }
