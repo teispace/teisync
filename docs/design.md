@@ -1099,6 +1099,7 @@ export class TeisyncEvents {
   | `_ts_keys` | sealed key material |
   | `_ts_local_space` | spaces that live only on this device |
   | `_ts_local_field` | merge state of `local = true` fields, kept across rebuilds |
+  | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
 
@@ -1134,6 +1135,18 @@ export class TeisyncEvents {
     duplicates: target records with the same synced values under another id. A batch move is an import followed by
     `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
+- **History, undo and Trash** (#172) are device features, so they work for private spaces too:
+  - A table collection with `history_days` (0 by default, at most 3650) keeps a record's history in
+    `_ts_history`. Each change that alters the record, this device's or another's, leaves its change id, device,
+    stamp, and each field it altered from what to what, as this device saw it.
+  - `history(space, coll, rec)` lists the entries, newest first. Entries older than `history_days` go when the
+    record changes again, and so do entries past 100 for one record.
+  - `undo(change)` writes the inverse as a new change with a new stamp:
+    - registers are set back, counters get the opposite add, and set elements and map keys go back;
+    - a create is deleted, a delete restored.
+    A field changed again since is left alone and reported, as is a `max`, `min` or `immutable` field. Undo is
+    ordinary ops, so it syncs and converges like any write.
+  - `trash(space)` lists deleted records of every table collection. `restore` brings one back.
 - **Export** (#174, the person's copy of their data): `export_to(space, path)` writes a zip of stored entries.
   - `export.json` is format `teisync-export`, version 1, a JSON object:
     - `format`, `version`, `space` (UUID), `schema` (the app's schema version), `exported_ms`.

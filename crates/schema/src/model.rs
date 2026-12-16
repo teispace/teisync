@@ -197,6 +197,10 @@ pub struct Collection {
     /// Whether its data syncs (the default). `sync = false` keeps it on the device: its writes never enter the
     /// outbox and no server ever sees them (device settings, peripheral ids, captures).
     pub sync: bool,
+    /// How many days each device keeps a record's history (`history_days`, table collections; 0, the default:
+    /// none): who changed which fields from what to what, for `history` and `undo`. Pruned by age and to at most
+    /// 100 entries a record.
+    pub history_days: u32,
 }
 
 /// The owner of an append collection's series.

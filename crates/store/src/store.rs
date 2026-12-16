@@ -128,7 +128,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
         let out = f(&mut w)?;
-        let (mut ops, mut mutation, tags) = w.finish();
+        let (mut ops, mut mutation, tags, before) = w.finish();
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
@@ -139,6 +139,7 @@ impl Store {
                 "series chunks are written alone: one series per write, no other ops".into(),
             ));
         }
+        before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
         // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
         // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
         local::save_local_fields(&tx, &self.schema, space, &ops)?;
@@ -237,7 +238,7 @@ impl Store {
         for (seq, cs) in changes {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
-            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance)?);
+            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
         for q in quarantine {
@@ -520,6 +521,7 @@ fn apply_one(
     seq: Seq,
     cs: &ChangeSet,
     advance: bool,
+    wall: u64,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let seen: bool = conn
@@ -535,12 +537,16 @@ fn apply_one(
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
+    let mut before = crate::history::Before::default();
     for op in &cs.ops {
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
+            before.note(conn, schema, space, op)?;
             apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
         }
     }
+    // Our own changes went into history when written.
+    before.record(conn, schema, space, cs.change_id, stamp, wall)?;
     mark_applied(conn, space, cs.change_id, seq, advance)?;
     Ok(tags)
 }

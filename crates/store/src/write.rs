@@ -20,6 +20,7 @@ pub struct Writer<'a> {
     mutation: Option<MutationCall>,
     tags: ChangeTags,
     counted: CountedIn,
+    before: crate::history::Before,
 }
 
 impl std::fmt::Debug for Writer<'_> {
@@ -46,11 +47,12 @@ impl<'a> Writer<'a> {
             mutation: None,
             tags: ChangeTags::default(),
             counted: CountedIn::new(),
+            before: crate::history::Before::default(),
         }
     }
 
-    pub(crate) fn finish(self) -> (Vec<Op>, Option<MutationCall>, ChangeTags) {
-        (self.ops, self.mutation, self.tags)
+    pub(crate) fn finish(self) -> (Vec<Op>, Option<MutationCall>, ChangeTags, crate::history::Before) {
+        (self.ops, self.mutation, self.tags, self.before)
     }
 
     /// The space written to.
@@ -84,6 +86,7 @@ impl<'a> Writer<'a> {
         // A counter counts each change once, as the sum of what the change gave the field (a create's value, adds):
         // `counted` carries that across this transaction's ops, as every other device applies them. Adds to one
         // field are summed into one when the change set is made.
+        self.before.note(self.conn, self.schema, self.space, &op)?;
         apply_visible(
             self.conn,
             self.schema,

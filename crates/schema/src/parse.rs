@@ -101,6 +101,8 @@ struct RawCollection {
     on_delete: Option<String>,
     #[serde(default = "default_sync")]
     sync: bool,
+    #[serde(default)]
+    history_days: u32,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +128,20 @@ struct RawField {
     #[serde(default)]
     local: bool,
 }
+
+/// History is for table collections, and at most [`MAX_HISTORY_DAYS`].
+fn check_history(name: &str, kind: CollectionKind, days: u32) -> Result<(), SchemaError> {
+    if days > 0 && kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: history_days is for table collections")));
+    }
+    if days > MAX_HISTORY_DAYS {
+        return Err(bad(format!("collection `{name}`: history_days is at most {MAX_HISTORY_DAYS}")));
+    }
+    Ok(())
+}
+
+/// The longest a device keeps a record's history (10 years).
+pub const MAX_HISTORY_DAYS: u32 = 3650;
 
 fn default_sync() -> bool {
     true
@@ -259,6 +275,7 @@ impl Schema {
                     }
                 }
             }
+            check_history(name, kind, rc.history_days)?;
             collections.insert(
                 name.clone(),
                 Collection {
@@ -274,6 +291,7 @@ impl Schema {
                     indexes: rc.indexes.clone(),
                     parent,
                     sync: rc.sync,
+                    history_days: rc.history_days,
                 },
             );
         }

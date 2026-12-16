@@ -75,8 +75,9 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::{
     ChangeTags, CopyFilter, Duplicate, EXPORT_JSON, Export, ExportedCollection, ExportedEntry, ExportedFile,
-    ExportedRecord, ExportedSeries, Franked, Imported, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row,
-    SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer, read_zip,
+    ExportedRecord, ExportedSeries, FieldChange, Franked, HistoryEntry, Imported, LocalSpace, PendingChange,
+    PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, Undone, UploadState,
+    Window, Writer, read_zip,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -592,6 +593,27 @@ impl Client {
     /// is replaced. Returns how many were copied.
     pub fn copy_to_local(&self, target: SpaceId, filter: &CopyFilter) -> Result<usize, Error> {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_to_local(target, filter)?)
+    }
+
+    /// A record's history, newest first: each change that altered it within its collection's `history_days`, with
+    /// the device that wrote it and each field from what to what.
+    pub fn history(&self, space: SpaceId, coll: &str, rec: RecordId) -> Result<Vec<HistoryEntry>, Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).history(space, coll, rec)?)
+    }
+
+    /// Undoes a change in a record's history with a new change that syncs like any write: fields back to their
+    /// earlier values, a create deleted, a delete restored. Fields changed again since are left alone and listed.
+    pub fn undo(&self, change: ChangeId) -> Result<Undone, Error> {
+        let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).undo(change)?;
+        if let (Some(_), Some(space)) = (out.change, out.space) {
+            self.mailbox.wrote(space);
+        }
+        Ok(out)
+    }
+
+    /// What is in Trash in `space`, by collection; restore a record with [`Writer::restore`].
+    pub fn trash(&self, space: SpaceId) -> Result<Vec<(String, Row)>, Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).trash(space)?)
     }
 
     /// Imports the local space `from` into the synced space `into` (guest data at sign-in, `space.import@1`): each

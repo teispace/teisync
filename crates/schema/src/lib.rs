@@ -17,5 +17,5 @@ pub mod sqlite;
 pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
 };
-pub use parse::SchemaError;
+pub use parse::{MAX_HISTORY_DAYS, SchemaError};
 pub use rules::{BucketId, RuleId, SpaceKind, Stream, SyncMode, Who};
