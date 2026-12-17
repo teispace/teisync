@@ -16,8 +16,8 @@ use crate::types::{
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
     RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice,
-    StoredFeed, StoredIdentityChange, StoredWindow,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StoreCaps,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -67,6 +67,18 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         space: SpaceId,
         status: SpaceStatus,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.update_space(tenant, space, SpaceUpdate { status: Some(status), ..SpaceUpdate::default() })
+    }
+
+    /// Changes a space itself and its members, in one transaction that holds the space's lock. It works whatever the
+    /// space's status: status stops changes to the space's data, not its administration. Fails with
+    /// [`StoreError::SpaceNotFound`]; then nothing is written.
+    fn update_space(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        update: SpaceUpdate,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Locks an active space for writing and reads its head. Concurrent writers to the same space wait here, so

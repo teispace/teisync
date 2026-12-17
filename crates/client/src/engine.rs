@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -168,6 +168,9 @@ pub struct SyncEngine {
     resubscribe: BTreeSet<u64>,
     /// The ephemeral channels this device shows, told to the server on every connection.
     watching: BTreeSet<(SpaceId, String)>,
+    /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted): their changes wait
+    /// here until it says otherwise.
+    closed: BTreeSet<SpaceId>,
 }
 
 impl SyncEngine {
@@ -192,6 +195,7 @@ impl SyncEngine {
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
             watching: BTreeSet::new(),
+            closed: BTreeSet::new(),
         }
     }
 
@@ -592,7 +596,8 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// The handshake's answer: the account's spaces, then pushes and subscriptions go out.
+    /// The account's spaces, then pushes and subscriptions go out: the handshake's answer, or the list again on an
+    /// open connection because something about the spaces changed.
     fn welcome(
         &mut self,
         store: &mut Store,
@@ -610,6 +615,12 @@ impl SyncEngine {
         self.conn = Conn::Live;
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
+        let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
+        // Open again: its changes don't sit out the rest of a pause it got for being closed.
+        for open in self.closed.difference(&closed) {
+            self.retry.remove(open);
+        }
+        self.closed = closed;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         for s in spaces {
             self.push_next(store, s, out)?;
@@ -798,7 +809,7 @@ impl SyncEngine {
 
     fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting {
+        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.closed.contains(&space) {
             return Ok(());
         }
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).

@@ -247,6 +247,37 @@ fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
     }
 }
 
+/// Changes to a space that takes no writes wait on the device, and go up when the server, on the same connection,
+/// lists the space as active again. A space that stays active never notices.
+#[test]
+fn changes_wait_while_their_space_is_not_active() {
+    use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 4);
+    let (frozen, open) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let welcome = |status| {
+        let spaces = vec![SpaceGrant { status, ..grant(frozen) }, grant(open)];
+        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+    };
+    let pushes = |acts: &[Action]| -> Vec<SpaceId> {
+        acts.iter()
+            .filter_map(|a| if let Action::Send(Outgoing::Push { space, .. }) = a { Some(*space) } else { None })
+            .collect()
+    };
+    for s in [frozen, open] {
+        store.write(s, |w| w.create("note", [("body", "x".into())])).unwrap();
+    }
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 1_001, welcome(SpaceStatus::Frozen)).unwrap();
+    assert_eq!(pushes(&acts), [open]);
+    let acts = engine.handle(&mut store, 1_002, Event::LocalWrite(frozen)).unwrap();
+    assert_eq!(pushes(&acts), [], "a write there waits too");
+    assert_eq!(store.grants().unwrap().iter().filter(|g| g.status == SpaceStatus::Frozen).count(), 1);
+    let acts = engine.handle(&mut store, 1_003, welcome(SpaceStatus::Active)).unwrap();
+    assert_eq!(pushes(&acts), [frozen], "and goes up once; the other space's push is still in flight");
+}
+
 /// Regression: a change the server refused for now (`clock_ahead`) waited until something else happened (a local
 /// write, a reconnect). With none, it never went up. Now ticks push it again after a growing pause.
 #[test]

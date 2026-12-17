@@ -24,8 +24,8 @@ use teisync_storage::{
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -385,15 +385,22 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| read_space(conn, t, s)).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
         call(&self.writer, move |conn| {
-            let n = conn
-                .execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if let Some(status) = u.status {
+                tx.execute(
                     "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
                     params![t.as_bytes(), s.as_bytes(), status.code()],
                 )
                 .db()?;
-            if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+            }
+            for m in &u.members {
+                upsert_member(&tx, t, s, m)?;
+            }
+            insert_events(&tx, t, s, &u.events, |_| info.seq)?;
+            tx.commit().db()
         })
         .await
     }

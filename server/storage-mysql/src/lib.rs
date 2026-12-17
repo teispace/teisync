@@ -31,8 +31,8 @@ use teisync_storage::{
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -511,19 +511,21 @@ impl SyncStore for MyStore {
         read_space(&mut self.conn().await?, t, s, false).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        // Matched rows, not changed ones, decide "not found": a status set to itself is fine.
-        let found = read_space(&mut c, t, s, false).await?.is_some();
-        if !found {
-            return Err(StoreError::SpaceNotFound);
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+        let mut tx = self.write_tx().await?;
+        // From here on, an error drops `tx`, which rolls back.
+        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(status) = u.status {
+            tx.exec_drop(
+                "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
+                (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
         }
-        c.exec_drop(
-            "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
-            (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
-        )
-        .await
-        .my()
+        upsert_members(&mut tx, t, s, &u.members).await?;
+        insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
+        tx.commit().await.my()
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<MyWrite, StoreError> {

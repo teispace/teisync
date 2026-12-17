@@ -911,6 +911,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   account's key events and signals: a membership change (admin API, key events, a new space) makes the account's
   connections on every node join or leave the space's topic at once, and removing a device closes its connections
   and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
+- **Open devices hear about their spaces.** When an account joins or leaves a space, or its role or a space's
+  status changes, its connections get a new `Welcome` with the whole list of spaces (the same message as at the
+  handshake; one message covers changes within 50 ms). So `Client::spaces` is right without reconnecting.
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
@@ -937,6 +940,23 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   The log records what was done and where, never record values. A member's delete of a private space (§7.3) is
   recorded too, as `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event
   as the admin API.
+- **Space status** (§14.1 G9): `PUT /v1/admin/spaces/{space}/status` with `{"tenant", "status"}`, where `status` is
+  `active`, `read_only`, `frozen`, `archived` or `deleting`. Audited as `space.status`, with a `space.status` event
+  (`status`, `before`).
+
+  | Status | Meaning |
+  |---|---|
+  | `active` | Takes writes |
+  | `read_only` | Readable, no writes |
+  | `frozen` | Locked by the app's backend, for now |
+  | `archived` | Kept for history |
+  | `deleting` | Will be deleted: the backend deletes it once its grace period ends, or makes it active again |
+
+  Only an `active` space takes writes to its data: changes, files, the admin API's own writes, and notifications
+  sent by members. Members still read it in every status, and its membership still changes (a member can be removed
+  from an archived space, and its key log goes on). The statuses other than `active` are enforced alike; which one
+  it is tells the app what to show. A device keeps the changes it made meanwhile: the server refuses them for now,
+  not for good, the device stops sending once it hears of the status, and they go up when the space is active again.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -1160,7 +1180,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
-  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.deleted`
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
+  (`status`, and the one `before`), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
@@ -1687,7 +1708,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per day, one-to-one chat spaces) |
 | G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
 | G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, username uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
-| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
 | G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
 | G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
 | Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
@@ -1842,4 +1863,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
+| 2026-12-17 | §8.1, §14.1 G9: space status: `PUT /v1/admin/spaces/{space}/status`, a `deleting` status, a `space.status` event; a space that isn't active refuses writes for now, not for good, and its members can still change; open connections get `Welcome` again when the account's spaces, roles or a space's status change (one added enum value, no new frame) | Space lifecycle (#165) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

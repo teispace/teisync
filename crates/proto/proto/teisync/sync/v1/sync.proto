@@ -81,6 +81,7 @@ enum SpaceStatus {
   SPACE_STATUS_READ_ONLY = 2;
   SPACE_STATUS_FROZEN = 3;
   SPACE_STATUS_ARCHIVED = 4;
+  SPACE_STATUS_DELETING = 5;
 }
 
 // What a log position or a page refers to: a whole space, or one shared bucket of a space.
@@ -155,7 +156,8 @@ message SpaceGrant {
   uint64 epoch = 8;
 }
 
-// S to C: accepts a session.
+// S to C: accepts a session. Sent again on an open session when the account's spaces, roles or a space's status
+// change: it replaces the list.
 message Welcome {
   // The protocol version chosen for this session.
   uint32 proto_version = 1;

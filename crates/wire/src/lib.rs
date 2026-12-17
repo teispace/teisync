@@ -37,6 +37,7 @@ fn grant_to_pb(g: SpaceGrant) -> pb::SpaceGrant {
         SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
         SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
         SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        SpaceStatus::Deleting => pb::SpaceStatus::Deleting,
         _ => pb::SpaceStatus::Unspecified,
     };
     pb::SpaceGrant {
@@ -63,6 +64,7 @@ fn grant_from_pb(g: pb::SpaceGrant) -> Result<SpaceGrant, ProtoError> {
         Ok(pb::SpaceStatus::ReadOnly) => SpaceStatus::ReadOnly,
         Ok(pb::SpaceStatus::Frozen) => SpaceStatus::Frozen,
         Ok(pb::SpaceStatus::Archived) => SpaceStatus::Archived,
+        Ok(pb::SpaceStatus::Deleting) => SpaceStatus::Deleting,
         _ => SpaceStatus::Active,
     };
     let parent = if g.parent_id.is_empty() {

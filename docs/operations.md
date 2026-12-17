@@ -265,6 +265,9 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   `{"issuer", "tenant"?, "dry_run", "devices": [{"subject", "device"}, …]}`, at most 1000 per call. Each item answers
   `removed` (or `would_remove` in a dry run), `gone` or `invalid`, with totals; each removal is audited as a single one
   is. Run it with `"dry_run": true` first.
+- **Close a space**: `PUT /v1/admin/spaces/{space}/status` with `{"tenant", "status"}`: `read_only`, `frozen`,
+  `archived` or `deleting` stop writes to it (members still read it, and devices keep what they wrote until it opens);
+  `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces).
 - **Records**: `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…` reads a readable or server space's
   records a page at a time (`after`, `limit` up to 1000, `deleted=true` for Trash). Add `subject` to read as that

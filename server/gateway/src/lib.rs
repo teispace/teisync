@@ -76,6 +76,9 @@ use tracing::Instrument;
 
 /// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
 const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
+/// How long a connection waits before it sends the account's spaces again, so many changes at once (an account that
+/// joins a family with fifty spaces) cost one list.
+const REGRANT_AFTER: Duration = Duration::from_millis(50);
 
 /// The gateway's parts.
 pub struct Gateway<S, A, B> {
@@ -475,6 +478,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
         let mut idle_at = Instant::now() + self.timeouts.idle;
+        // When to send the account's list of spaces again, after something about them changed.
+        let mut regrant_at: Option<Instant> = None;
         // What the connection watches is refreshed, and the watcher counts of channels it speaks on are checked.
         let mut refresh = tokio::time::interval(ephemeral::REFRESH);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -516,6 +521,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         Some(space) if !live.follows(space) => true,
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
                         None => {
+                            if signal::changes_grants(&d) {
+                                regrant_at.get_or_insert_with(|| Instant::now() + REGRANT_AFTER);
+                            }
                             let before = session.spaces.clone();
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
                             // Joined or left a space: every sync-rule subscription resolves again, so the device
@@ -544,6 +552,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                     let told = eph.refresh(None).await;
                     if !told.is_empty() && !conn.send(told).await {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(regrant_at.unwrap_or(expires)), if regrant_at.is_some() => {
+                    regrant_at = None;
+                    // One that can't be read now is made up for at the next handshake.
+                    if let Ok(list) = self.server.regrant(&session).await && !conn.send(vec![list]).await {
                         return;
                     }
                 }
@@ -614,7 +629,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
-                    Some(signal::Signal::DeviceRemoved(_) | signal::Signal::AccountErased(_)) | None => true,
+                    // After `Regranted` the list of spaces goes out again soon ([`REGRANT_AFTER`]).
+                    Some(
+                        signal::Signal::Regranted(_)
+                        | signal::Signal::DeviceRemoved(_)
+                        | signal::Signal::AccountErased(_),
+                    )
+                    | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
@@ -1018,6 +1039,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 signal::Signal::Left(space)
             };
             self.signal(tenant, m.account, sig).await;
+        }
+    }
+
+    /// Sends the open connections of `space`'s active members their list of spaces again: something about the space
+    /// itself changed (its status).
+    pub async fn publish_space(&self, tenant: TenantId, space: SpaceId) {
+        // Nobody told is nobody misled: the store enforces the change, and a handshake brings the list again.
+        let Ok(members) = self.server.store().members(tenant, space).await else { return };
+        for m in members.iter().filter(|m| m.state == MemberState::Active) {
+            self.signal(tenant, m.account, signal::Signal::Regranted(space)).await;
         }
     }
 

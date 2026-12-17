@@ -328,16 +328,8 @@ impl<S: SyncStore> Server<S> {
             if self.syncs_by_rules(&info) {
                 by_rules.insert(space);
             }
-            let role =
-                memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
-            grants.push(SpaceGrant {
-                space,
-                kind: info.kind,
-                mode: info.mode,
-                status: info.status,
-                role,
-                parent: info.parent,
-            });
+            let role = memberships.iter().find(|(s, _)| *s == space).map_or(ROLE_ADMIN, |(_, m)| m.role);
+            grants.push(grant(info, role));
         }
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
@@ -359,6 +351,18 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok((session, out))
+    }
+
+    /// The account's spaces as they are now, as the `Welcome` that replaces the list a device holds: for an open
+    /// connection whose account's spaces, roles or space statuses changed.
+    pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
+        let mut spaces = Vec::new();
+        for (space, m) in self.store.account_spaces(session.tenant, session.account).await? {
+            if let Some(info) = self.store.space(session.tenant, space).await? {
+                spaces.push(grant(info, m.role));
+            }
+        }
+        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -619,7 +623,14 @@ impl<S: SyncStore> Server<S> {
         };
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
-        let mut w = self.store.begin_write(t, space).await?;
+        let mut w = match self.store.begin_write(t, space).await {
+            Ok(w) => w,
+            // The space takes no writes now. Its status can change back, so the changes wait on the device.
+            Err(e @ StoreError::NotWritable(_)) if crate::access::active(member.as_ref()) => {
+                return self.not_writable(t, space, &changes, &e).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let info = w.space().clone();
 
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
@@ -704,6 +715,27 @@ impl<S: SyncStore> Server<S> {
         }
         let rules = self.syncs_by_rules(&info);
         Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
+    }
+
+    /// The answer to a push into a space that takes no writes: every change is refused for now.
+    async fn not_writable(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        changes: &[Envelope],
+        why: &StoreError,
+    ) -> Result<Pushed, CoreError> {
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let refused = PushOutcome::Rejected { kind: why.kind(), message: why.to_string(), retryable: true };
+        let results = changes.iter().map(|e| (e.change_id(), refused.clone())).collect();
+        Ok(Pushed {
+            reply: Incoming::PushResult { space, results },
+            space,
+            accepted: Vec::new(),
+            head: info.seq,
+            buckets: Vec::new(),
+            rules: self.syncs_by_rules(&info),
+        })
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
@@ -1307,6 +1339,18 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         Some(Envelope::Sealed(s))
     } else {
         postcard::from_bytes(body).ok().map(Envelope::Plain)
+    }
+}
+
+/// A space as its members' devices are told of it.
+fn grant(info: SpaceInfo, role: u16) -> SpaceGrant {
+    SpaceGrant {
+        space: info.id,
+        kind: info.kind,
+        mode: info.mode,
+        status: info.status,
+        role: u32::from(role),
+        parent: info.parent,
     }
 }
 

@@ -12,7 +12,7 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
     RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StoreCaps,
     StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
 };
 
@@ -122,8 +122,8 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("space", self.0.space(t, s)).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        timed("set_space_status", self.0.set_space_status(t, s, status)).await
+    async fn update_space(&self, t: TenantId, s: SpaceId, update: SpaceUpdate) -> Result<(), StoreError> {
+        timed("update_space", self.0.update_space(t, s, update)).await
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<Self::Write<'_>, StoreError> {

@@ -27,8 +27,8 @@ use teisync_storage::{
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -409,16 +409,21 @@ impl SyncStore for PgStore {
         read_space(&self.client().await?, t, s, false).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(status) = u.status {
+            tx.execute(
                 "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
                 &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
             )
             .await
             .pg()?;
-        if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+        }
+        upsert_members(&tx, t, s, &u.members).await?;
+        insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
+        tx.commit().await.pg()
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<PgWrite, StoreError> {

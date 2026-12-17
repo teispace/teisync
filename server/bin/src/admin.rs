@@ -27,10 +27,10 @@ use teisync_foundation::{
 };
 use teisync_gateway::{Gateway, RequestId};
 use teisync_schema::CollectionKind;
+use teisync_server_core::events::status_name;
 use teisync_server_core::{Actor, CoreError, SeriesRange, account_key, ops_from_json};
 use teisync_storage::{
-    AuditEntry, CommitBatch, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceWrite, StoreError,
-    SyncStore,
+    AuditEntry, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceUpdate, StoreError, SyncStore,
 };
 
 pub(crate) struct Admin<S, A, B> {
@@ -189,6 +189,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
     axum::Router::new()
         .route("/v1/admin/spaces", post(create_space::<S, A, B>).get(list_spaces::<S, A, B>))
         .route("/v1/admin/spaces/{space}", delete(delete_space::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/status", put(set_status::<S, A, B>))
         .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>).get(list_members::<S, A, B>))
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
@@ -472,10 +473,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         members: &[Member],
         actor: Actor,
     ) -> Result<(), CoreError> {
-        let w = self.store.begin_write(tenant, space).await?;
-        let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
-        let outbox = self.gw.server.events().members(tenant, &space_ref, actor, members, now_ms())?;
-        w.commit(CommitBatch { members: members.to_vec(), outbox, ..CommitBatch::default() }).await?;
+        // Not a write to the space's data: an archived space's members can still be removed.
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let space_ref = teisync_server_core::events::SpaceRef::from(&info);
+        let events = self.gw.server.events().members(tenant, &space_ref, actor, members, now_ms())?;
+        let update = SpaceUpdate { members: members.to_vec(), events, ..SpaceUpdate::default() };
+        self.store.update_space(tenant, space, update).await?;
         self.gw.publish_members(tenant, space, members).await;
         Ok(())
     }
@@ -579,6 +582,58 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatusIn {
+    tenant: String,
+    /// `active`, `read_only`, `frozen`, `archived` or `deleting`.
+    status: String,
+}
+
+/// `PUT /v1/admin/spaces/{space}/status`: only an active space takes writes to its data. Members' open connections
+/// hear of it at once.
+async fn set_status<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(space): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(body): Json<StatusIn>,
+) -> Response {
+    if !a.allowed(&headers) {
+        return fail(StatusCode::UNAUTHORIZED, "admin token required");
+    }
+    let parsed = (|| {
+        let status = STATUSES.into_iter().find(|s| status_name(*s) == body.status).ok_or_else(|| {
+            fail(StatusCode::BAD_REQUEST, "status must be active, read_only, frozen, archived or deleting")
+        })?;
+        Ok::<_, Response>((parse("tenant", &body.tenant)?, parse("space", &space)?, status))
+    })();
+    let (tenant, space, status): (TenantId, SpaceId, SpaceStatus) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let info = match a.store.space(tenant, space).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return store_fail(&StoreError::SpaceNotFound),
+        Err(e) => return store_fail(&e),
+    };
+    if info.status == status {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let events = match a.gw.server.events().space_status(tenant, &info, status, Actor::admin(), now_ms()) {
+        Ok(e) => e,
+        Err(e) => return core_fail(&e),
+    };
+    let update = SpaceUpdate { status: Some(status), events, ..SpaceUpdate::default() };
+    if let Err(e) = a.store.update_space(tenant, space, update).await {
+        return store_fail(&e);
+    }
+    a.gw.publish_space(tenant, space).await;
+    let detail = serde_json::json!({ "status": status_name(status), "before": status_name(info.status) });
+    a.audit(rid, Some(tenant), "space.status", space, detail).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -622,15 +677,9 @@ fn mode_name(m: SpaceMode) -> &'static str {
     }
 }
 
-fn status_name(s: SpaceStatus) -> &'static str {
-    match s {
-        SpaceStatus::Active => "active",
-        SpaceStatus::ReadOnly => "read_only",
-        SpaceStatus::Frozen => "frozen",
-        SpaceStatus::Archived => "archived",
-        _ => "other",
-    }
-}
+/// Every status a space can be given.
+const STATUSES: [SpaceStatus; 5] =
+    [SpaceStatus::Active, SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived, SpaceStatus::Deleting];
 
 pub(crate) const fn state_name(s: MemberState) -> &'static str {
     match s {

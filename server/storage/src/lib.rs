@@ -68,6 +68,6 @@ pub use types::{
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
     RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    feed_stats, outbox_error, window_ids, window_ids_from,
+    SpaceStatus, SpaceUpdate, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
 };

@@ -36,7 +36,7 @@ use teisync_merge::{Op, Record};
 use teisync_schema::{Privacy, Schema};
 use teisync_storage::{
     FeedId, FeedStats, Member, MemberState, NewOutboxEvent, NewSpace, OutboxEvent, RecordKey, RecordUpsert, SpaceInfo,
-    SpaceMode, StoredFeed,
+    SpaceMode, SpaceStatus, StoredFeed,
 };
 
 use crate::CoreError;
@@ -619,6 +619,23 @@ impl Events {
         Ok(out)
     }
 
+    /// The event for a space's new status (`space.status`), with the status it had `before`.
+    pub fn space_status(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        status: SpaceStatus,
+        actor: Actor,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let r = SpaceRef::from(space);
+        let mut extra = Map::new();
+        extra.insert("status".into(), status_name(status).into());
+        extra.insert("before".into(), status_name(space.status).into());
+        let d = Draft { kind: "space.status", tenant, space: Some(&r), actor, collection: None, extra, values: None };
+        self.emit(&d, None, now_ms)
+    }
+
     /// The event for a deleted space: `cause` says how (`admin`: the admin API; `member`: an admin of a private
     /// space, on its signed word; `account.erased`: the erasure of the only account in it), and `by` names the
     /// account for the last two.
@@ -868,6 +885,18 @@ pub const fn mode_name(m: SpaceMode) -> &'static str {
         SpaceMode::Private => "private",
         SpaceMode::Readable => "readable",
         SpaceMode::Server => "server",
+        _ => "other",
+    }
+}
+
+/// The JSON name of a space status.
+pub const fn status_name(s: SpaceStatus) -> &'static str {
+    match s {
+        SpaceStatus::Active => "active",
+        SpaceStatus::ReadOnly => "read_only",
+        SpaceStatus::Frozen => "frozen",
+        SpaceStatus::Archived => "archived",
+        SpaceStatus::Deleting => "deleting",
         _ => "other",
     }
 }

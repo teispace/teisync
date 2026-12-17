@@ -29,7 +29,7 @@ use teisync_blobs::{Addr, BlobId, ObjectKind, blob_prefix, object_key};
 use teisync_blobstore::{BlobStore, Presigned};
 use teisync_foundation::{Clock, ErrorKind, SpaceId};
 use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WRITER, SpaceRef};
-use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, StoreError, SyncStore};
+use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, SpaceStatus, StoreError, SyncStore};
 use teisync_telemetry::metrics;
 
 use crate::rest::{fail, fail_kind, principal, unhex};
@@ -210,10 +210,12 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             .membership(p.tenant, space, p.account)
             .await
             .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again"))?;
-        if m.is_some_and(|m| m.state == MemberState::Active && matches!(m.role, ROLE_ADMIN | ROLE_WRITER)) {
-            Ok(space)
-        } else {
-            Err(fail(StatusCode::FORBIDDEN, "no write access to this space"))
+        if !m.is_some_and(|m| m.state == MemberState::Active && matches!(m.role, ROLE_ADMIN | ROLE_WRITER)) {
+            return Err(fail(StatusCode::FORBIDDEN, "no write access to this space"));
+        }
+        match self.store.space(p.tenant, space).await.map_err(unavailable)? {
+            Some(i) if i.status == SpaceStatus::Active => Ok(space),
+            _ => Err(fail(StatusCode::FORBIDDEN, "the space takes no writes now")),
         }
     }
 

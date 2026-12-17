@@ -45,6 +45,8 @@ pub enum SpaceStatus {
     Frozen,
     /// Kept for history only.
     Archived,
+    /// Being deleted: its data goes soon. No writes; the app's backend can still take it back.
+    Deleting,
 }
 
 impl SpaceStatus {
@@ -55,6 +57,7 @@ impl SpaceStatus {
             Self::ReadOnly => 1,
             Self::Frozen => 2,
             Self::Archived => 3,
+            Self::Deleting => 4,
         }
     }
 
@@ -65,12 +68,14 @@ impl SpaceStatus {
             1 => Some(Self::ReadOnly),
             2 => Some(Self::Frozen),
             3 => Some(Self::Archived),
+            4 => Some(Self::Deleting),
             _ => None,
         }
     }
 }
 
-/// A space an account belongs to, as the server granted it at the last handshake.
+/// A space an account belongs to, as the server last granted it (at the handshake, and again on an open connection
+/// when its spaces change).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SpaceGrant {
     /// The space.
