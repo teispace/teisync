@@ -249,9 +249,16 @@ public typealias Unsealed = com.teispace.teisync.proto.client.v1.OpenSealedReply
 
 /**
  * One message of [TeisyncClient.sendEphemeralHttp]: what to say on a [channel] the schema declares in [space]; [ttlMs]
- * 0 for the channel's own.
+ * 0 for the channel's own. [atMs] is when the app made it (Unix ms; 0: when sent): it orders the message, so a batch
+ * sent again after a failure keeps its place.
  */
-public data class EphemeralMessage(val space: ByteString, val channel: String, val value: Value, val ttlMs: Int = 0)
+public data class EphemeralMessage(
+    val space: ByteString,
+    val channel: String,
+    val value: Value,
+    val ttlMs: Int = 0,
+    val atMs: Long = 0,
+)
 
 /** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
 public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
@@ -563,6 +570,7 @@ public class TeisyncClient(
                     channel = m.channel
                     value = m.value
                     ttlMs = m.ttlMs
+                    atMs = m.atMs
                 }
             }
         }

@@ -515,6 +515,7 @@ impl Client {
             None => None,
         };
         let watches = ephemeral::Watches::new(&cmds);
+        let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
@@ -525,7 +526,7 @@ impl Client {
             changes,
             ephemeral: eph_tx,
             watches,
-            seqs: ephemeral::Seqs::default(),
+            seqs,
             presence,
             clock: ephemeral::Now(config.clock.clone()),
             #[cfg(feature = "files")]
@@ -723,7 +724,7 @@ impl Client {
     /// to go (a slow connection) is replaced by the next one on the same channel.
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
         let payload = ephemeral::encode(value);
-        let seq = self.seqs.next(space, channel, self.clock.0.now_ms());
+        let seq = self.seq(0);
         self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq });
     }
 
@@ -742,12 +743,16 @@ impl Client {
         let out: Vec<_> = messages
             .into_iter()
             .map(|m| {
-                let seq = self.seqs.next(m.space, &m.channel, self.clock.0.now_ms());
+                let seq = self.seq(m.at_ms);
                 let payload = ephemeral::encode(m.value.clone());
                 let payload = match self.ring.as_deref() {
                     Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
-                        Some(key) => teisync_crypto::ephemeral::seal_ephemeral(&key, &m.channel, device, &payload)
-                            .map_err(|e| Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() })),
+                        Some(key) => {
+                            teisync_crypto::ephemeral::seal_ephemeral_at(&key, &m.channel, device, seq, &payload)
+                                .map_err(|e| {
+                                    Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() })
+                                })
+                        }
                         None => Err(Published::new(Delivery::Refused {
                             kind: ErrorKind::NotFound,
                             message: "no key for this space on this device yet".into(),
@@ -785,6 +790,17 @@ impl Client {
     /// phone send its location less often while nobody looks.
     pub fn watchers(&self, space: SpaceId, channel: &str) -> Option<u32> {
         self.presence.watchers(space, channel)
+    }
+
+    /// The order of a message the app made at `at_ms` (0: now); stores a new floor when the seqs reach it, so they
+    /// keep rising across restarts.
+    fn seq(&self, at_ms: u64) -> u64 {
+        let (seq, floor) = self.seqs.next(at_ms, self.clock.0.now_ms());
+        if let Some(floor) = floor {
+            // Not stored: a restart may start below this seq, and receivers drop those messages until it lapses.
+            let _ = self.store.lock().unwrap_or_else(PoisonError::into_inner).set_ephemeral_floor(floor);
+        }
+        seq
     }
 
     /// Other devices' ephemeral messages as they arrive (a `None` value: that device left). A receiver more than

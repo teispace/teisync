@@ -982,6 +982,9 @@ message SendRequest {
   teisync.sync.v1.ValueMsg value = 3;
   // How long receivers keep it (ms); 0 for the channel's own.
   uint32 ttl_ms = 4;
+  // METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+  // message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+  uint64 at_ms = 5;
 }
 
 // The message was queued (the server enforces the channel's size and rate).

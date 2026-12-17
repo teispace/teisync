@@ -106,7 +106,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn out(space: SpaceId, channel: &str, value: &str) -> EphemeralOut {
-    EphemeralOut { space, channel: channel.into(), value: Value::from(value), ttl_ms: 0 }
+    EphemeralOut { space, channel: channel.into(), value: Value::from(value), ttl_ms: 0, at_ms: 0 }
 }
 
 /// A phone in the background posts its location over HTTP (#179): batched, only the newest per channel goes and

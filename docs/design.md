@@ -442,7 +442,8 @@ connected members and are never stored, logged or replayed: a device that is off
 
 - **Send:** `Client::send(space, channel, value, ttl_ms)`. Dropped while not live, since it would arrive stale. In a
   private space the engine seals it with the `ephemeral` subkey of the current epoch: `epoch (4, BE) ‖ nonce (24) ‖
-  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`. The server routes
+  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`, then `‖ seq (8, BE)`
+  when the message has a `seq` (below). The server routes
   ciphertext it can't read; a removed member can't open the next epoch's messages.
 - **Server:** the sender must be an active member and the channel declared; the payload must fit (sealed size in
   private spaces). The server stamps the sending device and account, so neither can be forged, and caps the TTL at
@@ -451,12 +452,16 @@ connected members and are never stored, logged or replayed: a device that is off
   that message only. Fan-out rides the space's bus topic, so it works across nodes.
 - **Leave:** when a connection closes, the server sends an empty message with TTL 0 on every channel it spoke on,
   so presence disappears at once rather than at the TTL.
-- **Order:** each message carries a `seq` the sending device picks, rising per device and channel (its clock in
-  milliseconds, or one more than the last when that is ahead, so it rises across restarts and between the socket
-  and HTTP). A receiver drops a message whose `seq` isn't above the last it kept from that device (account and
-  device), so a batch that overtakes the one before can't put an old position back. `0` means no order (older
-  devices, and the server's "left"). The server passes it through; it isn't sealed, so a server could only make a
-  device's later messages look late, which it could as well drop.
+- **Order:** each message carries a `seq` the sending device picks: its clock in milliseconds, or one more than the
+  last when that is ahead, one sequence for all its channels, shared by the socket and HTTP. A floor kept in the
+  device store, raised a minute ahead at a time, keeps it rising across restarts even with the clock set back. A
+  message the app stamped (`EphemeralOut::at_ms`, over HTTP) keeps that time, so a batch sent again after a
+  failure doesn't overtake what was sent since. A receiver drops a message whose `seq` isn't above the last it kept
+  from that device (account and device), and remembers that last `seq` for 5 minutes past its message, through a
+  "left" and a reconnect, so a batch that overtakes the one before can't put an old position back. `0` means no
+  order (older devices, and the server's "left"). The server passes it through. In private spaces the seal binds
+  it, so a server can't raise a replayed message's order to hide the ones after; a message sealed without it (an
+  older device) is opened as unordered. Devices from before the order can't open private messages that carry one.
 - **From the background** (`POST /v1/ephemeral`; `Client::send_ephemeral_http(batch)`, C ABI 220): a device the
   system keeps in the background, where it can't hold a socket (live location from a phone in a pocket), posts a
   batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms", "seq"}]}`. The token must

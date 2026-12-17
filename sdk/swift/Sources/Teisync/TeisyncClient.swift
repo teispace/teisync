@@ -106,7 +106,8 @@ public struct FilesConfig: Sendable {
 }
 
 /// One message of `sendEphemeralHTTP(_:)`: what to say on a `channel` the schema declares in `space`; `ttlMs` 0 uses
-/// the channel's own.
+/// the channel's own. `atMs` is when the app made it (Unix ms; 0: when sent): it orders the message, so a batch sent
+/// again after a failure keeps its place.
 public struct EphemeralMessage: Sendable {
     /// The space (16 bytes).
     public var space: Data
@@ -116,12 +117,15 @@ public struct EphemeralMessage: Sendable {
     public var value: Value
     /// How long receivers keep it (ms); 0 for the channel's own.
     public var ttlMs: UInt32
+    /// When the app made it (this device's clock, Unix ms); 0 for when it is sent.
+    public var atMs: UInt64
 
-    public init(space: Data, channel: String, _ value: Value, ttlMs: UInt32 = 0) {
+    public init(space: Data, channel: String, _ value: Value, ttlMs: UInt32 = 0, atMs: UInt64 = 0) {
         self.space = space
         self.channel = channel
         self.value = value
         self.ttlMs = ttlMs
+        self.atMs = atMs
     }
 }
 
@@ -806,6 +810,7 @@ public final class TeisyncClient: @unchecked Sendable {
             out.channel = m.channel
             out.value = m.value
             out.ttlMs = m.ttlMs
+            out.atMs = m.atMs
             return out
         }
         let reply: Teisync_Client_V1_SendEphemeralHttpReply = try await call(.sendEphemeralHTTP, req)

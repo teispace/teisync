@@ -302,7 +302,8 @@ impl SyncEngine {
                     let payload = if self.keyring.is_private(space) {
                         // No key yet: nothing to say to members we can't reach.
                         let Some(key) = self.keyring.current(space) else { return Ok(out) };
-                        match teisync_crypto::ephemeral::seal_ephemeral(&key, &channel, store.device_id(), &payload) {
+                        let me = store.device_id();
+                        match teisync_crypto::ephemeral::seal_ephemeral_at(&key, &channel, me, seq, &payload) {
                             Ok(p) => p,
                             Err(_) => return Ok(out),
                         }
@@ -485,7 +486,9 @@ impl SyncEngine {
     }
 
     /// Another device's ephemeral message: opened (in a private space) and handed to the host. One we can't open
-    /// (no key yet, or forged) is dropped; it's short-lived anyway.
+    /// (no key yet, or forged) is dropped; it's short-lived anyway. In a private space a `seq` counts only when the
+    /// seal binds it: one sealed without (an older device) is opened as unordered, so nobody can raise a replayed
+    /// message's order.
     fn heard(
         &self,
         space: SpaceId,
@@ -495,12 +498,20 @@ impl SyncEngine {
         (ttl_ms, seq): (u32, u64),
         out: &mut Vec<Action>,
     ) {
+        let mut seq = seq;
         let opened = if payload.is_empty() || !self.keyring.is_private(space) {
             Some(payload)
         } else {
-            teisync_crypto::ephemeral::ephemeral_epoch(&payload)
-                .and_then(|e| self.keyring.epoch(space, e))
-                .and_then(|k| teisync_crypto::ephemeral::open_ephemeral(&k, &channel, device, &payload).ok())
+            teisync_crypto::ephemeral::ephemeral_epoch(&payload).and_then(|e| self.keyring.epoch(space, e)).and_then(
+                |k| {
+                    use teisync_crypto::ephemeral::open_ephemeral_at as open;
+                    open(&k, &channel, device, seq, &payload).ok().or_else(|| {
+                        let unordered = open(&k, &channel, device, 0, &payload).ok();
+                        seq = 0;
+                        unordered
+                    })
+                },
+            )
         };
         if let Some(payload) = opened {
             let expires_at_ms = self.now_ms.saturating_add(u64::from(ttl_ms));
