@@ -84,7 +84,7 @@ there), the rest of the system read-only, no capabilities, a filtered set of sys
 `/etc/teisync/teisync.env`, which systemd reads before the server starts so it stays root's and `0600`.
 
 ```sh
-install -m 0755 target/release/teisync-server /opt/teisync/<version>/teisync-server
+install -D -m 0755 target/release/teisync-server /opt/teisync/<version>/teisync-server
 ln -sfn /opt/teisync/<version>/teisync-server /usr/local/bin/teisync-server
 install -d /etc/teisync
 install -m 0644 teisync.toml /etc/teisync/teisync.toml                 # no secrets in it

@@ -51,6 +51,14 @@ services:
     security_opt: ["no-new-privileges:true"]
     ulimits:
       nofile: { soft: 65536, hard: 65536 } # one per sync connection, and then some
+    # /readyz on the main listener, so the check (and Caddy, which waits for it) doesn't depend on [metrics] listen.
+    # It speaks plain HTTP: leave [tls] out of teisync.toml, Caddy terminates TLS.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/teisync-server", "probe", "127.0.0.1:8080"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
     # Room for the graceful drain: at least [shutdown] delay_secs + drain_secs (0 + 25 by default).
     stop_grace_period: 30s
     depends_on:
