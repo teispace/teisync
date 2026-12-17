@@ -140,6 +140,30 @@ async fn audit(addr: &str) -> Vec<serde_json::Value> {
     }
 }
 
+/// A private space (sealed), an unknown format and a wrong token are refused; the export is audited without values.
+async fn refusals_and_audit(addr: &str, space: teisync::SpaceId, sealed_space: teisync::SpaceId) {
+    let url = |space: teisync::SpaceId, format: &str| {
+        format!("http://{addr}/v1/admin/spaces/{space}/export?tenant={}&format={format}", common::TENANT)
+    };
+    let http = reqwest::Client::new();
+    let get = |u: String| http.get(u).bearer_auth(common::ADMIN).send();
+    // Refusals: a private space (sealed), an unknown format, no admin token.
+    let res = get(url(sealed_space, "zip")).await.unwrap();
+    assert_eq!(res.status(), 409);
+    assert_eq!(get(url(space, "csv")).await.unwrap().status(), 400);
+    assert_eq!(http.get(url(space, "zip")).bearer_auth("nope").send().await.unwrap().status(), 401);
+
+    // Audited as an export in the zip format, without values.
+    let exports: Vec<serde_json::Value> = audit(addr)
+        .await
+        .into_iter()
+        .filter(|e| e["action"] == "space.export" && e["target"] == space.to_string())
+        .collect();
+    assert_eq!(exports.len(), 1, "{exports:?}");
+    assert_eq!((&exports[0]["detail"]["format"], &exports[0]["detail"]["mode"]), (&"zip".into(), &"readable".into()));
+    assert!(!exports[0].to_string().contains("diary"));
+}
+
 async fn create_space(addr: &str, mode: &str, subject: &str) -> teisync::SpaceId {
     let body = format!(
         r#"{{"tenant":"{}","kind":"journal","mode":"{mode}","members":[{{"subject":"{subject}","role":1}}]}}"#,
@@ -173,17 +197,18 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
         .unwrap()
         .unwrap();
 
-    // A sealed photo of two chunks and a direct document, two entries (one in Trash), preferences (one deleted), a
+    // A sealed photo of two chunks and two direct files, two entries (one in Trash), preferences (one deleted), a
     // log item, a ride's track in two chunks, and a record of a private collection.
     let photo: Vec<u8> = (0..5_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     let doc: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
     let pic = c.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("dawn.jpg".into())).unwrap();
     let pdf = c.attach(space, &doc, FileMode::Direct, "application/pdf", Some("plan.pdf".into())).unwrap();
+    let scan = c.attach(space, &doc[..30_000], FileMode::Direct, "image/png", None).unwrap();
     let ((entry, gone, ride), _) = c
         .write(space, |w| {
             let e = w.create("entry", [("text", "Dear diary".into()), ("photo", pic.clone()), ("doc", pdf.clone())])?;
             w.set_add("entry", e, "tags", "hills")?;
-            let torn = w.create("entry", [("text", "Torn out".into())])?;
+            let torn = w.create("entry", [("text", "Torn out".into()), ("doc", scan.clone())])?;
             w.delete("entry", torn)?;
             w.kv_put("prefs", b"lang", "ne", None)?;
             w.kv_put("prefs", b"old", "x", None)?;
@@ -196,10 +221,17 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
     c.write(space, |w| w.kv_del("prefs", b"old")).unwrap();
     c.append_series(space, "track", ride, &Points::new(2, vec![0, 10, 1_000, 11]).unwrap()).unwrap();
     c.append_series(space, "track", ride, &Points::new(2, vec![2_000, 12]).unwrap()).unwrap();
-    for f in [&pic, &pdf] {
+    for f in [&pic, &pdf, &scan] {
         assert!(common::eventually(|| c.upload_state(f).unwrap() == Some(UploadState::Done)).await, "the upload");
     }
     assert!(common::eventually(|| c.read(|s| s.pending(space, 10)).unwrap().is_empty()).await, "everything synced");
+
+    // One file's object is overwritten on the store: its bytes no longer match its reference.
+    let Value::Blob(scan_ref) = &scan else { panic!("not a file") };
+    let scan_id = teisync_blobs::BlobRef::from_bytes(scan_ref).unwrap().blob_id.to_hex();
+    let tenant_hex = common::TENANT.replace('-', "");
+    std::fs::write(dir.join("objects").join(&tenant_hex).join("b").join(&scan_id).join("d"), vec![0u8; 30_000])
+        .unwrap();
 
     let url = |space: teisync::SpaceId, format: &str| {
         format!("http://{addr}/v1/admin/spaces/{space}/export?tenant={}&format={format}", common::TENANT)
@@ -220,7 +252,7 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
     assert_eq!((&manifest["space"], &manifest["kind"]), (&space.to_string().into(), &"journal".into()));
     assert_eq!((&manifest["mode"], &manifest["schema_version"]), (&"readable".into(), &1.into()));
     assert_eq!(manifest["counts"], serde_json::json!({ "records": 3, "items": 1, "kv": 1, "series": 2 }));
-    assert_eq!((&manifest["files"], &manifest["missing_files"]), (&2.into(), &serde_json::json!([])));
+    assert_eq!((&manifest["files"], &manifest["missing_files"]), (&2.into(), &serde_json::json!([scan_id])));
     assert_eq!(manifest["withheld"], serde_json::json!(["secret"]));
     let mut data = String::new();
     std::io::Read::read_to_string(&mut zip.by_name("data.jsonl").unwrap(), &mut data).unwrap();
@@ -229,7 +261,7 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
     // A device imports it into a local space that reads the same.
     let back = c.import_space(&dest).unwrap();
     assert_eq!((back.counts.records, back.counts.items, back.counts.kv, back.counts.series), (3, 1, 1, 2));
-    assert_eq!((back.counts.skipped, back.files, back.missing_files), (0, 2, 0));
+    assert_eq!((back.counts.skipped, back.files, back.missing_files), (0, 2, 1));
     let was = c.read(|s| s.get(space, "entry", entry)).unwrap().unwrap();
     let now = c.read(|s| s.get(back.space, "entry", entry)).unwrap().unwrap();
     assert_eq!((now.get("text"), now.get("tags")), (was.get("text"), was.get("tags")));
@@ -237,27 +269,14 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
     assert_eq!(c.fetch(&now.get("doc")).await.unwrap(), doc);
     let torn = c.read(|s| s.get(back.space, "entry", gone)).unwrap().unwrap();
     assert!(torn.deleted && torn.get("text") == Value::from("Torn out"), "Trash comes along");
+    assert_eq!(torn.get("doc"), Value::Null, "a damaged file is listed, not exported");
     assert_eq!(c.read(|s| s.kv_get(back.space, "prefs", b"lang")).unwrap(), Some(Value::from("ne")));
     assert_eq!(c.read(|s| s.kv_get(back.space, "prefs", b"old")).unwrap(), None);
     let track = |s| c.read_series(s, "track", ride, SeriesRange::default()).unwrap();
     let points = |s| track(s).parts.into_iter().map(|p| p.points).collect::<Vec<_>>();
     assert_eq!(points(back.space), points(space));
 
-    // Refusals: a private space (sealed), an unknown format, no admin token.
-    let res = get(url(sealed_space, "zip")).await.unwrap();
-    assert_eq!(res.status(), 409);
-    assert_eq!(get(url(space, "csv")).await.unwrap().status(), 400);
-    assert_eq!(http.get(url(space, "zip")).bearer_auth("nope").send().await.unwrap().status(), 401);
-
-    // Audited as an export in the zip format, without values.
-    let exports: Vec<serde_json::Value> = audit(&addr)
-        .await
-        .into_iter()
-        .filter(|e| e["action"] == "space.export" && e["target"] == space.to_string())
-        .collect();
-    assert_eq!(exports.len(), 1, "{exports:?}");
-    assert_eq!((&exports[0]["detail"]["format"], &exports[0]["detail"]["mode"]), (&"zip".into(), &"readable".into()));
-    assert!(!exports[0].to_string().contains("diary"));
+    refusals_and_audit(&addr, space, sealed_space).await;
     drop(c);
     drop(server);
 }

@@ -45,7 +45,7 @@ teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-telemetry.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync", "fs"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }

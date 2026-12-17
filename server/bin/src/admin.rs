@@ -61,8 +61,6 @@ pub(crate) trait Objects: Send + Sync {
         &'a self,
         key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>>;
-    /// The object's size (`None`: not stored).
-    fn head<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>>;
 }
 
 impl<T: BlobStore> Objects for T {
@@ -75,10 +73,6 @@ impl<T: BlobStore> Objects for T {
         key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>> {
         Box::pin(async move { BlobStore::get(self, key).await.map_err(|e| e.to_string()) })
-    }
-
-    fn head<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'a>> {
-        Box::pin(async move { BlobStore::head(self, key).await.map_err(|e| e.to_string()) })
     }
 }
 

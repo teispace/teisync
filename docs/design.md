@@ -1314,10 +1314,14 @@ export class TeisyncEvents {
   what the server holds, through the same JSON helpers: table and append records from the materialised records (a
   record's live fields, as a device reads them), kv entries folded from the log with the device's merge, and series
   chunks from the log. Within a collection, records go by id. Files come from the blob store: direct ones as
-  stored, sealed ones opened with the key in their reference, every chunk checked. Those it can't get (external,
-  objects gone) are listed in `missing_files`. Collections marked `privacy = "private"` are left out and named in
-  the manifest's `withheld`. The zip is streamed as it is written, so the server holds a page of records, one series
-  and one file chunk at a time, plus the space's kv entries; a failure cuts the stream short, with no manifest.
+  stored, sealed ones opened with the key in their reference. Each is gathered in a work file and checked against
+  its reference (size, SHA-256, every sealed chunk) before it goes in. Those it can't get or that don't match
+  (external, objects gone or damaged) are listed in `missing_files`. Collections marked `privacy = "private"` are
+  left out and named in the manifest's `withheld`. It is the whole space, every member's records: the backend
+  decides who receives it (`Access::can_read_record` is not applied). The zip is streamed as it is written, so the
+  server holds a page of records, one series and one file chunk at a time, plus the space's kv entries, and one file
+  on disk. While the lines are written the client gets bytes at least every 15 s. A failure (the database or the
+  object store) cuts the stream short, with no manifest.
 - **Files of a local space** are staged on the device and never queued for upload. Releasing one, or deleting the
   space, deletes the staged copy unless an upload still waits for it (a synced space's file copied in) or another
   local space holds it.

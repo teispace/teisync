@@ -122,7 +122,8 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   is. Run it with `"dry_run": true` first.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces). For the person's
   readable copy of a readable or server space, add `&format=zip`: the export format a device writes, with its files
-  (design §8b). A private space answers 409; its members export it on a device.
+  (design §8b). It holds every member's records, not one member's view. A private space answers 409; its members
+  export it on a device.
 - **Records**: `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…` reads a readable or server space's
   records a page at a time (`after`, `limit` up to 1000, `deleted=true` for Trash). Add `subject` to read as that
   account would. Each read is audited as `records.read`.
