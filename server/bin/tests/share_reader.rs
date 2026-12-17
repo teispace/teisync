@@ -62,7 +62,7 @@ async fn the_reader_page_opens_a_link_in_the_browser() {
     let path = plain.url.split_once('#').unwrap().0.trim_start_matches(&format!("http://{addr}")).to_owned();
     let (code, head, page) = common::http_full(&addr, "GET", &path, &[], "").await;
     assert_eq!(code, 200);
-    assert!(page.contains("<script src=\"/s/reader.js\"></script>"), "{page}");
+    assert!(page.contains("<script src=\"../reader.js\"></script>"), "{page}");
     let head = head.to_ascii_lowercase();
     for want in [
         "content-type: text/html",

@@ -1680,8 +1680,10 @@ Frozen items are settled now. Additive ones land in the phase shown.
       - AES-GCM, so a browser opens it with WebCrypto alone.
     - The reader: the server serves one static page at `/s/{tenant}/{id}`, the same for every link. Its own
       script (`/s/reader.js`, WebCrypto only, no third-party code) checks the id against the secret, asks for the
-      PIN, opens the body and shows text, JSON or an image, or offers a download. The page then drops the
-      fragment from the address bar. A strict CSP applies: its own script and style, `connect-src 'self'`, no
+      PIN, opens the body and shows text, JSON or an image (PNG, JPEG, GIF, WebP). Anything else it offers as a
+      download typed `application/octet-stream`, never rendered on the server's origin. Once the link opened,
+      the page drops the fragment from the address bar. The page loads its assets by relative path, so it also
+      works under a path prefix. A strict CSP applies: its own script and style, `connect-src 'self'`, no
       framing, no referrer.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.

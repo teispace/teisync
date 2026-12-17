@@ -129,15 +129,16 @@ if (typeof document !== "undefined") {
       }
       out.append(pre);
     } else {
-      const url = URL.createObjectURL(new Blob([c.body], { type: c.type }));
+      // Only the listed image types keep their type, to be shown; anything else is bytes to save, never a page
+      // the browser renders on this origin.
       if (SHOWN_IMAGES.includes(c.type)) {
         const img = document.createElement("img");
-        img.src = url;
+        img.src = URL.createObjectURL(new Blob([c.body], { type: c.type }));
         img.alt = c.title || "Shared image";
         out.append(img);
       }
       const a = document.createElement("a");
-      a.href = url;
+      a.href = URL.createObjectURL(new Blob([c.body], { type: "application/octet-stream" }));
       a.download = (c.title || "shared").replace(/[^\w .-]/g, "_");
       a.textContent = "Download";
       out.append(a);
@@ -145,10 +146,12 @@ if (typeof document !== "undefined") {
     say("");
   };
 
-  // The secret goes no further than this page: drop it from the address bar and history once read.
-  const href = location.href;
-  history.replaceState(null, "", location.pathname);
-  readLink(href, askPin)
-    .then(show)
+  // The secret goes no further than this page: once the link opened, drop it from the address bar and history.
+  // Until then it stays, so a reload can try again after a passing failure.
+  readLink(location.href, askPin)
+    .then((c) => {
+      history.replaceState(null, "", location.pathname);
+      show(c);
+    })
     .catch((e) => say(e instanceof Error && e.message && !(e instanceof DOMException) ? e.message : "This link can't be opened."));
 }
