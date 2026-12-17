@@ -1209,6 +1209,85 @@ mod tests {
         assert!(matches!(t.keys, KeySource::Jwks { refresh_secs: 300, max_stale_secs: 86_400, .. }));
     }
 
+    /// The keys a section accepts, read from serde's "unknown field" error (every section denies unknown fields).
+    fn keys<T: serde::de::DeserializeOwned + std::fmt::Debug>(prefix: &str) -> Vec<String> {
+        let err = toml::from_str::<T>(&format!("{prefix}__not_a_key = 1")).unwrap_err().to_string();
+        let expected = err.split("expected").nth(1).unwrap_or_else(|| panic!("no field list in: {err}"));
+        expected.split('`').skip(1).step_by(2).map(str::to_owned).collect()
+    }
+
+    /// Every key of every section is in `deploy/teisync.example.toml`, set or commented out, so the example stays the
+    /// one reference for the file. A key is there as `key =` in its section, or as its own `[section.key]` table.
+    #[test]
+    fn the_example_names_every_key() {
+        let example = include_str!("../../../deploy/teisync.example.toml");
+        // Section -> keys seen in it, reading commented-out lines as if they were set.
+        let mut seen: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let mut section = String::new();
+        for line in example.lines() {
+            let line = line.trim_start_matches(['#', ' ']);
+            let head = line.split(" #").next().unwrap_or("").trim();
+            if let Some(name) = head.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.trim_matches(['[', ']']).to_owned();
+                seen.entry(section.clone()).or_default();
+                continue;
+            }
+            // Every `key = ` on the line: set, commented out, in an inline table (`{ per_sec = 20, burst = 100 }`) or
+            // offered as the alternative in a trailing comment (`# or secret = "..."`).
+            let ident = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+            for (at, _) in line.match_indices(" = ") {
+                let start = line[..at].bytes().rposition(|b| !ident(b)).map_or(0, |i| i + 1);
+                if start < at {
+                    seen.entry(section.clone()).or_default().insert(line[start..at].to_owned());
+                }
+            }
+        }
+        let rates = keys::<ScopeRates>("");
+        let mut sections: Vec<(&str, Vec<String>)> = vec![
+            ("", keys::<Config>("")),
+            ("storage", keys::<Storage>("")),
+            ("bus", keys::<Bus>("")),
+            ("admin", keys::<Admin>("")),
+            ("files", keys::<Files>("store = \"fs\"\n")),
+            ("files", keys::<Files>("store = \"s3\"\n")),
+            ("file_policy", keys::<FilePolicyConfig>("")),
+            ("personal_space", keys::<PersonalSpace>("")),
+            ("log", keys::<Log>("")),
+            ("metrics", keys::<Metrics>("")),
+            ("otel", keys::<Otel>("")),
+            ("notify", keys::<NotifyConfig>("")),
+            ("notify.relay", keys::<RelayConfig>("")),
+            ("limits", keys::<Limits>("")),
+            ("limits.push", rates.clone()),
+            ("timeouts", keys::<Timeouts>("")),
+            ("connection", keys::<Connection>("")),
+            ("sync", keys::<SyncSizes>("")),
+            ("shutdown", keys::<Shutdown>("")),
+            ("sessions", keys::<SessionsConfig>("")),
+            ("franking", keys::<FrankingConfig>("")),
+            ("events", keys::<EventsConfig>("")),
+            ("events.feeds", keys::<FeedConfig>("")),
+            ("tls", keys::<Tls>("")),
+            ("retention", keys::<crate::retention::Retention>("")),
+            ("tenants", keys::<Tenant>("")),
+        ];
+        // A rate's own keys, inside the inline tables of [limits.push].
+        sections.push(("limits.push", keys::<Rate>("")));
+        let mut missing = Vec::new();
+        for (section, keys) in &sections {
+            assert!(!keys.is_empty(), "no keys read for [{section}]");
+            for key in keys {
+                let table = if section.is_empty() { key.clone() } else { format!("{section}.{key}") };
+                let named = seen.get(*section).is_some_and(|s| s.contains(key)) || seen.contains_key(&table);
+                if !named {
+                    missing.push(table);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "deploy/teisync.example.toml doesn't name: {missing:?}");
+    }
+
     #[test]
     fn retention_is_checked() {
         let r = |t: &str| toml::from_str::<crate::retention::Retention>(t).unwrap().check();

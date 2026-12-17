@@ -786,6 +786,40 @@ public enum Method
    * <code>METHOD_READ_SHARE = 203;</code>
    */
   METHOD_READ_SHARE(203),
+  /**
+   * <pre>
+   * SendEphemeralHttpRequest -&gt; SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+   * §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+   * </pre>
+   *
+   * <code>METHOD_SEND_EPHEMERAL_HTTP = 220;</code>
+   */
+  METHOD_SEND_EPHEMERAL_HTTP(220),
+  /**
+   * <pre>
+   * WatchRequest -&gt; WatchReply. This device shows an ephemeral channel (a map that is open), so the devices sending
+   * on it learn someone watches. Counted per call: each WATCH is ended by one UNWATCH. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCH = 221;</code>
+   */
+  METHOD_WATCH(221),
+  /**
+   * <pre>
+   * UnwatchRequest -&gt; UnwatchReply. Ends one WATCH of the channel; the last one stops watching. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNWATCH = 222;</code>
+   */
+  METHOD_UNWATCH(222),
+  /**
+   * <pre>
+   * WatchersRequest -&gt; WatchersReply. How many other devices watch a channel this device sends on. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCHERS = 223;</code>
+   */
+  METHOD_WATCHERS(223),
   UNRECOGNIZED(-1),
   ;
 
@@ -1559,6 +1593,40 @@ public enum Method
    * <code>METHOD_READ_SHARE = 203;</code>
    */
   public static final int METHOD_READ_SHARE_VALUE = 203;
+  /**
+   * <pre>
+   * SendEphemeralHttpRequest -&gt; SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+   * §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+   * </pre>
+   *
+   * <code>METHOD_SEND_EPHEMERAL_HTTP = 220;</code>
+   */
+  public static final int METHOD_SEND_EPHEMERAL_HTTP_VALUE = 220;
+  /**
+   * <pre>
+   * WatchRequest -&gt; WatchReply. This device shows an ephemeral channel (a map that is open), so the devices sending
+   * on it learn someone watches. Counted per call: each WATCH is ended by one UNWATCH. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCH = 221;</code>
+   */
+  public static final int METHOD_WATCH_VALUE = 221;
+  /**
+   * <pre>
+   * UnwatchRequest -&gt; UnwatchReply. Ends one WATCH of the channel; the last one stops watching. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNWATCH = 222;</code>
+   */
+  public static final int METHOD_UNWATCH_VALUE = 222;
+  /**
+   * <pre>
+   * WatchersRequest -&gt; WatchersReply. How many other devices watch a channel this device sends on. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCHERS = 223;</code>
+   */
+  public static final int METHOD_WATCHERS_VALUE = 223;
 
 
   @java.lang.Override
@@ -1676,6 +1744,10 @@ public enum Method
       case 201: return METHOD_SHARES;
       case 202: return METHOD_REVOKE_SHARE;
       case 203: return METHOD_READ_SHARE;
+      case 220: return METHOD_SEND_EPHEMERAL_HTTP;
+      case 221: return METHOD_WATCH;
+      case 222: return METHOD_UNWATCH;
+      case 223: return METHOD_WATCHERS;
       default: return null;
     }
   }

@@ -92,6 +92,10 @@ fn method_ids_are_frozen() {
         (Method::Shares, 201),
         (Method::RevokeShare, 202),
         (Method::ReadShare, 203),
+        (Method::SendEphemeralHttp, 220),
+        (Method::Watch, 221),
+        (Method::Unwatch, 222),
+        (Method::Watchers, 223),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

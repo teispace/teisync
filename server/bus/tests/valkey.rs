@@ -107,3 +107,32 @@ async fn numsub(url: &str, t: &Topic) -> i64 {
         redis::cmd("PUBSUB").arg("NUMSUB").arg(t.channel()).query_async(&mut conn).await.unwrap();
     n
 }
+
+#[tokio::test]
+async fn watchers_are_shared_across_nodes_and_lapse_at_their_ttl() {
+    let Some(url) = url() else { return };
+    let node_a = ValkeyBus::connect(&url).await.unwrap();
+    let node_b = ValkeyBus::connect(&url).await.unwrap();
+    let t = fresh_topic();
+    assert_eq!(node_b.watchers(&t, "phone").await.unwrap(), 0);
+    node_a.watch(&t, "tablet", Duration::from_secs(5)).await.unwrap();
+    node_a.watch(&t, "laptop", Duration::from_millis(100)).await.unwrap();
+    node_b.watch(&t, "phone", Duration::from_secs(5)).await.unwrap();
+    node_b.watch(&t, "tablet", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node_b.watchers(&t, "phone").await.unwrap(), 2, "the asker isn't counted; a refresh isn't another");
+    assert_eq!(node_a.watchers(&t, "").await.unwrap(), 3);
+    assert_eq!(node_a.watchers(&fresh_topic(), "").await.unwrap(), 0, "per topic");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 1, "the laptop lapsed");
+    node_b.unwatch(&t, "tablet").await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 0);
+    // `who/instance`: one device on two connections (two nodes) counts once, and each comes and goes on its own.
+    node_a.watch(&t, "tablet/1", Duration::from_secs(5)).await.unwrap();
+    node_b.watch(&t, "tablet/2", Duration::from_secs(5)).await.unwrap();
+    node_b.watch(&t, "phone/3", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 1);
+    node_a.unwatch(&t, "tablet/1").await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 1, "its other connection still watches");
+    node_b.unwatch(&t, "tablet/2").await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 0);
+}

@@ -37,6 +37,8 @@ message Frame {
     BlobPresign blob_presign = 27;
     BlobCommit blob_commit = 28;
     BlobCommitResult blob_commit_result = 29;
+    Watch watch = 30;
+    Unwatch unwatch = 31;
   }
 }
 
@@ -416,6 +418,27 @@ message Ephemeral {
   bytes account_id = 6;
   // C to S: chosen by the client, echoed in an Error that refuses this message.
   uint64 request_id = 7;
+  // S to C, only to a device that sends on the channel: how many other devices watch it (Watch), so it can send
+  // less often while nobody does. Such a message carries the receiving device's own id and no payload, so a device
+  // that doesn't know this field drops it as its own.
+  optional uint32 watchers = 8;
+}
+
+// C to S: this device shows the channel (a map that is open), so devices sending on it learn someone watches. Held
+// while the connection lasts, until Unwatch.
+message Watch {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+}
+
+// C to S: this device no longer shows the channel.
+message Unwatch {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
 }
 
 // S to C: a scope has reached seq (also the silent-push payload).

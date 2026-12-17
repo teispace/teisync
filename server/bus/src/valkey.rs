@@ -103,6 +103,50 @@ impl Bus for ValkeyBus {
         redis::cmd("PING").query_async::<String>(&mut conn).await.map(drop).map_err(BusError::from)
     }
 
+    async fn watch(&self, topic: &Topic, member: &str, ttl: Duration) -> Result<(), BusError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let mut conn = self.publisher.clone();
+        // A sorted set per topic, scored by when each member lapses; the key itself lapses with its last member.
+        redis::pipe()
+            .atomic()
+            .cmd("ZADD")
+            .arg(watch_key(topic))
+            .arg(now_ms().saturating_add(ttl_ms))
+            .arg(member)
+            .ignore()
+            .cmd("PEXPIRE")
+            .arg(watch_key(topic))
+            .arg(ttl_ms)
+            .ignore()
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(BusError::from)
+    }
+
+    async fn unwatch(&self, topic: &Topic, member: &str) -> Result<(), BusError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("ZREM")
+            .arg(watch_key(topic))
+            .arg(member)
+            .query_async::<i64>(&mut conn)
+            .await
+            .map(drop)
+            .map_err(BusError::from)
+    }
+
+    async fn watchers(&self, topic: &Topic, except: &str) -> Result<u32, BusError> {
+        let mut conn = self.publisher.clone();
+        let n: i64 = redis::cmd("EVAL")
+            .arg(WATCHERS)
+            .arg(1)
+            .arg(watch_key(topic))
+            .arg(now_ms())
+            .arg(except)
+            .query_async(&mut conn)
+            .await?;
+        Ok(u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+    }
+
     async fn subscribe(&self, topic: &Topic) -> Result<Subscription, BusError> {
         let (sub, first) = self.hub.subscribe(topic, Some(self.upstream.clone()));
         if first {
@@ -113,6 +157,34 @@ impl Bus for ValkeyBus {
         }
         Ok(sub)
     }
+}
+
+/// Drops the members that lapsed and counts the `who`s of the rest (`who/instance`), but `ARGV[2]`.
+const WATCHERS: &str = r"
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+local seen, n = {}, 0
+for _, m in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+  local who = string.match(m, '^[^/]*')
+  if who ~= ARGV[2] and not seen[who] then
+    seen[who] = true
+    n = n + 1
+  end
+end
+return n
+";
+
+/// The sorted set of who watches `topic` (keys and pub/sub channels are separate namespaces).
+fn watch_key(topic: &Topic) -> String {
+    let mut key = topic.channel();
+    key.push_str(":watchers");
+    key
+}
+
+/// The wall clock in Unix milliseconds: scores are compared across nodes, so they use the shared clock.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The background task that owns the pub/sub connection.

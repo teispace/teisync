@@ -588,6 +588,44 @@ fn streams_open_at_close_always_end_cancelled() {
 }
 
 #[test]
+fn ephemeral_messages_over_http_need_a_server_and_watching_counts_calls() {
+    let e = Engine::local();
+    let send = pb::SendRequest {
+        space: SpaceId::new_v7(1).as_bytes().to_vec(),
+        channel: "location".into(),
+        value: Some(Value::from("27.7,85.3").into()),
+        ttl_ms: 0,
+    };
+    // Without OpenRequest.api_url there is nowhere to post; a malformed message fails the batch before anything
+    // is sent.
+    let batch = pb::SendEphemeralHttpRequest { messages: vec![send.clone()] };
+    let http = e.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();
+    assert_eq!(http.code(), ErrorCode::Invalid, "{}", http.message);
+    let bad = pb::SendRequest { space: vec![1; 3], ..send.clone() };
+    let batch = pb::SendEphemeralHttpRequest { messages: vec![bad] };
+    let http = e.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();
+    assert_eq!(http.code(), ErrorCode::Invalid);
+
+    // Watching works offline (told to the server when connected); no count before the server says one.
+    let (space, channel) = (send.space, send.channel);
+    let watchers = || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: channel.clone() };
+        e.call::<pb::WatchersReply>(Method::Watchers, &r).unwrap().watchers
+    };
+    assert_eq!(watchers(), None);
+    let watch = pb::WatchRequest { space: space.clone(), channel: channel.clone() };
+    let _: pb::WatchReply = e.call(Method::Watch, &watch).unwrap();
+    let _: pb::WatchReply = e.call(Method::Watch, &watch).unwrap();
+    let unwatch = pb::UnwatchRequest { space: space.clone(), channel: channel.clone() };
+    for _ in 0..3 {
+        let _: pb::UnwatchReply = e.call(Method::Unwatch, &unwatch).unwrap();
+    }
+    assert_eq!(watchers(), None);
+    let bad = pb::WatchRequest { space: vec![1; 3], channel: channel.clone() };
+    assert_eq!(e.call::<pb::WatchReply>(Method::Watch, &bad).unwrap_err().code(), ErrorCode::Invalid);
+}
+
+#[test]
 fn ephemeral_grants_and_recovery_codes_locally() {
     let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), window_ttl_ms: Some(1_000), ..Default::default() })
         .unwrap()

@@ -61,7 +61,7 @@ mod transport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use ephemeral::Ephemeral;
+pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
@@ -363,6 +363,8 @@ pub(crate) enum Cmd {
     Unsubscribed(u64),
     #[cfg_attr(not(feature = "private"), allow(dead_code))]
     KeysChanged,
+    Watch(SpaceId, String),
+    Unwatch(SpaceId, String),
 }
 
 /// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
@@ -419,12 +421,15 @@ pub struct Client {
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
+    watches: ephemeral::Watches,
     clock: ephemeral::Now,
     #[cfg(feature = "files")]
     files: Option<Arc<files::Files>>,
     ring: Option<Arc<teisync_client::StoreKeyring>>,
     #[cfg(feature = "private")]
     keys: Option<Arc<private::Keys>>,
+    #[cfg(feature = "http")]
+    http: Option<Arc<ephemeral::Http>>,
 }
 
 impl Client {
@@ -503,6 +508,12 @@ impl Client {
             }
             None => None,
         };
+        #[cfg(feature = "http")]
+        let http = match &config.server {
+            Some(url) => Some(Arc::new(ephemeral::Http::new(url, &config.token)?)),
+            None => None,
+        };
+        let watches = ephemeral::Watches::new(&cmds);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
@@ -512,6 +523,7 @@ impl Client {
             status,
             changes,
             ephemeral: eph_tx,
+            watches,
             presence,
             clock: ephemeral::Now(config.clock.clone()),
             #[cfg(feature = "files")]
@@ -519,6 +531,8 @@ impl Client {
             ring,
             #[cfg(feature = "private")]
             keys,
+            #[cfg(feature = "http")]
+            http,
         })
     }
 
@@ -561,6 +575,10 @@ impl Client {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move { k.set_token(&t).await });
             }
+        }
+        #[cfg(feature = "http")]
+        if let Some(h) = &self.http {
+            h.set_token(&token);
         }
         let _ = self.cmds.send(Cmd::Token(token));
     }
@@ -704,6 +722,65 @@ impl Client {
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
         let payload = ephemeral::encode(value);
         self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms });
+    }
+
+    /// Sends a batch of ephemeral messages over HTTP (`POST /v1/ephemeral`), for an app the system keeps in the
+    /// background, where it can't hold the connection open (live location from a phone in a pocket). Needs
+    /// [`Config::server`] and a token bound to this device (a server-issued session's). Messages in a private space
+    /// are sealed here, as on the connection; one this device has no key for yet is refused without being sent.
+    /// Only the newest message per space and channel goes (the others are [`Delivery::Superseded`]) and counts
+    /// against the channel's rate. Answers one [`Published`] per message, in order; `Err` when the request as a
+    /// whole failed (the network, the token), so the caller may send the batch again.
+    #[cfg(feature = "http")]
+    pub async fn send_ephemeral_http(&self, messages: Vec<EphemeralOut>) -> Result<Vec<Published>, Error> {
+        use teisync_client::Keyring;
+        let http = self.http.clone().ok_or(Error::NotConfigured("ephemeral messages over HTTP need Config::server"))?;
+        let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
+        let out: Vec<_> = messages
+            .into_iter()
+            .map(|m| {
+                let payload = ephemeral::encode(m.value.clone());
+                let payload = match self.ring.as_deref() {
+                    Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
+                        Some(key) => teisync_crypto::ephemeral::seal_ephemeral(&key, &m.channel, device, &payload)
+                            .map_err(|e| Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() })),
+                        None => Err(Published::new(Delivery::Refused {
+                            kind: ErrorKind::NotFound,
+                            message: "no key for this space on this device yet".into(),
+                        })),
+                    },
+                    _ => Ok(payload),
+                };
+                (m, payload)
+            })
+            .collect();
+        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _)| (m.space, m.channel.clone())).collect();
+        let results = http.post(out).await?;
+        // While live the connection says when a count changes; an answer here would only go stale under it.
+        if *self.status.borrow() != SyncStatus::Live {
+            for ((space, channel), p) in keys.into_iter().zip(&results) {
+                if let Some(n) = p.watchers {
+                    self.presence.told(space, channel, n);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Watches an ephemeral channel while the guard is held (a map that is open): the devices sending on it learn
+    /// someone watches, through [`Client::watchers`] on theirs, and can send more often. Told to the server now and
+    /// on every connection; dropping the last guard for the channel stops. Watching doesn't change what this device
+    /// hears: that is [`Client::ephemeral`] and [`Client::presence`].
+    pub fn watch(&self, space: SpaceId, channel: &str) -> Watching {
+        self.watches.hold(space, channel)
+    }
+
+    /// How many other devices watch `channel` in `space` ([`Client::watch`]), as the server last told this device
+    /// after it sent there: on the connection while live (a change arrives within a few seconds), else in
+    /// [`Client::send_ephemeral_http`]'s answers; `None` before that, and again when the connection drops. Lets a
+    /// phone send its location less often while nobody looks.
+    pub fn watchers(&self, space: SpaceId, channel: &str) -> Option<u32> {
+        self.presence.watchers(space, channel)
     }
 
     /// Other devices' ephemeral messages as they arrive (a `None` value: that device left). A receiver more than

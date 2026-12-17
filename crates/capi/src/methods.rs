@@ -73,16 +73,20 @@ macro_rules! remote_methods {
             | Method::Shares
             | Method::RevokeShare
             | Method::ReadShare
+            | Method::SendEphemeralHttp
+            | Method::Watch
+            | Method::Unwatch
     };
 }
 
-/// What the remote methods share across calls: OpenRequest.api_url, and the secrets of device links in progress
-/// (they never leave the engine).
+/// What the remote methods share across calls: OpenRequest.api_url, the secrets of device links in progress (they
+/// never leave the engine), and the guards of WATCH calls not yet ended by UNWATCH.
 #[derive(Debug, Default)]
 pub(crate) struct Remote {
     pub(crate) api_url: String,
     requests: Mutex<HashMap<String, Arc<LinkRequest>>>,
     approvals: Mutex<HashMap<String, Arc<LinkApproval>>>,
+    watching: Mutex<HashMap<(SpaceId, String), Vec<teisync::Watching>>>,
 }
 
 /// The most device links an engine keeps in progress on each side; the oldest goes first.
@@ -155,6 +159,51 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 missing_files: s.missing_files,
             }
             .encode_to_vec()
+        }
+        Method::Watch => {
+            let r: pb::WatchRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let guard = client.watch(space, &r.channel);
+            remote
+                .watching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry((space, r.channel))
+                .or_default()
+                .push(guard);
+            pb::WatchReply {}.encode_to_vec()
+        }
+        Method::Unwatch => {
+            let r: pb::UnwatchRequest = decode(req)?;
+            let key = (convert::space(&r.space)?, r.channel);
+            let guard = {
+                let mut watching = remote.watching.lock().unwrap_or_else(PoisonError::into_inner);
+                let guard = watching.get_mut(&key).and_then(Vec::pop);
+                if watching.get(&key).is_some_and(Vec::is_empty) {
+                    watching.remove(&key);
+                }
+                guard
+            };
+            drop(guard);
+            pb::UnwatchReply {}.encode_to_vec()
+        }
+        Method::SendEphemeralHttp => {
+            let r: pb::SendEphemeralHttpRequest = decode(req)?;
+            let messages = r
+                .messages
+                .into_iter()
+                .map(|m| {
+                    Ok(teisync::EphemeralOut {
+                        space: convert::space(&m.space)?,
+                        channel: m.channel,
+                        value: convert::value(m.value)?,
+                        ttl_ms: m.ttl_ms,
+                    })
+                })
+                .collect::<Result<Vec<_>, Fail>>()?;
+            let results = client.send_ephemeral_http(messages).await.map_err(sdk)?;
+            pb::SendEphemeralHttpReply { results: results.into_iter().map(convert::published).collect() }
+                .encode_to_vec()
         }
         Method::FileUsage => {
             let r: pb::FileUsageRequest = decode(req)?;
@@ -726,6 +775,10 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let r: pb::SendRequest = decode(req)?;
             client.send(convert::space(&r.space)?, &r.channel, convert::value(r.value)?, r.ttl_ms);
             pb::SendReply {}.encode_to_vec()
+        }
+        Ok(Method::Watchers) => {
+            let r: pb::WatchersRequest = decode(req)?;
+            pb::WatchersReply { watchers: client.watchers(convert::space(&r.space)?, &r.channel) }.encode_to_vec()
         }
         Ok(Method::Presence) => {
             let r: pb::PresenceRequest = decode(req)?;
