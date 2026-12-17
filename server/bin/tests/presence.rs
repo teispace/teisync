@@ -1,5 +1,6 @@
 //! Ephemeral channels through the real binary: presence and live location reach the space's members, are never
-//! stored, keep to the channel's rate, and disappear the moment a device disconnects.
+//! stored, keep to the channel's rate, and disappear the moment a device disconnects; a device in the background
+//! sends them over HTTP.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -7,8 +8,8 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{ADMIN, TENANT, eventually, http, token};
-use teisync::{Client, Config, Schema, SpaceId, SyncStatus, Value, WsTransport};
+use common::{ADMIN, Options, TENANT, eventually, http, http_full, subject, token};
+use teisync::{Client, Config, Delivery, EphemeralOut, ErrorKind, Schema, SpaceId, SyncStatus, Value, WsTransport};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -86,4 +87,147 @@ async fn presence_reaches_members_and_leaves_with_the_device() {
     // Ana's app closes: Ben's presence drops her at once, long before the minute-long TTL.
     drop(ana);
     assert!(eventually(|| ben.presence(group, "location").is_empty()).await, "ana left");
+}
+
+const SESSIONS: &str = r#"
+[sessions]
+issuer = "https://sync.test"
+key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+access_ttl_secs = 600
+refresh_ttl_secs = 86400
+"#;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut h, b| {
+        use std::fmt::Write;
+        let _ = write!(h, "{b:02x}");
+        h
+    })
+}
+
+fn out(space: SpaceId, channel: &str, value: &str) -> EphemeralOut {
+    EphemeralOut { space, channel: channel.into(), value: Value::from(value), ttl_ms: 0 }
+}
+
+/// A phone in the background posts its location over HTTP (#179): batched, only the newest per channel goes and
+/// counts against the rate (per account), stamped with the token's device; members on a socket hear it. A token not bound to a
+/// device, a removed member and a removed device are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_in_the_background_sends_over_http() {
+    let server = common::start_with(SCHEMA, &Options { extra: SESSIONS, ..Options::default() }).await;
+    let addr = server.addr.clone();
+    let (ana, ben) = (subject("ana"), subject("ben"));
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"group","mode":"readable","members":[{{"subject":"{ana}","role":2}},{{"subject":"{ben}","role":2}}]}}"#
+    );
+    let (status, created) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{created}");
+    let group: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&created).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+
+    // Ben has the map open.
+    let b = Client::open(
+        Config::new(schema.clone()).path(server.dir.join("ben.db")).token(token(&ben)),
+        WsTransport::new(format!("ws://{addr}/v1/sync")),
+    )
+    .unwrap();
+    b.start();
+    b.status().wait_for(|s| *s == SyncStatus::Live).await.unwrap();
+    let mut heard = b.ephemeral();
+
+    // Ana's phone is in her pocket: never started, it only posts. Its key is registered and it signs in through a
+    // session bound to it.
+    let a = Client::open(
+        Config::new(schema.clone()).path(server.dir.join("ana.db")).token(token(&ana)).server(format!("http://{addr}")),
+        WsTransport::new(format!("ws://{addr}/v1/sync")),
+    )
+    .unwrap();
+    let device = a.read(|s| Ok(s.device_id())).unwrap();
+    let keys = teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let cert = keys.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&ana), &cert).await.0, 204);
+
+    // A token that names no device is refused: the server stamps the sender's device.
+    let unbound = a.send_ephemeral_http(vec![out(group, "location", "27.70,85.32")]).await.unwrap_err();
+    assert_eq!(unbound.kind(), ErrorKind::Forbidden, "{unbound}");
+
+    let exchange = serde_json::json!({ "id_token": token(&ana), "device": device.to_string() }).to_string();
+    let (status, _, session) = http_full(&addr, "POST", "/v1/auth/exchange", &[], &exchange).await;
+    assert_eq!(status, 200, "{session}");
+    let access =
+        serde_json::from_str::<serde_json::Value>(&session).unwrap()["access_token"].as_str().unwrap().to_owned();
+    a.set_token(access.clone());
+
+    // A batch: two positions on one channel (only the newest goes), an undeclared channel, a space she isn't in.
+    let stranger = SpaceId::new_v7(7);
+    let results = a
+        .send_ephemeral_http(vec![
+            out(group, "location", "27.70,85.32"),
+            out(group, "location", "27.71,85.33"),
+            out(group, "typing", "x"),
+            out(stranger, "location", "27.72,85.34"),
+        ])
+        .await
+        .unwrap();
+    let deliveries: Vec<_> = results.into_iter().map(|p| p.delivery).collect();
+    assert_eq!(deliveries[..2], [Delivery::Superseded, Delivery::Sent]);
+    assert!(matches!(&deliveries[2], Delivery::Refused { kind: ErrorKind::NotFound, .. }), "{deliveries:?}");
+    assert!(
+        matches!(&deliveries[3], Delivery::Refused { kind: ErrorKind::NotFound | ErrorKind::Forbidden, .. }),
+        "{deliveries:?}"
+    );
+    let first = tokio::time::timeout(Duration::from_secs(5), heard.recv()).await.unwrap().unwrap();
+    assert_eq!((first.device, first.value.clone()), (device, Some(Value::from("27.71,85.33"))));
+    assert_eq!(b.presence(group, "location").len(), 1);
+
+    // The channel's rate (2 a second, bursts of 4) holds per device across requests.
+    let mut sent = 1;
+    let mut dropped = 0;
+    for i in 0..8 {
+        match a.send_ephemeral_http(vec![out(group, "location", &format!("27.8{i},85.3"))]).await.unwrap()[0].delivery {
+            Delivery::Sent => sent += 1,
+            Delivery::Dropped => dropped += 1,
+            ref other => panic!("{other:?}"),
+        }
+    }
+    assert!(sent <= 5 && dropped >= 3, "{sent} sent, {dropped} dropped");
+
+    // A raw request: more than a batch holds is refused whole.
+    let many: Vec<_> = (0..=teisync_gateway::MAX_EPHEMERAL_BATCH)
+        .map(|_| serde_json::json!({ "space": group.to_string(), "channel": "location", "payload": "" }))
+        .collect();
+    let body = serde_json::json!({ "messages": many }).to_string();
+    assert_eq!(http(&addr, "POST", "/v1/ephemeral", &access, &body).await.0, 413);
+    // A newer message that is refused doesn't hide an older good one: that one goes (here, "left": no payload).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let pair = serde_json::json!({ "messages": [
+        { "space": group.to_string(), "channel": "location", "payload": "" },
+        { "space": group.to_string(), "channel": "location", "payload": "zz" },
+    ] });
+    let (status, answer) = http(&addr, "POST", "/v1/ephemeral", &access, &pair.to_string()).await;
+    assert_eq!(status, 200, "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["results"][0]["status"], "sent", "{answer}");
+    assert_eq!(
+        (&answer["results"][1]["status"], &answer["results"][1]["kind"]),
+        (&"refused".into(), &"invalid".into())
+    );
+    assert!(eventually(|| b.presence(group, "location").is_empty()).await, "ana left");
+
+    // Removed from the space, she is refused there at once.
+    let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{ana}","role":2,"removed":true}}]}}"#);
+    assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{group}/members"), ADMIN, &removal).await.0, 204);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let after = a.send_ephemeral_http(vec![out(group, "location", "27.90,85.40")]).await.unwrap();
+    assert!(matches!(&after[0].delivery, Delivery::Refused { kind: ErrorKind::Forbidden, .. }), "{after:?}");
+
+    // Her phone is removed (lost): its token stops working at once.
+    assert_eq!(http(&addr, "DELETE", &format!("/v1/devices/{device}"), &access, "").await.0, 204);
+    let gone = a.send_ephemeral_http(vec![out(group, "location", "27.90,85.40")]).await.unwrap_err();
+    assert_eq!(gone.kind(), ErrorKind::Unauthorized, "{gone}");
+
+    drop((a, b));
+    drop(server);
 }

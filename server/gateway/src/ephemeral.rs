@@ -85,7 +85,8 @@ fn gone(space: SpaceId, channel: String, device: DeviceId, account: AccountId) -
     Incoming::Ephemeral { space, channel, device, account, payload: Vec::new(), ttl_ms: 0 }
 }
 
-fn event(tenant: TenantId, space: SpaceId, msg: Incoming, epoch: [u8; 16]) -> Option<BusEvent> {
+/// `msg` as an event on the space's topic, framed for its connections.
+pub(crate) fn event(tenant: TenantId, space: SpaceId, msg: Incoming, epoch: [u8; 16]) -> Option<BusEvent> {
     let frame = ServerCodec::new().encode(msg, epoch).ok()?;
     // Seq 0: receivers never treat an ephemeral as news about the space's changes.
     Some(BusEvent::change(Topic::space(tenant, space), Seq::ZERO, Bytes::from(encode_frame(&frame))))

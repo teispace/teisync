@@ -73,6 +73,7 @@ macro_rules! remote_methods {
             | Method::Shares
             | Method::RevokeShare
             | Method::ReadShare
+            | Method::SendEphemeralHttp
     };
 }
 
@@ -155,6 +156,24 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 missing_files: s.missing_files,
             }
             .encode_to_vec()
+        }
+        Method::SendEphemeralHttp => {
+            let r: pb::SendEphemeralHttpRequest = decode(req)?;
+            let messages = r
+                .messages
+                .into_iter()
+                .map(|m| {
+                    Ok(teisync::EphemeralOut {
+                        space: convert::space(&m.space)?,
+                        channel: m.channel,
+                        value: convert::value(m.value)?,
+                        ttl_ms: m.ttl_ms,
+                    })
+                })
+                .collect::<Result<Vec<_>, Fail>>()?;
+            let results = client.send_ephemeral_http(messages).await.map_err(sdk)?;
+            pb::SendEphemeralHttpReply { results: results.into_iter().map(convert::published).collect() }
+                .encode_to_vec()
         }
         Method::FileUsage => {
             let r: pb::FileUsageRequest = decode(req)?;

@@ -22,6 +22,7 @@
 
 mod devices;
 mod ephemeral;
+mod ephemeral_http;
 mod files;
 mod http;
 mod invites;
@@ -43,6 +44,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub use devices::devices_router;
+pub use ephemeral_http::{MAX_BATCH as MAX_EPHEMERAL_BATCH, ephemeral_router};
 pub use files::{
     FilePolicy, Files, GcReport, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router,
 };
@@ -91,6 +93,8 @@ pub struct Gateway<S, A, B> {
     pub drain: Drain,
     /// What one connection may hold.
     pub bounds: Bounds,
+    /// The channel rates of accounts sending ephemeral messages over HTTP.
+    ephemeral_rates: ephemeral_http::HttpRates,
 }
 
 impl<S, A, B> Gateway<S, A, B> {
@@ -104,6 +108,7 @@ impl<S, A, B> Gateway<S, A, B> {
             timeouts: Timeouts::default(),
             drain: Drain::default(),
             bounds: Bounds::default(),
+            ephemeral_rates: ephemeral_http::HttpRates::default(),
         }
     }
 

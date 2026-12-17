@@ -27,6 +27,10 @@ public typealias AccountCard = Teisync_Client_V1_AccountCardReply
 public typealias Ephemeral = Teisync_Client_V1_Ephemeral
 /// An ephemeral message (`message`), or `lagged`: the reader fell behind and messages were dropped.
 public typealias EphemeralItem = Teisync_Client_V1_EphemeralItem
+/// What the server did with one message of `sendEphemeralHTTP(_:)`: its `delivery`, and `error` when refused.
+public typealias EphemeralPublished = Teisync_Client_V1_EphemeralPublished
+/// Sent, superseded by a newer message on the same channel, dropped over the channel's rate, or refused.
+public typealias EphemeralDelivery = Teisync_Client_V1_EphemeralDelivery
 public typealias SpaceGrant = Teisync_Client_V1_SpaceGrant
 public typealias SpaceMode = Teisync_Client_V1_SpaceMode
 /// How far a private space is on this device (`privateState(space:)`).
@@ -97,6 +101,26 @@ public struct FilesConfig: Sendable {
     public init(url: String? = nil, directory: String) {
         self.url = url
         self.directory = directory
+    }
+}
+
+/// One message of `sendEphemeralHTTP(_:)`: what to say on a `channel` the schema declares in `space`; `ttlMs` 0 uses
+/// the channel's own.
+public struct EphemeralMessage: Sendable {
+    /// The space (16 bytes).
+    public var space: Data
+    /// The channel, as declared in the schema.
+    public var channel: String
+    /// What to say.
+    public var value: Value
+    /// How long receivers keep it (ms); 0 for the channel's own.
+    public var ttlMs: UInt32
+
+    public init(space: Data, channel: String, _ value: Value, ttlMs: UInt32 = 0) {
+        self.space = space
+        self.channel = channel
+        self.value = value
+        self.ttlMs = ttlMs
     }
 }
 
@@ -765,6 +789,26 @@ public final class TeisyncClient: @unchecked Sendable {
         req.value = value
         req.ttlMs = ttlMs
         let _: Teisync_Client_V1_SendReply = try await call(.send, req)
+    }
+
+    /// Sends a batch of ephemeral messages over HTTP, for an app the system keeps in the background, where it can't
+    /// hold the connection open (live location from a phone in a pocket). Needs `apiURL` and a token bound to this
+    /// device (a server-issued session's). Messages in a private space are sealed here; one this device has no key
+    /// for yet is refused without being sent. Only the newest message per space and channel goes (the others are
+    /// `.superseded`) and counts against the channel's rate. Answers one result per message, in order; throws when the
+    /// request as a whole failed (the network, the token), so the batch can be sent again.
+    public func sendEphemeralHTTP(_ messages: [EphemeralMessage]) async throws -> [EphemeralPublished] {
+        var req = Teisync_Client_V1_SendEphemeralHttpRequest()
+        req.messages = messages.map { m in
+            var out = Teisync_Client_V1_SendRequest()
+            out.space = m.space
+            out.channel = m.channel
+            out.value = m.value
+            out.ttlMs = m.ttlMs
+            return out
+        }
+        let reply: Teisync_Client_V1_SendEphemeralHttpReply = try await call(.sendEphemeralHTTP, req)
+        return reply.results
     }
 
     /// Who is present in `space` on `channel` now: each device's latest message that hasn't expired, newest first.

@@ -786,6 +786,15 @@ public enum Method
    * <code>METHOD_READ_SHARE = 203;</code>
    */
   METHOD_READ_SHARE(203),
+  /**
+   * <pre>
+   * SendEphemeralHttpRequest -&gt; SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+   * §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+   * </pre>
+   *
+   * <code>METHOD_SEND_EPHEMERAL_HTTP = 220;</code>
+   */
+  METHOD_SEND_EPHEMERAL_HTTP(220),
   UNRECOGNIZED(-1),
   ;
 
@@ -1559,6 +1568,15 @@ public enum Method
    * <code>METHOD_READ_SHARE = 203;</code>
    */
   public static final int METHOD_READ_SHARE_VALUE = 203;
+  /**
+   * <pre>
+   * SendEphemeralHttpRequest -&gt; SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+   * §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+   * </pre>
+   *
+   * <code>METHOD_SEND_EPHEMERAL_HTTP = 220;</code>
+   */
+  public static final int METHOD_SEND_EPHEMERAL_HTTP_VALUE = 220;
 
 
   @java.lang.Override
@@ -1676,6 +1694,7 @@ public enum Method
       case 201: return METHOD_SHARES;
       case 202: return METHOD_REVOKE_SHARE;
       case 203: return METHOD_READ_SHARE;
+      case 220: return METHOD_SEND_EPHEMERAL_HTTP;
       default: return null;
     }
   }

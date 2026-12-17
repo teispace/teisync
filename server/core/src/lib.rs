@@ -151,6 +151,17 @@ pub struct Session {
     pub sign_key: Option<SignPublic>,
 }
 
+/// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sender {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The signed-in account.
+    pub account: AccountId,
+    /// The sending device.
+    pub device: DeviceId,
+}
+
 /// What a push produced.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Pushed {
@@ -390,14 +401,28 @@ impl<S: SyncStore> Server<S> {
         payload: Vec<u8>,
         ttl_ms: u32,
     ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
+        let sender = Sender { tenant: session.tenant, account: session.account, device: session.device };
+        self.ephemeral_from(sender, space, channel, payload, ttl_ms).await
+    }
+
+    /// [`Server::ephemeral`] for a sender without a connection: a device posting over HTTP (`POST /v1/ephemeral`),
+    /// its device taken from its device-bound token.
+    pub async fn ephemeral_from(
+        &self,
+        sender: Sender,
+        space: SpaceId,
+        channel: &str,
+        payload: Vec<u8>,
+        ttl_ms: u32,
+    ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
         let declared = self
             .schema
             .as_ref()
             .and_then(|s| s.channels.get(channel))
             .cloned()
             .ok_or_else(|| CoreError::Refused(ErrorKind::NotFound, format!("no channel {channel}")))?;
-        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
-        let member = self.store.membership(session.tenant, space, session.account).await?;
+        let info = self.store.space(sender.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let member = self.store.membership(sender.tenant, space, sender.account).await?;
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
         }
@@ -414,8 +439,8 @@ impl<S: SyncStore> Server<S> {
         let msg = Incoming::Ephemeral {
             space,
             channel: channel.to_owned(),
-            device: session.device,
-            account: session.account,
+            device: sender.device,
+            account: sender.account,
             payload,
             ttl_ms,
         };
