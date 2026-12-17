@@ -237,6 +237,18 @@ jobs:
           docker stop -t 30 ts
           test "$(docker inspect --format '{{.State.ExitCode}}' ts)" = 0
 
+  # The Prometheus configuration and alert rules in deploy/observability parse and are valid.
+  observability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: promtool check
+        run: |
+          docker run --rm --entrypoint promtool -v "$PWD/deploy/observability:/o:ro" prom/prometheus:v3.5.0 \
+            check rules /o/alerts.yml
+          docker run --rm --entrypoint sh -v "$PWD/deploy/observability:/etc/prometheus:ro" prom/prometheus:v3.5.0 \
+            -c 'promtool check config /etc/prometheus/prometheus.yml'
+
   deny:
     runs-on: ubuntu-latest
     steps:
