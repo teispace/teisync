@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SeriesRange, SpaceId, Store,
-    TenantId, TransferConditions, TransferPolicy, keys,
+    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema,
+    SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPolicy, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
@@ -46,6 +46,19 @@ macro_rules! remote_methods {
             | Method::RotateAccount
             | Method::AdoptAccountChange
             | Method::ResetAccount
+            | Method::SaveRecoveryContacts
+            | Method::RecoveryContacts
+            | Method::DeleteRecoveryContacts
+            | Method::RecoveryAsks
+            | Method::RecoveryAskBegin
+            | Method::RecoveryAskApprove
+            | Method::RecoveryAskDeny
+            | Method::ContactRecoveryStart
+            | Method::ContactRecoveryAsk
+            | Method::ContactRecoveryCode
+            | Method::ContactRecoveryCollect
+            | Method::ContactRecoveryFinish
+            | Method::ContactRecoveryCancel
             | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
@@ -87,6 +100,8 @@ pub(crate) struct Remote {
     requests: Mutex<HashMap<String, Arc<LinkRequest>>>,
     approvals: Mutex<HashMap<String, Arc<LinkApproval>>>,
     watching: Mutex<HashMap<(SpaceId, String), Vec<teisync::Watching>>>,
+    asks: Mutex<HashMap<String, Arc<AskApproval>>>,
+    recoveries: Mutex<HashMap<String, Arc<ContactRecovery>>>,
 }
 
 /// The most device links an engine keeps in progress on each side; the oldest goes first.
@@ -112,7 +127,7 @@ impl Remote {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .cloned()
-            .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, "no such link in this engine"))
+            .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, "no such link, ask or recovery in this engine"))
     }
 
     fn forget<T>(map: &Mutex<HashMap<String, Arc<T>>>, id: &str) {
@@ -332,6 +347,129 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let keys = client.adopt_account_change().await.map_err(sdk)?;
             pb::AdoptAccountChangeReply { account_root: keys.map(|k| k.root().expose().to_vec()).unwrap_or_default() }
                 .encode_to_vec()
+        }
+        Method::SaveRecoveryContacts => {
+            let r: pb::SaveRecoveryContactsRequest = decode(req)?;
+            let cards = r
+                .cards
+                .iter()
+                .map(|c| keys::AccountCard::from_bytes(c).map_err(|e| invalid(format!("card: {e}"))))
+                .collect::<Result<Vec<_>, _>>()?;
+            let threshold = u8::try_from(r.threshold).map_err(|_| invalid("threshold is at most 8"))?;
+            client.save_recovery_contacts(&cards, threshold).await.map_err(sdk)?;
+            pb::SaveRecoveryContactsReply {}.encode_to_vec()
+        }
+        Method::RecoveryContacts => {
+            decode::<pb::RecoveryContactsRequest>(req)?;
+            let reply = match client.recovery_contacts().await.map_err(sdk)? {
+                Some(c) => pb::RecoveryContactsReply {
+                    present: true,
+                    threshold: u32::from(c.threshold),
+                    contacts: c.contacts.iter().map(|k| k.0.to_vec()).collect(),
+                    created_ms: c.created_ms,
+                },
+                None => pb::RecoveryContactsReply::default(),
+            };
+            reply.encode_to_vec()
+        }
+        Method::DeleteRecoveryContacts => {
+            decode::<pb::DeleteRecoveryContactsRequest>(req)?;
+            pb::DeleteRecoveryContactsReply { existed: client.delete_recovery_contacts().await.map_err(sdk)? }
+                .encode_to_vec()
+        }
+        Method::RecoveryAsks => {
+            decode::<pb::RecoveryAsksRequest>(req)?;
+            let asks = client.recovery_asks().await.map_err(sdk)?;
+            let asks = asks
+                .into_iter()
+                .map(|a| pb::RecoveryAsk {
+                    id: a.id,
+                    owner: a.owner.as_bytes().to_vec(),
+                    created_ms: a.created_ms,
+                    expires_ms: a.expires_ms,
+                    challenged: a.challenged,
+                })
+                .collect();
+            pb::RecoveryAsksReply { asks }.encode_to_vec()
+        }
+        Method::RecoveryAskBegin => {
+            let id = decode::<pb::RecoveryAskBeginRequest>(req)?.id;
+            let approval = client.recovery_ask_begin(&id).await.map_err(sdk)?;
+            let reply = pb::RecoveryAskBeginReply {
+                id: approval.id(),
+                code: approval.code().to_owned(),
+                owner_identity: approval.owner().0.to_vec(),
+            };
+            Remote::keep(&remote.asks, approval.id(), approval);
+            reply.encode_to_vec()
+        }
+        Method::RecoveryAskApprove => {
+            let id = decode::<pb::RecoveryAskApproveRequest>(req)?.id;
+            let approval = Remote::get(&remote.asks, &id)?;
+            client.recovery_ask_approve(&approval).await.map_err(sdk)?;
+            Remote::forget(&remote.asks, &id);
+            pb::RecoveryAskApproveReply {}.encode_to_vec()
+        }
+        Method::RecoveryAskDeny => {
+            let id = decode::<pb::RecoveryAskDenyRequest>(req)?.id;
+            Remote::forget(&remote.asks, &id);
+            client.recovery_ask_deny(&id).await.map_err(sdk)?;
+            pb::RecoveryAskDenyReply {}.encode_to_vec()
+        }
+        Method::ContactRecoveryStart => {
+            let r: pb::ContactRecoveryStartRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid(
+                    "contact_recovery needs a url (ContactRecoveryStartRequest.url or OpenRequest.api_url)",
+                ));
+            }
+            let recovery = teisync::contact_recovery(url, &r.token).await.map_err(sdk)?;
+            let random = keys::Secret::random().map_err(|e| invalid(e.to_string()))?;
+            let session = random.expose()[..16].iter().fold(String::with_capacity(32), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+            let reply = pb::ContactRecoveryStartReply {
+                session: session.clone(),
+                threshold: u32::from(recovery.threshold()),
+                contacts: recovery.contacts().iter().map(|k| k.0.to_vec()).collect(),
+            };
+            Remote::keep(&remote.recoveries, session, recovery);
+            reply.encode_to_vec()
+        }
+        Method::ContactRecoveryAsk => {
+            let r: pb::ContactRecoveryAskRequest = decode(req)?;
+            let recovery = Remote::get(&remote.recoveries, &r.session)?;
+            let contact = keys::SignPublic(convert::array::<32>(&r.contact, "contact")?);
+            pb::ContactRecoveryAskReply { id: recovery.ask(contact).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::ContactRecoveryCode => {
+            let r: pb::ContactRecoveryCodeRequest = decode(req)?;
+            let recovery = Remote::get(&remote.recoveries, &r.session)?;
+            pb::ContactRecoveryCodeReply { code: recovery.code(&r.id).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::ContactRecoveryCollect => {
+            let r: pb::ContactRecoveryCollectRequest = decode(req)?;
+            let recovery = Remote::get(&remote.recoveries, &r.session)?;
+            recovery.collect(&r.id).await.map_err(sdk)?;
+            let collected = u32::try_from(recovery.collected()).unwrap_or(u32::MAX);
+            pb::ContactRecoveryCollectReply { collected }.encode_to_vec()
+        }
+        Method::ContactRecoveryFinish => {
+            let session = decode::<pb::ContactRecoveryFinishRequest>(req)?.session;
+            let recovery = Remote::get(&remote.recoveries, &session)?;
+            let keys = recovery.finish().map_err(sdk)?;
+            Remote::forget(&remote.recoveries, &session);
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::ContactRecoveryCancel => {
+            let session = decode::<pb::ContactRecoveryCancelRequest>(req)?.session;
+            let recovery = Remote::get(&remote.recoveries, &session)?;
+            Remote::forget(&remote.recoveries, &session);
+            recovery.cancel().await.map_err(sdk)?;
+            pb::ContactRecoveryCancelReply {}.encode_to_vec()
         }
         Method::AccountHasKeys => {
             let r: pb::AccountHasKeysRequest = decode(req)?;

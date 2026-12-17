@@ -174,6 +174,27 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import com.teispace.teisync.proto.client.v1.ContactRecoveryAskReply
+import com.teispace.teisync.proto.client.v1.ContactRecoveryCodeReply
+import com.teispace.teisync.proto.client.v1.ContactRecoveryCollectReply
+import com.teispace.teisync.proto.client.v1.ContactRecoveryStartReply
+import com.teispace.teisync.proto.client.v1.DeleteRecoveryContactsReply
+import com.teispace.teisync.proto.client.v1.RecoveryAskBeginReply
+import com.teispace.teisync.proto.client.v1.RecoveryAsksReply
+import com.teispace.teisync.proto.client.v1.RecoveryContactsReply
+import com.teispace.teisync.proto.client.v1.contactRecoveryAskRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryCancelRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryCodeRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryCollectRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryFinishRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryStartRequest
+import com.teispace.teisync.proto.client.v1.deleteRecoveryContactsRequest
+import com.teispace.teisync.proto.client.v1.recoveryAskApproveRequest
+import com.teispace.teisync.proto.client.v1.recoveryAskBeginRequest
+import com.teispace.teisync.proto.client.v1.recoveryAskDenyRequest
+import com.teispace.teisync.proto.client.v1.recoveryAsksRequest
+import com.teispace.teisync.proto.client.v1.recoveryContactsRequest
+import com.teispace.teisync.proto.client.v1.saveRecoveryContactsRequest
 import com.teispace.teisync.proto.client.v1.Error as ErrorMessage
 import com.teispace.teisync.proto.client.v1.SchemaFormat as SchemaFormatMessage
 
@@ -242,6 +263,8 @@ public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
+/** An ask to this account as another account's recovery contact. */
+public typealias RecoveryAsk = com.teispace.teisync.proto.client.v1.RecoveryAsk
 /** One of this account's devices (`hasRevokedMs()` once revoked). */
 public typealias AccountDevice = com.teispace.teisync.proto.client.v1.AccountDevice
 /** A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`. */
@@ -255,6 +278,15 @@ public data class EphemeralMessage(val space: ByteString, val channel: String, v
 
 /** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
 public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
+
+/** An account's recovery contacts: how many give the key back ([threshold]) and the contacts' identity keys. */
+public data class RecoveryContacts(val threshold: Int, val contacts: List<ByteString>, val createdMs: Long)
+
+/** An ask this account began answering as a recovery contact: its [id], the [code] to compare, the [owner] identity. */
+public data class RecoveryAskApproval(val id: String, val code: String, val owner: ByteString)
+
+/** A recovery from contacts begun on this device: its [session], how many must answer, the contacts' identity keys. */
+public data class ContactRecovery(val session: String, val threshold: Int, val contacts: List<ByteString>)
 
 /** A link request this device began answering: its [id] and the [code] to compare. */
 public data class LinkApproval(val id: String, val code: String)
@@ -786,6 +818,111 @@ public class TeisyncClient(
     /** Turns a link request down: it ends, and the new device's wait fails. */
     public suspend fun linkDeny(id: String) {
         call(Method.METHOD_LINK_DENY, linkDenyRequest { this.id = id })
+    }
+
+    /**
+     * Splits this account's root key among recovery contacts: the [cards] of 2 to 8 accounts the user trusts
+     * ([accountCard]), any [threshold] of whom (at least 2) give the key back to a new device of this account when
+     * every device and the recovery code are lost; fewer learn nothing. Replaces the contacts saved before.
+     */
+    public suspend fun saveRecoveryContacts(cards: List<ByteString>, threshold: Int) {
+        val request = saveRecoveryContactsRequest {
+            this.cards += cards
+            this.threshold = threshold
+        }
+        call(Method.METHOD_SAVE_RECOVERY_CONTACTS, request)
+    }
+
+    /** This account's recovery contacts as saved; null when it keeps none. */
+    public suspend fun recoveryContacts(): RecoveryContacts? {
+        val reply = RecoveryContactsReply.parseFrom(call(Method.METHOD_RECOVERY_CONTACTS, recoveryContactsRequest {}))
+        return if (reply.present) RecoveryContacts(reply.threshold, reply.contactsList, reply.createdMs) else null
+    }
+
+    /** Forgets this account's recovery contacts; false when it kept none. */
+    public suspend fun deleteRecoveryContacts(): Boolean =
+        DeleteRecoveryContactsReply.parseFrom(
+            call(Method.METHOD_DELETE_RECOVERY_CONTACTS, deleteRecoveryContactsRequest {}),
+        ).existed
+
+    /** The open asks to this account as another account's recovery contact. */
+    public suspend fun recoveryAsks(): List<RecoveryAsk> =
+        RecoveryAsksReply.parseFrom(call(Method.METHOD_RECOVERY_ASKS, recoveryAsksRequest {})).asksList
+
+    /**
+     * Begins answering an ask, waits for the asking device and returns the code to compare. Approve
+     * ([recoveryAskApprove]) only when the account's owner, on a call with this user (never through the app), reads
+     * the same digits; otherwise [recoveryAskDeny].
+     */
+    public suspend fun recoveryAskBegin(id: String): RecoveryAskApproval {
+        val reply =
+            RecoveryAskBeginReply.parseFrom(call(Method.METHOD_RECOVERY_ASK_BEGIN, recoveryAskBeginRequest { this.id = id }))
+        return RecoveryAskApproval(reply.id, reply.code, reply.ownerIdentity)
+    }
+
+    /** Hands this account's share to the asking device, sealed to it and signed by this account. */
+    public suspend fun recoveryAskApprove(id: String) {
+        call(Method.METHOD_RECOVERY_ASK_APPROVE, recoveryAskApproveRequest { this.id = id })
+    }
+
+    /** Turns an ask down: it ends, and the asking device gets nothing from this account. */
+    public suspend fun recoveryAskDeny(id: String) {
+        call(Method.METHOD_RECOVERY_ASK_DENY, recoveryAskDenyRequest { this.id = id })
+    }
+
+    /**
+     * Starts getting the account [token] signs in as back from its recovery contacts, on a new device with no key.
+     * Then, for each contact the user calls: [contactRecoveryAsk], [contactRecoveryCode] (read the digits to the
+     * contact), [contactRecoveryCollect]; then [contactRecoveryFinish]. Throws NOT_FOUND when the account keeps none.
+     */
+    public suspend fun contactRecoveryStart(token: String, url: String? = null): ContactRecovery {
+        val request = contactRecoveryStartRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        val reply = ContactRecoveryStartReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_START, request))
+        return ContactRecovery(reply.session, reply.threshold, reply.contactsList)
+    }
+
+    /** Asks one [contact] (its identity key) for its share; returns the ask's id. */
+    public suspend fun contactRecoveryAsk(session: String, contact: ByteString): String {
+        val request = contactRecoveryAskRequest {
+            this.session = session
+            this.contact = contact
+        }
+        return ContactRecoveryAskReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_ASK, request)).id
+    }
+
+    /** Waits for the contact to begin answering; returns the six digits to read to it. */
+    public suspend fun contactRecoveryCode(session: String, id: String): String {
+        val request = contactRecoveryCodeRequest {
+            this.session = session
+            this.id = id
+        }
+        return ContactRecoveryCodeReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_CODE, request)).code
+    }
+
+    /** Waits for the contact's approval and keeps its share; returns how many shares this device holds. */
+    public suspend fun contactRecoveryCollect(session: String, id: String): Int {
+        val request = contactRecoveryCollectRequest {
+            this.session = session
+            this.id = id
+        }
+        return ContactRecoveryCollectReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_COLLECT, request)).collected
+    }
+
+    /**
+     * The account root key (32 bytes), rebuilt from the shares collected: keep it in the Keystore, open the client
+     * again with it, and save a new recovery code.
+     */
+    public suspend fun contactRecoveryFinish(session: String): ByteString {
+        val request = contactRecoveryFinishRequest { this.session = session }
+        return RecoverReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_FINISH, request)).accountRoot
+    }
+
+    /** Ends the asks still open and forgets the recovery. */
+    public suspend fun contactRecoveryCancel(session: String) {
+        call(Method.METHOD_CONTACT_RECOVERY_CANCEL, contactRecoveryCancelRequest { this.session = session })
     }
 
     /** This account's devices as the server lists them, oldest first, revoked ones included. */
