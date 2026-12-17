@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use teisync_blobstore::{BlobStore, FsBlobStore, check_key, fs_routes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -51,6 +52,11 @@ async fn upload_and_download_through_signed_urls() {
 
     let get = store.presign_get(key, Duration::from_secs(60)).await.unwrap();
     assert_eq!(http(&addr, "GET", &get.url, b"").await, (200, b"hello".to_vec()));
+    // The server reads it itself, too.
+    let pieces: Vec<_> = store.get(key).await.unwrap().unwrap().try_collect().await.unwrap();
+    assert_eq!(pieces.concat(), b"hello");
+    assert!(store.get("00ff/b/0011/c/abce").await.unwrap().is_none());
+    assert!(store.get("../etc/passwd").await.is_err());
     let other = get.url.replace("/c/abcd", "/c/abce");
     assert_eq!(http(&addr, "GET", &other, b"").await.0, 403, "a URL is for one key");
     assert_eq!(http(&addr, "PUT", &get.url, b"x").await.0, 403, "a GET URL can't upload");
