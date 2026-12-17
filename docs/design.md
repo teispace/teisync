@@ -1027,7 +1027,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   25 s for connections and requests to finish. All of it is configurable (`[timeouts]`, `[shutdown]`).
 - **Admin API** (`/v1/admin`, bearer token): create spaces, set members, write as the server, publish windows,
   plus list spaces and members a page at a time, export a space as JSON lines (space, members, changes up to the
-  head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
+  head, records, then an `end` line with counts; bodies in base64) or, with `?format=zip`, a readable or server
+  space as the person's readable copy (§8b; 409 for a private space), delete a space (one transaction across every
   table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
   whose deleting change is older than N days and still in the log). It also reads a series by range
   (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b) and appends a chunk to one
@@ -1432,6 +1433,21 @@ export class TeisyncEvents {
   order, and files are attached in the local space. Lines, collections and fields the schema doesn't have are
   skipped and counted; a line that doesn't fit its field's type fails the import, and the new space is deleted.
   Later additions to the format are new keys and line types, which older readers skip.
+
+  The server writes the same zip for a readable or server space
+  (`GET /v1/admin/spaces/{space}/export?tenant=…&format=zip`, audited as `space.export` with `"format": "zip"`). A
+  private space answers 409: the server can't read it, so its members export it on a device. The lines come from
+  what the server holds, through the same JSON helpers: table and append records from the materialised records (a
+  record's live fields, as a device reads them), kv entries folded from the log with the device's merge, and series
+  chunks from the log. Within a collection, records go by id. Files come from the blob store: direct ones as
+  stored, sealed ones opened with the key in their reference. Each is gathered in a work file and checked against
+  its reference (size, SHA-256, every sealed chunk) before it goes in. Those it can't get or that don't match
+  (external, objects gone or damaged) are listed in `missing_files`. Collections marked `privacy = "private"` are
+  left out and named in the manifest's `withheld`. It is the whole space, every member's records: the backend
+  decides who receives it (`Access::can_read_record` is not applied). The zip is streamed as it is written, so the
+  server holds a page of records, one series and one file chunk at a time, plus the space's kv entries, and one file
+  on disk. While the lines are written the client gets bytes at least every 15 s. A failure (the database or the
+  object store) cuts the stream short, with no manifest.
 - **Files of a local space** are staged on the device and never queued for upload. Releasing one, or deleting the
   space, deletes the staged copy unless an upload still waits for it (a synced space's file copied in) or another
   local space holds it.
@@ -1939,6 +1955,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
 | 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
 | 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
+| 2026-12-17 | §8.1, §8b: the server exports a readable or server space in the same zip (`GET /v1/admin/spaces/{space}/export?format=zip`; 409 for a private space): lines from the materialised records and the log, files from the blob store (`BlobStore::get`), `privacy = "private"` collections withheld | The person's copy of a server-readable space without a device; a device imports it like its own (#174, part 2) |
 | 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
 | 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
