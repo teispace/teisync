@@ -31,6 +31,12 @@ fields = { body = { tag = 1, type = "text" } }
 [collections.prefs]
 id = 3
 kind = "kv"
+[collections.person]
+id = 4
+[collections.person.fields]
+nick = { tag = 1, type = "text", class = "c2" }
+birth = { tag = 2, type = "text", class = "c3" }
+code = { tag = 3, type = "text", class = "c4" }
 "#;
 const NOW: u64 = 1_765_000_000_000;
 
@@ -121,6 +127,29 @@ fn kinds(events: &[Json]) -> Vec<&str> {
 
 fn pushed(changes: Vec<teisync_merge::ChangeSet>) -> Vec<Envelope> {
     changes.into_iter().map(Envelope::Plain).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sensitive_fields_stay_out_of_events() {
+    let w = World::new(Config::default()).await;
+    let alice = AccountId::new_random();
+    w.feeds(&[("values", spec(|s| s.values = vec!["*".into()])), ("bare", spec(|_| {}))]).await;
+    let member = Member { account: alice, role: ROLE_ADMIN, state: MemberState::Active };
+    let space = w.space(SpaceMode::Readable, "team", vec![member]).await;
+    let mut dev = w.device();
+    let session = w.hello(alice, &dev).await;
+    dev.write(space, |x| {
+        x.create("person", [("nick", "Sita".into()), ("birth", "1990-04-01".into()), ("code", "4821".into())])
+    })
+    .unwrap();
+    w.server.push(&session, space, pushed(dev.pending(space, 10).unwrap())).await.unwrap();
+
+    let events = w.events_of("values").await;
+    assert_eq!(events[0]["fields"], serde_json::json!({ "nick": "Sita" }));
+    assert_eq!(events[0]["fields_withheld"], serde_json::json!(["birth", "code"]));
+    let text = serde_json::to_string(&events).unwrap();
+    assert!(!text.contains("1990") && !text.contains("4821"), "{text}");
+    assert_eq!(w.events_of("bare").await[0].get("fields_withheld"), None, "no values asked for, none withheld");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

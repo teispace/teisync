@@ -163,6 +163,10 @@ async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
             } else {
                 Schema::from_toml(&text)?
             };
+            // Never store in clear what the schema says is encrypted (design §5.1).
+            if s.server_encrypts() {
+                return Err("the schema has server_encrypt fields, which this server can't encrypt yet".into());
+            }
             Some(Arc::new(s))
         }
         None => None,

@@ -110,7 +110,7 @@ id = 2
 kind = "kv"
 [collections.ride]
 id = 3
-fields = { name = { tag = 1, type = "text" } }
+fields = { name = { tag = 1, type = "text" }, gate = { tag = 2, type = "text", class = "c4" } }
 [collections.track]
 id = 4
 kind = "append"
@@ -214,7 +214,7 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
             w.kv_put("prefs", b"old", "x", None)?;
             w.append("log", vec![Value::from("opened"), Value::I64(7)])?;
             w.create("secret", [("pin", "4321".into())])?;
-            let r = w.create("ride", [("name", "Nagarkot loop".into())])?;
+            let r = w.create("ride", [("name", "Nagarkot loop".into()), ("gate", "9182-code".into())])?;
             Ok((e, torn, r))
         })
         .unwrap();
@@ -257,6 +257,7 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
     let mut data = String::new();
     std::io::Read::read_to_string(&mut zip.by_name("data.jsonl").unwrap(), &mut data).unwrap();
     assert!(!data.contains("4321"), "a private collection's values stay on the server");
+    assert!(!data.contains("9182-code") && !data.contains("gate"), "a secret field isn't exported");
 
     // A device imports it into a local space that reads the same.
     let back = c.import_space(&dest).unwrap();

@@ -11,7 +11,8 @@
 //! Collections in id order; within one, records by id (a device writes them in creation order, which the format
 //! doesn't promise), kv entries by key, series by parent and chunk. Collections marked `privacy = "private"` are left
 //! out and named by [`ExportLines::withheld`]: the server never hands out their values. Private spaces are refused
-//! (the server can't read them); the person exports those on a device.
+//! (the server can't read them); the person exports those on a device. Secret fields (`class = "c4"`) are
+//! left out, as on a device.
 //!
 //! Memory: a page of records, one series, and the space's kv entries (read from the log before any line is
 //! written, so they are whole when their collection's turn comes).
@@ -277,7 +278,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
         file: &mut (dyn FnMut(&BlobRefBytes) -> Json + Send),
     ) -> Result<Option<RecordId>, CoreError> {
         let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, PAGE).await?;
-        let fields = c.live_fields();
+        let fields: Vec<_> = c.live_fields().into_iter().filter(|f| f.may_export()).collect();
         for row in &page.records {
             let rec: Record = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
             if c.kind == CollectionKind::Append {
