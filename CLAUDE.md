@@ -62,7 +62,7 @@ push and let CI run them. Read failures with `gh run view <id> --log-failed`.
 | `crates/sim` | deterministic simulation (seeds) |
 | `server/core`, `gateway`, `auth`, `bin` | acceptance and delivery, HTTP/WebSocket, auth, the binary (admin API, config, e2e tests in `server/bin/tests`) |
 | `server/storage`, `storage-*` | storage trait + conformance suite, three backends |
-| `server/bus`, `blobstore`, `telemetry` | bus (memory, Valkey), blob store, metrics and logs |
+| `server/bus`, `blobstore`, `fieldkeys`, `telemetry` | bus (memory, Valkey), blob store, keys for server-side field encryption, metrics and logs |
 | `sdk/swift`, `sdk/kotlin` | platform packages |
 
 ## When to stop and ask on the issue
