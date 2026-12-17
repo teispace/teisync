@@ -120,6 +120,9 @@ fn check_method(method: &str) -> Result<(), CoreError> {
     if method.starts_with(PASSKEY_METHOD) {
         return Err(invalid("passkey wraps use /v1/recovery/passkeys"));
     }
+    if method == crate::contacts::CONTACTS_METHOD {
+        return Err(invalid("recovery contacts use /v1/recovery/contacts"));
+    }
     Ok(())
 }
 

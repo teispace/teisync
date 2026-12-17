@@ -17,12 +17,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
-    session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
+    SHARE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord,
@@ -59,7 +59,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_identity_changes_by_old.sql"),
     include_str!("migrations/0022_records_expired.sql"),
     include_str!("migrations/0023_share_links.sql"),
-    include_str!("migrations/0024_space_parents.sql"),
+    include_str!("migrations/0024_contact_asks.sql"),
+    include_str!("migrations/0025_space_parents.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1306,6 +1307,116 @@ impl SyncStore for PgStore {
                 "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3",
                 &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..]],
             )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ob) = (&t.as_bytes()[..], &ask.owner.as_bytes()[..]);
+        // The owner's row in account_identities orders concurrent asks of one account.
+        tx.execute("SELECT 1 FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE", &[&tb, &ob])
+            .await
+            .pg()?;
+        tx.execute(
+            "DELETE FROM contact_asks WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
+            &[&tb, &ob, &now_ms],
+        )
+        .await
+        .pg()?;
+        let open: i64 = tx
+            .query_one("SELECT COUNT(*) FROM contact_asks WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ob])
+            .await
+            .pg()?
+            .get(0);
+        if open >= i64::from(max_open) {
+            return Ok(false);
+        }
+        let l = &ask.link;
+        let n = tx
+            .execute(
+                "INSERT INTO contact_asks
+                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                &[
+                    &tb,
+                    &&l.id[..],
+                    &ob,
+                    &&ask.contact.as_bytes()[..],
+                    &&l.public[..],
+                    &&l.commitment[..],
+                    &l.created_ms,
+                    &l.expires_ms,
+                ],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        Ok(n == 1)
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks
+                     WHERE tenant_id = $1 AND (account_id = $2 OR contact_id = $2) AND expires_ms > $3
+                     ORDER BY created_ms, link_id"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::contact_ask).collect()
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3"
+                ),
+                &[&&t.as_bytes()[..], &&id[..], &now_ms],
+            )
+            .await
+            .pg()?
+            .as_ref()
+            .map(row::contact_ask)
+            .transpose()
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                &format!(
+                    "UPDATE contact_asks SET {col} = $4
+                     WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3 AND {col} IS NULL{after}"
+                ),
+                &[&&t.as_bytes()[..], &&id[..], &now_ms, &value],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute("DELETE FROM contact_asks WHERE tenant_id = $1 AND link_id = $2", &[&&t.as_bytes()[..], &&id[..]])
             .await
             .pg()?;
         Ok(n == 1)
