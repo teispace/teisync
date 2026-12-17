@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
+use crate::protect::{FieldClass, ServerEncrypt};
 use crate::rules::{DEFAULT_WRITE_ROLES, SpaceKind, Stream, SyncMode};
+use crate::visibility::{Visibility, Visible};
 
 /// A whole app schema.
 #[derive(Clone, PartialEq, Debug)]
@@ -20,6 +22,8 @@ pub struct Schema {
     pub streams: BTreeMap<String, Stream>,
     /// Space kinds that declare how they sync (kinds not listed sync in full).
     pub spaces: BTreeMap<String, SpaceKind>,
+    /// The implicit visibility streams of restricted collections (design §6.3.2), by name (`@visible/<name>`).
+    pub visible: BTreeMap<String, Visible>,
 }
 
 /// An ephemeral channel (design §6.6): messages fan out to the space's connected members and are never stored.
@@ -60,6 +64,32 @@ impl Schema {
     /// The streams that read collection `coll`.
     pub fn streams_on(&self, coll: CollectionId) -> impl Iterator<Item = &Stream> {
         self.streams.values().filter(move |s| s.collection == coll)
+    }
+
+    /// A declared stream by name (not an implicit visibility stream: those resolve per role, [`Schema::visible`]).
+    pub fn stream(&self, name: &str) -> Option<&Stream> {
+        self.streams.get(name)
+    }
+
+    /// An implicit visibility stream by name (`@visible/<collection>`).
+    pub fn visible(&self, name: &str) -> Option<&Visible> {
+        self.visible.get(name)
+    }
+
+    /// The implicit visibility stream of collection `coll`, when it is restricted.
+    pub fn visible_for(&self, coll: CollectionId) -> Option<&Visible> {
+        self.visible.values().find(|v| v.collection == coll)
+    }
+
+    /// Every stream a commit indexes into buckets: the declared ones and each role class of every visibility
+    /// stream.
+    pub fn rule_streams(&self) -> impl Iterator<Item = &Stream> {
+        self.streams.values().chain(self.visible.values().flat_map(Visible::streams))
+    }
+
+    /// Whether collection `coll` is restricted (design §6.3.2): its ops never travel in a space's log.
+    pub fn restricted(&self, coll: CollectionId) -> bool {
+        self.by_id(coll).is_some_and(Collection::restricted)
     }
 }
 
@@ -169,6 +199,15 @@ pub struct Field {
     /// Bytes fields: holds the message franking commitment (design §7.6). In a private space, a change that
     /// writes it carries the record and the commitment in its sealed header, for the server to tag.
     pub franking: bool,
+    /// How sensitive its values are (design §5.1); `None` when the schema doesn't say.
+    pub class: Option<FieldClass>,
+    /// The key the server seals its values with in readable and server spaces; `None` keeps them plain there.
+    pub server_encrypt: Option<ServerEncrypt>,
+    /// Who may read its values, within those who see the record (design §6.3.2).
+    pub visibility: Visibility,
+    /// Device-only (`local = true`): written and read like any field, never uploaded, and kept on this device
+    /// across merges (in a side table).
+    pub local: bool,
 }
 
 /// One collection.
@@ -184,6 +223,8 @@ pub struct Collection {
     pub load: Load,
     /// Whether the server may read it.
     pub privacy: Privacy,
+    /// Who may read its records, in readable and server spaces (design §6.3.2).
+    pub visibility: Visibility,
     /// The write rule's name (resolved by the rules engine).
     pub write: String,
     /// Days a deleted record of a table collection stays in Trash before the server expires it for good, in
@@ -201,6 +242,9 @@ pub struct Collection {
     /// Whether its data syncs (the default). `sync = false` keeps it on the device: its writes never enter the
     /// outbox and no server ever sees them (device settings, peripheral ids, captures).
     pub sync: bool,
+    /// The field that says whose data a record is (an account, or any id the app gives a person): the key of
+    /// `server_encrypt = "subject_key"` fields. Immutable.
+    pub subject: Option<FieldTag>,
 }
 
 /// The owner of an append collection's series.

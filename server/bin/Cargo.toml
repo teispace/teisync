@@ -18,13 +18,16 @@ path = "src/main.rs"
 [dependencies]
 axum = { workspace = true, features = ["json", "http1", "tokio", "query"] }
 base64.workspace = true
+# Only to give zip's deflate a backend (flate2 has none without a feature).
+flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+jsonwebtoken.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -43,14 +46,16 @@ teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-telemetry.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync", "fs"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
+# The export archive (design §8b).
+zip.workspace = true
 
 [dev-dependencies]
-jsonwebtoken.workspace = true
+axum = { workspace = true, features = ["http2"] }
 postcard.workspace = true
 prost.workspace = true
 standardwebhooks.workspace = true

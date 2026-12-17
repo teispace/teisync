@@ -1,0 +1,21 @@
+[package]
+name = "teisync-fieldkeys"
+description = "Keys for teisync's server-side field encryption: made, opened and destroyed outside the sync database"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+teisync-crypto.workspace = true
+teisync-foundation.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

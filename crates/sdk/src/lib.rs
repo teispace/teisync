@@ -38,6 +38,8 @@
 //! the protocol's 16 MiB are refused; [`Client::changes`] and [`Client::ephemeral`] keep at most
 //! [`EVENT_BUFFER`] events for a receiver that doesn't read (it then sees `Lagged`), and none without receivers.
 
+#[cfg(feature = "private")]
+mod contacts;
 mod driver;
 mod ephemeral;
 #[cfg(feature = "export")]
@@ -61,6 +63,8 @@ mod transport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(feature = "private")]
+pub use contacts::{AskApproval, ContactRecovery, PendingAsk, RecoveryContacts};
 pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
@@ -81,8 +85,8 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, ExportCounts, Franked, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row,
-    SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LocalSpace, PendingChange, PendingTarget,
+    PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -173,6 +177,15 @@ pub async fn account_has_keys(url: &str, token: &str) -> Result<bool, Error> {
 #[cfg(feature = "private")]
 pub async fn link_request(url: &str, token: &str) -> Result<LinkRequest, Error> {
     link::request(url, token).await
+}
+
+/// Starts getting the signed-in account's keys back from its recovery contacts (design §7.4), on a new device with
+/// no key: fetches the account's contact set from `url` with the app's `token`. Ask enough contacts
+/// ([`ContactRecovery::ask`], [`ContactRecovery::code`], [`ContactRecovery::collect`]), then
+/// [`ContactRecovery::finish`]. Fails with a 404 [`Error::Server`] when the account keeps no recovery contacts.
+#[cfg(feature = "private")]
+pub async fn contact_recovery(url: &str, token: &str) -> Result<ContactRecovery, Error> {
+    contacts::start(url, token).await
 }
 
 /// What went wrong.
@@ -669,6 +682,16 @@ impl Client {
     /// is replaced. Returns how many were copied.
     pub fn copy_to_local(&self, target: SpaceId, filter: &CopyFilter) -> Result<usize, Error> {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_to_local(target, filter)?)
+    }
+
+    /// Imports the local space `from` into the synced space `into` (guest data at sign-in, `space.import@1`): each
+    /// record merges by id and stamp, kv entries by stamp, and series chunks the target lacks are appended. The
+    /// writes sync like any other. Idempotent. Reports likely duplicates (the same values under another id) for the
+    /// app to merge or keep. A batch move is this followed by [`Client::delete_local_space`].
+    pub fn import_local(&self, from: SpaceId, into: SpaceId) -> Result<Imported, Error> {
+        let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).import_local(from, into)?;
+        self.mailbox.wrote(into);
+        Ok(out)
     }
 
     /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.
@@ -1198,6 +1221,56 @@ impl Client {
     #[cfg(feature = "private")]
     pub async fn link_requests(&self) -> Result<Vec<PendingLink>, Error> {
         self.keys()?.link_requests().await
+    }
+
+    /// Splits this account's root key among recovery contacts (design §7.4): `cards` of accounts the user trusts
+    /// (each from [`Client::card_of`]; at most 8), any `threshold` of whom (at least 2) give the key back to a new
+    /// device of this account when every device and the recovery code are lost; fewer learn nothing. Each share is
+    /// sealed to its contact, and the server keeps the set and opens none. Replaces the contacts saved before.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn save_recovery_contacts(&self, cards: &[keys::AccountCard], threshold: u8) -> Result<(), Error> {
+        self.keys()?.save_recovery_contacts(cards, threshold).await
+    }
+
+    /// This account's recovery contacts, as saved; `None` when it keeps none. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn recovery_contacts(&self) -> Result<Option<RecoveryContacts>, Error> {
+        self.keys()?.recovery_contacts().await
+    }
+
+    /// Forgets this account's recovery contacts; `false` when it kept none. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn delete_recovery_contacts(&self) -> Result<bool, Error> {
+        self.keys()?.delete_recovery_contacts().await
+    }
+
+    /// The open asks to this account as another account's recovery contact.
+    #[cfg(feature = "private")]
+    pub async fn recovery_asks(&self) -> Result<Vec<PendingAsk>, Error> {
+        self.keys()?.recovery_asks().await
+    }
+
+    /// Begins answering an ask ([`Client::recovery_asks`]): waits for the asking device, then returns the six
+    /// digits. Approve ([`Client::recovery_ask_approve`]) only when the account's owner, on a call with this user
+    /// (never through the app), reads the same digits from their new device; otherwise deny it. Fails with a 409
+    /// when this account began answering it already.
+    #[cfg(feature = "private")]
+    pub async fn recovery_ask_begin(&self, id: &str) -> Result<AskApproval, Error> {
+        self.keys()?.recovery_ask_begin(id).await
+    }
+
+    /// Hands this account's share to the asking device, sealed to it and signed by this account, after the user
+    /// confirmed the codes match.
+    #[cfg(feature = "private")]
+    pub async fn recovery_ask_approve(&self, approval: &AskApproval) -> Result<(), Error> {
+        self.keys()?.recovery_ask_approve(approval).await
+    }
+
+    /// Turns an ask down: it ends, and the asking device gets nothing from this account.
+    #[cfg(feature = "private")]
+    pub async fn recovery_ask_deny(&self, id: &str) -> Result<(), Error> {
+        self.keys()?.recovery_ask_deny(id).await
     }
 
     /// Begins answering a link request: `request` is its id from [`Client::link_requests`], or the payload scanned

@@ -60,6 +60,8 @@ public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
+/// An ask to this account as another account's recovery contact.
+public typealias RecoveryAsk = Teisync_Client_V1_RecoveryAsk
 /// One of this account's devices (`revokedMs` set once revoked).
 public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 /// A series read: the points of each chunk in the range (`parts`), and `more` when the limit cut it short.
@@ -974,6 +976,121 @@ public final class TeisyncClient: @unchecked Sendable {
         req.url = url ?? ""
         let reply: Teisync_Client_V1_AccountHasKeysReply = try await call(.accountHasKeys, req)
         return reply.keys
+    }
+
+    // MARK: Recovery contacts
+
+    /// Splits this account's root key among recovery contacts: the `cards` of 2 to 8 accounts the user trusts
+    /// (`accountCard(of:)`), any `threshold` of whom (at least 2) give the key back to a new device of this account
+    /// when every device and the recovery code are lost; fewer learn nothing. Replaces the contacts saved before.
+    public func saveRecoveryContacts(cards: [Data], threshold: UInt32) async throws {
+        var req = Teisync_Client_V1_SaveRecoveryContactsRequest()
+        req.cards = cards
+        req.threshold = threshold
+        let _: Teisync_Client_V1_SaveRecoveryContactsReply = try await call(.saveRecoveryContacts, req)
+    }
+
+    /// This account's recovery contacts as saved: how many give the key back, and the contacts' identity keys; nil
+    /// when it keeps none.
+    public func recoveryContacts() async throws -> (threshold: UInt32, contacts: [Data], createdMs: UInt64)? {
+        let reply: Teisync_Client_V1_RecoveryContactsReply =
+            try await call(.recoveryContacts, Teisync_Client_V1_RecoveryContactsRequest())
+        return reply.present ? (reply.threshold, reply.contacts, reply.createdMs) : nil
+    }
+
+    /// Forgets this account's recovery contacts; false when it kept none.
+    @discardableResult
+    public func deleteRecoveryContacts() async throws -> Bool {
+        let reply: Teisync_Client_V1_DeleteRecoveryContactsReply =
+            try await call(.deleteRecoveryContacts, Teisync_Client_V1_DeleteRecoveryContactsRequest())
+        return reply.existed
+    }
+
+    /// The open asks to this account as another account's recovery contact.
+    public func recoveryAsks() async throws -> [RecoveryAsk] {
+        let reply: Teisync_Client_V1_RecoveryAsksReply =
+            try await call(.recoveryAsks, Teisync_Client_V1_RecoveryAsksRequest())
+        return reply.asks
+    }
+
+    /// Begins answering an ask, waits for the asking device and returns the code to compare. Approve
+    /// (`recoveryAskApprove(id:)`) only when the account's owner, on a call with this user (never through the app),
+    /// reads the same digits; otherwise `recoveryAskDeny(id:)`.
+    public func recoveryAskBegin(id: String) async throws -> (id: String, code: String, owner: Data) {
+        var req = Teisync_Client_V1_RecoveryAskBeginRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_RecoveryAskBeginReply = try await call(.recoveryAskBegin, req)
+        return (reply.id, reply.code, reply.ownerIdentity)
+    }
+
+    /// Hands this account's share to the asking device, sealed to it and signed by this account.
+    public func recoveryAskApprove(id: String) async throws {
+        var req = Teisync_Client_V1_RecoveryAskApproveRequest()
+        req.id = id
+        let _: Teisync_Client_V1_RecoveryAskApproveReply = try await call(.recoveryAskApprove, req)
+    }
+
+    /// Turns an ask down: it ends, and the asking device gets nothing from this account.
+    public func recoveryAskDeny(id: String) async throws {
+        var req = Teisync_Client_V1_RecoveryAskDenyRequest()
+        req.id = id
+        let _: Teisync_Client_V1_RecoveryAskDenyReply = try await call(.recoveryAskDeny, req)
+    }
+
+    /// Starts getting the account `token` signs in as back from its recovery contacts, on a new device with no key.
+    /// Returns the recovery's session, how many contacts must answer, and the contacts' identity keys. Then, for each
+    /// contact the user calls: `contactRecoveryAsk`, `contactRecoveryCode` (read the digits to the contact),
+    /// `contactRecoveryCollect`; then `contactRecoveryFinish`. Throws `.notFound` when the account keeps none.
+    public func contactRecoveryStart(token: String, url: String? = nil) async throws -> (session: String, threshold: UInt32, contacts: [Data]) {
+        var req = Teisync_Client_V1_ContactRecoveryStartRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_ContactRecoveryStartReply = try await call(.contactRecoveryStart, req)
+        return (reply.session, reply.threshold, reply.contacts)
+    }
+
+    /// Asks one contact (its identity key) for its share; returns the ask's id.
+    public func contactRecoveryAsk(session: String, contact: Data) async throws -> String {
+        var req = Teisync_Client_V1_ContactRecoveryAskRequest()
+        req.session = session
+        req.contact = contact
+        let reply: Teisync_Client_V1_ContactRecoveryAskReply = try await call(.contactRecoveryAsk, req)
+        return reply.id
+    }
+
+    /// Waits for the contact to begin answering; returns the six digits to read to it.
+    public func contactRecoveryCode(session: String, id: String) async throws -> String {
+        var req = Teisync_Client_V1_ContactRecoveryCodeRequest()
+        req.session = session
+        req.id = id
+        let reply: Teisync_Client_V1_ContactRecoveryCodeReply = try await call(.contactRecoveryCode, req)
+        return reply.code
+    }
+
+    /// Waits for the contact's approval and keeps its share; returns how many shares this device holds.
+    @discardableResult
+    public func contactRecoveryCollect(session: String, id: String) async throws -> UInt32 {
+        var req = Teisync_Client_V1_ContactRecoveryCollectRequest()
+        req.session = session
+        req.id = id
+        let reply: Teisync_Client_V1_ContactRecoveryCollectReply = try await call(.contactRecoveryCollect, req)
+        return reply.collected
+    }
+
+    /// The account root key (32 bytes), rebuilt from the shares collected: keep it in the Keychain, open the client
+    /// again with it, and save a new recovery code.
+    public func contactRecoveryFinish(session: String) async throws -> Data {
+        var req = Teisync_Client_V1_ContactRecoveryFinishRequest()
+        req.session = session
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.contactRecoveryFinish, req)
+        return reply.accountRoot
+    }
+
+    /// Ends the asks still open and forgets the recovery.
+    public func contactRecoveryCancel(session: String) async throws {
+        var req = Teisync_Client_V1_ContactRecoveryCancelRequest()
+        req.session = session
+        let _: Teisync_Client_V1_ContactRecoveryCancelReply = try await call(.contactRecoveryCancel, req)
     }
 
     // MARK: Devices
