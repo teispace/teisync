@@ -29,10 +29,11 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -2531,6 +2532,32 @@ impl SyncStore for MyStore {
             .map(|r| Ok((get::<String>(r, 0)?, get::<i16>(r, 1)?, get::<i64>(r, 2)? as u64, get(r, 3)?)))
             .collect::<Result<Vec<_>, StoreError>>()?;
         Ok(feed_stats(rows))
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        let mut c = self.conn().await?;
+        // MySQL caches these figures for a day by default; this connection asks InnoDB for fresh ones. They are
+        // estimates from its statistics: nothing here reads a table.
+        c.query_drop("SET SESSION information_schema_stats_expiry = 0").await.my()?;
+        let tables: Vec<Row> = c
+            .query(
+                "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = DATABASE()",
+            )
+            .await
+            .my()?;
+        let _ = c.query_drop("SET SESSION information_schema_stats_expiry = DEFAULT").await;
+        let mut db = 0u64;
+        let mut rows = Vec::with_capacity(SIZED_TABLES.len());
+        for r in &tables {
+            let name: String = get(r, 0)?;
+            let n: Option<u64> = get(r, 1)?;
+            let bytes: Option<u64> = get(r, 2)?;
+            let bytes = bytes.unwrap_or(0);
+            db = db.saturating_add(bytes);
+            rows.push((name, n.unwrap_or(0), bytes));
+        }
+        Ok(storage_size(db, rows))
     }
 
     async fn bucket_page(

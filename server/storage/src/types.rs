@@ -523,6 +523,41 @@ pub struct FeedStats {
     pub oldest_pending_ms: Option<i64>,
 }
 
+/// How big one of the [`SIZED_TABLES`](crate::SIZED_TABLES) is.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TableSize {
+    /// The table.
+    pub table: &'static str,
+    /// Its rows: counted on SQLite, the statistics' estimate on Postgres and MySQL.
+    pub rows: u64,
+    /// Its bytes on disk, indexes included.
+    pub bytes: u64,
+}
+
+/// How big the database is, for the storage-growth metrics: what the backend can tell cheaply, from its catalog
+/// and statistics rather than by reading the tables.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct StorageSize {
+    /// The whole database on disk: every table and index (on SQLite, the main file).
+    pub database_bytes: u64,
+    /// Each of the [`SIZED_TABLES`](crate::SIZED_TABLES), in that order.
+    pub tables: Vec<TableSize>,
+}
+
+/// Builds a [`StorageSize`] from `(table, rows, bytes)` rows in any order: every one of the
+/// [`SIZED_TABLES`](crate::SIZED_TABLES) once, in order, zero when no row names it; other tables are ignored.
+pub fn storage_size(database_bytes: u64, rows: impl IntoIterator<Item = (String, u64, u64)>) -> StorageSize {
+    let mut tables: Vec<TableSize> =
+        crate::SIZED_TABLES.iter().map(|&table| TableSize { table, ..TableSize::default() }).collect();
+    for (name, n, bytes) in rows {
+        if let Some(t) = tables.iter_mut().find(|t| t.table == name) {
+            t.rows = n;
+            t.bytes = bytes;
+        }
+    }
+    StorageSize { database_bytes, tables }
+}
+
 /// Everything one space write commits, in one transaction.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct CommitBatch {

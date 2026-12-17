@@ -893,9 +893,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
-  sent to clients by kind, HTTP requests by route template, and file transfers. Each connection logs inside a
-  `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when sane, echoed
-  back). Logs are text or JSON lines.
+  sent to clients by kind, HTTP requests by route template, file transfers, and the database's size (sampled
+  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite). Each connection
+  logs inside a `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when
+  sane, echoed back). Logs are text or JSON lines. What logs and spans may carry goes by field class (security model
+  §6.9).
 - **Timeouts and shutdown:** a sync connection must say `Hello` within 10 s and is closed after 90 s with nothing
   from the device; an HTTP API request has 30 s; a TCP connection with no bytes either way closes after 120 s. On
   SIGTERM the server reports not ready, optionally waits for load balancers, stops accepting, sends every device
@@ -1815,4 +1817,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
 | 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
+| 2026-12-17 | §8.1, §8.2: `SyncStore::storage_size` (the database's bytes, and rows and bytes of the tables that grow with use) sampled into `teisync_storage_*` gauges; field classes for logs, metrics and spans | Dashboards must show storage growth, and what may reach a log store or a collector must be written down and tested (#193) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
