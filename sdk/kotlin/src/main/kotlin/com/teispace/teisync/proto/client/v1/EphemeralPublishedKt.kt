@@ -103,6 +103,45 @@ public object EphemeralPublishedKt {
 
     public val EphemeralPublishedKt.Dsl.errorOrNull: com.teispace.teisync.proto.client.v1.Error?
       get() = _builder.errorOrNull
+
+    /**
+     * ```
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * ```
+     *
+     * `optional uint32 watchers = 3;`
+     */
+    public var watchers: kotlin.Int
+      @kotlin.jvm.JvmName("getWatchers")
+        get() = _builder.watchers
+      @kotlin.jvm.JvmName("setWatchers")
+        set(value) {
+        _builder.watchers = value
+      }
+    /**
+     * ```
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * ```
+     *
+     * `optional uint32 watchers = 3;`
+     */
+    public fun clearWatchers() {
+      _builder.clearWatchers()
+    }
+    /**
+     * ```
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * ```
+     *
+     * `optional uint32 watchers = 3;`
+     * @return Whether the watchers field is set.
+     */
+    public fun hasWatchers(): kotlin.Boolean {
+      return _builder.hasWatchers()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.EphemeralPublished.copy(block: `com.teispace.teisync.proto.client.v1`.EphemeralPublishedKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.EphemeralPublished =

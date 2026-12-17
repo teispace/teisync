@@ -260,6 +260,7 @@ pub(crate) fn ephemeral(e: teisync::Ephemeral) -> pb::Ephemeral {
 
 /// What the server did with one ephemeral message sent over HTTP, for the wire.
 pub(crate) fn published(p: teisync::Published) -> pb::EphemeralPublished {
+    let watchers = p.watchers;
     let (delivery, error) = match p.delivery {
         teisync::Delivery::Sent => (pb::EphemeralDelivery::Sent, None),
         teisync::Delivery::Superseded => (pb::EphemeralDelivery::Superseded, None),
@@ -269,7 +270,7 @@ pub(crate) fn published(p: teisync::Published) -> pb::EphemeralPublished {
         }
         _ => (pb::EphemeralDelivery::Unspecified, None),
     };
-    pb::EphemeralPublished { delivery: delivery.into(), error }
+    pb::EphemeralPublished { delivery: delivery.into(), error, watchers }
 }
 
 /// A space grant for the wire.

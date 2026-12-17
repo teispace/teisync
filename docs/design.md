@@ -287,7 +287,8 @@ range, so the server tells a too-old client to update rather than letting it cor
 | S→C | `Window` | feed: `list_version`, ordered ids, existence filter |
 | C→S | `Fetch` | on-demand records, older pages |
 | both | `KeyEvent` | membership and key epochs (opaque to the server in private spaces) |
-| both | `Ephemeral` | presence, typing, live location; sealed in private spaces; never stored |
+| both | `Ephemeral` | presence, typing, live location; sealed in private spaces; never stored; S→C `watchers` to a sender |
+| C→S | `Watch` / `Unwatch` | this device shows an ephemeral channel (a map that is open), or no longer does |
 | S→C | `Poke` | "space S has reached seq N" (also the silent-push payload) |
 | both | `Ping` / `Pong` | keepalive (30 s; dropped at 75 s), token expiry countdown |
 | C→S | `Refresh` | new token on the open socket |
@@ -460,6 +461,20 @@ connected members and are never stored, logged or replayed: a device that is off
   presence by account and device, so another account naming a device's id can't replace its presence. Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
   (a later one in the batch is on the same channel), `dropped` (over the rate) or `refused` with `kind` and
   `error`, checked as on a socket. No "left" message follows an HTTP sender: its presence lapses at its TTL.
+- **Watchers** (the battery saver: a phone posts its location less often while nobody looks):
+  `Client::watch(space, channel)` returns a guard; while one is held the device tells the server `Watch` on every
+  connection (`Unwatch` when the last guard goes; C ABI 221 and 222, counted per call). The server checks the
+  channel is declared and the account an active member (a watch refused for want of membership is tried again for a
+  minute, so one sent just after an invite is accepted counts), and keeps `device/connection` in the bus's watcher
+  set for the channel (`Bus::watch`: a Valkey sorted set scored by expiry, or memory on one node), refreshed every
+  2 s and lapsing after 5 s; it leaves the set when the connection closes or the member is removed. Devices count
+  once however many connections they watch from. A connection that spoke on a channel in the last 5 minutes hears
+  how many *other* devices watch it when it first speaks there and whenever the count changes (checked every 2 s),
+  as an `Ephemeral` with `watchers` set, the receiving device's own id and no payload, so an older device drops it
+  as its own. A connection watches, and hears counts for, at most 64 channels. The HTTP answer carries `watchers`
+  per message. The device keeps the last count, `Client::watchers(space, channel)` (C ABI 223), from the connection
+  while live and from HTTP answers otherwise, and forgets it when the connection drops; it reaches a sender on a
+  connection within 5 s, and one in the background with its next post.
 - **Receive:** `Client::ephemeral()` streams other devices' messages (a device never hears itself);
   `Client::presence(space, channel)` gives each device's latest unexpired message. Presence clears when the
   connection drops, since it can no longer be kept current.
@@ -1826,4 +1841,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
+| 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

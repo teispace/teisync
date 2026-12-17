@@ -61,7 +61,7 @@ mod transport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published};
+pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
@@ -363,6 +363,8 @@ pub(crate) enum Cmd {
     Unsubscribed(u64),
     #[cfg_attr(not(feature = "private"), allow(dead_code))]
     KeysChanged,
+    Watch(SpaceId, String),
+    Unwatch(SpaceId, String),
 }
 
 /// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
@@ -419,6 +421,7 @@ pub struct Client {
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
+    watches: ephemeral::Watches,
     clock: ephemeral::Now,
     #[cfg(feature = "files")]
     files: Option<Arc<files::Files>>,
@@ -510,6 +513,7 @@ impl Client {
             Some(url) => Some(Arc::new(ephemeral::Http::new(url, &config.token)?)),
             None => None,
         };
+        let watches = ephemeral::Watches::new(&cmds);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
@@ -519,6 +523,7 @@ impl Client {
             status,
             changes,
             ephemeral: eph_tx,
+            watches,
             presence,
             clock: ephemeral::Now(config.clock.clone()),
             #[cfg(feature = "files")]
@@ -731,7 +736,7 @@ impl Client {
         use teisync_client::Keyring;
         let http = self.http.clone().ok_or(Error::NotConfigured("ephemeral messages over HTTP need Config::server"))?;
         let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
-        let out = messages
+        let out: Vec<_> = messages
             .into_iter()
             .map(|m| {
                 let payload = ephemeral::encode(m.value.clone());
@@ -749,7 +754,33 @@ impl Client {
                 (m, payload)
             })
             .collect();
-        http.post(out).await
+        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _)| (m.space, m.channel.clone())).collect();
+        let results = http.post(out).await?;
+        // While live the connection says when a count changes; an answer here would only go stale under it.
+        if *self.status.borrow() != SyncStatus::Live {
+            for ((space, channel), p) in keys.into_iter().zip(&results) {
+                if let Some(n) = p.watchers {
+                    self.presence.told(space, channel, n);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Watches an ephemeral channel while the guard is held (a map that is open): the devices sending on it learn
+    /// someone watches, through [`Client::watchers`] on theirs, and can send more often. Told to the server now and
+    /// on every connection; dropping the last guard for the channel stops. Watching doesn't change what this device
+    /// hears: that is [`Client::ephemeral`] and [`Client::presence`].
+    pub fn watch(&self, space: SpaceId, channel: &str) -> Watching {
+        self.watches.hold(space, channel)
+    }
+
+    /// How many other devices watch `channel` in `space` ([`Client::watch`]), as the server last told this device
+    /// after it sent there: on the connection while live (a change arrives within a few seconds), else in
+    /// [`Client::send_ephemeral_http`]'s answers; `None` before that, and again when the connection drops. Lets a
+    /// phone send its location less often while nobody looks.
+    pub fn watchers(&self, space: SpaceId, channel: &str) -> Option<u32> {
+        self.presence.watchers(space, channel)
     }
 
     /// Other devices' ephemeral messages as they arrive (a `None` value: that device left). A receiver more than
