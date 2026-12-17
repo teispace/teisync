@@ -135,6 +135,7 @@ struct RawField {
     server_encrypt: Option<ServerEncrypt>,
     #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
     local: bool,
 }
 
