@@ -18,7 +18,8 @@ use mysql_async::{
     IsolationLevel, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, Transaction, TxOpts, Value,
 };
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
+    SpaceId, TenantId,
 };
 use teisync_storage::row::{
     self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
@@ -32,7 +33,7 @@ use teisync_storage::{
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -56,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0017_identity_changes_by_old.sql"),
     include_str!("migrations/0018_records_expired.sql"),
     include_str!("migrations/0019_share_links.sql"),
+    include_str!("migrations/0023_field_keys.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -2250,6 +2252,62 @@ impl SyncStore for MyStore {
             .my()?;
         #[allow(clippy::cast_sign_loss)]
         Ok(n.unwrap_or(0) as u64)
+    }
+
+    async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
+        let (kind, scope) = name.scope.to_parts();
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "INSERT IGNORE INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            (b(name.tenant.as_bytes()), int(kind), b(&scope), int(name.generation), b(&wrapped), int(now_ms)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() == 1)
+    }
+
+    async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
+        let (kind, scope) = scope.to_parts();
+        let sql = format!(
+            "SELECT {} FROM field_keys WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ? ORDER BY generation",
+            row::FIELD_KEY_COLUMNS
+        );
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c.exec(sql, (b(t.as_bytes()), int(kind), b(&scope))).await.my()?;
+        rows.iter().map(row::field_key).collect()
+    }
+
+    async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
+        let (kind, scope) = scope.to_parts();
+        let (tb, kind, scope) = (b(t.as_bytes()), int(kind), b(&scope));
+        let mut tx = self.write_tx().await?;
+        // Waits for a server making the first key right now, so the update below sees it.
+        tx.exec_drop(
+            "INSERT IGNORE INTO field_keys
+                 (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
+             VALUES (?, ?, ?, 1, '', ?, ?)",
+            (tb.clone(), kind.clone(), scope.clone(), int(now_ms), int(now_ms)),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            "UPDATE field_keys SET wrapped = '', shredded_ms = ?
+             WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ? AND shredded_ms = 0",
+            (int(now_ms), tb.clone(), kind.clone(), scope.clone()),
+        )
+        .await
+        .my()?;
+        let rows: Vec<Row> = tx
+            .exec(
+                "SELECT generation FROM field_keys WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ?
+                 ORDER BY generation",
+                (tb, kind, scope),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
     }
 
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
