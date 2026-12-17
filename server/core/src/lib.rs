@@ -930,7 +930,7 @@ impl<S: SyncStore> Server<S> {
             accounts,
             class: req.class,
             collapse_key: req.collapse_key,
-            sealed: json::hex(&req.sealed),
+            sealed: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &req.sealed),
             disclosed: req.disclosed,
             created_ms: now_ms,
             done: Vec::new(),

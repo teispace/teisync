@@ -3985,6 +3985,7 @@ dependencies = [
 name = "teisync-server-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "postcard",
  "serde",
  "serde_json",
