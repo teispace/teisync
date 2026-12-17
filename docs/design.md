@@ -237,6 +237,8 @@ kind = "kv"
 
 [spaces.team]               # a space kind; sync = "rules": devices hold only what their streams select (§6.3.1)
 sync = "rules"
+write_roles = [1, 2]        # member roles that write its spaces (default admin and writer); in private spaces the
+                            # server and members' devices both check it (§7.3)
 
 [streams.my_open_notes]     # a sync rule: compiled into shared buckets on the server
 collection = "note"
@@ -659,7 +661,9 @@ signed.
   another commits it) without MLS: the log entry is the proposal, the rotation the commit. An admin's `Remove`
   leaves the same wait until its rotation, which the admin posts in the same batch. A space keeps an admin: an
   admin hands the role over with `SetRole`, the last admin can't leave or step down while others remain, and the
-  last member deletes the space instead of leaving. **Deleting** is an admin's `Delete`, the log's last entry
+  last member deletes the space instead of leaving. A `SetRole` that takes writing away (from a role in the space
+  kind's `write_roles` to one outside them) comes with a `Rotate` in the same batch, as a removal does (below).
+  **Deleting** is an admin's `Delete`, the log's last entry
   (nothing applies after it), posted to `POST /v1/spaces/{id}/delete`: the server replays the log, appends the
   entry and sends it to the members' connections, then erases the space (records, changes, key log, members,
   windows, file references; files go to garbage collection) and has open connections leave it. A retry with the
@@ -704,6 +708,20 @@ signed.
   readable, unless writes made while it was private wait: those never go up plain and stay until the app discards
   them. `Client::private_state` is the progress, a query: not opened, waiting, private, or failed (the server keeps
   the space readable; the account isn't its admin and no log exists; the handshake didn't list the space).
+- **Write rights on devices** (#246). The server checks a sealed change's author may write; a server that colludes
+  with someone who may not would deliver it anyway, so members' devices check too, with no change to the envelope.
+  A device opens a change sealed under epoch E only if the account that certified its device (kept beside the
+  device's signing key) held a role in the space kind's `write_roles` (schema §5, default admin and writer) at some
+  entry of the log from E's `Rotate` on, following `Repin` to the account's new identity (`Log::held_since`). A
+  server took the change while its author could write, in epoch E or a later one, so this never refuses valid
+  history. A change that fails is quarantined like one without its key, and opens if the device's log was behind
+  (a promotion it hadn't seen). A removal and a demotion each start a new epoch, so a removed or demoted member
+  can only add changes under epochs in which it could still write, and a reader none while it stays one (once
+  promoted, under any epoch up to the promotion's: its device may still seal with an older key). A revoked device
+  whose account stays a writer is bounded the same way: it lacks the keys of epochs after the revocation. The
+  server refuses changes from roles outside `write_roles` in private spaces up front, so it and devices agree.
+  Limits: the kind a device checks against is the one the server lists at the handshake; a device certified
+  before devices kept the certifying account is checked as before, on its certificate alone.
 - **On the device** the keyring lives in the local database: epoch keys and device seeds sealed under the AVK, the
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
@@ -1688,4 +1706,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.1, §9b: the admin API appends a chunk to a series (`POST /v1/admin/spaces/{space}/series/{collection}/{parent}`), numbered after the series' last, as the server; readable and server spaces; audited as `series.append` | An app's backend seeds tracks for demo and review accounts; private spaces are seeded on the device (#122) |
 | 2026-12-17 | §8b: the store is keyed on open: `Store::open_keyed`, `Config::store_key`, `OpenRequest.store_key` (11), Swift and Kotlin `storeKey`; fails closed without a codec | Apps keep the store encrypted at rest without a SQLite auto extension (#217) |
 | 2026-12-17 | §7.3: `Client::open_private_space` starts the key log of a space the server already made private (a private personal space), resumed across restarts; `Client::private_state` reports its progress; no mode migration | Apps write into a private personal space before the first connection (#139) |
+| 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -165,6 +165,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 |---|---|---|---|
 | Server reads content | I | XChaCha20-Poly1305 under epoch keys; the header is AAD | `sealed.rs` |
 | Server or member forges a change as another device | S/T | Ed25519 by the device's DSK over header, nonce and ciphertext; the DSK is certified by the account identity; devices check the certificate's account is a member | `sealed.rs` `open`; `keys.rs` `check` (`KeyPayload::Device`) |
+| Server delivers a change from an account that may not write (a reader, a removed or demoted member) | E | Devices open a sealed change only if the certifying account held a role in the space kind's `write_roles` from the change's epoch on; removals and demotions start a new epoch. Bounded, not closed, for removed members and revoked devices (R1) | `seal.rs` `open`; `keys.rs` `may_write`; `membership.rs` `held_since` |
 | Server changes the header (space, device, time) | T | The header is AAD and signed; devices also check the body agrees with the header, the series index and the franking slot | `crates/client/src/seal.rs` `open` |
 | Server adds a member to a private space | E | Membership is a hash-chained log signed by admins. The server's member table controls delivery only; an account the log doesn't name gets no epoch key | `membership.rs` |
 | Server rolls back or forks the key log | T | Hash chain and indexes. A fork shows as a conflict on devices that saw the other branch. It is not detected across devices that never compare (R3) | `membership.rs` |
@@ -229,15 +230,24 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 
 Known gaps, in rough order of weight. Each is either accepted by design or tracked.
 
-- **R1. Write rights in private spaces are server-enforced.**
-  - Devices check that a sealed change is signed by a certified device of an account that is in the log. They do
-    not check that the account is still a member, or that its role may write.
-  - A malicious server that colludes with a removed member, a reader, or a revoked device could deliver changes
-    that member's devices accept. The change has to be sealed with an epoch key the attacker held.
-  - Closing this means checking authorship against the membership at the change's position in the space's log.
-  - Tracked in #246.
+- **R1. Write rights in private spaces are bounded by epoch on devices.**
+  - Devices open a sealed change under epoch E only if the account that certified its device held a writing role
+    (the space kind's `write_roles`) at some point of the log from E's start on (#246). A reader's changes never
+    open while it stays a reader. Promoted later, it could have a colluding server deliver changes it sealed as a
+    reader under earlier epochs: a promoted writer's device may still seal with an older epoch's key, so devices
+    can't refuse those without refusing valid history.
+  - A sealed change carries its epoch, not a position in the key log, and the server orders both logs. So a removed
+    or demoted member, with a colluding server, can still add changes under the epochs in which it could write: they
+    look the same as ones it wrote then. A removal and a demotion each start a new epoch, which ends that window.
+  - The space kind a device checks against is the one the server lists at the handshake: an app whose kinds give
+    different roles the right to write trusts the server for which kind a space is.
+  - A device certified before devices kept the certifying account (stores from before #246) is checked on its
+    certificate alone, as before.
+  - Closing the rest needs an ordering the server can't fake (server-signed acceptances checked against key
+    transparency, with R3).
 - **R2. A device whose account box moved can still sign.** A revoked device's certificate stays valid inside each
-  space. With an old epoch key and a colluding server, it falls under R1.
+  space while its account is a writer. It holds no key of an epoch started after the revocation, so it falls under
+  R1's bound: with a colluding server it can add changes only under epochs from before.
 - **R3. No key transparency.** A server can show different devices different key logs, or different account cards.
   Devices detect a fork only when they meet both branches. Key transparency (AKD-style) is planned (research
   §1, "server adds a fake device").

@@ -11,7 +11,7 @@ use teisync_foundation::Value;
 use crate::model::{
     Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
 };
-use crate::rules::{Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
+use crate::rules::{DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
 
 /// Why a schema was refused. Every message names the collection and field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -308,6 +308,8 @@ impl Schema {
 struct RawSpace {
     #[serde(default)]
     sync: Option<String>,
+    #[serde(default)]
+    write_roles: Option<Vec<u16>>,
 }
 
 #[derive(Deserialize)]
@@ -347,7 +349,14 @@ fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, 
             Some("rules") => SyncMode::Rules,
             Some(m) => return Err(bad(format!("space kind `{name}`: unknown sync `{m}` (full, rules)"))),
         };
-        out.insert(name.clone(), SpaceKind { name: name.clone(), sync });
+        let write_roles = match &rs.write_roles {
+            None => DEFAULT_WRITE_ROLES.to_vec(),
+            Some(r) if r.is_empty() => {
+                return Err(bad(format!("space kind `{name}`: write_roles needs at least one role")));
+            }
+            Some(r) => r.iter().copied().collect::<BTreeSet<u16>>().into_iter().collect(),
+        };
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles });
     }
     Ok(out)
 }
@@ -805,6 +814,18 @@ colour="red""#,
                      kind = \"append\"\nparent = \"ride\"";
         assert!(Schema::from_toml(mixed).is_err());
         assert!(Schema::from_toml(&format!("{mixed}\nsync = false")).is_ok());
+    }
+
+    #[test]
+    fn space_kinds_say_which_roles_write() {
+        let s = Schema::from_toml(
+            "version = 1\n[spaces.workshop]\nwrite_roles = [4, 1, 4]\n[spaces.team]\nsync = \"rules\"",
+        )
+        .unwrap();
+        assert_eq!(s.write_roles("workshop"), [1, 4], "sorted, once each");
+        assert_eq!(s.write_roles("team"), DEFAULT_WRITE_ROLES, "declared without them: admins and writers");
+        assert_eq!(s.write_roles("undeclared"), [1, 2]);
+        assert!(Schema::from_toml("version = 1\n[spaces.closed]\nwrite_roles = []").is_err(), "nobody writes");
     }
 
     #[test]

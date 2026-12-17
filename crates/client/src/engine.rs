@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -555,22 +555,38 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// The handshake's answer: the account's spaces, then pushes and subscriptions go out.
+    fn welcome(
+        &mut self,
+        store: &mut Store,
+        server_ms: u64,
+        account: AccountId,
+        spaces: &[SpaceGrant],
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        store.set_server_time(server_ms);
+        store.set_grants(account, spaces)?;
+        self.keyring.granted(store, spaces)?;
+        // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
+        // refused under the old answer are tried again.
+        self.reopen_quarantined(store)?;
+        self.conn = Conn::Live;
+        self.failures = 0;
+        self.spaces.extend(spaces.iter().map(|g| g.space));
+        let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        for s in spaces {
+            self.push_next(store, s, out)?;
+        }
+        for sub in store.subscriptions()? {
+            out.push(Action::Send(self.subscribe_msg(sub)));
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, account, spaces } => {
-                store.set_server_time(server_ms);
-                store.set_grants(account, &spaces)?;
-                self.keyring.granted(store, &spaces)?;
-                self.conn = Conn::Live;
-                self.failures = 0;
-                self.spaces.extend(spaces.iter().map(|g| g.space));
-                let spaces: Vec<_> = self.spaces.iter().copied().collect();
-                for s in spaces {
-                    self.push_next(store, s, out)?;
-                }
-                for sub in store.subscriptions()? {
-                    out.push(Action::Send(self.subscribe_msg(sub)));
-                }
+                self.welcome(store, server_ms, account, &spaces, out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
@@ -628,7 +644,9 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let (opened, held, franked) = self.open_run(space, changes.into_iter().filter(|(s, _)| *s > have));
+                    let writers = store.write_roles(space)?;
+                    let (opened, held, franked) =
+                        self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
                     store.apply_remote_quarantining(space, &opened, &held)?;
                     store.put_franking(space, &franked)?;
                     self.pulling.remove(&space);
@@ -667,6 +685,7 @@ impl SyncEngine {
     fn open_run(
         &self,
         space: SpaceId,
+        write_roles: &[u16],
         changes: impl Iterator<Item = (Seq, Envelope)>,
     ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
         let keys = self.keyring.as_ref();
@@ -675,7 +694,7 @@ impl SyncEngine {
         for (seq, env) in changes {
             let res = match env {
                 Envelope::Plain(cs) if !private => Ok((cs, None)),
-                env => open(space, &env, keys).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
+                env => open(space, &env, keys, write_roles).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
             };
             match res {
                 Ok((cs, f)) => {
@@ -698,9 +717,14 @@ impl SyncEngine {
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
         type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
         let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
+        let mut writers: BTreeMap<SpaceId, Vec<u16>> = BTreeMap::new();
         for q in store.quarantined()? {
+            let roles = match writers.entry(q.space) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(store.write_roles(q.space)?),
+            };
             if let Ok(env) = Envelope::from_bytes(&q.body)
-                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref())
+                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), roles.as_slice())
             {
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));

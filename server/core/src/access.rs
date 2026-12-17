@@ -58,7 +58,9 @@ pub(crate) fn active(member: Option<&Member>) -> bool {
     member.is_some_and(|m| m.state == MemberState::Active)
 }
 
-/// The default: active members read; admins and writers write; server spaces are written by the server only.
+/// The default: active members read; admins and writers write; server spaces are written by the server only. In
+/// private spaces the server checks the role against the space kind's `write_roles` before any policy runs
+/// (devices check the same), so this one lets every role that passed write there.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemberAccess;
 
@@ -77,6 +79,7 @@ impl Access for MemberAccess {
             return Err((ErrorKind::Forbidden, "only the server writes this space".into()));
         }
         match member {
+            Some(m) if m.state == MemberState::Active && space.mode == SpaceMode::Private => Ok(()),
             Some(m) if m.state == MemberState::Active && matches!(m.role, ROLE_ADMIN | ROLE_WRITER) => Ok(()),
             _ => Err((ErrorKind::Forbidden, "this role can't write here".into())),
         }

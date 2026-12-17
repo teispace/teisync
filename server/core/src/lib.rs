@@ -69,7 +69,7 @@ use teisync_foundation::{
     TenantId, Value, within_drift,
 };
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
-use teisync_schema::Schema;
+use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
     BatchEntry, CommitBatch, KnownOutcome, Limit, Member, MemberState, NewChange, NewSpace, RecordKey, Rejection,
     SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
@@ -1051,6 +1051,14 @@ impl<S: SyncStore> Server<S> {
         }
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err((ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        // In a private space members' devices refuse a change whose author's role doesn't write the space kind
+        // (design §7.3): take only what they will open. The default access policy leaves the role to this check.
+        if info.mode == SpaceMode::Private
+            && let Some(m) = member
+            && !self.schema.as_deref().map_or(DEFAULT_WRITE_ROLES, |s| s.write_roles(&info.kind)).contains(&m.role)
+        {
+            return Err((ErrorKind::Forbidden, "this role can't write here".into()));
         }
         self.access.can_write(info, member, e)?;
         match (info.mode, e) {

@@ -86,6 +86,8 @@ struct State {
     epochs: BTreeMap<(SpaceId, u32), EpochKey>,
     logs: BTreeMap<SpaceId, Log>,
     devices: BTreeMap<(SpaceId, DeviceId), SignPublic>,
+    /// The account identity that certified each member device (devices stored before it was kept have none).
+    certified_by: BTreeMap<(SpaceId, DeviceId), SignPublic>,
     /// Spaces whose posted key events this device hasn't applied yet (a removal's new epoch): no sealing until
     /// the cursor reaches the seq.
     holds: BTreeMap<SpaceId, Seq>,
@@ -280,8 +282,11 @@ impl StoreKeyring {
         for (space, list) in entries {
             st.logs.insert(space, Log::replay(space, list)?);
         }
-        for (space, device, key) in rows.devices {
+        for (space, device, key, account) in rows.devices {
             st.devices.insert((space, device), SignPublic(key));
+            if let Some(a) = account {
+                st.certified_by.insert((space, device), SignPublic(a));
+            }
         }
         for (space, upto) in store.key_holds()? {
             st.holds.insert(space, upto);
@@ -1007,17 +1012,33 @@ impl StoreKeyring {
         Ok(vec![KeyPayload::Member(log.sign(&self.account, Action::Leave)?).to_bytes()?])
     }
 
-    /// The event that gives `member` the role `role` (an admin hands the admin role over, or changes a role).
-    /// Only an admin can; the space must keep an admin.
-    pub fn set_role_events(&self, space: SpaceId, member: SignPublic, role: u16) -> Result<Vec<Vec<u8>>, KeysError> {
-        let log = self.admin_log(space)?;
-        if log.member(&member).is_none() {
+    /// The events that give `member` the role `role` (an admin hands the admin role over, or changes a role).
+    /// Only an admin can; the space must keep an admin. A change that takes writing away (from one of
+    /// `write_roles`, the space kind's, to another role) also moves the space to a new epoch, wrapped to every
+    /// member as after a removal: members' devices take the member's changes only under the epochs in which it
+    /// could still write (design §7.3). It keeps reading.
+    pub fn set_role_events(
+        &self,
+        space: SpaceId,
+        member: SignPublic,
+        role: u16,
+        write_roles: &[u16],
+    ) -> Result<Vec<Vec<u8>>, KeysError> {
+        let mut log = self.admin_log(space)?;
+        let Some(before) = log.member(&member) else {
             return Err(KeysError::Membership("not a member"));
-        }
+        };
         let entry = log.sign(&self.account, Action::SetRole { account: member, role })?;
-        let mut check = log;
-        check.apply(entry.clone()).map_err(|_| KeysError::Membership("the space must keep an admin"))?;
-        Ok(vec![KeyPayload::Member(entry).to_bytes()?])
+        log.apply(entry.clone()).map_err(|_| KeysError::Membership("the space must keep an admin"))?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
+        if write_roles.contains(&before.role) && !write_roles.contains(&role) {
+            let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
+            let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
+            log.apply(rotate.clone())?;
+            out.push(KeyPayload::Member(rotate).to_bytes()?);
+            out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
+        }
+        Ok(out)
     }
 
     /// The signed entry that deletes `space` (postcard `KeyPayload` bytes), for the server's delete call. Only an
@@ -1208,7 +1229,7 @@ impl StoreKeyring {
             KeyPayload::Device(cert) => {
                 let (device, public) = cert.verify().ok()?;
                 st.logs.get(&space)?.member(&cert.account)?;
-                Some(Applied::Device(device, public.sign))
+                Some(Applied::Device(device, public.sign, cert.account))
             }
             KeyPayload::Epoch(w) => {
                 let log = st.logs.get(&space)?;
@@ -1256,7 +1277,7 @@ impl StoreKeyring {
 
 enum Applied {
     Member(u64, Vec<u8>, Log),
-    Device(DeviceId, SignPublic),
+    Device(DeviceId, SignPublic, SignPublic),
     Epoch(EpochKey, Vec<u8>),
     Parked(KeyPayload),
     Claim(Vec<u8>),
@@ -1304,6 +1325,23 @@ impl Keyring for StoreKeyring {
             return Some(self.device.sign_public());
         }
         self.read(|s| s.devices.get(&(space, device)).copied()).flatten()
+    }
+
+    /// This device's own changes always count: [`Keyring::device_public`] answers this device's own key for its
+    /// id whatever certificates name it, so nothing else signs as it. Another device's count when the
+    /// account that certified it held a writing role from `epoch` on, by the log here; a device certified before
+    /// this store kept accounts counts as before, on its certificate alone.
+    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool {
+        if device == self.device_id {
+            return true;
+        }
+        self.read(|s| match s.certified_by.get(&(space, device)) {
+            Some(account) => {
+                s.logs.get(&space).is_some_and(|l| l.held_since(account, epoch, |r| write_roles.contains(&r)))
+            }
+            None => s.devices.contains_key(&(space, device)),
+        })
+        .unwrap_or(false)
     }
 
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
@@ -1363,7 +1401,7 @@ impl Keyring for StoreKeyring {
                 u.private = true;
                 u.member = Some((*i, bytes.clone()));
             }
-            Some(Applied::Device(d, k)) => u.device = Some((*d, k.0)),
+            Some(Applied::Device(d, k, a)) => u.device = Some((*d, k.0, a.0)),
             Some(Applied::Epoch(k, sealed)) => {
                 u.private = true;
                 u.epoch = Some((k.epoch, sealed.clone()));
@@ -1403,11 +1441,12 @@ impl Keyring for StoreKeyring {
                     s.private.insert(space);
                     s.logs.insert(space, log);
                 }
-                Some(Applied::Device(d, k)) => {
+                Some(Applied::Device(d, k, by)) => {
                     if d != self.device_id && own {
                         s.top_up = true;
                     }
                     s.devices.insert((space, d), k);
+                    s.certified_by.insert((space, d), by);
                 }
                 Some(Applied::Epoch(k, _)) => {
                     s.private.insert(space);
@@ -1891,9 +1930,9 @@ mod tests {
         assert!(bob.epoch(space, 2).is_some(), "and keeps what it had");
 
         // Alice hands the admin role to Carol, then leaves; Carol completes; then Carol deletes the space.
-        assert!(alice.set_role_events(space, alice.account().identity_public(), 2).is_err(), "keeps an admin");
-        assert!(carol.set_role_events(space, alice.account().identity_public(), 2).is_err(), "only admins");
-        let hand = alice.set_role_events(space, carol.account().identity_public(), ROLE_ADMIN).unwrap();
+        assert!(alice.set_role_events(space, alice.account().identity_public(), 2, &[1, 2]).is_err(), "keeps an admin");
+        assert!(carol.set_role_events(space, alice.account().identity_public(), 2, &[1, 2]).is_err(), "only admins");
+        let hand = alice.set_role_events(space, carol.account().identity_public(), ROLE_ADMIN, &[1, 2]).unwrap();
         assert!(post(&mut log, &mut server, hand));
         catch_up(&alice, &mut sa, space, &log);
         let leave = alice.leave_events(space).unwrap();
@@ -1981,6 +2020,158 @@ mod tests {
             StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())),
             Err(KeysError::OtherAccount)
         ));
+    }
+
+    /// An empty change set written by the device of `store` in `space`.
+    fn change_by(store: &Store, space: SpaceId, n: u64) -> teisync_merge::ChangeSet {
+        teisync_merge::ChangeSet {
+            change_id: teisync_foundation::ChangeId::new_random(),
+            space_id: space,
+            device_id: store.device_id(),
+            device_seq: teisync_foundation::DeviceSeq(n),
+            base_seq: Seq::ZERO,
+            hlc: teisync_foundation::Hlc::new(1_000 + n, 0),
+            schema: 1,
+            mutation: None,
+            ops: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn devices_take_sealed_changes_only_from_accounts_that_could_write_in_their_epoch() {
+        use crate::seal::{Envelope, MemoryKeyring, SealError, open, seal};
+        const WRITERS: &[u16] = &[ROLE_ADMIN, 2];
+        let schema = Schema::from_toml("version = 1").unwrap();
+        let [mut sa, mut sa2, mut sb, mut sr, mut sw] = std::array::from_fn(|_| store());
+        let alice_keys = Arc::new(AccountKeys::generate().unwrap());
+        let alice = StoreKeyring::open(&mut sa, alice_keys.clone()).unwrap();
+        let ring = |s: &mut Store| StoreKeyring::open(s, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let (bob, rita, wes) = (ring(&mut sb), ring(&mut sr), ring(&mut sw));
+        let space = SpaceId::new_v7(1);
+
+        // The key log as the server relays it; Alice applies each batch she posts before she builds the next.
+        let mut log = Vec::new();
+        let post = |log: &mut Vec<Vec<u8>>, sa: &mut Store, events: Vec<Vec<u8>>| {
+            log.extend(events);
+            catch_up(&alice, sa, space, log);
+        };
+        post(&mut log, &mut sa, alice.create_events(space, 1).unwrap());
+        post(&mut log, &mut sa, alice.add_events(space, &bob.card().unwrap(), 2).unwrap());
+        post(&mut log, &mut sa, alice.add_events(space, &rita.card().unwrap(), 3).unwrap());
+        post(&mut log, &mut sa, alice.add_events(space, &wes.card().unwrap(), 2).unwrap());
+        for (k, s) in [(&bob, &mut sb), (&rita, &mut sr), (&wes, &mut sw)] {
+            catch_up(k, s, space, &log);
+            assert_eq!(k.current(space).unwrap().epoch, 0);
+            post(&mut log, &mut sa, vec![k.device_event(2).unwrap()]);
+        }
+        for (k, s) in [(&bob, &mut sb), (&rita, &mut sr), (&wes, &mut sw)] {
+            catch_up(k, s, space, &log);
+        }
+        let opens = |env: &Envelope| open(space, env, &alice, WRITERS);
+
+        // A reader holds the key and a device certificate, and a server delivers her change anyway: refused.
+        let by_rita = seal(change_by(&sr, space, 1), &rita, &schema).unwrap();
+        assert_eq!(opens(&by_rita), Err(SealError::NotWriter));
+        // Writers' changes open.
+        let bob_0 = seal(change_by(&sb, space, 1), &bob, &schema).unwrap();
+        let wes_0 = seal(change_by(&sw, space, 1), &wes, &schema).unwrap();
+        assert!(opens(&bob_0).is_ok() && opens(&wes_0).is_ok());
+
+        // Bob is demoted to reader: the space moves to epoch 1, which he gets (he still reads).
+        let demote = alice.set_role_events(space, bob.account().identity_public(), 3, WRITERS).unwrap();
+        assert!(demote.len() > 2, "the role change, a rotation and its wraps");
+        post(&mut log, &mut sa, demote);
+        for (k, s) in [(&bob, &mut sb), (&rita, &mut sr), (&wes, &mut sw)] {
+            catch_up(k, s, space, &log);
+        }
+        assert_eq!((alice.current(space).unwrap().epoch, bob.current(space).unwrap().epoch), (1, 1));
+        let bob_1 = seal(change_by(&sb, space, 2), &bob, &schema).unwrap();
+        assert_eq!(opens(&bob_1), Err(SealError::NotWriter), "nothing he seals from his demotion's epoch on");
+        assert!(opens(&bob_0).is_ok(), "what he wrote while he could stays valid");
+        // A promotion takes nothing away: no rotation.
+        assert_eq!(alice.set_role_events(space, rita.account().identity_public(), 2, WRITERS).unwrap().len(), 1);
+        assert_eq!(
+            alice.set_role_events(space, bob.account().identity_public(), ROLE_ADMIN, WRITERS).unwrap().len(),
+            1
+        );
+
+        // Wes writes in epoch 1, then is removed: epoch 2, which he never gets.
+        let wes_1 = seal(change_by(&sw, space, 2), &wes, &schema).unwrap();
+        post(&mut log, &mut sa, alice.remove_events(space, wes.account().identity_public()).unwrap());
+        catch_up(&wes, &mut sw, space, &log);
+        assert_eq!(alice.current(space).unwrap().epoch, 2);
+        assert!(opens(&wes_1).is_ok(), "sealed under an epoch he legitimately held");
+        // Say the epoch 2 key leaks to him: what he seals with it is refused, his device certificate notwithstanding.
+        let leaked = MemoryKeyring::new(wes.device_keys());
+        leaked.add_epoch(alice.current(space).unwrap());
+        let wes_2 = seal(change_by(&sw, space, 3), &leaked, &schema).unwrap();
+        assert_eq!(opens(&wes_2), Err(SealError::NotWriter));
+
+        // A new device of Alice's account catches up on the whole log and replays the history: the same answers.
+        let alice2 = StoreKeyring::open(&mut sa2, alice_keys).unwrap();
+        catch_up(&alice2, &mut sa2, space, &log);
+        for (env, ok) in [(&bob_0, true), (&wes_0, true), (&wes_1, true), (&by_rita, false), (&bob_1, false)] {
+            assert_eq!(open(space, env, &alice2, WRITERS).is_ok(), ok);
+        }
+        assert_eq!(open(space, &wes_2, &alice2, WRITERS), Err(SealError::NotWriter));
+        // Reopened from its database (the certifying accounts are stored): still the same.
+        let again =
+            StoreKeyring::open(&mut sa2, Arc::new(AccountKeys::from_root(alice.account().root().clone()))).unwrap();
+        assert_eq!(open(space, &bob_1, &again, WRITERS), Err(SealError::NotWriter));
+        assert!(open(space, &bob_0, &again, WRITERS).is_ok());
+        // The space kind decides who writes: where readers write too, Rita's change opens.
+        assert!(open(space, &by_rita, &again, &[ROLE_ADMIN, 2, 3]).is_ok());
+    }
+
+    #[test]
+    fn an_admin_steps_down_to_reader_and_starts_the_epoch_it_can_no_longer_write_in() {
+        let [mut sa, mut sc] = std::array::from_fn(|_| store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        log.extend(alice.add_events(space, &carol.card().unwrap(), ROLE_ADMIN).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&carol, &mut sc, space, &log);
+        // Alice is no admin once her own step-down applies, yet she starts the next epoch and hands out its key.
+        let me = alice.account().identity_public();
+        log.extend(alice.set_role_events(space, me, 3, &[ROLE_ADMIN, 2]).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&carol, &mut sc, space, &log);
+        assert_eq!(carol.members(space).into_iter().find(|(m, _)| *m == me).unwrap().1.role, 3);
+        assert_eq!(carol.current(space).unwrap().epoch, 1, "carol took the new epoch's key from its rotator");
+        assert!(!carol.log(space).unwrap().held_since(&me, 1, |r| r == ROLE_ADMIN || r == 2));
+    }
+
+    #[test]
+    fn a_change_refused_while_the_log_lags_opens_once_it_catches_up() {
+        use crate::seal::{SealError, open, seal};
+        let schema = Schema::from_toml("version = 1").unwrap();
+        let [mut sa, mut sb, mut sr] = std::array::from_fn(|_| store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let rita = StoreKeyring::open(&mut sr, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = Vec::new();
+        let post = |log: &mut Vec<Vec<u8>>, sa: &mut Store, events: Vec<Vec<u8>>| {
+            log.extend(events);
+            catch_up(&alice, sa, space, log);
+        };
+        post(&mut log, &mut sa, alice.create_events(space, 1).unwrap());
+        post(&mut log, &mut sa, alice.add_events(space, &bob.card().unwrap(), 2).unwrap());
+        post(&mut log, &mut sa, alice.add_events(space, &rita.card().unwrap(), 3).unwrap());
+        catch_up(&rita, &mut sr, space, &log);
+        post(&mut log, &mut sa, vec![rita.device_event(2).unwrap()]);
+        catch_up(&bob, &mut sb, space, &log);
+        // Rita is promoted (no new epoch), and writes at once; Bob's device hasn't seen the promotion yet.
+        post(&mut log, &mut sa, alice.set_role_events(space, rita.account().identity_public(), 2, &[1, 2]).unwrap());
+        catch_up(&rita, &mut sr, space, &log);
+        let by_rita = seal(change_by(&sr, space, 1), &rita, &schema).unwrap();
+        assert_eq!(open(space, &by_rita, &bob, &[1, 2]), Err(SealError::NotWriter), "quarantined for now");
+        // The promotion arrives (keys changed: the quarantine is tried again), and the change opens.
+        catch_up(&bob, &mut sb, space, &log);
+        assert!(open(space, &by_rita, &bob, &[1, 2]).is_ok());
     }
 
     #[test]
