@@ -537,17 +537,40 @@ fn a_store_key_needs_a_codec_and_32_bytes() {
             store_key: key,
             ..Default::default()
         };
-        Engine::open(&req).err().unwrap()
+        Engine::open(&req)
     };
-    let short = open(vec![0x6d; 16]);
+    let short = open(vec![0x6d; 16]).err().unwrap();
     assert_eq!(short.code(), ErrorCode::Invalid);
-    // The bundled SQLite has no codec: the open fails closed instead of writing in the clear.
-    let no_codec = open(vec![0x6d; 32]);
-    assert_eq!(no_codec.code(), ErrorCode::Unsupported, "{}", no_codec.message);
-    for e in [&short, &no_codec] {
-        assert!(!e.message.to_lowercase().contains("6d6d"), "{}", e.message);
+    let mut errors = vec![short];
+    if teisync_sqlite_sys::CIPHER {
+        // The engine as the Swift and Kotlin packages ship it (SQLite3 Multiple Ciphers): the store is encrypted
+        // from its first page, reopens with its key, and refuses another.
+        let space = SpaceId::new_v7(1);
+        let (e, first) = open(vec![0x6d; 32]).unwrap();
+        let id = e.create(space, "kept");
+        drop(e);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.starts_with(b"SQLite format 3\0"));
+        let (e, again) = open(vec![0x6d; 32]).unwrap();
+        assert_eq!(again.device_id, first.device_id);
+        assert_eq!(text(&e.get(space, &id).unwrap(), "body"), Value::from("kept"));
+        drop(e);
+        let wrong = open(vec![0x6e; 32]).err().unwrap();
+        assert_eq!(wrong.code(), ErrorCode::Invalid, "{}", wrong.message);
+        errors.push(wrong);
+    } else {
+        // Plain bundled SQLite has no codec: the open fails closed instead of writing in the clear.
+        let no_codec = open(vec![0x6d; 32]).err().unwrap();
+        assert_eq!(no_codec.code(), ErrorCode::Unsupported, "{}", no_codec.message);
+        errors.push(no_codec);
     }
-    let _ = std::fs::remove_file(&path);
+    for e in &errors {
+        let message = e.message.to_lowercase();
+        assert!(!message.contains("6d6d") && !message.contains("6e6e"), "{}", e.message);
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
 }
 
 #[test]

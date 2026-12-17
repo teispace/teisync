@@ -1,0 +1,35 @@
+[package]
+name = "teisync-sqlite-sys"
+description = "SQLite3 Multiple Ciphers for teisync's device store (feature `cipher`): linked in place of plain SQLite, so a store key encrypts the database at rest in SQLCipher v4's format."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# One copy of SQLite3 Multiple Ciphers per binary: a second version of this crate would compile it again.
+links = "teisync_sqlite3mc"
+
+[features]
+## Compile SQLite3 Multiple Ciphers (sqlite3mc) into the binary and link it instead of rusqlite's SQLite, bundled
+## or system: `Store::open_keyed` then encrypts the database (design §7.5). It turns on `libsqlite3-sys`'s
+## `in_gecko`, which stops that crate from building or linking a SQLite of its own. Unkeyed stores are unchanged
+## (sqlite3mc writes plain SQLite files without a key). Every binary that links rusqlite must link this crate too
+## when the feature is on; `teisync-store` does.
+cipher = ["dep:libsqlite3-sys", "libsqlite3-sys/in_gecko", "dep:cc", "dep:sqlite3mc-src"]
+
+[dependencies]
+libsqlite3-sys = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = { workspace = true, optional = true }
+sqlite3mc-src = { workspace = true, optional = true }
+
+[dev-dependencies]
+rusqlite.workspace = true
+teisync-foundation.workspace = true
+teisync-schema.workspace = true
+# `bundled` only matters without `cipher` (then the tests compile to nothing); with it, `in_gecko` wins.
+teisync-store = { workspace = true, features = ["bundled"] }
+
+[lints]
+workspace = true

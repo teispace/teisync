@@ -1177,10 +1177,12 @@ export class TeisyncEvents {
   the host's key store) the store runs `PRAGMA key` before any other statement, so a new file is encrypted from its
   first page. The codec comes from the SQLite that is linked: SQLCipher (an app's own crate turns on `rusqlite`'s
   `bundled-sqlcipher`, or links a system SQLCipher with `bundled-sqlite` off) or sqlite3mc, which the store switches
-  to SQLCipher v4's scheme. The `cipher` feature that builds sqlite3mc into the engine (§7.5, §10) is still to come,
-  so the prebuilt Swift and Kotlin engines have no codec yet. Without one the open fails with `unsupported` instead
-  of writing in the clear; a wrong key, or a plaintext file, fails with `invalid`. Moving a plaintext store into an
-  encrypted one is the app's step, before the open.
+  to SQLCipher v4's scheme. `teisync-sqlite-sys`'s `cipher` feature (§10) builds sqlite3mc 2.8 (SQLite 3.54.1,
+  the SQLCipher scheme only, temporary files in memory) and links it in place of rusqlite's SQLite, through
+  `libsqlite3-sys`'s `in_gecko`; the prebuilt Swift and Kotlin engines are built with it, and an app with its own
+  Rust core turns it on in its crate. Without a codec the open fails with `unsupported` instead of writing in the
+  clear; a wrong key, or a plaintext file, fails with `invalid`. Moving a plaintext store into an encrypted one is
+  the app's step, before the open.
 - **Tables:** each `table` collection gets a real SQLite table with typed columns and the declared indexes. Each row
   has a `_meta` blob holding its stamps, a `_unknown` blob of fields from newer schemas, and the header columns
   (`_space`, `_deleted`, `_created_hlc`). kv collections share one `kv` table keyed by `(space, coll, key)`.
@@ -1687,5 +1689,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.3: start fresh: `PUT /v1/account/reset` re-pins on the sign-in alone (recorded unsigned), drops every device and recovery wrap, and puts a `ResetNotice` in each private space; members show it and an admin re-adds the card; an earlier identity still maps to its account | Every device and the recovery code lost: the account needs a new root key without the old one (#151) |
 | 2026-12-17 | §8.1, §9b: the admin API appends a chunk to a series (`POST /v1/admin/spaces/{space}/series/{collection}/{parent}`), numbered after the series' last, as the server; readable and server spaces; audited as `series.append` | An app's backend seeds tracks for demo and review accounts; private spaces are seeded on the device (#122) |
 | 2026-12-17 | §8b: the store is keyed on open: `Store::open_keyed`, `Config::store_key`, `OpenRequest.store_key` (11), Swift and Kotlin `storeKey`; fails closed without a codec | Apps keep the store encrypted at rest without a SQLite auto extension (#217) |
+| 2026-12-17 | §8b, §10: `teisync-sqlite-sys`'s `cipher` feature builds SQLite3 Multiple Ciphers (SQLCipher v4 scheme) in place of plain SQLite; the Swift and Kotlin engines ship with it | `storeKey` encrypts the store on phones, as §7.5 planned (#217) |
 | 2026-12-17 | §7.3: `Client::open_private_space` starts the key log of a space the server already made private (a private personal space), resumed across restarts; `Client::private_state` reports its progress; no mode migration | Apps write into a private personal space before the first connection (#139) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

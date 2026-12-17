@@ -48,7 +48,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features
+      # Every crate on plain bundled SQLite. teisync-sqlite-sys is left out so --all-features doesn't turn on its
+      # `cipher`, which would move every crate's tests onto SQLite3 Multiple Ciphers (and leave binaries that link
+      # rusqlite without the store, like teisync-server, with no SQLite at all). The `cipher` job covers it.
+      - run: cargo test --workspace --all-features --exclude teisync-sqlite-sys
+
+  # The device store on SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), as the Swift and Kotlin
+  # engines ship it: a real keyed store (encrypted on disk, reopened with the same device id, a wrong key and a
+  # plaintext file refused) and the C ABI's whole suite, store keys included.
+  cipher:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p teisync-sqlite-sys -p teisync-capi --features teisync-sqlite-sys/cipher
 
   # A short smoke run of every fuzz target (fuzz/, cargo-fuzz on nightly): they build and nothing obvious crashes.
   # The long runs happen locally; see fuzz/README.md.

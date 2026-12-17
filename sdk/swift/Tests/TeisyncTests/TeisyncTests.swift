@@ -99,16 +99,35 @@ final class TeisyncTests: XCTestCase {
         }
     }
 
-    func testStoreKeyNeedsACodec() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).db").path
-        defer { try? FileManager.default.removeItem(atPath: path) }
+    func testStoreKeyEncryptsTheStore() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("store.db").path
+        let key = Data(repeating: 1, count: 32)
         XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 1, count: 16))) { e in
             XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
         }
-        // The engine's bundled SQLite has no codec: the open fails closed instead of writing in the clear.
-        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 1, count: 32))) { e in
-            XCTAssertEqual((e as? TeisyncError)?.code, .unsupported)
+
+        // The engine links SQLite3 Multiple Ciphers: the store is encrypted from its first page.
+        let space = newSpace()
+        let client = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        let device = client.deviceID
+        let id = try await client.write(space: space, [.create("note", ["body": .text("kept")])]).created[0]
+        client.close()
+        let header = try XCTUnwrap(FileManager.default.contents(atPath: path)).prefix(16)
+        XCTAssertNotEqual(header, Data("SQLite format 3\0".utf8))
+
+        // The same key reopens it; another key, or none, doesn't.
+        let again = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        XCTAssertEqual(again.deviceID, device)
+        let row = try await again.get(space: space, collection: "note", id: id)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "kept")
+        again.close()
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 2, count: 32))) { e in
+            XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
         }
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path))
     }
 
     func testStreams() async throws {

@@ -20,6 +20,8 @@ serde_json.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-schema.workspace = true
+# Empty unless its `cipher` feature is on; then it links SQLite3 Multiple Ciphers in place of plain SQLite.
+teisync-sqlite-sys.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 

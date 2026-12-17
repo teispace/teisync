@@ -155,22 +155,43 @@ class TeisyncClientTest {
     }
 
     @Test
-    fun storeKeyNeedsACodec() {
+    fun storeKeyEncryptsTheStore() = test {
         val dir = createTempDirectory("teisync-key").toFile()
         try {
             val path = File(dir, "store.db").path
+            val key = ByteString.copyFrom(ByteArray(32) { 1 })
             try {
                 TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(16) { 1 }))
                 fail("expected an error")
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
-            // The engine's bundled SQLite has no codec: the open fails closed instead of writing in the clear.
+
+            // The engine links SQLite3 Multiple Ciphers: the store is encrypted from its first page.
+            val space = newSpace()
+            val (device, id) = TeisyncClient(schema, path = path, storeKey = key).use { client ->
+                val reply = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("kept")))))
+                client.deviceId to reply.getCreated(0)
+            }
+            val header = File(path).readBytes().copyOf(16)
+            assertFalse(header.contentEquals("SQLite format 3\u0000".toByteArray()))
+
+            // The same key reopens it; another key, or none, doesn't.
+            TeisyncClient(schema, path = path, storeKey = key).use { client ->
+                assertEquals(device, client.deviceId)
+                assertEquals("kept", client.get(space, "note", id)?.fieldsMap?.get("body")?.textValue)
+            }
             try {
-                TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(32) { 1 }))
+                TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(32) { 2 }))
                 fail("expected an error")
             } catch (e: TeisyncException) {
-                assertEquals(ErrorCode.ERROR_CODE_UNSUPPORTED, e.code)
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                TeisyncClient(schema, path = path)
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertNotEquals(ErrorCode.ERROR_CODE_UNSUPPORTED, e.code)
             }
         } finally {
             dir.deleteRecursively()

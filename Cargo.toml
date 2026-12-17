@@ -22,6 +22,7 @@ teisync-merge = { path = "crates/merge", version = "0.1.0" }
 teisync-proto = { path = "crates/proto", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
 teisync-store = { path = "crates/store", version = "0.1.0" }
+teisync-sqlite-sys = { path = "crates/sqlite-sys", version = "0.1.0" }
 teisync = { path = "crates/sdk", version = "0.1.0" }
 teisync-auth = { path = "server/auth", version = "0.1.0" }
 teisync-blobs = { path = "crates/blobs", version = "0.1.0" }
@@ -40,6 +41,7 @@ aead-stream = { version = "0.6.0", features = ["alloc"] }
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
 bytes = "1.12.2"
+cc = "1.13.0"
 deadpool-postgres = "0.15.0"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
@@ -70,6 +72,10 @@ rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1.0.12"
 rusqlite = "0.43.0"
+# The libsqlite3-sys that rusqlite uses: teisync-sqlite-sys sets its `in_gecko` feature (keep the two in step).
+libsqlite3-sys = "0.40.0"
+# SQLite3 Multiple Ciphers 2.8.0 on SQLite 3.54.1, the SQLite that libsqlite3-sys 0.40 has bindings for.
+sqlite3mc-src = "208.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 standardwebhooks = "1.4.2"
