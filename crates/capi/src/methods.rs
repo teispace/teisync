@@ -51,6 +51,8 @@ macro_rules! remote_methods {
             | Method::Accept
             | Method::Decline
             | Method::Leave
+            | Method::AttachSpace
+            | Method::DetachSpace
             | Method::SetRole
             | Method::DeletePrivateSpace
             | Method::CreateInvite
@@ -452,6 +454,16 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::Leave => {
             client.leave(convert::space(&decode::<pb::LeaveRequest>(req)?.space)?).await.map_err(sdk)?;
             pb::LeaveReply {}.encode_to_vec()
+        }
+        Method::AttachSpace => {
+            let r: pb::AttachSpaceRequest = decode(req)?;
+            client.attach_space(convert::space(&r.space)?, convert::space(&r.parent)?).await.map_err(sdk)?;
+            pb::AttachSpaceReply {}.encode_to_vec()
+        }
+        Method::DetachSpace => {
+            let r: pb::DetachSpaceRequest = decode(req)?;
+            client.detach_space(convert::space(&r.space)?).await.map_err(sdk)?;
+            pb::DetachSpaceReply {}.encode_to_vec()
         }
         Method::SetRole => {
             let r: pb::SetRoleRequest = decode(req)?;

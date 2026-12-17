@@ -1594,7 +1594,7 @@ impl Keyring for StoreKeyring {
             if s.logs.get(&space).is_some_and(|l| self.repin_chain(s, l).is_some()) {
                 return None;
             }
-            if let Some(log) = s.logs.get(&space).filter(|l| l.parent().is_some()) {
+            if let Some(log) = s.logs.get(&space).filter(|l| l.parents_since(0).next().is_some()) {
                 // The parent moved on, or is about to: someone who left it holds the space's current key.
                 if let Some(p) = Self::parent_log(s, log)
                     && (p.pending_rotation()
@@ -1604,7 +1604,8 @@ impl Keyring for StoreKeyring {
                 {
                     return None;
                 }
-                // The newest key this device holds may be of an earlier epoch: the log says which one counts.
+                // The newest key this device holds may be of an earlier epoch (the space left the parent this account is
+                // in, say): the log says which one counts.
                 return s.epochs.get(&(space, log.epoch())).cloned();
             }
             s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())
@@ -2580,5 +2581,233 @@ mod tests {
         // While a posted rotation waits to be applied, nothing is sealed under the epoch it replaces.
         alice.hold(&mut sa, space, Seq(seq + 2)).unwrap();
         assert!(matches!(alice.seal_for_space(space, &alert, b"", b"x"), Err(KeysError::NoKey)));
+    }
+
+    /// The spaces of one server, and what a member's device does with them.
+    #[derive(Default)]
+    struct Logs(BTreeMap<SpaceId, Vec<Vec<u8>>>);
+
+    impl Logs {
+        fn post(&mut self, space: SpaceId, events: Vec<Vec<u8>>) {
+            self.0.entry(space).or_default().extend(events);
+        }
+
+        /// Brings `k` up to date with each of `spaces`, in that order.
+        fn sync(&self, k: &StoreKeyring, store: &mut Store, spaces: &[SpaceId]) {
+            for s in spaces {
+                catch_up(k, store, *s, &self.0[s]);
+            }
+        }
+
+        fn wraps(&self, space: SpaceId, from: usize) -> (usize, usize) {
+            let kinds = self.0[&space][from..].iter().map(|e| KeyPayload::from_bytes(e).unwrap());
+            kinds.fold((0, 0), |(one, all), p| match p {
+                KeyPayload::Epoch(_) => (one + 1, all),
+                KeyPayload::Child(_) => (one, all + 1),
+                _ => (one, all),
+            })
+        }
+    }
+
+    struct Dev {
+        ring: StoreKeyring,
+        store: Store,
+    }
+
+    impl Dev {
+        fn new() -> Self {
+            let mut store = store();
+            let ring = StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            Self { ring, store }
+        }
+
+        fn sync(&mut self, logs: &Logs, spaces: &[SpaceId]) {
+            logs.sync(&self.ring, &mut self.store, spaces);
+        }
+
+        fn key(&self, space: SpaceId) -> Option<[u8; 32]> {
+            self.ring.current(space).map(|k| *k.secret().expose())
+        }
+
+        fn id(&self) -> SignPublic {
+            self.ring.account.identity_public()
+        }
+
+        /// What the SDK's key task posts after a change: due epochs, hand-outs and this device's certificate.
+        fn work(&mut self, logs: &mut Logs, spaces: &[SpaceId]) {
+            for space in self.ring.pending_rotations() {
+                logs.post(space, self.ring.rotate_events(space).unwrap().unwrap());
+            }
+            self.sync(logs, spaces);
+            for space in self.ring.pending_hand_outs() {
+                logs.post(space, self.ring.hand_out_events(space).unwrap().unwrap());
+            }
+            for space in self.ring.unannounced() {
+                logs.post(space, vec![self.ring.device_event(1).unwrap()]);
+            }
+            self.sync(logs, spaces);
+        }
+    }
+
+    /// The acceptance of #165: one wrap lets an account into a family and, with it, every bike; selling a bike gives
+    /// it a key the family doesn't have.
+    #[test]
+    fn joining_a_family_opens_every_bike_and_a_sold_one_closes() {
+        let (mut alice, mut bob) = (Dev::new(), Dev::new());
+        let family = SpaceId::new_v7(1);
+        let bikes: Vec<SpaceId> = (2..7).map(SpaceId::new_v7).collect();
+        let mut logs = Logs::default();
+        let all: Vec<SpaceId> = std::iter::once(family).chain(bikes.iter().copied()).collect();
+        for s in &all {
+            logs.post(*s, alice.ring.create_events(*s, 1).unwrap());
+        }
+        alice.sync(&logs, &all);
+        assert!(alice.ring.attach_events(bikes[0], bikes[0]).is_err() && alice.ring.detach_events(bikes[0]).is_err());
+        for bike in &bikes {
+            logs.post(*bike, alice.ring.attach_events(*bike, family).unwrap());
+        }
+        alice.sync(&logs, &all);
+        assert!(alice.ring.pending_rotations().is_empty(), "attaching alone needs no new key");
+        assert!(alice.ring.attach_events(family, SpaceId::new_v7(99)).is_err());
+
+        // Bob joins the family: one wrap in all, and nothing at all in the bikes' logs.
+        let before: Vec<usize> = bikes.iter().map(|b| logs.0[b].len()).collect();
+        let add = alice.ring.add_events(family, &bob.ring.card().unwrap(), 2).unwrap();
+        let from = logs.0[&family].len();
+        logs.post(family, add);
+        assert_eq!(logs.wraps(family, from), (1, 0));
+        alice.sync(&logs, &all);
+        // His device hears of the bikes first: their keys wait for the family's, across a restart too.
+        bob.sync(&logs, &bikes);
+        assert!(bikes.iter().all(|b| bob.key(*b).is_none() && bob.ring.is_private(*b)));
+        let account = bob.ring.account.clone();
+        bob.ring = StoreKeyring::open(&mut bob.store, account).unwrap();
+        bob.sync(&logs, &[family]);
+        for bike in &bikes {
+            assert!(bob.key(*bike).is_some() && bob.key(*bike) == alice.key(*bike));
+            assert_eq!(bob.ring.members(*bike).len(), 2, "the family's members are the bike's");
+        }
+        bob.work(&mut logs, &all);
+        alice.sync(&logs, &all);
+        assert_eq!(bikes.iter().map(|b| logs.0[b].len()).collect::<Vec<_>>(), before, "not even a certificate");
+        // Alice checks what he seals in a bike by the family's log and certificates.
+        let device = bob.ring.device_id();
+        assert!(alice.ring.device_public(bikes[0], device).is_some());
+        assert!(alice.ring.may_write(bikes[0], device, 0, &[1, 2]) && !alice.ring.may_write(bikes[0], device, 0, &[1]));
+
+        // She sells a bike: it leaves the family with a key Bob never gets.
+        let sold = bikes[0];
+        let old = alice.key(sold);
+        logs.post(sold, alice.ring.detach_events(sold).unwrap());
+        alice.sync(&logs, &all);
+        bob.sync(&logs, &all);
+        assert!(alice.key(sold).is_some() && alice.key(sold) != old);
+        assert!(bob.key(sold).is_none() && bob.ring.pending_rotations().is_empty());
+        assert!(bob.ring.epoch(sold, 0).is_some() && bob.ring.epoch(sold, 1).is_none(), "he keeps only what he had");
+        assert!(!alice.ring.may_write(sold, device, 1, &[1, 2]), "and writes nothing under the new key");
+        assert!(alice.ring.may_write(sold, device, 0, &[1, 2]), "what he wrote before stays valid");
+        assert_eq!(alice.ring.members(sold).len(), 1);
+        assert_eq!(bob.key(bikes[1]), alice.key(bikes[1]), "the others stay in the family");
+    }
+
+    /// Someone leaves the family: nobody seals in its bikes until they follow it to a new epoch, which any member of
+    /// the family may start. A workshop that is only in one bike gets that key from the bike's admin alone.
+    #[test]
+    fn bikes_follow_their_family_when_someone_leaves_it() {
+        let [mut alice, mut bob, mut carol, mut shop] = [(); 4].map(|()| Dev::new());
+        let (family, bike) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let both = [family, bike];
+        let mut logs = Logs::default();
+        for s in both {
+            logs.post(s, alice.ring.create_events(s, 1).unwrap());
+        }
+        alice.sync(&logs, &both);
+        logs.post(bike, alice.ring.attach_events(bike, family).unwrap());
+        alice.sync(&logs, &both);
+        for (space, who) in [(family, &bob), (family, &carol), (bike, &shop)] {
+            logs.post(space, alice.ring.add_events(space, &who.ring.card().unwrap(), 2).unwrap());
+            alice.sync(&logs, &both);
+        }
+        for d in [&mut bob, &mut carol] {
+            d.sync(&logs, &both);
+            d.work(&mut logs, &both);
+        }
+        shop.sync(&logs, &[bike]);
+        alice.work(&mut logs, &both);
+        shop.work(&mut logs, &[bike]);
+        assert!(shop.key(bike).is_some() && shop.key(bike) == carol.key(bike));
+        // The shop isn't in the family: it knows its devices from the bike's log, where they announced themselves.
+        assert!(shop.ring.may_write(bike, bob.ring.device_id(), 0, &[2]));
+        assert_eq!(shop.ring.members(bike).len(), 2);
+        assert!(bob.ring.leave_events(bike).is_err(), "he is in it through the family");
+
+        // Alice removes Carol from the family. Until the bike follows, nobody in the family seals in it.
+        logs.post(family, alice.ring.remove_events(family, carol.id()).unwrap());
+        bob.sync(&logs, &both);
+        assert!(bob.key(bike).is_none() && bob.key(family).is_some());
+        assert_eq!(bob.ring.pending_rotations(), [bike]);
+        // Bob's device does it: one key for the family, and none to the shop, which couldn't tell who he is.
+        let from = logs.0[&bike].len();
+        bob.work(&mut logs, &both);
+        assert_eq!(logs.wraps(bike, from), (0, 1));
+        shop.sync(&logs, &[bike]);
+        assert!(shop.key(bike).is_none(), "it waits rather than seal with a key Carol holds");
+        carol.sync(&logs, &both);
+        assert!(carol.key(bike).is_none() && carol.ring.epoch(bike, 1).is_none());
+        assert!(carol.ring.pending_rotations().is_empty());
+        // Alice's device, the bike's admin, hands it on, once.
+        alice.sync(&logs, &both);
+        assert_eq!((alice.ring.pending_rotations(), alice.ring.pending_hand_outs()), (vec![], vec![bike]));
+        alice.work(&mut logs, &both);
+        assert!(alice.ring.pending_hand_outs().is_empty());
+        shop.sync(&logs, &[bike]);
+        bob.sync(&logs, &both);
+        assert!(shop.key(bike).is_some() && shop.key(bike) == bob.key(bike) && shop.key(bike) == alice.key(bike));
+
+        // The shop moves its box (it revoked a device). It can't start an epoch under the family; Bob's device does.
+        shop.ring.rotate_box(&mut shop.store, &[]).unwrap();
+        logs.post(bike, shop.ring.rekey_events(bike).unwrap().unwrap());
+        for d in [&mut alice, &mut bob] {
+            d.sync(&logs, &both);
+            assert!(d.key(bike).is_none());
+        }
+        bob.work(&mut logs, &both);
+        alice.sync(&logs, &both);
+        alice.work(&mut logs, &both);
+        shop.sync(&logs, &[bike]);
+        assert!(shop.key(bike).is_some() && shop.key(bike) == alice.key(bike));
+    }
+
+    /// A server that lets a stranger into a space's log under a parent wins nothing: the family takes no key from it,
+    /// seals nothing until one of its own started an epoch, and starts one.
+    #[test]
+    fn a_stranger_cannot_start_an_epoch_under_a_parent() {
+        let (mut alice, mallory) = (Dev::new(), Dev::new());
+        let both = [SpaceId::new_v7(1), SpaceId::new_v7(2)];
+        let [family, bike] = both;
+        let mut logs = Logs::default();
+        for s in both {
+            logs.post(s, alice.ring.create_events(s, 1).unwrap());
+        }
+        alice.sync(&logs, &both);
+        logs.post(bike, alice.ring.attach_events(bike, family).unwrap());
+        alice.sync(&logs, &both);
+        // Mallory was given the family's key once, and the server helps: the entry is well formed, the key opens.
+        let stolen = alice.ring.current(family).unwrap();
+        let mut log = alice.ring.log(bike).unwrap();
+        let entry = log.sign(&mallory.ring.account, Action::Follow { epoch: 1, parent_epoch: 0 }).unwrap();
+        log.apply(entry.clone()).unwrap();
+        let hers = EpochKey::generate(bike, 1).unwrap();
+        let wrap = ChildWrap::new(&mallory.ring.account, &hers, &stolen).unwrap();
+        logs.post(
+            bike,
+            vec![KeyPayload::Member(entry).to_bytes().unwrap(), KeyPayload::Child(wrap).to_bytes().unwrap()],
+        );
+        alice.sync(&logs, &both);
+        assert!(alice.key(bike).is_none() && alice.ring.epoch(bike, 1).is_none());
+        assert_eq!(alice.ring.pending_rotations(), [bike]);
+        alice.work(&mut logs, &both);
+        let now = alice.key(bike).unwrap();
+        assert!(now != *hers.secret().expose() && alice.ring.current(bike).unwrap().epoch == 2);
     }
 }

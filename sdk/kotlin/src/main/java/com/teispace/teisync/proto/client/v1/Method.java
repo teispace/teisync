@@ -820,6 +820,24 @@ public enum Method
    * <code>METHOD_WATCHERS = 223;</code>
    */
   METHOD_WATCHERS(223),
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  METHOD_ATTACH_SPACE(230),
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  METHOD_DETACH_SPACE(231),
   UNRECOGNIZED(-1),
   ;
 
@@ -1627,6 +1645,24 @@ public enum Method
    * <code>METHOD_WATCHERS = 223;</code>
    */
   public static final int METHOD_WATCHERS_VALUE = 223;
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  public static final int METHOD_ATTACH_SPACE_VALUE = 230;
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  public static final int METHOD_DETACH_SPACE_VALUE = 231;
 
 
   @java.lang.Override
@@ -1748,6 +1784,8 @@ public enum Method
       case 221: return METHOD_WATCH;
       case 222: return METHOD_UNWATCH;
       case 223: return METHOD_WATCHERS;
+      case 230: return METHOD_ATTACH_SPACE;
+      case 231: return METHOD_DETACH_SPACE;
       default: return null;
     }
   }

@@ -219,7 +219,7 @@ impl<S: SyncStore> Server<S> {
         Ok(InviteClaimed {
             space,
             offer: claim.offer,
-            posted: Some(KeyPosted { space, seqs, deliveries, members: vec![] }),
+            posted: Some(KeyPosted { space, seqs, deliveries, members: vec![], moved: None }),
         })
     }
 }

@@ -24,7 +24,8 @@
 //!
 //! **Leaving** posts the account's own signed `Leave`. It can't start the next epoch (it would know the key), so
 //! the background task of every remaining member's device does: the first rotation the server takes wins, and the
-//! others' conflicts are dropped. Until it lands no device seals anything new in the space. **Deleting** posts an
+//! others' conflicts are dropped. Until it lands no device seals anything new in the space. The spaces under a parent
+//! follow it the same way when someone leaves the parent, and any member of the parent may start their epochs. **Deleting** posts an
 //! admin's signed `Delete` to `POST /v1/spaces/{id}/delete`, and the server erases the space.
 //!
 //! **Invite codes** let an admin invite someone without knowing their account: the admin's device makes a code
@@ -625,12 +626,21 @@ impl Keys {
             self.ring.want_top_up();
             return Err(e);
         }
-        // Someone left (or was removed without a rotation): start the next epoch, so they get nothing new. Another
-        // member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
+        // Someone left (or was removed without a rotation), here or in the space's parent: start the next epoch, so
+        // they get nothing new. Another member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
         for space in self.ring.pending_rotations() {
             let Some(events) = self.ring.rotate_events(space).map_err(Error::Keys)? else { continue };
             match self.post(space, events).await {
-                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
+                // Refused for good: this account left the space's parent, say, and hasn't heard yet.
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // A member of the parent started an epoch: an admin gives its key to the space's own members outside the parent.
+        for space in self.ring.pending_hand_outs() {
+            let Some(events) = self.ring.hand_out_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
                 Err(e) => return Err(e),
             }
         }
