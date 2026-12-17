@@ -239,7 +239,7 @@ jobs:
           listen = "127.0.0.1:9464"
           TOML
           docker run -d --name ts -e TEISYNC_ALLOW_DEV_SECRETS=1 --read-only --tmpfs /tmp \
-            -v /tmp/ts/teisync.toml:/etc/teisync/teisync.toml:ro teisync-server:ci
+            -v /tmp/ts/teisync.toml:/etc/teisync/teisync.toml:ro -v ts-files:/var/lib/teisync/files teisync-server:ci
           for i in $(seq 30); do
             s=$(docker inspect --format '{{.State.Health.Status}}' ts)
             [ "$s" = healthy ] && break
@@ -249,6 +249,11 @@ jobs:
           test "$s" = healthy
           docker stop -t 30 ts
           test "$(docker inspect --format '{{.State.ExitCode}}' ts)" = 0
+      - name: A new files volume is the server's to write
+        run: |
+          # [files] dir with store = "fs": a fresh volume takes the image directory's owner (65532), so uploads work.
+          test "$(docker run --rm -v ts-files:/v busybox stat -c '%u:%g' /v)" = "65532:65532"
+          docker run --rm --user 65532:65532 -v ts-files:/v busybox touch /v/written
 
   # The Prometheus configuration and alert rules in deploy/observability parse and are valid.
   observability:
@@ -261,6 +266,28 @@ jobs:
             check rules /o/alerts.yml
           docker run --rm --entrypoint sh -v "$PWD/deploy/observability:/etc/prometheus:ro" prom/prometheus:v3.5.0 \
             -c 'promtool check config /etc/prometheus/prometheus.yml'
+
+  # The deployment files parse: both compose files (the production one with every variable of .env.example
+  # filled in), the Caddyfile, and the systemd unit.
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose files
+        run: |
+          touch deploy/teisync.toml
+          docker compose -f deploy/compose.yml config -q
+          sed 's/^\([A-Z_]*\)=$/\1=ci-placeholder/' deploy/.env.example > deploy/.env
+          docker compose -f deploy/compose.prod.yml config -q
+      - name: Caddyfile
+        run: |
+          docker run --rm -e TEISYNC_DOMAIN=sync.example.com -e ACME_EMAIL=ops@example.com \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.10 \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: systemd unit
+        run: |
+          sudo install -m 0755 /bin/true /usr/local/bin/teisync-server
+          systemd-analyze verify deploy/systemd/teisync.service
 
   deny:
     runs-on: ubuntu-latest
