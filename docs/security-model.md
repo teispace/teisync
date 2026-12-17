@@ -53,7 +53,8 @@ operator.
 3. **App backend ↔ server (admin API).**
    - A static bearer token (`[admin] token`), compared in constant time.
    - Every call is audited (`/v1/admin/audit`), and so are the device-side events it causes.
-   - The admin API reads and writes readable spaces. For private spaces it sees and exports ciphertext only.
+   - The admin API reads and writes readable spaces. For private spaces it sees and exports ciphertext only, and
+     its read API refuses them (409). A read on behalf of an account applies that account's `Access` checks.
 4. **Server ↔ identity provider.**
    - The JWKS is fetched over `https` only, with no redirects and bounded in size and count
      (`server/auth/src/jwks.rs`).

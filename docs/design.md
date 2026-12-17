@@ -907,10 +907,39 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
   whose deleting change is older than N days and still in the log). It also reads a series by range
   (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b) and appends a chunk to one
-  (`POST` on the same path). Every change, every export and every series read or append goes to the audit log
-  (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
-  what was done and where, never record values. A member's delete of a private space (§7.3) is recorded too, as
-  `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event as the admin API.
+  (`POST` on the same path). Every change, every export, every records read answered and every series read or
+  append goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it.
+  The log records what was done and where, never record values. A member's delete of a private space (§7.3) is
+  recorded too, as `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event
+  as the admin API.
+- **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
+  callers that aren't syncing devices. Two routes:
+  - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
+    token and under the HTTP rate limit. It serves the app and anything acting with the user's token, such as an
+    on-device AI or MCP tool.
+  - **The app's backend:** `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…&…[&subject=…&issuer=…]`,
+    with the admin token, for admin, support, export, and server-side AI or MCP tools. Each read is audited as
+    `records.read` with the collection, the count and the account read for, never values or the subject.
+
+  Who sees what:
+  - **An account** (its own token, or the backend's read with `subject`, *on behalf of* it) must pass
+    `Access::can_read` (an active member by default). It then sees only the records `Access::can_read_record` lets
+    through. The default lets every record through; apps override it for rules per collection or per record (an
+    owner field). This is row-level security as an `Access` hook, the same on every backend, with no SQL policies.
+  - **The backend without `subject`** reads every record.
+
+  What each route answers:
+  - **Collections:** `collection` is a schema name or id. Only table and append collections can be read: key-value
+    and series data live in the log (400). An unknown space or collection is 404.
+  - **Pages:** pages are in record id order, 100 records by default and at most 1000. `next` is the cursor. A page
+    may come back short while `next` is set, when records were left out. Tombstones come only with `deleted=true`.
+  - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "fields"}`, with fields by
+    name and values as the admin API writes them.
+  - **Refusals:** a private space is 409, since its records are sealed, and so is a collection the schema marks
+    `privacy = "private"`. A space that syncs by rules is 403 for an account, because its streams decide what each
+    member holds; the backend can still read it whole.
+
+  Field visibility per role (§14.1 Rules) is not in the read API yet: whole records are visible or not (#163).
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
   2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
   so a member added by subject there pointed at an account nobody signs in as. The command reads each such
@@ -1040,7 +1069,9 @@ Change capture from an app's existing database (Postgres logical replication, My
   change that would take a collection past its cap is refused for good with `quota` and a message starting
   `limit_reached`, while changes that delete records, or keep the count, always go through, even past a lowered cap.
   Records already stored stay. The backend's own writes (`/changes`) are not limited. A plan that covers several
-  spaces sets each of them.
+  spaces sets each of them. For R1, plans are per space plus the account's own file quota: a personal space has one
+  member, so a plan applies by setting that space's limits. Caps summed across every space an account holds are
+  not built (#265).
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
   device's other changes go on. Cluster-wide limits (a Valkey script) are later.
@@ -1783,4 +1814,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
 | 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
 | 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
+| 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
