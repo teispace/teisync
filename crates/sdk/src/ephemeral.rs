@@ -48,10 +48,13 @@ impl std::fmt::Debug for Now {
 }
 
 type Key = (SpaceId, String);
+/// Who sent a message: the account the server stamped, and its device.
+type Who = (AccountId, DeviceId);
 
-/// The latest message of each device, per space and channel.
+/// The latest message of each device, per space and channel. A device is keyed with its account, which the server
+/// stamps: a device id is the client's to pick, so another account naming the same one can't replace its presence.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Presence(Arc<Mutex<HashMap<Key, HashMap<DeviceId, Ephemeral>>>>);
+pub(crate) struct Presence(Arc<Mutex<HashMap<Key, HashMap<Who, Ephemeral>>>>);
 
 impl Presence {
     /// Records `e` (a "left" removes the device) and forgets the channel's expired messages, so a channel nobody
@@ -61,9 +64,9 @@ impl Presence {
         let devices = map.entry((e.space, e.channel.clone())).or_default();
         devices.retain(|_, old| old.expires_at_ms > now_ms);
         if e.value.is_some() {
-            devices.insert(e.device, e.clone());
+            devices.insert((e.account, e.device), e.clone());
         } else {
-            devices.remove(&e.device);
+            devices.remove(&(e.account, e.device));
         }
     }
 
@@ -226,11 +229,12 @@ mod tests {
 
         let p = Presence::default();
         let (space, a, b) = (SpaceId::new_v7(1), DeviceId::new_random(), DeviceId::new_random());
+        let ana = AccountId::new_random();
         let at = |device, value: Option<Value>, expires_at_ms| Ephemeral {
             space,
             channel: "location".into(),
             device,
-            account: AccountId::new_random(),
+            account: ana,
             value,
             expires_at_ms,
         };
@@ -238,8 +242,14 @@ mod tests {
         p.note(&at(b, Some(v.clone()), 200), 0);
         assert_eq!(p.get(space, "location", 50).len(), 2);
         assert_eq!(p.get(space, "location", 150).iter().map(|e| e.device).collect::<Vec<_>>(), vec![b], "a expired");
+        // Another account naming b's device id is someone else: it neither replaces b nor makes b leave.
+        let other = Ephemeral { account: AccountId::new_random(), ..at(b, None, 150) };
+        p.note(&other, 0);
+        p.note(&Ephemeral { value: Some(v.clone()), ..other }, 0);
+        assert_eq!(p.get(space, "location", 150).iter().filter(|e| e.account == ana).count(), 1);
         p.note(&at(b, None, 150), 0);
-        assert!(p.get(space, "location", 150).is_empty(), "b left");
+        assert_eq!(p.get(space, "location", 150).iter().filter(|e| e.account == ana).count(), 0, "b left");
+        p.clear();
         p.note(&at(a, Some(v.clone()), 900), 0);
         p.clear();
 

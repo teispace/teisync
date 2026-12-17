@@ -93,8 +93,8 @@ pub struct Gateway<S, A, B> {
     pub drain: Drain,
     /// What one connection may hold.
     pub bounds: Bounds,
-    /// The channel rates of devices sending ephemeral messages over HTTP.
-    ephemeral_rates: ephemeral_http::DeviceRates,
+    /// The channel rates of accounts sending ephemeral messages over HTTP.
+    ephemeral_rates: ephemeral_http::HttpRates,
 }
 
 impl<S, A, B> Gateway<S, A, B> {
@@ -108,7 +108,7 @@ impl<S, A, B> Gateway<S, A, B> {
             timeouts: Timeouts::default(),
             drain: Drain::default(),
             bounds: Bounds::default(),
-            ephemeral_rates: ephemeral_http::DeviceRates::default(),
+            ephemeral_rates: ephemeral_http::HttpRates::default(),
         }
     }
 

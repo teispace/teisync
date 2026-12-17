@@ -455,8 +455,9 @@ connected members and are never stored, logged or replayed: a device that is off
   batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"}]}`. The token must
   be bound to a device (server-issued sessions are; others get `403`, a removed device `401`), since the server
   stamps the sending device. The SDK seals each message as on a socket. Only the newest message per space and
-  channel in a batch goes, and only it counts against the channel's rate, held per device on the node (`per_second`,
-  bursts of twice that). Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
+  channel in a batch that passes the checks goes, and only it counts against the channel's rate, held per account on
+  the node and shared by its devices, whose ids the client picks (`per_second`, bursts of twice that). Devices key
+  presence by account and device, so another account naming a device's id can't replace its presence. Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
   (a later one in the batch is on the same channel), `dropped` (over the rate) or `refused` with `kind` and
   `error`, checked as on a socket. No "left" message follows an HTTP sender: its presence lapses at its TTL.
 - **Receive:** `Client::ephemeral()` streams other devices' messages (a device never hears itself);

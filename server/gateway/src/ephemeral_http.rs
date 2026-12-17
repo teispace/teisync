@@ -6,8 +6,8 @@
 //!   token's device and account. Answers `200 {"results": [{"status", "kind"?, "error"?}]}`, one per message in
 //!   the order sent. `status` is:
 //!   - `sent`: handed to the space's connections;
-//!   - `superseded`: a later message in the batch is on the same space and channel, and only the newest is sent
-//!     (it would arrive stale);
+//!   - `superseded`: a later message in the batch on the same space and channel was sent or dropped, and only the
+//!     newest goes (this one would arrive stale);
 //!   - `dropped`: over the channel's rate, dropped as on a socket (the next one replaces it);
 //!   - `refused`: the message is wrong (`kind` and `error` say how): an undeclared channel, a payload over the
 //!     channel's size or not sealed in a private space, or a space the account isn't an active member of.
@@ -15,8 +15,9 @@
 //! The token must be bound to a device (server-issued sessions are), since the server stamps the sending device
 //! and a receiver keys presence by it; a token without one gets `403`, and one bound to a removed device `401`.
 //! In a private space the payload is sealed by the device, as on a socket. Only the newest message per space and
-//! channel counts against the channel's rate, held per device on this node and refilled as on a connection
-//! (`per_second`, bursts up to twice that). No "left" message follows: an HTTP sender's presence lapses at its TTL.
+//! channel that passes the checks goes and counts against the channel's rate, held per account on this node (shared
+//! by its devices, whose ids the client picks) and refilled as on a connection (`per_second`, bursts up to twice
+//! that). No "left" message follows: an HTTP sender's presence lapses at its TTL.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,7 +31,7 @@ use serde::Deserialize;
 use serde_json::json;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{DeviceId, ErrorKind, SpaceId, TenantId};
+use teisync_foundation::{AccountId, ErrorKind, SpaceId, TenantId};
 use teisync_server_core::{CoreError, Sender};
 use teisync_storage::SyncStore;
 use teisync_telemetry::metrics;
@@ -40,8 +41,8 @@ use crate::rest::{fail, fail_kind, principal, unhex_vec};
 
 /// The most messages one batch carries.
 pub const MAX_BATCH: usize = 64;
-/// The most rate buckets a node holds for HTTP senders; past it, buckets that are full again are forgotten first,
-/// and a sender that would need a new one while every bucket is in use is answered `dropped`.
+/// The most rate buckets a node holds for HTTP senders. When it is full, buckets that are full again are forgotten
+/// (at most once a second), and a sender that would need a new one meanwhile is answered `dropped`.
 const MAX_BUCKETS: usize = 100_000;
 /// How often the buckets that are full again are forgotten, at most.
 const SWEEP_EVERY_MS: u64 = 10_000;
@@ -63,9 +64,9 @@ struct MessageIn {
     ttl_ms: u32,
 }
 
-type Key = (TenantId, DeviceId, SpaceId, String);
+type Key = (TenantId, AccountId, SpaceId, String);
 
-/// A channel's allowance for one device: refills at `per_second`, holds up to twice that. In thousandths of a
+/// A channel's allowance for one account: refills at `per_second`, holds up to twice that. In thousandths of a
 /// message, so refills are exact.
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
@@ -91,17 +92,19 @@ struct Rates {
     swept_ms: u64,
 }
 
-/// The channel rates of devices sending over HTTP, on this node. Memory follows active senders: a bucket that is
+/// The channel rates of accounts sending over HTTP, on this node, shared by the account's devices (device ids are
+/// the client's to pick, so a rate per device could be multiplied). Memory follows active senders: a bucket that is
 /// full again is the same as none, so it is forgotten.
 #[derive(Debug, Default)]
-pub(crate) struct DeviceRates(Mutex<Rates>);
+pub(crate) struct HttpRates(Mutex<Rates>);
 
-impl DeviceRates {
-    /// Whether `device` may send one more message on `channel` in `space` at `now` (ms).
+impl HttpRates {
+    /// Whether the account may send one more message on `channel` in `space` at `now` (ms).
     pub(crate) fn allow(&self, key: Key, per_second: u32, now: u64) -> bool {
         // Every critical section leaves the map consistent, so a poisoned lock is still usable.
         let mut r = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if now.saturating_sub(r.swept_ms) >= SWEEP_EVERY_MS || r.buckets.len() >= MAX_BUCKETS {
+        let due = SWEEP_EVERY_MS / if r.buckets.len() >= MAX_BUCKETS { 10 } else { 1 };
+        if now.saturating_sub(r.swept_ms) >= due {
             r.swept_ms = now;
             r.buckets.retain(|_, (b, rate)| {
                 let mut b = *b;
@@ -161,27 +164,27 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => return fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), "storage unavailable"),
     };
     let sender = Sender { tenant: p.tenant, account: p.account, device };
-    // The newest message per space and channel is the last one in the batch; the others would arrive stale.
-    let mut seen = HashSet::new();
-    let newest: Vec<bool> =
-        body.messages.iter().rev().map(|m| seen.insert((m.space.as_str(), m.channel.as_str()))).collect();
+    // Newest first: the newest message per space and channel that passes the checks goes; the older ones would
+    // arrive stale. A refused message doesn't hide an older good one.
+    let mut done = HashSet::new();
     let mut results = Vec::with_capacity(body.messages.len());
-    for (m, newest) in body.messages.into_iter().zip(newest.into_iter().rev()) {
-        if !newest {
-            results.push(json!({ "status": "superseded" }));
-            continue;
-        }
+    for m in body.messages.into_iter().rev() {
         let Ok(space) = m.space.parse::<SpaceId>() else {
             results.push(refused(ErrorKind::Invalid, "space is not a valid id"));
             continue;
         };
+        if done.contains(&(space, m.channel.clone())) {
+            results.push(json!({ "status": "superseded" }));
+            continue;
+        }
         let Some(payload) = unhex_vec(&m.payload) else {
             results.push(refused(ErrorKind::Invalid, "payload must be hex"));
             continue;
         };
         match gw.server.ephemeral_from(sender, space, &m.channel, payload, m.ttl_ms).await {
             Ok((out, declared)) => {
-                let key = (p.tenant, device, space, m.channel);
+                done.insert((space, m.channel.clone()));
+                let key = (p.tenant, p.account, space, m.channel);
                 if gw.ephemeral_rates.allow(key, declared.per_second, gw.clock.now_ms()) {
                     if let Some(ev) = crate::ephemeral::event(p.tenant, space, out, epoch) {
                         // Lossy by design, as on a socket: a lost message is replaced by the next one or expires.
@@ -201,6 +204,7 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
             }
         }
     }
+    results.reverse();
     metrics().request("ephemeral_http", true, start.elapsed());
     Json(json!({ "results": results })).into_response()
 }
@@ -210,16 +214,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_device_gets_twice_the_rate_then_the_rate_and_full_buckets_are_forgotten() {
-        let rates = DeviceRates::default();
-        let key = |c: &str| (TenantId::new_random(), DeviceId::new_random(), SpaceId::new_v7(1), c.to_owned());
+    fn an_account_gets_twice_the_rate_then_the_rate_and_full_buckets_are_forgotten() {
+        let rates = HttpRates::default();
+        let key = |c: &str| (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1), c.to_owned());
         let k = key("location");
         let sent = (0..10).filter(|_| rates.allow(k.clone(), 2, 1000)).count();
         assert_eq!(sent, 4, "a burst of twice the rate");
         assert!(!rates.allow(k.clone(), 2, 1100));
         assert!(rates.allow(k.clone(), 2, 1500), "half a second refills one at 2 a second");
         assert_eq!(rates.held(), 1);
-        // Another channel of the same device is its own bucket; once both are full again they are forgotten.
+        // Another channel is its own bucket; once both are full again they are forgotten.
         assert!(rates.allow(key("typing"), 5, 1500));
         assert_eq!(rates.held(), 2);
         assert!(rates.allow(key("other"), 5, 1500 + SWEEP_EVERY_MS));

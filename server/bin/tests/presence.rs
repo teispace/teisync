@@ -110,7 +110,7 @@ fn out(space: SpaceId, channel: &str, value: &str) -> EphemeralOut {
 }
 
 /// A phone in the background posts its location over HTTP (#179): batched, only the newest per channel goes and
-/// counts against the rate, stamped with the token's device; members on a socket hear it. A token not bound to a
+/// counts against the rate (per account), stamped with the token's device; members on a socket hear it. A token not bound to a
 /// device, a removed member and a removed device are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_in_the_background_sends_over_http() {
@@ -200,6 +200,21 @@ async fn a_device_in_the_background_sends_over_http() {
         .collect();
     let body = serde_json::json!({ "messages": many }).to_string();
     assert_eq!(http(&addr, "POST", "/v1/ephemeral", &access, &body).await.0, 413);
+    // A newer message that is refused doesn't hide an older good one: that one goes (here, "left": no payload).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let pair = serde_json::json!({ "messages": [
+        { "space": group.to_string(), "channel": "location", "payload": "" },
+        { "space": group.to_string(), "channel": "location", "payload": "zz" },
+    ] });
+    let (status, answer) = http(&addr, "POST", "/v1/ephemeral", &access, &pair.to_string()).await;
+    assert_eq!(status, 200, "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["results"][0]["status"], "sent", "{answer}");
+    assert_eq!(
+        (&answer["results"][1]["status"], &answer["results"][1]["kind"]),
+        (&"refused".into(), &"invalid".into())
+    );
+    assert!(eventually(|| b.presence(group, "location").is_empty()).await, "ana left");
 
     // Removed from the space, she is refused there at once.
     let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{ana}","role":2,"removed":true}}]}}"#);
