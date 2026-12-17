@@ -1,0 +1,103 @@
+//! Visibility on the device (design §6.3.2): every store reads the visibility streams on its own; in a space that
+//! syncs in full a restricted collection's records stay only while a subscription holds them (a removal, a snapshot
+//! bootstrap, an own write acknowledged); a private space refuses writes to them.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teisync_foundation::{
+    AccountId, BucketId, BucketPos, ChangeId, Clock, CollectionId, DeviceId, FieldTag, Hlc, RecordId, Seq, SpaceGrant,
+    SpaceId, SpaceMode, SpaceStatus, Stamp, Value,
+};
+use teisync_merge::{DeletePolicy, Op, Record};
+use teisync_schema::Schema;
+use teisync_store::{Store, StoreError};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.order]
+id = 1
+visibility = "subject:buyer"
+fields = { buyer = { tag = 1, type = "uuid" }, total = { tag = 2, type = "i64" } }
+[collections.note]
+id = 2
+fields = { title = { tag = 1, type = "text" } }
+"#;
+const ORDER: CollectionId = CollectionId(1);
+const NOTE: CollectionId = CollectionId(2);
+
+struct Wall(AtomicU64);
+impl Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn record(coll: CollectionId, id: RecordId, tag: u32, v: Value) -> Record {
+    let mut r = Record::new(coll, id);
+    let op = Op::Create { coll, rec: id, fields: vec![(FieldTag(tag), v)] };
+    let stamp = Stamp::new(Hlc::new(1, 0), DeviceId::new_random());
+    r.apply(&op, stamp, ChangeId::new_random(), &|_| None, DeletePolicy::DeleteWins).unwrap();
+    r
+}
+
+fn open(mode: SpaceMode) -> (Store, SpaceId) {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    let g = SpaceGrant { space, kind: "home".into(), mode, status: SpaceStatus::Active, role: 2, parent: None };
+    s.set_grants(AccountId::new_random(), &[g]).unwrap();
+    s.set_cursor(space, b"synced").unwrap();
+    (s, space)
+}
+
+fn ids(s: &Store, space: SpaceId, coll: &str) -> Vec<RecordId> {
+    s.list(space, coll, false).unwrap().into_iter().map(|r| r.id).collect()
+}
+
+#[test]
+fn every_store_reads_the_visibility_streams() {
+    let (s, _) = open(SpaceMode::Readable);
+    let subs = s.subscriptions().unwrap();
+    assert_eq!(subs.iter().filter(|x| x.stream == "@visible/order").count(), 1);
+    assert!(subs.iter().all(|x| x.stream == "@visible/order"), "only restricted collections have one");
+}
+
+#[test]
+fn restricted_records_stay_only_while_held_even_in_a_space_synced_in_full() {
+    let (mut s, space) = open(SpaceMode::Readable);
+    let id = s.subscriptions().unwrap()[0].id;
+    let (o, n) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    let bucket = BucketId([7; 16]);
+    let order = record(ORDER, o, 2, Value::I64(5));
+    s.apply_rows(id, space, bucket, BucketPos::START, BucketPos::at(Seq(1)), &[order], &[], false).unwrap();
+    assert_eq!(ids(&s, space, "order"), vec![o]);
+
+    // A snapshot bootstrap never carries the order: it stays, held by the subscription; a note no page named goes.
+    let note = record(NOTE, n, 1, Value::from("milk"));
+    s.apply_snapshot(space, Seq(2), true, b"", b"p1", &[note], false).unwrap();
+    s.apply_snapshot(space, Seq(3), true, b"", b"p1", &[], false).unwrap();
+    assert_eq!((ids(&s, space, "order"), ids(&s, space, "note")), (vec![o], vec![]));
+
+    // It leaves the reader's bucket: the full sync doesn't keep it.
+    s.apply_rows(id, space, bucket, BucketPos::at(Seq(1)), BucketPos::at(Seq(4)), &[], &[(ORDER, o)], false).unwrap();
+    assert_eq!(ids(&s, space, "order"), vec![]);
+
+    // An own write the server took that no subscription holds goes at the next stream status.
+    let (mine, change) = s.write(space, |w| w.create("order", [("total", Value::I64(1))])).unwrap();
+    s.ack(change.unwrap(), Seq(5)).unwrap();
+    assert!(s.holds_own(space).unwrap());
+    assert_eq!(ids(&s, space, "order"), vec![mine]);
+    s.set_stream_buckets(id, &[(space, bucket)], None).unwrap();
+    assert_eq!(ids(&s, space, "order"), vec![]);
+    assert!(!s.holds_own(space).unwrap());
+}
+
+#[test]
+fn a_private_space_refuses_restricted_writes() {
+    let (mut s, space) = open(SpaceMode::Private);
+    let err = s.write(space, |w| w.create("order", [("total", Value::I64(1))])).unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)), "{err}");
+    assert!(s.write(space, |w| w.create("note", [("title", Value::from("ok"))])).is_ok());
+}

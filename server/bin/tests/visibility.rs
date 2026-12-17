@@ -118,3 +118,36 @@ async fn members_hold_what_they_may_see_and_follow_role_changes_live() {
     assert!(eventually(|| margin(&b, space, ob) == Some(Value::Null)).await);
     assert_eq!(held(&b, space, "order"), [oa, ob].into());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_a_space_synced_in_full_devices_read_visibility_on_their_own() {
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let (one, two) = (common::subject("vis"), common::subject("vis"));
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"family","mode":"readable",
+            "members":[{{"subject":"{one}","role":2}},{{"subject":"{two}","role":2}}]}}"#
+    );
+    let (status, out) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{out}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let url = format!("ws://{addr}/v1/sync");
+    let a = Client::open(Config::new(schema.clone()).token(token(&one)), WsTransport::new(&url)).unwrap();
+    let b = Client::open(Config::new(schema.clone()).token(token(&two)), WsTransport::new(&url)).unwrap();
+    a.start();
+    b.start();
+    live(&a).await;
+    live(&b).await;
+    let (ida, idb) = (a.account().unwrap().unwrap(), b.account().unwrap().unwrap());
+
+    // No subscription by the app: A writes an order for itself and one for B.
+    let order = |buyer: teisync::AccountId| vec![("buyer", Value::Uuid(*buyer.as_bytes())), ("total", Value::I64(3))];
+    let (mine, _) = a.write(space, |w| w.create("order", order(ida))).unwrap();
+    let (theirs, _) = a.write(space, |w| w.create("order", order(idb))).unwrap();
+    assert!(eventually(|| held(&b, space, "order") == [theirs].into()).await, "{:?}", held(&b, space, "order"));
+    // A's order for B leaves A's device once the server has it: A may not see it.
+    assert!(eventually(|| held(&a, space, "order") == [mine].into()).await, "{:?}", held(&a, space, "order"));
+    assert_eq!(margin(&b, space, theirs), Some(Value::Null));
+}

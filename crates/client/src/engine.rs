@@ -515,12 +515,13 @@ impl SyncEngine {
         // A space synced by rules, or own writes to a restricted collection (design §6.3.2): once its queue has
         // drained, read the subscriptions again. The answer holds every own write a stream selects, and its
         // StreamStatus is the checkpoint that lets go of the rest (design §6.3).
-        if progress
-            && !self.in_flight.contains_key(&space)
-            && (store.syncs_by_rules(space)? || store.holds_own(space)?)
-        {
+        let by_rules = progress && store.syncs_by_rules(space)?;
+        let own = progress && !by_rules && store.holds_own(space)?;
+        if (by_rules || own) && !self.in_flight.contains_key(&space) {
             for sub in store.subscriptions()? {
-                if sub.positions.iter().any(|(s, _, _)| *s == space) {
+                // A visibility stream may hold no position in the space yet (nothing was in its bucket there).
+                let visible = own && sub.stream.starts_with(teisync_schema::visibility::VISIBLE_PREFIX);
+                if visible || sub.positions.iter().any(|(s, _, _)| *s == space) {
                     out.push(Action::Send(self.subscribe_msg(sub)));
                 }
             }
