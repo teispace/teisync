@@ -64,6 +64,7 @@ pub struct Metrics {
     snapshot_pages: Counter,
     snapshot_records: Counter,
     retention_pruned: Counter,
+    retention_expired: Counter,
     retention_passes: Family<L1, Counter>,
     retention_pass_seconds: Histogram,
 }
@@ -123,6 +124,7 @@ impl Metrics {
             snapshot_pages: Counter::default(),
             snapshot_records: Counter::default(),
             retention_pruned: Counter::default(),
+            retention_expired: Counter::default(),
             retention_passes: Family::default(),
             retention_pass_seconds: Histogram::new(exponential_buckets(0.01, 2.0, 16)),
         };
@@ -180,6 +182,11 @@ impl Metrics {
             "Changes dropped from logs past the history window",
             m.retention_pruned.clone(),
         );
+        r.register(
+            "retention_expired_records",
+            "Records expired from Trash under their collection's retention_days",
+            m.retention_expired.clone(),
+        );
         r.register("retention_passes", "Retention passes, by outcome", m.retention_passes.clone());
         r.register_with_unit(
             "retention_pass",
@@ -204,9 +211,11 @@ impl Metrics {
         self.snapshot_records.inc_by(records as u64);
     }
 
-    /// A retention pass ended: how many changes it dropped, and whether every space was handled.
-    pub fn retention_pass(&self, pruned: u64, ok: bool, took: Duration) {
+    /// A retention pass ended: how many changes it dropped, how many records it expired from Trash, and whether
+    /// every space was handled.
+    pub fn retention_pass(&self, pruned: u64, expired: u64, ok: bool, took: Duration) {
         self.retention_pruned.inc_by(pruned);
+        self.retention_expired.inc_by(expired);
         self.retention_passes.get_or_create(&[("outcome", outcome(ok))]).inc();
         self.retention_pass_seconds.observe(took.as_secs_f64());
     }

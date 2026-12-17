@@ -10,7 +10,7 @@ use teisync_client::{
     Action, Envelope, Event, Incoming, MemoryKeyring, Outgoing, PushOutcome, SyncEngine, SyncStatus, seal,
 };
 use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
-use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceId, TenantId, Value};
+use teisync_foundation::{AccountId, Clock, CollectionId, ErrorKind, Seq, SpaceId, TenantId, Value};
 use teisync_schema::Schema;
 use teisync_server_core::{ROLE_ADMIN, ROLE_READER, ROLE_WRITER, Server, Session};
 use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
@@ -962,4 +962,82 @@ async fn the_server_refuses_ops_on_a_collection_that_does_not_sync() {
             if message.contains("sync = false")),
         "{results:?}"
     );
+}
+
+/// Notes leave Trash a day after they are deleted (design §6.5).
+const RETAINED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+retention_days = 1
+fields = { body = { tag = 1, type = "text" }, stars = { tag = 2, type = "i64", merge = "counter" } }
+"#;
+
+/// A record deleted for its collection's `retention_days` expires: it leaves the records (so a device that
+/// bootstraps never gets it), the log keeps the delete for devices behind, and an edit a device made offline meanwhile
+/// is refused for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_records_expire_from_trash() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account, account], RETAINED).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let (gone, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "secret".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    let (kept, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "kept".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert!(w.devs[1].store.get(space, "note", gone).unwrap().is_some());
+
+    // Device 1 goes offline and edits the note that device 0 then deletes.
+    let now = w.now();
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, now, Event::Disconnected).unwrap();
+    d.session = None;
+    w.devs[1].store.write(space, |x| x.set("note", gone, "body", "offline edit")).unwrap();
+    w.clock.store(20_000, Ordering::Relaxed);
+    w.devs[0].store.write(space, |x| x.delete("note", gone)).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+
+    // Not a day yet: nothing expires.
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.expire_trash(w.tenant, &info, w.now(), 100).await.unwrap(), 0);
+    w.clock.store(21_000 + DAY, Ordering::Relaxed);
+    assert_eq!(w.server.expire_trash(w.tenant, &info, w.now(), 100).await.unwrap(), 1);
+    assert_eq!(w.server.expire_trash(w.tenant, &info, w.now(), 100).await.unwrap(), 0, "once");
+    let left = w.server.store().snapshot_page(w.tenant, space, CollectionId(1), None, 10).await.unwrap().records;
+    assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![kept]);
+    assert_eq!(w.stored_bodies(space).await.len(), 3, "the log is left alone");
+
+    // Device 1 returns: its edit is refused for good, and it learns of the delete. Device 2 starts fresh.
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    w.act(2, Event::Start).await;
+    assert!(!w.stored_bodies(space).await.iter().any(|b| contains(b, "offline edit")));
+    for (i, d) in w.devs.iter().enumerate() {
+        let live: Vec<_> = d.store.list(space, "note", false).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(live, vec![kept], "device {i}");
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![], "device {i}");
+    }
+
+    // The server can't write it back either.
+    let set = teisync_merge::Op::Set {
+        coll: CollectionId(1),
+        rec: gone,
+        tag: teisync_foundation::FieldTag(1),
+        value: Value::from("again"),
+    };
+    let refused = w.server.write_as_server(w.tenant, space, vec![set]).await;
+    assert!(
+        matches!(&refused, Err(teisync_server_core::CoreError::Refused(ErrorKind::NotFound, _))),
+        "{:?}",
+        refused.err()
+    );
+    // A delete agrees with what happened, so it goes through.
+    let delete = teisync_merge::Op::Delete { coll: CollectionId(1), rec: gone };
+    w.server.write_as_server(w.tenant, space, vec![delete]).await.unwrap();
 }

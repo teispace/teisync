@@ -38,6 +38,8 @@ use record_limits::RecordLimits;
 pub mod rules;
 mod series;
 mod snapshot;
+mod trash;
+use trash::TrashGate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -578,9 +580,8 @@ impl<S: SyncStore> Server<S> {
         let series = series_indexes(&changes, &mut verdicts);
         let deleted = deleted_series(&mut w, &series, &verdicts).await?;
         let limits = w.limits().await?;
-        let mut record_limits = self.record_limits(&mut w, &info, &limits, &changes, &verdicts).await?;
-        let mut batch =
-            self.batch(&info, &limits, record_limits.as_mut(), &changes, &series, deleted, &mut verdicts)?;
+        let mut gates = self.gates(&mut w, &info, &limits, &changes, &verdicts).await?;
+        let mut batch = self.batch(&info, &limits, &mut gates, &changes, &series, deleted, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
@@ -686,6 +687,9 @@ impl<S: SyncStore> Server<S> {
         let mut batch = CommitBatch { series_deleted: index.deleted, ..CommitBatch::default() };
         if let Some(schema) = &self.schema {
             materialise::validate(schema, &cs).map_err(|(k, why)| CoreError::Refused(k, why))?;
+            if let Some(gate) = TrashGate::load(&mut w, schema, [&cs]).await? {
+                gate.check(&cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
+            }
             let streams = self.streams_for(&info);
             (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &[&cs], &streams).await?;
         }
@@ -896,23 +900,28 @@ impl<S: SyncStore> Server<S> {
         verdicts
     }
 
-    /// What the accepted changes of a readable or server space need to be judged against its record limits.
-    async fn record_limits<W: SpaceWrite + Send>(
+    /// What the accepted changes of a readable or server space need to be judged against its record limits and
+    /// Trash expiry.
+    async fn gates<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
         info: &SpaceInfo,
         limits: &SpaceLimits,
         changes: &[Envelope],
         verdicts: &[Verdict],
-    ) -> Result<Option<RecordLimits<'_>>, CoreError> {
+    ) -> Result<Gates<'_>, CoreError> {
         let Some(schema) = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private) else {
-            return Ok(None);
+            return Ok(Gates::default());
         };
-        let accepted = changes.iter().zip(verdicts).filter_map(|(e, v)| match (e, v) {
-            (Envelope::Plain(cs), Verdict::Accept(_)) => Some(cs),
-            _ => None,
-        });
-        RecordLimits::load(w, schema, limits, accepted).await
+        let accepted = || {
+            changes.iter().zip(verdicts).filter_map(|(e, v)| match (e, v) {
+                (Envelope::Plain(cs), Verdict::Accept(_)) => Some(cs),
+                _ => None,
+            })
+        };
+        let records = RecordLimits::load(w, schema, limits, accepted()).await?;
+        let trash = TrashGate::load(w, schema, accepted()).await?;
+        Ok(Gates { records, trash })
     }
 
     /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
@@ -921,13 +930,13 @@ impl<S: SyncStore> Server<S> {
     /// or the space's own `limits.bytes`), the first change that doesn't fit and everything after it wait (`quota`,
     /// retried): nothing is lost, and the device's order holds. A change that deletes series always fits, since it
     /// frees space. A change that would take a collection past the space's record limit is refused for good
-    /// (`quota`, `limit_reached`).
+    /// (`quota`, `limit_reached`), and so is one that writes a record expired from Trash (`not_found`, design §6.5).
     #[allow(clippy::too_many_arguments)]
     fn batch(
         &self,
         info: &SpaceInfo,
         limits: &SpaceLimits,
-        mut record_limits: Option<&mut RecordLimits<'_>>,
+        gates: &mut Gates<'_>,
         changes: &[Envelope],
         series: &[SeriesIndex],
         mut deleted: HashSet<SeriesKey>,
@@ -971,7 +980,11 @@ impl<S: SyncStore> Server<S> {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
                     full = Some(why);
                     continue;
-                } else if let (Some(limits), Envelope::Plain(cs)) = (record_limits.as_deref_mut(), e)
+                } else if let (Some(gate), Envelope::Plain(cs)) = (&gates.trash, e)
+                    && let Err(why) = gate.check(cs)
+                {
+                    *v = Verdict::Refuse(ErrorKind::NotFound, why);
+                } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
                     && let Err(why) = limits.admit(cs)
                 {
                     *v = Verdict::Refuse(ErrorKind::Quota, why);
@@ -1120,6 +1133,15 @@ impl<S: SyncStore> Server<S> {
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
         }
     }
+}
+
+/// What a push's accepted changes are judged against besides the rules, in readable and server spaces.
+#[derive(Default)]
+struct Gates<'s> {
+    /// The space's record limits (design §8.3), when the changes touch a limited collection.
+    records: Option<RecordLimits<'s>>,
+    /// The expired records the changes write (design §6.5), when there are any.
+    trash: Option<TrashGate>,
 }
 
 /// Why a chunk of a deleted series is refused.

@@ -9,6 +9,9 @@
 //! Not compacted: private spaces (the server can't read their records; a member-built sealed snapshot comes later)
 //! and servers whose schema has key-value or series collections (their entries and chunks live only in the log), or
 //! no schema at all.
+//!
+//! Trash expiry is separate: [`Server::expire_trash`] removes the records of table collections with `retention_days`
+//! that have been deleted that long, in readable and server spaces under any schema. It leaves the log alone.
 
 use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, Seq, SpaceId, TenantId};
@@ -16,6 +19,10 @@ use teisync_merge::Record;
 use teisync_storage::{SpaceInfo, SpaceMode, SyncStore};
 
 use crate::{CoreError, Server, Session};
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Tombstones read per page while looking for expired ones.
+const TRASH_PAGE: u32 = 500;
 
 impl<S: SyncStore> Server<S> {
     /// Whether the server can answer for `space` from its records: a readable or server space, under a schema
@@ -43,6 +50,48 @@ impl<S: SyncStore> Server<S> {
             return Ok(0);
         }
         Ok(self.store.prune(tenant, space.id, before).await?)
+    }
+
+    /// Expires `space`'s Trash (design §6.5): in each table collection with `retention_days`, the records deleted
+    /// that many days before `now_ms` (by the stamp that deleted them, as devices count Trash) leave the records, at
+    /// most `max` per collection. It reads the collection's whole Trash, which `retention_days` keeps short. The log
+    /// is left alone: devices behind still get the delete, and later writes to an expired record are refused.
+    /// Readable and server spaces only: in a private space the server can't read a delete. Returns how many records
+    /// expired.
+    pub async fn expire_trash(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        now_ms: u64,
+        max: u32,
+    ) -> Result<u64, CoreError> {
+        let Some(schema) = self.schema.as_ref().filter(|_| space.mode != SpaceMode::Private) else {
+            return Ok(0);
+        };
+        let mut expired = 0;
+        for c in schema.collections.values().filter(|c| c.expires_trash()) {
+            let before = Hlc::new(now_ms.saturating_sub(u64::from(c.retention_days).saturating_mul(DAY_MS)), 0);
+            let mut due = Vec::new();
+            let mut after = None;
+            while due.len() < max as usize {
+                let page = self.store.trash_page(tenant, space.id, c.id, after, TRASH_PAGE).await?;
+                for row in &page {
+                    // A body that doesn't read stays (a snapshot reports it); the rest of the pass goes on.
+                    let Ok(rec) = postcard::from_bytes::<Record>(&row.body) else { continue };
+                    if rec.deleted.0 && rec.deleted.1.hlc < before && due.len() < max as usize {
+                        due.push((row.key, row.seq));
+                    }
+                }
+                match page.last() {
+                    Some(last) if page.len() == TRASH_PAGE as usize => after = Some(last.key.rec),
+                    _ => break,
+                }
+            }
+            if !due.is_empty() {
+                expired += self.store.trash_expire(tenant, space.id, &due).await?;
+            }
+        }
+        Ok(expired)
     }
 
     /// The next pages of `space`'s bootstrap snapshot from `after` (design §6.5).
