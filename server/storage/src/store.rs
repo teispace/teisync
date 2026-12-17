@@ -12,10 +12,10 @@ use teisync_foundation::{
 use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
     SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StorageSize, StoreCaps,
     StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
@@ -642,6 +642,46 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Stores a recovery contact's ask unless `owner` already has `max_open` asks that haven't lapsed, or the id is
+    /// taken (then `false`). Lapsed asks of the owner go first.
+    fn ask_create(
+        &self,
+        tenant: TenantId,
+        ask: ContactAsk,
+        max_open: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The asks that haven't lapsed where `account` is the owner or the contact, oldest first.
+    fn asks(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<ContactAsk>, StoreError>> + Send;
+
+    /// One ask, if it hasn't lapsed.
+    fn ask(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ContactAsk>, StoreError>> + Send;
+
+    /// Writes one step of an ask: only once, only after the step before it, and only while it hasn't lapsed.
+    /// `false` when it couldn't.
+    fn ask_step(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Deletes an ask; `false` when there was none.
+    fn ask_delete(&self, tenant: TenantId, id: [u8; 16]) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Stores a new invitation unless its space already has `max_open` that haven't lapsed, or the id is taken
     /// (then `false`). Lapsed invitations of the space go first.

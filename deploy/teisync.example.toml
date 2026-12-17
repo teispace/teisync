@@ -163,9 +163,19 @@ listen = "0.0.0.0:9464"
 # poll_ms = 500
 # timeout_secs = 10
 # max_attempts = 8
-# The relay posts every push to your backend, which sends it with its own APNs/FCM/Web Push credentials. It is signed
-# like webhooks (teisync-signature); answer 2xx when sent, 410 when the target is gone (the server forgets it), 429
-# or 5xx to be asked again later.
+# placeholder = "New notification"   # APNs alert text when nothing is disclosed (the app's extension replaces it)
+# APNs, with a token-based provider key (.p8). apns_sandbox targets go to Apple's development service.
+# [notify.apns]
+# team_id = "ABCDE12345"
+# key_id = "KEY1234567"
+# key_file = "/run/secrets/apns-key.p8"      # or key_env = "TEISYNC_APNS_KEY"
+# FCM (HTTP v1), with a service account allowed to send messages. Messages are data-only: the app shows them.
+# [notify.fcm]
+# credentials_file = "/run/secrets/fcm-service-account.json"   # or credentials_env = "TEISYNC_FCM_CREDENTIALS"
+# The relay takes every target no sender above takes (Web Push, or all of them when it is the only one): it posts
+# each push to your backend, which sends it with its own credentials. It is signed like webhooks
+# (teisync-signature); answer 2xx when sent, 410 when the target is gone (the server forgets it), 429 or 5xx to be
+# asked again later.
 # [notify.relay]
 # url = "https://api.example.com/teisync/push"
 # secret_env = "TEISYNC_PUSH_RELAY_SECRET"   # or secret = "..." (16 to 256 bytes)

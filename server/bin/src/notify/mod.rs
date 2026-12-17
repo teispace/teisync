@@ -3,7 +3,8 @@
 //! targets the platform says are gone. Background notifications reach a device at most once every 15 minutes.
 //!
 //! Every node runs one; leases are exclusive, so nodes share the work. A notification's payload stays sealed: the
-//! worker forwards it as it is.
+//! worker forwards it as it is. Senders: APNs ([`apns`]), FCM ([`fcm`]) and a relay to the app's backend
+//! ([`relay`]) for every platform without its own.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,6 +21,10 @@ use tracing::{debug, warn};
 
 use crate::BoxError;
 use crate::config::NotifyConfig;
+
+mod apns;
+mod fcm;
+mod relay;
 
 /// Notifications leased at once.
 const BATCH: u32 = 32;
@@ -59,88 +64,103 @@ pub(crate) trait Pusher: Send + Sync {
     fn send<'a>(&'a self, push: &'a Push<'a>) -> BoxFuture<'a, Outcome>;
 }
 
-/// Posts every push to the app's backend, signed like webhooks, for apps that send pushes with their own
-/// credentials. The backend answers 2xx when it sent it, 410 when the target is gone, 429 or 5xx to be asked again.
-pub(crate) struct Relay {
-    url: String,
-    secret: String,
-    client: reqwest::Client,
-}
-
-impl Relay {
-    pub(crate) fn new(url: String, secret: String, timeout: Duration) -> Result<Self, BoxError> {
-        let client = reqwest::Client::builder()
-            .user_agent(teisync_auth::USER_AGENT)
-            .timeout(timeout)
-            .connect_timeout(timeout.min(Duration::from_secs(5)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self { url, secret, client })
+impl Push<'_> {
+    /// The push's id: the same on every retry, so receivers can drop duplicates.
+    fn id(&self) -> String {
+        format!("{}:{}:{}", self.notice.id, self.target.device, self.target.id)
     }
 
-    /// The JSON posted for `p`.
-    fn body(p: &Push<'_>) -> serde_json::Value {
-        let n = p.notice;
+    /// What the app opens: the notification, its payload still sealed. Disclosed fields are left to each sender,
+    /// which puts them where its platform shows them.
+    fn app_fields(&self) -> serde_json::Value {
+        let n = self.notice;
         json!({
-            "id": format!("{}:{}:{}", n.id, p.target.device, p.target.id),
+            "id": self.id(),
             "notice": n.id,
-            "tenant": p.tenant.to_string(),
             "space": n.space.to_string(),
             "from": n.from.map(|a| a.to_string()),
-            "account": p.account.to_string(),
-            "device": p.target.device.to_string(),
-            "target": {
-                "id": p.target.id,
-                "platform": p.target.platform,
-                "token": p.target.token,
-                "topic": p.target.topic,
-                "kind": p.target.kind,
-            },
+            "account": self.account.to_string(),
+            "device": self.target.device.to_string(),
             "class": n.class,
             "collapse_key": n.collapse_key,
             "sealed": n.sealed,
-            "disclosed": n.disclosed,
             "created_ms": n.created_ms,
         })
     }
+
+    /// A disclosed text field, when the notification has it.
+    fn disclosed(&self, key: &str) -> Option<&str> {
+        self.notice.disclosed.as_ref()?.get(key)?.as_str()
+    }
+
+    /// When the push stops being worth delivering (Unix seconds): a day after it was asked for.
+    fn expires_s(&self) -> u64 {
+        self.notice.created_ms / 1000 + 86_400
+    }
 }
 
-impl Pusher for Relay {
-    fn send<'a>(&'a self, p: &'a Push<'a>) -> BoxFuture<'a, Outcome> {
-        Box::pin(async move {
-            let Ok(body) = serde_json::to_vec(&Self::body(p)) else {
-                return Outcome::Failed("couldn't encode the push".into());
-            };
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let sent = self
-                .client
-                .post(&self.url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(crate::events::SIGNATURE, crate::events::sign(self.secret.as_bytes(), t, &body))
-                .body(body)
-                .send()
-                .await;
-            match sent {
-                Ok(r) if r.status().is_success() => Outcome::Sent,
-                Ok(r) if r.status() == reqwest::StatusCode::GONE => Outcome::Gone,
-                Ok(r) => {
-                    let status = r.status();
-                    let after = r
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                        .map(Duration::from_secs);
-                    let why = format!("the relay answered HTTP {}", status.as_u16());
-                    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        Outcome::Retry(why, after)
-                    } else {
-                        Outcome::Failed(why)
-                    }
-                }
-                // Never the URL: only what went wrong.
-                Err(e) => Outcome::Retry(e.without_url().to_string(), None),
-            }
+/// An HTTP client for a push service. `h2c` speaks HTTP/2 without TLS, for a local stand-in of a service
+/// that only speaks HTTP/2 (APNs); over TLS, HTTP/2 is negotiated.
+fn client(timeout: Duration, h2c: bool) -> Result<reqwest::Client, BoxError> {
+    let b = reqwest::Client::builder()
+        .user_agent(teisync_auth::USER_AGENT)
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(5)))
+        .redirect(reqwest::redirect::Policy::none());
+    Ok(if h2c { b.http2_prior_knowledge() } else { b }.build()?)
+}
+
+/// An answer's `Retry-After`, in seconds.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let v = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    v.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// What an error status means when the service says nothing more specific: 429 and 5xx are worth another try,
+/// anything else won't go through as it is.
+fn by_status(status: u16, why: String, after: Option<Duration>) -> Outcome {
+    if status == 429 || status >= 500 { Outcome::Retry(why, after) } else { Outcome::Failed(why) }
+}
+
+/// A transport error, without its URL (an APNs URL carries the device token).
+fn transport(e: reqwest::Error) -> Outcome {
+    Outcome::Retry(format!("couldn't reach the push service: {}", e.without_url()), None)
+}
+
+/// Every way this server sends pushes: each target goes to its platform's adapter, else to the relay.
+pub(crate) struct Senders {
+    apns: Option<apns::Apns>,
+    fcm: Option<fcm::Fcm>,
+    relay: Option<relay::Relay>,
+}
+
+impl Senders {
+    fn new(c: &NotifyConfig) -> Result<Self, BoxError> {
+        let timeout = Duration::from_secs(c.timeout_secs);
+        Ok(Self {
+            apns: c.apns.as_ref().map(|a| apns::Apns::new(a, &c.placeholder, timeout)).transpose()?,
+            fcm: c.fcm.as_ref().map(|f| fcm::Fcm::new(f, timeout)).transpose()?,
+            relay: c.relay.as_ref().map(|r| relay::Relay::new(&r.url, r.secret()?, timeout)).transpose()?,
         })
+    }
+
+    fn pick(&self, platform: &str) -> Option<&dyn Pusher> {
+        let native: Option<&dyn Pusher> = match platform {
+            "apns" | "apns_sandbox" => self.apns.as_ref().map(|a| a as &dyn Pusher),
+            "fcm" => self.fcm.as_ref().map(|f| f as &dyn Pusher),
+            _ => None,
+        };
+        native.or_else(|| self.relay.as_ref().map(|r| r as &dyn Pusher))
+    }
+}
+
+impl Pusher for Senders {
+    fn send<'a>(&'a self, push: &'a Push<'a>) -> BoxFuture<'a, Outcome> {
+        if let Some(p) = self.pick(&push.target.platform) {
+            return p.send(push);
+        }
+        let why = format!("no way to send to {} is configured", push.target.platform);
+        Box::pin(async move { Outcome::Failed(why) })
     }
 }
 
@@ -167,11 +187,7 @@ pub(crate) fn start<S: SyncStore>(
     clock: Arc<dyn Clock>,
     config: &NotifyConfig,
 ) -> Result<tokio::task::JoinHandle<()>, BoxError> {
-    let timeout = Duration::from_secs(config.timeout_secs);
-    let pusher: Arc<dyn Pusher> = match &config.relay {
-        Some(r) => Arc::new(Relay::new(r.url.clone(), r.secret()?, timeout)?),
-        None => return Err("notify: no way to send".into()),
-    };
+    let pusher: Arc<dyn Pusher> = Arc::new(Senders::new(config)?);
     let s = Settings { poll: Duration::from_millis(config.poll_ms), max_attempts: config.max_attempts };
     let w = Arc::new(Worker { store, clock, pusher, s, woken: Mutex::new(HashMap::new()) });
     Ok(tokio::spawn(w.run()))

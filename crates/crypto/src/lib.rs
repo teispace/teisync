@@ -8,19 +8,23 @@
 //! - [`membership`]: the signed, ordered membership log of a space.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
+//! - [`contacts`]: recovery contacts: the root key split among trusted accounts (Shamir), given back by a threshold.
 //! - [`notice`]: short payloads sealed for a space's members and signed by the sender, for an app to relay.
 //! - [`franking`]: message franking: the server's tag binding a sealed message to its sender, for abuse reports.
 //! - [`identity`]: a new account root key ("lock everything"): identity links and the new key for kept devices.
 //! - [`invite`]: invite codes for private spaces, claimed through the server without exposing account ids.
+//! - [`field`]: server-side field encryption: values sealed in the server's own database (design §5.1).
 //! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
 
 mod code;
+pub mod contacts;
 pub mod delivery;
 pub mod ephemeral;
 mod error;
+pub mod field;
 pub mod franking;
 pub mod identity;
 pub mod invite;

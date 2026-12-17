@@ -26,7 +26,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 11] = [
+pub const ACCOUNT_TABLES: [&str; 12] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -38,6 +38,7 @@ pub const ACCOUNT_TABLES: [&str; 11] = [
     "identity_changes",
     "push_targets",
     "share_links",
+    "contact_asks",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
@@ -65,7 +66,7 @@ pub const SPACE_TABLES: [&str; 17] = [
 pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
     KnownOutcome, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,

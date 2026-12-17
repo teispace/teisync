@@ -253,3 +253,26 @@ pub(crate) async fn eventually_async<F: std::future::Future<Output = bool>>(mut 
     }
     false
 }
+
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut h, b| {
+        use std::fmt::Write;
+        let _ = write!(h, "{b:02x}");
+        h
+    })
+}
+
+/// Registers a new device for `user` and gives it the push target `target` (named `app`; its `device` is filled
+/// in); returns the device.
+pub(crate) async fn push_device(addr: &str, user: &str, mut target: serde_json::Value) -> teisync::DeviceId {
+    let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let device = teisync::DeviceId::new_random();
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(addr, "POST", "/v1/devices", &token(user), &cert).await.0, 204);
+    target["device"] = device.to_string().into();
+    let (status, body) = http(addr, "PUT", "/v1/push/targets/app", &token(user), &target.to_string()).await;
+    assert_eq!(status, 204, "{body}");
+    device
+}
