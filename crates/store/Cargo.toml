@@ -21,6 +21,7 @@ teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-schema.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }

@@ -155,6 +155,29 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun storeKeyNeedsACodec() {
+        val dir = createTempDirectory("teisync-key").toFile()
+        try {
+            val path = File(dir, "store.db").path
+            try {
+                TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(16) { 1 }))
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            // The engine's bundled SQLite has no codec: the open fails closed instead of writing in the clear.
+            try {
+                TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(32) { 1 }))
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_UNSUPPORTED, e.code)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun jsonSchemasOpen() = test {
         val json = """{"version":1,"collections":{"note":{"id":1,"fields":{"body":{"tag":1,"type":"text"}}}}}"""
         TeisyncClient(json, format = SchemaFormat.JSON).use { client ->

@@ -316,6 +316,10 @@ public final class TeisyncClient: @unchecked Sendable {
     /// local. `apiURL` is the server's base URL for its HTTP API (`https://sync.example.com`), needed by private
     /// spaces and, unless `files.url` is set, files. `files` turns files on. `accountRoot` (32 bytes) turns private
     /// spaces on: keep it in the Keychain and pass it at every open; the engine keeps it in memory only.
+    /// `storeKey` (32 bytes) encrypts the database file at rest, applied before any other statement; keep it in the
+    /// Keychain too. The codec comes from the SQLite the engine links (SQLCipher, or SQLite3 Multiple Ciphers in
+    /// SQLCipher v4 mode): without one, opening throws `.unsupported` rather than write in the clear, and a wrong key
+    /// throws `.invalid`. Ignored when `path` is nil.
     /// `windowTTL` (seconds) is how long a record from a window stays on the device after no window lists it; nil
     /// for the engine's default (7 days).
     public init(
@@ -328,7 +332,8 @@ public final class TeisyncClient: @unchecked Sendable {
         apiURL: String? = nil,
         files: FilesConfig? = nil,
         accountRoot: Data? = nil,
-        windowTTL: TimeInterval? = nil
+        windowTTL: TimeInterval? = nil,
+        storeKey: Data? = nil
     ) throws {
         guard tsync_v1_abi_version() == UInt32(TSYNC_ABI_VERSION) else {
             throw TeisyncError(.unsupported, "engine ABI \(tsync_v1_abi_version()), expected \(TSYNC_ABI_VERSION)")
@@ -348,6 +353,7 @@ public final class TeisyncClient: @unchecked Sendable {
             req.files = f
         }
         req.accountRoot = accountRoot ?? Data()
+        req.storeKey = storeKey ?? Data()
         if let windowTTL {
             guard windowTTL.isFinite, windowTTL >= 0 else {
                 throw TeisyncError(.invalid, "windowTTL must be a finite number of seconds, 0 or more")

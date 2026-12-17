@@ -252,6 +252,12 @@ message OpenRequest {
   // How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
   // default (7 days). Records in spaces synced in full are never evicted.
   optional uint64 window_ttl_ms = 10;
+  // Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+  // a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+  // memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+  // v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+  // INVALID. Ignored for an in-memory database.
+  bytes store_key = 11;
 }
 
 // Where the files API is and where files are kept on this device.

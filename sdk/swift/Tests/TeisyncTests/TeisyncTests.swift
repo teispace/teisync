@@ -99,6 +99,18 @@ final class TeisyncTests: XCTestCase {
         }
     }
 
+    func testStoreKeyNeedsACodec() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).db").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 1, count: 16))) { e in
+            XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
+        }
+        // The engine's bundled SQLite has no codec: the open fails closed instead of writing in the clear.
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 1, count: 32))) { e in
+            XCTAssertEqual((e as? TeisyncError)?.code, .unsupported)
+        }
+    }
+
     func testStreams() async throws {
         let client = try TeisyncClient(schema: schema)
         var status = try client.status().makeAsyncIterator()

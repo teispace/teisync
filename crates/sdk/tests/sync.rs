@@ -248,3 +248,24 @@ async fn wss_has_a_crypto_provider() {
     let msg = r.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(!msg.contains("CryptoProvider"), "{msg}");
 }
+
+/// A transport that never connects.
+struct Offline;
+
+impl Transport for Offline {
+    fn connect(&self) -> BoxFuture<'_, std::io::Result<Link>> {
+        Box::pin(async { Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline")) })
+    }
+}
+
+/// A store key needs a SQLite with a codec; the bundled one has none, so the open fails closed (`unsupported`)
+/// instead of writing the database in the clear, and the config's debug form never shows the key.
+#[tokio::test]
+async fn a_store_key_without_a_codec_fails_closed() {
+    let path = std::env::temp_dir().join(format!("teisync-sdk-{}.db", uuid::Uuid::new_v4()));
+    let config = Config::new(Arc::new(Schema::from_toml(SCHEMA).unwrap())).path(&path).store_key([0xc3; 32]);
+    assert!(!format!("{config:?}").to_lowercase().contains("c3c3"));
+    let err = Client::open(config, Offline).unwrap_err();
+    assert_eq!(err.kind(), teisync::ErrorKind::Unsupported, "{err}");
+    let _ = std::fs::remove_file(&path);
+}
