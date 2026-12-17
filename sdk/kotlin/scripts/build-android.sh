@@ -7,6 +7,9 @@
 #   ABIS="arm64-v8a" scripts/build-android.sh         # one ABI
 #   PROFILE=release scripts/build-android.sh          # faster build, larger library
 #
+# The engine links SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), so a `storeKey` encrypts the
+# store at rest (design §7.5).
+#
 # The NDK is $ANDROID_NDK_HOME, else the newest under $ANDROID_HOME/ndk (or ~/Library/Android/sdk/ndk). Pages are
 # aligned to 16 KB (Android 15+ devices with 16 KB pages; NDK r28 does this by default, r27 needs the flag).
 set -euo pipefail
@@ -50,7 +53,7 @@ command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 rm -rf "$out"
 # cargo-ndk builds the ABIs one after another (they are heavy).
 cargo ndk --manifest-path "$repo/Cargo.toml" "${args[@]}" --platform "$api" -o "$out" \
-  build -p teisync-jni --lib --profile "$profile"
+  build -p teisync-jni -p teisync-sqlite-sys --features teisync-sqlite-sys/cipher --lib --profile "$profile"
 # cargo-ndk copies every shared library the build produced (teisync-capi's cdylib too); the shim already links
 # the engine, so only libteisync_jni.so ships.
 find "$out" -name '*.so' ! -name 'libteisync_jni.so' -delete

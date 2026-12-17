@@ -2,10 +2,12 @@
 //! before any statement reads or writes the file.
 //!
 //! The codec itself (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode) comes from the SQLite the app
-//! links; the store only keys it. A key given to a SQLite without a codec fails the open instead of leaving the data
-//! in the clear.
+//! links; the store only keys it. `teisync-sqlite-sys`'s `cipher` feature links SQLite3 Multiple Ciphers. A key
+//! given to a SQLite without a codec fails the open instead of leaving the data in the clear.
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension};
+// Linked even when nothing names it: with its `cipher` feature it provides the SQLite symbols rusqlite calls.
+use teisync_sqlite_sys as _;
 use zeroize::Zeroizing;
 
 use crate::StoreError;

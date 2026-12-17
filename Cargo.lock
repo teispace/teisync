@@ -3515,6 +3515,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite3mc-src"
+version = "208.0.0+sqlite3mc-2.8.0-sqlite-3.54.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3725,6 +3731,7 @@ dependencies = [
  "teisync-proto",
  "teisync-schema",
  "teisync-server-core",
+ "teisync-sqlite-sys",
  "teisync-storage",
  "teisync-storage-sqlite",
  "tokio",
@@ -3975,6 +3982,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-sqlite-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libsqlite3-sys",
+ "rusqlite",
+ "sqlite3mc-src",
+ "teisync-foundation",
+ "teisync-schema",
+ "teisync-store",
+]
+
+[[package]]
 name = "teisync-storage"
 version = "0.1.0"
 dependencies = [
@@ -4029,6 +4049,7 @@ dependencies = [
  "teisync-foundation",
  "teisync-merge",
  "teisync-schema",
+ "teisync-sqlite-sys",
  "thiserror",
  "zeroize",
 ]
