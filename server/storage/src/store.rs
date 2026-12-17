@@ -416,6 +416,13 @@ pub trait SyncStore: Send + Sync + 'static {
         card: Vec<u8>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// The identity key pinned for an account (design §7.2), if any.
+    fn account_identity(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
+
     /// An account's card, as it was stored.
     fn account_card(
         &self,
@@ -548,7 +555,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<AccountId>, StoreError>> + Send;
 
-    /// The account whose pinned identity key is `identity`.
+    /// The account whose pinned identity key is `identity`, or that moved away from it ([`SyncStore::identity_repin`]):
+    /// key logs still name earlier identities.
     fn account_by_identity(
         &self,
         tenant: TenantId,

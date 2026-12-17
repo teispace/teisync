@@ -114,6 +114,7 @@ import com.teispace.teisync.proto.client.v1.AdoptAccountChangeReply
 import com.teispace.teisync.proto.client.v1.IdentityChangesReply
 import com.teispace.teisync.proto.client.v1.adoptAccountChangeRequest
 import com.teispace.teisync.proto.client.v1.identityChangesRequest
+import com.teispace.teisync.proto.client.v1.resetAccountRequest
 import com.teispace.teisync.proto.client.v1.rotateAccountRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
@@ -694,6 +695,22 @@ public class TeisyncClient(
      */
     public suspend fun rotateAccount(keep: List<ByteString>): ByteString =
         RecoverReply.parseFrom(call(Method.METHOD_ROTATE_ACCOUNT, rotateAccountRequest { this.keep.addAll(keep) })).accountRoot
+
+    /**
+     * Starts the account [token] signs in as fresh when every device and the recovery code are lost: a new root key,
+     * and the server at [url] (null for `apiUrl`) re-pins the account to it on the sign-in alone. Every device is
+     * removed and every recovery envelope and passkey wrap deleted; members of its private spaces see an unsigned
+     * [IdentityChange], and an admin re-adds the new card. Ask the identity provider for a step-up first. Returns the
+     * new account root key (32 bytes): keep it in the Keystore, open the client with it and save a new recovery code.
+     * Throws `ERROR_CODE_NOT_FOUND` when the account has no keys yet.
+     */
+    public suspend fun resetAccount(token: String, url: String? = null): ByteString {
+        val request = resetAccountRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        return RecoverReply.parseFrom(call(Method.METHOD_RESET_ACCOUNT, request)).accountRoot
+    }
 
     /**
      * Takes the account's new root key after another of its devices locked everything and kept this one: null when

@@ -552,7 +552,31 @@ signed.
   provider must also stop its sign-in, or it can't re-pin but can still pull what an account session may (sealed);
   members see an identity change, not why; a server colluding with the old key could serve a link the old key
   signed to a key of its own, which the account's own devices would not adopt (the grants don't open) but members
-  would follow, so apps should show the key-change notice. Starting fresh without the old ARK is #151's second part.
+  would follow, so apps should show the key-change notice. The server still maps an earlier identity to its account
+  (recorded changes), so wraps and removals naming it before a space hears of the move go through.
+- **Start fresh** (#151, `teisync::reset_account`): every device and the recovery code are lost, so nothing can
+  sign for the old AIK. The device makes a new ARK and sends only its card (`PUT /v1/account/reset`). On the
+  account's sign-in alone (apps ask the identity provider for a step-up first), the server does the following in
+  one transaction:
+  - re-pins the account and stores the card;
+  - deletes every recovery envelope, passkey wrap and the account box;
+  - removes every device and ends its sessions;
+  - records the change as unsigned.
+
+  It then puts a `ResetNotice` (the old AIK and the new card; a key-log record that isn't a `KeyPayload`, like an
+  invite claim) in each private space the account is in or invited to. Members' devices keep the notice when the
+  log names the old AIK and the card verifies, and show it (`Client::identity_changes`, `signed` false). They never
+  act on it alone: the old AIK signed nothing, so it proves only that the server says so. The log still names the
+  old AIK until an admin who confirmed the change with the account's owner, outside the app, removes it and adds
+  the new card. The account then gets new epochs, and the space's history only if the space hands history to new
+  members. Until then the new identity reads nothing there. `GET /v1/account/identity` serves nothing after a fresh
+  start. A user who later finds a device with the old ARK can still post a signed `Repin` (the link needs both
+  keys).
+
+  *Threat model.* Anyone holding the account's sign-in can start it fresh. That costs the owner availability (their
+  devices and recovery are gone) but no secrecy: no member adds the new card without the admin's out-of-band check,
+  and the new keys open nothing sealed before. A server that forges a notice gains nothing either, for the same
+  reason.
 - **Revoking a device** (`Client::revoke_device`) moves the account's keys on, so the device reads nothing
   written afterwards. Every device of an account holds the ARK, and the ABK derives from it, so a new epoch
   wrapped to the ABK would still open on the revoked device. Instead:
@@ -1617,4 +1641,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.3: lock everything: `IdentityChange` (signed link old → new AIK, new ARK sealed to each kept device), `PUT/GET /v1/account/identity`, membership action `Repin`; the server re-pins, drops recovery wraps and devices not kept, and takes a `Repin` only along changes it recorded | A device that kept the ARK must lose the account, not just its box key (#151) |
 | 2026-12-17 | §14.2 B6: push targets: a device registers where notifications reach it (`/v1/push/targets/{id}`: APNs, APNs sandbox, FCM or Web Push; app or Live Activity), at most 8 per device, removed with the device or the account; tokens are never logged or returned | The notify worker needs addresses for each recipient device (#180, part 1) |
 | 2026-12-17 | §14.2 B6: notifications: members (and the app's backend) push a sealed notification to a space's members (`POST /v1/spaces/{space}/notify`, class `critical`, `time_sensitive`, `normal` or `background`, a collapse key and optional disclosed fields); the server queues it durably (`notify_jobs`, leased by one worker at a time), sends one push per recipient target, retries with backoff, forgets gone targets, wakes a device in the background at most every 15 minutes; first adapter: a signed relay to the app's backend | Alerts for the apps' members; platform adapters next (#180, part 2) |
+| 2026-12-17 | §7.3: start fresh: `PUT /v1/account/reset` re-pins on the sign-in alone (recorded unsigned), drops every device and recovery wrap, and puts a `ResetNotice` in each private space; members show it and an admin re-adds the card; an earlier identity still maps to its account | Every device and the recovery code lost: the account needs a new root key without the old one (#151) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

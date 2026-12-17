@@ -613,6 +613,9 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     let adopt = pb::AdoptAccountChangeRequest {};
     let err = e.call::<pb::AdoptAccountChangeReply>(Method::AdoptAccountChange, &adopt).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Invalid);
+    let reset = pb::ResetAccountRequest { token: "t".into(), url: String::new() };
+    let err = e.call::<pb::RecoverReply>(Method::ResetAccount, &reset).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "starting fresh needs a url");
     let changes = pb::IdentityChangesRequest { space: vec![1; 16] };
     let err = e.call::<pb::IdentityChangesReply>(Method::IdentityChanges, &changes).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Invalid, "private spaces need an account");

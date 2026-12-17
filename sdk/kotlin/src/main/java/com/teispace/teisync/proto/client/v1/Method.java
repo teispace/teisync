@@ -708,6 +708,15 @@ public enum Method
    * <code>METHOD_IDENTITY_CHANGES = 85;</code>
    */
   METHOD_IDENTITY_CHANGES(85),
+  /**
+   * <pre>
+   * ResetAccountRequest -&gt; RecoverReply. Starts the account fresh with a new root key on its sign-in alone
+   * (design §7.3). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RESET_ACCOUNT = 86;</code>
+   */
+  METHOD_RESET_ACCOUNT(86),
   UNRECOGNIZED(-1),
   ;
 
@@ -1403,6 +1412,15 @@ public enum Method
    * <code>METHOD_IDENTITY_CHANGES = 85;</code>
    */
   public static final int METHOD_IDENTITY_CHANGES_VALUE = 85;
+  /**
+   * <pre>
+   * ResetAccountRequest -&gt; RecoverReply. Starts the account fresh with a new root key on its sign-in alone
+   * (design §7.3). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RESET_ACCOUNT = 86;</code>
+   */
+  public static final int METHOD_RESET_ACCOUNT_VALUE = 86;
 
 
   @java.lang.Override
@@ -1511,6 +1529,7 @@ public enum Method
       case 83: return METHOD_ROTATE_ACCOUNT;
       case 84: return METHOD_ADOPT_ACCOUNT_CHANGE;
       case 85: return METHOD_IDENTITY_CHANGES;
+      case 86: return METHOD_RESET_ACCOUNT;
       default: return null;
     }
   }

@@ -975,6 +975,20 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.accountRoot
     }
 
+    /// Starts the account `token` signs in as fresh when every device and the recovery code are lost: a new root
+    /// key, and the server at `url` (nil for `apiURL`) re-pins the account to it on the sign-in alone. Every device
+    /// is removed and every recovery envelope and passkey wrap deleted; members of its private spaces see an
+    /// unsigned `IdentityChange`, and an admin re-adds the new card. Ask the identity provider for a step-up first.
+    /// Returns the new account root key (32 bytes): keep it in the Keychain, open the client with it and save a new
+    /// recovery code. Throws `.notFound` when the account has no keys yet.
+    public func resetAccount(token: String, url: String? = nil) async throws -> Data {
+        var req = Teisync_Client_V1_ResetAccountRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.resetAccount, req)
+        return reply.accountRoot
+    }
+
     /// Takes the account's new root key after another of its devices locked everything and kept this one: nil when
     /// there is nothing to take. When it returns a key, keep it in the Keychain and open the client again with it;
     /// this client stops. Call it when the app starts.

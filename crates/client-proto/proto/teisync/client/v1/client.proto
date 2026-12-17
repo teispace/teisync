@@ -193,6 +193,9 @@ enum Method {
   METHOD_ADOPT_ACCOUNT_CHANGE = 84;
   // IdentityChangesRequest -> IdentityChangesReply. Members' identity changes in a private space. Local.
   METHOD_IDENTITY_CHANGES = 85;
+  // ResetAccountRequest -> RecoverReply. Starts the account fresh with a new root key on its sign-in alone
+  // (design §7.3). Needs the network.
+  METHOD_RESET_ACCOUNT = 86;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1158,6 +1161,18 @@ message RotateAccountRequest {
   repeated bytes keep = 1;
 }
 
+// Starts the signed-in account fresh when every device and the recovery code are lost: a new root key, and the
+// server re-pins the account to it on `token` alone. Every device is removed and every recovery envelope and
+// passkey wrap deleted; members of its private spaces see an IdentityChange with `signed` false, and an admin
+// re-adds the new card. Ask the identity provider for a step-up first. Fails with NOT_FOUND when the account has
+// no keys yet. Answers RecoverReply with the new root key: open the client with it and save a new recovery code.
+message ResetAccountRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
 // Takes the account's new root key after another of its devices locked everything and kept this one (or finishes a
 // move this device started).
 message AdoptAccountChangeRequest {}
@@ -1179,12 +1194,18 @@ message IdentityChangesReply {
   repeated IdentityChange changes = 1;
 }
 
-// One member's move to a new identity: the same account, with new keys.
+// One member's move to a new identity: the same account, with new keys. Show it as a key-change notice.
 message IdentityChange {
   // The identity key before (32 bytes).
   bytes old_identity = 1;
   // The identity key after (32 bytes).
   bytes new_identity = 2;
+  // True when the old identity signed the move (the account locked everything): the space moved the member with
+  // its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+  // an admin who confirmed it with the account's owner removes it and adds `card`.
+  bool signed = 3;
+  // The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+  bytes card = 4;
 }
 
 // The account's keys.

@@ -631,7 +631,27 @@ impl Keys {
         space: SpaceId,
         build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
     ) -> Result<(), Error> {
-        self.caught_up(|| async { self.post(space, build()?).await }).await
+        self.caught_up(|| async {
+            self.settled(space).await;
+            self.post(space, build()?).await
+        })
+        .await
+    }
+
+    /// Waits (up to [`CATCH_UP`]) until this device applied the key events it posted to `space` itself. A change
+    /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
+    /// rotation, and the new member couldn't read what is sealed with the new one.
+    async fn settled(&self, space: SpaceId) {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        loop {
+            let mut moved = self.received.subscribe();
+            if !self.ring.holding(space) {
+                return;
+            }
+            if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 
     /// Posts key events to `space` and applies them here at once when nothing came between (the server relays
@@ -860,6 +880,16 @@ pub(crate) async fn recover_with_passkey(
 
 fn keys_err(e: teisync_crypto::CryptoError) -> Error {
     Error::Keys(teisync_client::KeysError::Crypto(e))
+}
+
+/// Starts the signed-in account fresh (see [`crate::reset_account`]).
+pub(crate) async fn reset_account(url: &str, token: &str) -> Result<AccountKeys, Error> {
+    let keys = AccountKeys::generate().map_err(keys_err)?;
+    let card = AccountCard::new(&keys).and_then(|c| c.to_bytes()).map_err(keys_err)?;
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/account/reset", url.trim_end_matches('/'));
+    json(http.put(url).bearer_auth(token).json(&json!({ "card": hex(&card) })).send().await).await?;
+    Ok(keys)
 }
 
 /// The recovery method name of a recovery code.

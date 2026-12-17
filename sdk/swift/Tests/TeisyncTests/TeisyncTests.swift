@@ -331,6 +331,12 @@ final class TeisyncTests: XCTestCase {
             XCTAssertEqual(e.code, .invalid)
         }
         do {
+            _ = try await client.resetAccount(token: "t")
+            XCTFail("starting fresh needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
             _ = try await client.adoptAccountChange()
             XCTFail("taking a new root key needs an account")
         } catch let e as TeisyncError {

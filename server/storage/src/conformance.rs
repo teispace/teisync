@@ -955,7 +955,9 @@ pub async fn identity_repin_moves_the_account<S: SyncStore>(store: &S) {
     let done = store.identity_repin(t, a, repin(old, new, vec![me, kept], NOW_MS + 1)).await.unwrap();
     assert_eq!(done, IdentityRepin::Repinned { revoked: vec![lost] });
     assert_eq!(store.account_by_identity(t, new).await.unwrap(), Some(a));
-    assert_eq!(store.account_by_identity(t, old).await.unwrap(), None);
+    assert_eq!(store.account_by_identity(t, old).await.unwrap(), Some(a), "an earlier identity still names it");
+    assert_eq!(store.account_by_identity(t, newer).await.unwrap(), None);
+    assert_eq!(store.account_identity(t, a).await.unwrap(), Some(new));
     assert_eq!(store.account_card(t, a).await.unwrap(), Some(vec![2]));
     assert_eq!(store.recovery(t, a, "code").await.unwrap(), None, "it sealed the old root key");
     assert_eq!(store.recovery(t, a, "account-box").await.unwrap(), None);
@@ -1133,7 +1135,9 @@ pub async fn account_cards<S: SyncStore>(store: &S) {
     let id = [3u8; 32];
     assert!(!store.account_card_set(t, a, id, vec![1]).await.unwrap(), "no pinned identity yet");
     assert_eq!(store.account_by_identity(t, id).await.unwrap(), None);
+    assert_eq!(store.account_identity(t, a).await.unwrap(), None);
     store.device_register(t, a, id, DeviceId::new_random(), [4; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+    assert_eq!(store.account_identity(t, a).await.unwrap(), Some(id));
     assert!(!store.account_card_set(t, a, [9; 32], vec![1]).await.unwrap(), "another identity");
     assert!(store.account_card_set(t, a, id, vec![1]).await.unwrap());
     assert!(store.account_card_set(t, a, id, vec![2]).await.unwrap(), "replaced");
