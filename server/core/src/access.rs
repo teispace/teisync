@@ -2,7 +2,7 @@
 
 use teisync_client::Envelope;
 use teisync_foundation::ErrorKind;
-use teisync_merge::MutationCall;
+use teisync_merge::{MutationCall, Record};
 use teisync_schema::Who;
 use teisync_storage::{Member, MemberState, SpaceInfo, SpaceMode};
 
@@ -50,6 +50,15 @@ pub trait Access: Send + Sync {
             SpaceMode::Server if who == Who::Anyone => true,
             _ => active(member),
         }
+    }
+
+    /// Whether this membership (or none) may read this materialised record through the read API
+    /// ([`crate::Server::read_records`] for an account: its own token, or the app's backend reading on its behalf).
+    /// Asked only after [`Access::can_read`] let the account read the space. Apps with rules per collection
+    /// (`record.coll`) or per record (an owner field) say no here, and the record is left out of the page as if it
+    /// weren't there. Default: every record the space holds.
+    fn can_read_record(&self, _space: &SpaceInfo, _member: Option<&Member>, _record: &Record) -> bool {
+        true
     }
 }
 

@@ -1,0 +1,209 @@
+//! The read API (design §8.1): one collection of a readable or server space, read from its materialised records a
+//! page at a time and decoded by the schema, for anything that isn't a syncing device: the app's backend, support
+//! tools, exports, AI and MCP tools.
+//!
+//! Two readers: an account (with its own token, or the app's backend acting on its behalf), which must be allowed
+//! to read the space ([`Access::can_read`](crate::Access::can_read)) and sees only the records
+//! [`Access::can_read_record`](crate::Access::can_read_record) lets through; and the app's backend itself, which
+//! reads every record. Private spaces are refused: their records are sealed, and only members' devices can open
+//! them.
+
+use serde_json::{Map, Value as Json, json};
+use teisync_foundation::{AccountId, CollectionId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
+use teisync_merge::Record;
+use teisync_schema::{Collection, Privacy, Schema};
+use teisync_storage::{SpaceMode, SyncStore};
+
+use crate::json::value_json;
+use crate::{CoreError, Server};
+
+/// The most records a page of the read API holds.
+pub const MAX_READ_PAGE: u32 = 1000;
+/// A page's size when the caller doesn't say.
+pub const DEFAULT_READ_PAGE: u32 = 100;
+/// Storage pages one read looks through to fill its page when records are left out (tombstones, or records
+/// [`Access::can_read_record`](crate::Access::can_read_record) refuses). A page that comes back short with `next`
+/// set has more after it.
+const SCAN_PAGES: usize = 10;
+
+/// Who reads records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reader {
+    /// The app's backend, as itself: every record of the collection.
+    Backend,
+    /// An account, with its own token or through the app's backend acting on its behalf: it must be allowed to read
+    /// the space, and sees only the records its access rules let through.
+    Account(AccountId),
+}
+
+/// Which records to read.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordsQuery<'a> {
+    /// The collection, by its name in the server's schema or its id.
+    pub collection: &'a str,
+    /// Start after this record id (the previous page's `next`).
+    pub after: Option<RecordId>,
+    /// The most records to return (1 to [`MAX_READ_PAGE`]; out of range is clamped).
+    pub limit: u32,
+    /// Include deleted records (Trash), marked `deleted`.
+    pub deleted: bool,
+}
+
+/// One record as read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadRecord {
+    /// The seq of the commit that last wrote it.
+    pub seq: Seq,
+    /// The merged record.
+    pub record: Record,
+}
+
+/// A page of records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordsPage {
+    /// The collection read.
+    pub coll: CollectionId,
+    /// The space's head when the page was read: a record may be newer (its `seq` says so).
+    pub as_of: Seq,
+    /// The records, in record id order.
+    pub records: Vec<ReadRecord>,
+    /// Where the next page starts (pass it as `after`), when there may be more.
+    pub next: Option<RecordId>,
+}
+
+impl RecordsPage {
+    /// The page as JSON: `{"collection", "as_of", "next", "records": [{"id", "seq", "deleted", "created_ms",
+    /// "updated_ms", "fields": {"<name>": value}}]}`. Fields go by their schema names (live fields only), with
+    /// values as the admin API writes them (ids as UUID text, bytes as arrays of numbers, a file as
+    /// `{"blob": "<hex>"}`); an unset field is `null`.
+    pub fn json(&self, schema: &Schema) -> Json {
+        let coll = schema.by_id(self.coll);
+        let records: Vec<Json> = self.records.iter().map(|r| record_json(coll, r)).collect();
+        json!({
+            "collection": coll.map_or_else(|| self.coll.0.to_string(), |c| c.name.clone()),
+            "as_of": self.as_of.0,
+            "next": self.next.map(|n| n.to_string()),
+            "records": records,
+        })
+    }
+}
+
+/// One record as JSON (see [`RecordsPage::json`]).
+fn record_json(coll: Option<&Collection>, r: &ReadRecord) -> Json {
+    let rec = &r.record;
+    let fields: Map<String, Json> = coll
+        .map(|c| {
+            c.live_fields()
+                .into_iter()
+                .map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v))))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "id": rec.id.to_string(),
+        "seq": r.seq.0,
+        "deleted": rec.is_deleted(),
+        "created_ms": rec.created.map(|s| s.hlc.ms()),
+        "updated_ms": rec.updated.hlc.ms(),
+        "fields": fields,
+    })
+}
+
+fn refused(kind: ErrorKind, why: &str) -> CoreError {
+    CoreError::Refused(kind, why.into())
+}
+
+/// The collection a read names, by name or id: one whose data the server keeps as records (not key-value entries
+/// or series chunks, which live only in the log, not one that stays on devices, and not one the schema marks
+/// private, whose values the server never hands out).
+fn collection<'a>(schema: &'a Schema, name: &str) -> Result<&'a Collection, CoreError> {
+    let coll = schema
+        .collection(name)
+        .or_else(|| name.parse::<u32>().ok().and_then(|id| schema.by_id(CollectionId(id))))
+        .ok_or_else(|| refused(ErrorKind::NotFound, "no such collection"))?;
+    if !coll.sync {
+        return Err(refused(ErrorKind::Invalid, "this collection stays on devices (sync = false)"));
+    }
+    if coll.privacy == Privacy::Private {
+        return Err(refused(
+            ErrorKind::Unsupported,
+            "this collection is private (privacy = \"private\"): the server doesn't serve its values",
+        ));
+    }
+    if coll.log_only() {
+        return Err(refused(
+            ErrorKind::Invalid,
+            "key-value and series collections live in the change log, not in records",
+        ));
+    }
+    Ok(coll)
+}
+
+impl<S: SyncStore> Server<S> {
+    /// A page of `space`'s records of one collection, for `reader` (see the module docs).
+    ///
+    /// Refusals: [`ErrorKind::NotFound`] for an unknown space or collection (or a server with no schema);
+    /// [`ErrorKind::Forbidden`] when an account may not read the space, or the space syncs by rules (its streams
+    /// decide what each account sees); [`ErrorKind::Unsupported`] for a private space (sealed) or a collection the
+    /// schema marks `privacy = "private"`;
+    /// [`ErrorKind::Invalid`] for a collection the server keeps no records of.
+    pub async fn read_records(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        reader: Reader,
+        query: RecordsQuery<'_>,
+    ) -> Result<RecordsPage, CoreError> {
+        let schema = self.schema.as_ref().ok_or_else(|| refused(ErrorKind::NotFound, "the server has no schema"))?;
+        let coll = collection(schema, query.collection)?;
+        let info =
+            self.store.space(tenant, space).await?.ok_or_else(|| refused(ErrorKind::NotFound, "no such space"))?;
+        // `Some(membership)` when an account reads: it is checked, and each record is asked about.
+        let member = match reader {
+            Reader::Backend => None,
+            Reader::Account(account) => {
+                let member = self.store.membership(tenant, space, account).await?;
+                if !self.access.can_read(&info, member.as_ref()) {
+                    return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+                }
+                Some(member)
+            }
+        };
+        if info.mode == SpaceMode::Private {
+            return Err(refused(
+                ErrorKind::Unsupported,
+                "a private space's records are sealed; only its members' devices can read them",
+            ));
+        }
+        if member.is_some() && self.syncs_by_rules(&info) {
+            return Err(refused(ErrorKind::Forbidden, "this space syncs by rules: subscribe to its streams"));
+        }
+        let limit = query.limit.clamp(1, MAX_READ_PAGE);
+        let mut records = Vec::new();
+        let mut as_of = None;
+        let mut after = query.after;
+        for _ in 0..SCAN_PAGES {
+            let want = limit.saturating_sub(u32::try_from(records.len()).unwrap_or(u32::MAX)).max(1);
+            let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
+            as_of.get_or_insert(page.as_of);
+            for row in page.records {
+                if row.deleted && !query.deleted {
+                    continue;
+                }
+                let record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                if let Some(m) = &member
+                    && !self.access.can_read_record(&info, m.as_ref(), &record)
+                {
+                    continue;
+                }
+                records.push(ReadRecord { seq: row.seq, record });
+            }
+            after = page.next;
+            if after.is_none() || records.len() >= limit as usize {
+                break;
+            }
+        }
+        Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
+    }
+}

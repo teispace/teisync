@@ -1,6 +1,7 @@
 //! The admin API (`/v1/admin`, bearer token): create, list, export and delete spaces, set and list members, write as
-//! the server, append to and read series, publish windows, empty Trash, and read the audit log. Accounts are named
-//! by the issuer's subject, so an admin doesn't need to know derived account ids.
+//! the server, read records (`crate::admin_records`), append to and read series, publish windows, empty Trash, and
+//! read the audit log. Accounts are named by the issuer's subject, so an admin doesn't need to know derived account
+//! ids.
 //!
 //! Every change made here, and every export, is recorded in the audit log (`GET /v1/admin/audit`) with the HTTP
 //! request's id.
@@ -206,7 +207,8 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin.clone()))
         .merge(crate::admin_limits::routes(admin.clone()))
-        .merge(crate::admin_shares::routes(admin))
+        .merge(crate::admin_shares::routes(admin.clone()))
+        .merge(crate::admin_records::routes(admin))
 }
 
 #[derive(Deserialize)]

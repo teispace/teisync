@@ -121,6 +121,9 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   `removed` (or `would_remove` in a dry run), `gone` or `invalid`, with totals; each removal is audited as a single one
   is. Run it with `"dry_run": true` first.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces).
+- **Records**: `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…` reads a readable or server space's
+  records a page at a time (`after`, `limit` up to 1000, `deleted=true` for Trash). Add `subject` to read as that
+  account would. Each read is audited as `records.read`.
 - **Audit log**: `GET /v1/admin/audit` lists admin actions and device removals.
 - **Repair memberships** added by subject before `subject_is_account`: `teisync-server repair-members --dry-run`,
   then without `--dry-run`.

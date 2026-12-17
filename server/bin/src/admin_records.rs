@@ -1,0 +1,108 @@
+//! The admin API's read of records (design §8.1), for the app's backend: support and admin tools, exports, AI and
+//! MCP tools running on the server side.
+//!
+//! - `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…&after=…&limit=…&deleted=…[&subject=…&issuer=…]`:
+//!   one page of a readable or server space's records of `collection` (its name in the server's schema, or its id),
+//!   in record id order, the same JSON as the members' route (`GET /v1/spaces/{space}/records/{collection}`):
+//!   `{"collection", "as_of", "next", "records": [{"id", "seq", "deleted", "created_ms", "updated_ms",
+//!   "fields": {…}}]}`. `limit` is 100 by default and at most 1000; `after` is the previous page's `next`; deleted
+//!   records come only with `deleted=true`.
+//!
+//! Without `subject` the backend reads every record. With `subject` (and `issuer` when the tenant trusts several) it
+//! reads on behalf of that account: the account must be allowed to read the space and sees only the records its
+//! access rules let through, exactly as with its own token, so a support tool or an agent acting for a user sees
+//! what the user sees. 404 for an unknown space or collection; 403 when the account may not read, or the space syncs
+//! by rules; 409 for a private space (sealed) or a `privacy = "private"` collection; 400 for a key-value or series
+//! collection.
+//!
+//! Every read answered goes to the audit log (`records.read`) with the collection, how many records it returned and
+//! the account it read for; never values, never the subject. Refused reads are not logged.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::Deserialize;
+use teisync_auth::Authenticator;
+use teisync_bus::Bus;
+use teisync_foundation::{RecordId, SpaceId, TenantId};
+use teisync_gateway::{RequestId, read_refusal};
+use teisync_server_core::{DEFAULT_READ_PAGE, Reader, RecordsQuery};
+use teisync_storage::SyncStore;
+
+use crate::admin::{Admin, fail, parse};
+
+pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/admin/spaces/{space}/records/{collection}", get(read_records::<S, A, B>))
+        .with_state(admin)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordsIn {
+    tenant: String,
+    /// The previous page's `next`.
+    after: Option<String>,
+    /// The most records to return.
+    limit: Option<u32>,
+    /// Include deleted records (Trash).
+    #[serde(default)]
+    deleted: bool,
+    /// Read on behalf of the account that signs in with this subject.
+    subject: Option<String>,
+    /// The issuer that subject is from; needed only when the tenant trusts several.
+    issuer: Option<String>,
+}
+
+/// `GET /v1/admin/spaces/{space}/records/{collection}`: a page of records (see the module docs).
+async fn read_records<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path((space, collection)): Path<(String, String)>,
+    query: Result<Query<RecordsIn>, QueryRejection>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Response {
+    let parsed = (|| {
+        // The token first: nothing else is looked at for a caller without it.
+        a.guard(&headers)?;
+        let Query(q) = query.map_err(|e| fail(StatusCode::BAD_REQUEST, e.body_text()))?;
+        let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+        let space = parse::<SpaceId>("space", &space)?;
+        let after = q.after.as_deref().map(|s| parse::<RecordId>("after", s)).transpose()?;
+        let reader = match &q.subject {
+            Some(sub) => Reader::Account(a.account(tenant, q.issuer.as_deref(), sub)?),
+            None if q.issuer.is_some() => return Err(fail(StatusCode::BAD_REQUEST, "issuer needs a subject")),
+            None => Reader::Backend,
+        };
+        Ok::<_, Response>((tenant, space, after, reader, q.limit.unwrap_or(DEFAULT_READ_PAGE), q.deleted))
+    })();
+    let (tenant, space, after, reader, limit, deleted) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let query = RecordsQuery { collection: &collection, after, limit, deleted };
+    let page = match a.gw.server.read_records(tenant, space, reader, query).await {
+        Ok(p) => p,
+        Err(e) => return read_refusal(&e),
+    };
+    let Some(schema) = a.gw.server.schema() else { return fail(StatusCode::NOT_FOUND, "the server has no schema") };
+    let body = page.json(schema);
+    // Never the values, never the subject: which collection, how many records, and for whom.
+    let on_behalf_of = match reader {
+        Reader::Account(account) => Some(account.to_string()),
+        _ => None,
+    };
+    let detail = serde_json::json!({
+        "collection": body["collection"],
+        "records": page.records.len(),
+        "deleted": deleted,
+        "on_behalf_of": on_behalf_of,
+    });
+    a.audit(rid, Some(tenant), "records.read", space, detail).await;
+    Json(body).into_response()
+}
