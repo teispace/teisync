@@ -120,3 +120,22 @@ async fn clones_share_one_bus() {
     bus.publish(BusEvent::poke(t.clone(), Seq(1))).await.unwrap();
     assert_eq!(next(&mut sub).await, Delivery::Event(BusEvent::poke(t, Seq(1))));
 }
+
+#[tokio::test]
+async fn watchers_are_counted_but_the_asker_and_lapse_at_their_ttl() {
+    let bus = MemoryBus::new();
+    let (t, other) = (topic(3, 1), topic(3, 2));
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 0);
+    bus.watch(&t, "tablet", Duration::from_secs(5)).await.unwrap();
+    bus.watch(&t, "laptop", Duration::from_millis(50)).await.unwrap();
+    bus.watch(&t, "phone", Duration::from_secs(5)).await.unwrap();
+    bus.watch(&t, "tablet", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 2, "the asker isn't counted; a refresh isn't another");
+    assert_eq!(bus.watchers(&t, "").await.unwrap(), 3);
+    assert_eq!(bus.watchers(&other, "").await.unwrap(), 0, "per topic");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 1, "the laptop lapsed");
+    bus.unwatch(&t, "tablet").await.unwrap();
+    bus.unwatch(&t, "nobody").await.unwrap();
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 0);
+}

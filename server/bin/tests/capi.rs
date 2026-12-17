@@ -384,6 +384,19 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let presence = pb::PresenceRequest { space: shared.clone(), channel: "location".into() };
     let present = bob.ok::<pb::PresenceReply>(Method::Presence, &presence).messages;
     assert_eq!(present, vec![message]);
+    // Bob opens the map: Alice, who shares there, hears that one device watches.
+    let (ch, space) = ("location".to_owned(), shared.clone());
+    let _: pb::WatchReply = bob.ok(Method::Watch, &pb::WatchRequest { space: space.clone(), channel: ch.clone() });
+    eventually("alice hears bob watches", || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: ch.clone() };
+        alice.ok::<pb::WatchersReply>(Method::Watchers, &r).watchers == Some(1)
+    });
+    let _: pb::UnwatchReply =
+        bob.ok(Method::Unwatch, &pb::UnwatchRequest { space: space.clone(), channel: ch.clone() });
+    eventually("and that he stopped", || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: ch.clone() };
+        alice.ok::<pb::WatchersReply>(Method::Watchers, &r).watchers == Some(0)
+    });
     // Over HTTP from the background the server stamps the sending device, so it needs a token bound to one.
     let batch = pb::SendEphemeralHttpRequest { messages: vec![send.clone()] };
     let unbound = alice.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();

@@ -135,6 +135,7 @@ async fn a_device_in_the_background_sends_over_http() {
     b.start();
     b.status().wait_for(|s| *s == SyncStatus::Live).await.unwrap();
     let mut heard = b.ephemeral();
+    let watching = b.watch(group, "location");
 
     // Ana's phone is in her pocket: never started, it only posts. Its key is registered and it signs in through a
     // session bound to it.
@@ -171,6 +172,8 @@ async fn a_device_in_the_background_sends_over_http() {
         ])
         .await
         .unwrap();
+    assert_eq!(results[1].watchers, Some(1), "ben has the map open");
+    assert_eq!(a.watchers(group, "location"), Some(1));
     let deliveries: Vec<_> = results.into_iter().map(|p| p.delivery).collect();
     assert_eq!(deliveries[..2], [Delivery::Superseded, Delivery::Sent]);
     assert!(matches!(&deliveries[2], Delivery::Refused { kind: ErrorKind::NotFound, .. }), "{deliveries:?}");
@@ -228,6 +231,67 @@ async fn a_device_in_the_background_sends_over_http() {
     let gone = a.send_ephemeral_http(vec![out(group, "location", "27.90,85.40")]).await.unwrap_err();
     assert_eq!(gone.kind(), ErrorKind::Unauthorized, "{gone}");
 
-    drop((a, b));
+    drop((a, b, watching));
+    drop(server);
+}
+
+/// The battery saver (#179): a device sending on a channel learns within 5 s how many other devices watch it, when
+/// one starts, stops, or goes away; a device that isn't a member can't count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watcher_count_reaches_the_sender_within_five_seconds() {
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let (ana, ben, cara) = (subject("ana"), subject("ben"), subject("cara"));
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"group","mode":"readable","members":[{{"subject":"{ana}","role":2}},{{"subject":"{ben}","role":2}}]}}"#
+    );
+    let (status, created) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{created}");
+    let group: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&created).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let open = |sub: &str| {
+        let c = Client::open(
+            Config::new(schema.clone()).path(server.dir.join(format!("{sub}.db"))).token(token(sub)),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let (a, b, c) = (open(&ana), open(&ben), open(&cara));
+    for x in [&a, &b, &c] {
+        x.status().wait_for(|s| *s == SyncStatus::Live).await.unwrap();
+    }
+
+    // Ana shares where she is: nobody watches yet, and she hears so as soon as she speaks.
+    assert_eq!(a.watchers(group, "location"), None);
+    a.send(group, "location", Value::from("27.70,85.32"), 0);
+    assert!(eventually(|| a.watchers(group, "location") == Some(0)).await);
+    // Her own map doesn't count, and nor does Cara, who isn't in the space.
+    let mine = a.watch(group, "location");
+    let stranger = c.watch(group, "location");
+
+    // Ben opens the map: Ana hears within 5 s (`eventually` waits at most that), without sending again.
+    let started = std::time::Instant::now();
+    let watching = b.watch(group, "location");
+    let twice = b.watch(group, "location");
+    assert!(eventually(|| a.watchers(group, "location") == Some(1)).await, "{:?}", a.watchers(group, "location"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // He closes it (both guards): back to nobody.
+    drop(watching);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.watchers(group, "location"), Some(1), "one guard still holds");
+    drop(twice);
+    assert!(eventually(|| a.watchers(group, "location") == Some(0)).await);
+
+    // He opens it again and his app goes away: his watch goes with his connection.
+    let again = b.watch(group, "location");
+    assert!(eventually(|| a.watchers(group, "location") == Some(1)).await);
+    drop(b);
+    assert!(eventually(|| a.watchers(group, "location") == Some(0)).await);
+
+    drop((a, c, mine, stranger, again));
     drop(server);
 }

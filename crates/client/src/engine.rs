@@ -60,6 +60,21 @@ pub enum Event {
         /// How long receivers keep it; 0 for the channel's own.
         ttl_ms: u32,
     },
+    /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
+    /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
+    Watch {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+    },
+    /// This device no longer shows the channel.
+    Unwatch {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+    },
 }
 
 /// Something the host must do.
@@ -90,6 +105,15 @@ pub enum Action {
         payload: Vec<u8>,
         /// When to forget it (device clock, Unix milliseconds).
         expires_at_ms: u64,
+    },
+    /// How many other devices watch a channel this device sends on.
+    Watchers {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// How many other devices watch it.
+        watchers: u32,
     },
 }
 
@@ -142,6 +166,8 @@ pub struct SyncEngine {
     /// Sync-rule subscriptions to ask for again after their stream status: a page said more follow, or a page
     /// didn't follow on from what the device has.
     resubscribe: BTreeSet<u64>,
+    /// The ephemeral channels this device shows, told to the server on every connection.
+    watching: BTreeSet<(SpaceId, String)>,
 }
 
 impl SyncEngine {
@@ -165,6 +191,7 @@ impl SyncEngine {
             keyring: Arc::new(NoKeys),
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
+            watching: BTreeSet::new(),
         }
     }
 
@@ -279,6 +306,16 @@ impl SyncEngine {
                         payload
                     };
                     out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms }));
+                }
+            }
+            Event::Watch { space, channel } => {
+                if self.watching.insert((space, channel.clone())) && self.conn == Conn::Live {
+                    out.push(Action::Send(Outgoing::Watch { space, channel }));
+                }
+            }
+            Event::Unwatch { space, channel } => {
+                if self.watching.remove(&(space, channel.clone())) && self.conn == Conn::Live {
+                    out.push(Action::Send(Outgoing::Unwatch { space, channel }));
                 }
             }
         }
@@ -580,6 +617,9 @@ impl SyncEngine {
         for sub in store.subscriptions()? {
             out.push(Action::Send(self.subscribe_msg(sub)));
         }
+        for (space, channel) in &self.watching {
+            out.push(Action::Send(Outgoing::Watch { space: *space, channel: channel.clone() }));
+        }
         Ok(())
     }
 
@@ -592,6 +632,11 @@ impl SyncEngine {
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
                 if device != store.device_id() {
                     self.heard(space, channel, device, account, payload, ttl_ms, out);
+                }
+            }
+            Incoming::Watchers { space, channel, device, watchers, .. } => {
+                if device == store.device_id() {
+                    out.push(Action::Watchers { space, channel, watchers });
                 }
             }
             Incoming::Window { id, space, list_version, ids, records, checksum } => {

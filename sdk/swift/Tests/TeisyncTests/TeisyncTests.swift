@@ -370,6 +370,12 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Watching works offline; no count before the server tells one.
+        try await client.watch(space: space, channel: "location")
+        try await client.unwatch(space: space, channel: "location")
+        try await client.unwatch(space: space, channel: "location")
+        let watchers = try await client.watchers(space: space, channel: "location")
+        XCTAssertNil(watchers)
         let heard = try client.ephemeral()
 
         let code = try await client.newRecoveryCode()
