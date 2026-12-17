@@ -20,7 +20,7 @@ use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use teisync_auth::{Authenticator, account_id};
 use teisync_blobs::{BlobId, blob_prefix};
-use teisync_blobstore::BlobStore;
+use teisync_blobstore::{BlobStore, ObjectStream};
 use teisync_bus::Bus;
 use teisync_foundation::{
     AccountId, CollectionId, ErrorKind, Hlc, Points, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
@@ -54,14 +54,26 @@ pub(crate) struct Issuer {
     pub subject_is_account: bool,
 }
 
-/// Object storage as the admin API needs it: deleting a file's objects.
+/// Object storage as the admin API needs it: deleting a file's objects, and reading them for an export.
 pub(crate) trait Objects: Send + Sync {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>>;
+    /// The object's bytes, a piece at a time (`None`: not stored).
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>>;
 }
 
 impl<T: BlobStore> Objects for T {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>> {
         Box::pin(async move { BlobStore::delete_prefix(self, prefix).await.map_err(|e| e.to_string()) })
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>> {
+        Box::pin(async move { BlobStore::get(self, key).await.map_err(|e| e.to_string()) })
     }
 }
 
@@ -91,6 +103,15 @@ impl PageQuery {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TenantQuery {
     tenant: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportQuery {
+    tenant: String,
+    /// `jsonl` (the default): the lossless backup of [`crate::export`]; `zip`: the person's readable copy, the
+    /// export format of design §8b ([`crate::export_zip`]).
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -442,20 +463,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         let space = info.id;
         // Read before the delete: afterwards nobody knows who was in it.
         let members = self.store.members(tenant, space).await.map_err(|e| store_fail(&e))?;
-        let children = self.store.space_children(tenant, space).await.map_err(|e| store_fail(&e))?;
-        let events = self
-            .gw
-            .server
-            .events()
-            .space_deleted(tenant, info, &children, actor, now_ms())
-            .map_err(|e| core_fail(&e))?;
+        let events = self.gw.server.events().space_deleted(tenant, info, actor, now_ms()).map_err(|e| core_fail(&e))?;
         let orphans = self.store.space_delete(tenant, space, events).await.map_err(|e| store_fail(&e))?;
         let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
         self.gw.publish_members(tenant, space, &gone).await;
-        // Its children have no parent now: who was in them through it leaves.
-        for child in children {
-            self.gw.publish_parent(tenant, child, &members).await;
-        }
         // The rows are gone; files that fail to go now are only unreachable bytes, reported for a retry by hand.
         let (mut objects, mut failed) = (0u64, Vec::new());
         if let Some(store) = &self.objects {
@@ -515,10 +526,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         if info.parent == parent {
             return Ok(None);
         }
-        let before = match info.parent {
-            Some(p) => self.store.members(tenant, p).await.map_err(|e| store_fail(&e))?,
-            None => Vec::new(),
-        };
         let events = self
             .gw
             .server
@@ -530,9 +537,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             events,
             ..SpaceUpdate::default()
         };
-        self.store.update_space(tenant, space, update).await.map_err(|e| store_fail(&e))?;
-        self.gw.publish_parent(tenant, space, &before).await;
-        Ok(Some(info.parent))
+        // The parent it replaced, not the one read above: another call may have moved the space in between.
+        let before = self.store.update_space(tenant, space, update).await.map_err(|e| store_fail(&e))?.parent;
+        self.gw.publish_parent(tenant, space, before).await;
+        Ok(Some(before))
     }
 
     /// Erases one tenant's account (see [`erase_account`]). `None` when there was nothing to erase.
@@ -554,6 +562,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                         .map_err(|e| core_fail(&e))?;
                     left += 1;
                 } else {
+                    // Its children are shared through it only with this account: those nobody else is in go too.
+                    for child in self.store.space_children(tenant, space).await.map_err(|e| store_fail(&e))? {
+                        if !self.has_others(tenant, child, account, true).await?
+                            && let Some(info) = self.store.space(tenant, child).await.map_err(|e| store_fail(&e))?
+                        {
+                            self.remove_space(tenant, &info, Actor::erasing(account)).await?;
+                            deleted += 1;
+                        }
+                    }
                     self.remove_space(tenant, &info, Actor::erasing(account)).await?;
                     deleted += 1;
                 }
@@ -650,7 +667,7 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(()) => {
             a.gw.publish_members(tenant, id, &members).await;
             if parent.is_some() {
-                a.gw.publish_parent(tenant, id, &[]).await;
+                a.gw.publish_parent(tenant, id, None).await;
             }
             a.audit(rid, Some(tenant), "space.create", id, detail).await;
             (StatusCode::CREATED, Json(serde_json::json!({ "id": id.to_string() }))).into_response()
@@ -718,8 +735,14 @@ const PRIVATE_PARENT: &str = "a private space gets its parent from an admin's de
 #[serde(deny_unknown_fields)]
 pub(crate) struct ParentIn {
     tenant: String,
-    /// The new parent; `null` for none.
+    /// The new parent; `null` for none. Left out is an error: it would take everyone in through the parent out.
+    #[serde(deserialize_with = "nullable")]
     parent: Option<String>,
+}
+
+/// A field that may be `null` but not left out.
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// `PUT /v1/admin/spaces/{space}/parent`: the parent's active members become members of the space, and those of the
@@ -788,7 +811,7 @@ pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn mode_name(m: SpaceMode) -> &'static str {
+pub(crate) fn mode_name(m: SpaceMode) -> &'static str {
     match m {
         SpaceMode::Private => "private",
         SpaceMode::Readable => "readable",
@@ -1413,19 +1436,26 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
     }
 }
 
-/// `GET /v1/admin/spaces/{space}/export?tenant=…`: the space as JSON lines (see [`crate::export`]).
+/// `GET /v1/admin/spaces/{space}/export?tenant=…[&format=jsonl|zip]`: the space as JSON lines (see
+/// [`crate::export`]), or with `format=zip` as the export format's zip (see [`crate::export_zip`]; 409 for a
+/// private space).
 async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
-    Query(q): Query<TenantQuery>,
+    Query(q): Query<ExportQuery>,
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
         a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?))
+        let zip = match q.format.as_deref() {
+            None | Some("jsonl") => false,
+            Some("zip") => true,
+            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "format must be jsonl or zip")),
+        };
+        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?, zip))
     })();
-    let (tenant, space) = match parsed {
+    let (tenant, space, zip) = match parsed {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1434,8 +1464,16 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
         Err(e) => return store_fail(&e),
     };
-    let detail = serde_json::json!({ "head": info.seq.0, "mode": mode_name(info.mode) });
+    // A private space is sealed, and without a schema nothing can be named: refused before the audit.
+    if zip && let Err(e) = a.gw.server.export_lines(tenant, info.clone()) {
+        return fail(StatusCode::CONFLICT, e.to_string());
+    }
+    let format = if zip { "zip" } else { "jsonl" };
+    let detail = serde_json::json!({ "head": info.seq.0, "mode": mode_name(info.mode), "format": format });
     a.audit(rid, Some(tenant), "space.export", space, detail).await;
+    if zip {
+        return crate::export_zip::response(a.clone(), tenant, info);
+    }
     let collections = crate::export::collections(a.gw.server.schema().map(|s| &**s));
     let body = crate::export::body(a.store.clone(), tenant, info, collections);
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()

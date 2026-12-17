@@ -117,6 +117,21 @@ async fn a_familys_members_are_in_its_bikes() {
     let private = id(&create(&addr, "bike", "private", None, &[(&ana, 1)]).await);
     assert_eq!(put(&addr, private, "parent", attach(family)).await.0, 400);
 
+    let code = put(&addr, bikes[0], "parent", serde_json::json!({})).await.0;
+    assert!((400..500).contains(&code), "a parent left out isn't none: {code}");
+
+    // Erasing the only account of a family takes the bikes nobody else is in, and leaves the others their own members.
+    let eve = common::subject("parent");
+    let alone = id(&create(&addr, "family", "readable", None, &[(&eve, 1)]).await);
+    let hers = id(&create(&addr, "bike", "readable", Some(alone), &[]).await);
+    let shared = id(&create(&addr, "bike", "readable", Some(alone), &[(&dee, 2)]).await);
+    let erase = format!("/v1/admin/accounts/{eve}?tenant={TENANT}&issuer=https://auth.test");
+    assert_eq!(http(&addr, "DELETE", &erase, ADMIN, "").await.0, 204);
+    for (space, want) in [(alone, 404), (hers, 404), (shared, 204)] {
+        let body = serde_json::json!({ "status": "active" });
+        assert_eq!(put(&addr, space, "status", body).await.0, want, "{space}");
+    }
+
     // Deleting the family leaves the bike to its own members: it has none.
     let path = format!("/v1/admin/spaces/{family}?tenant={TENANT}");
     assert_eq!(http(&addr, "DELETE", &path, ADMIN, "").await.0, 200);

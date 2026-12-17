@@ -221,6 +221,7 @@ load = "instant"            # instant | lazy | on_demand | pinned
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
 retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
+visibility = "space"        # space | roles:[1, 2] | subject:<field>: who reads its records (§6.3.2)
 [collections.note.fields]
 title    = { tag = 1, type = "text", merge = "lww", max = 200 }
 rating   = { tag = 2, type = "f64",  merge = "lww" }
@@ -228,6 +229,7 @@ opened   = { tag = 3, type = "i64",  merge = "max" }
 tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
+review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
 file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 [collections.note.indexes]
@@ -374,6 +376,54 @@ who = "members"                    # members (default) | anyone (server spaces o
   `since` is evaluated on the device as time passes, and on the server at each read (rows older than the horizon
   are sent as "out"); a record whose field is in the future stays until it ages out. Changing a rule rebuilds its
   buckets at start-up from the materialised records, which costs a scan of that collection.
+
+#### 6.3.2 Visibility (per record and per field)
+
+In readable and server spaces a collection or a field can be visible to fewer than every member:
+
+```toml
+[collections.order]
+visibility = "subject:buyer"         # space (default) | roles:[1, 2] | subject:<field>
+[collections.order.fields]
+buyer  = { tag = 1, type = "uuid" }  # the subject: a uuid or text account id, or a set or list of them
+margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
+```
+
+- **Who sees what.** `roles:[…]` is the members holding one of those roles; `subject:<field>` is the accounts the
+  record's field names (each element of a set). A field's visibility narrows its record's: a reader sees a field
+  only if it sees the record and passes the field's rule, checked on the record as stored. Role ids are numbers
+  (1 admin, 2 writer, 3 reader, others the app's).
+- **Schema errors.** Visibility on a `privacy = "private"` collection or its fields (the server can't read them),
+  on key-value or append collections, a subject field that isn't a live account-holding field, an empty role list,
+  more than 8 distinct role lists in one collection, a stream over a `subject:` collection that doesn't key on the
+  subject with `account`, a `who = "anyone"` stream over a restricted collection, a stream that filters, keys or
+  windows on a field with visibility (its buckets would tell the hidden value), and a declared stream over a
+  collection with fields visible by role (its bucket is the same for every role, so a role change wouldn't resend
+  its rows; the visibility stream has a bucket per role class).
+- **Buckets.** A *restricted* collection (any declaration other than `space`, on it or a field) never travels in its
+  space's log: the change sets the server sends (pulls, live `Changes`, the handshake's catch-up) lose its ops, and
+  bootstrap snapshots leave it out; the seqs stay, so a device's log position still moves on. Its records travel as
+  sync-rule buckets of an implicit stream `@visible/<collection>`, one stream per *role class* (which of the
+  collection's role lists hold the role) that may see the records, keyed by the subject field from `account` when
+  records have subjects. A subscriber's role and account name exactly one bucket per space, so its rows never
+  overlap. Rows of a restricted collection, from any stream, are cut to the reader's fields when read
+  (`Collection::view`), and windows list such records only to members who see them, cut the same way. The record's
+  header stays whole: its `created` and `updated` stamps (time and device) show that a record changed, even when
+  the change was to a field the reader can't see.
+- **Narrowing and widening** use the frames of §6.3.1, with no `Evict` frame: a record whose subject changes gets an
+  "out" row in the old subject's bucket (the device drops it) and is sent whole to the new one; a role that loses
+  the collection resolves to no bucket there, and `StreamStatus` drops what the device held; a role that moves to
+  another class reads that class's bucket from the start with `reset`, so fields it lost go. Open connections
+  re-resolve their subscriptions and resend their windows on every membership signal, a role change included;
+  offline devices do when they subscribe again. On a device, a restricted collection's records stay only while a
+  subscription holds them, also in spaces that sync in full. Changing a declaration gives new buckets (the definition is in the rule id), built at start-up.
+- **Reads.** The read API (§8.1) gives an account the same records and fields; the backend without `subject`, and
+  the admin export, read everything (they are the app's own view). A device export holds what the device was sent.
+- **Private spaces** sync in full and sealed, so the server can't enforce visibility there: a device refuses writes
+  to restricted collections in a private space (part 2).
+- **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
+  subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
+  refuses restricted writes in private spaces.
 
 ### 6.4 Server-owned data, for offline social features
 
@@ -931,7 +981,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   25 s for connections and requests to finish. All of it is configurable (`[timeouts]`, `[shutdown]`).
 - **Admin API** (`/v1/admin`, bearer token): create spaces, set members, write as the server, publish windows,
   plus list spaces and members a page at a time, export a space as JSON lines (space, members, changes up to the
-  head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
+  head, records, then an `end` line with counts; bodies in base64) or, with `?format=zip`, a readable or server
+  space as the person's readable copy (§8b; 409 for a private space), delete a space (one transaction across every
   table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
   whose deleting change is older than N days and still in the log). It also reads a series by range
   (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b) and appends a chunk to one
@@ -960,7 +1011,7 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   any status.
 - **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
   `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
-  a `space.parent` event carrying `parent` and `before`).
+  a `space.parent` event carrying the new `parent`).
   - **Members.** The parent's active members are active members of the space, with the role number they have in the
     parent. A member's own active row in the space wins, which is how one gets another role there. Any other row of
     its own (left, removed) doesn't keep a member of the parent out. Invitations aren't inherited, and a space's own
@@ -973,8 +1024,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     `space.parent`), not one per child.
   - **One level.** A parent has no parent itself, so a membership check stays at most two lookups. Storage refuses
     anything else, and a parent that doesn't exist.
-  - **Deleting** a parent leaves its children without one, with their own members only; `space.deleted` lists them
-    (`children`).
+  - **Deleting** a parent leaves its children without one, with their own members only. Erasing an account deletes
+    the children nobody else is in with the parent.
+  - **Quotas.** Spaces an account is in only through a parent don't count towards how many it may make.
+  - **Upgrade.** A `parent` stored before this only named another space, unchecked. The migration clears it, so no
+    space opens to anyone by upgrading; set it again.
   - **Private spaces** can't get a parent through the admin API: the server has no key to wrap theirs with.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
@@ -1003,7 +1057,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     `privacy = "private"`. A space that syncs by rules is 403 for an account, because its streams decide what each
     member holds; the backend can still read it whole.
 
-  Field visibility per role (§14.1 Rules) is not in the read API yet: whole records are visible or not (#163).
+  Visibility (§6.3.2) applies to an account's read: it gets only the records its role and the records' subjects let
+  it see, without the fields it may not see. The backend without `subject` reads everything.
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
   2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
   so a member added by subject there pointed at an account nobody signs in as. The command reads each such
@@ -1200,9 +1255,9 @@ from **events**, so it can notify, index, moderate, count and audit.
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
   absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
-  (`status`, and the one `before`), `space.parent` (`parent` and `before`, each absent for none), `space.deleted`
+  (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
-  account in it was erased); `by` for the last two; `children` that lost it as their parent), `device.registered`, `device.revoked` (the
+  account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
@@ -1371,6 +1426,21 @@ export class TeisyncEvents {
   order, and files are attached in the local space. Lines, collections and fields the schema doesn't have are
   skipped and counted; a line that doesn't fit its field's type fails the import, and the new space is deleted.
   Later additions to the format are new keys and line types, which older readers skip.
+
+  The server writes the same zip for a readable or server space
+  (`GET /v1/admin/spaces/{space}/export?tenant=…&format=zip`, audited as `space.export` with `"format": "zip"`). A
+  private space answers 409: the server can't read it, so its members export it on a device. The lines come from
+  what the server holds, through the same JSON helpers: table and append records from the materialised records (a
+  record's live fields, as a device reads them), kv entries folded from the log with the device's merge, and series
+  chunks from the log. Within a collection, records go by id. Files come from the blob store: direct ones as
+  stored, sealed ones opened with the key in their reference. Each is gathered in a work file and checked against
+  its reference (size, SHA-256, every sealed chunk) before it goes in. Those it can't get or that don't match
+  (external, objects gone or damaged) are listed in `missing_files`. Collections marked `privacy = "private"` are
+  left out and named in the manifest's `withheld`. It is the whole space, every member's records: the backend
+  decides who receives it (`Access::can_read_record` is not applied). The zip is streamed as it is written, so the
+  server holds a page of records, one series and one file chunk at a time, plus the space's kv entries, and one file
+  on disk. While the lines are written the client gets bytes at least every 15 s. A failure (the database or the
+  object store) cuts the stream short, with no manifest.
 - **Files of a local space** are staged on the device and never queued for upload. Releasing one, or deleting the
   space, deletes the staged copy unless an upload still waits for it (a synced space's file copied in) or another
   local space holds it.
@@ -1750,7 +1820,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - shared Rust compiled to WASM (wasmtime) and run on both sides;
     - async intents that answer `queued` and are finished by the app's backend.
   - A kill switch per mutation.
-  - An `Evict` frame, plus visibility classes split into buckets for per-reader visibility (G7).
+  - Visibility classes split into buckets for per-reader visibility (G7, §6.3.2); narrowing rides on bucket
+    removals and `StreamStatus`, so no `Evict` frame was needed.
 - **B4 (E2EE):**
   - share links with the key in the URL fragment (#173). In place on the server:
     - `share_links` keeps a sealed body (1 MiB at most), its expiry (a minute to 30 days), max opens and an
@@ -1877,11 +1948,13 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
 | 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
 | 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
+| 2026-12-17 | §8.1, §8b: the server exports a readable or server space in the same zip (`GET /v1/admin/spaces/{space}/export?format=zip`; 409 for a private space): lines from the materialised records and the log, files from the blob store (`BlobStore::get`), `privacy = "private"` collections withheld | The person's copy of a server-readable space without a device; a device imports it like its own (#174, part 2) |
 | 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
 | 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
+| 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §8.1, §14.1 G9: space status: `PUT /v1/admin/spaces/{space}/status`, a `deleting` status, a `space.status` event; a space that isn't active refuses writes for now, not for good, and its members can still change; open connections get `Welcome` again when the account's spaces, roles or a space's status change (one added enum value, no new frame) | Space lifecycle (#165) |
 | 2026-12-17 | §8.1, §14.1 G9/G22: parent spaces on the server: a space's members include its parent's active members, worked out on each read; one level; set, moved and cleared through the admin API, live on open connections; an index on `spaces.parent` | Family bikes inherit family members (#165) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

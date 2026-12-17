@@ -497,7 +497,7 @@ impl SyncStore for PgStore {
         read_space(&self.client().await?, t, s, false).await
     }
 
-    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
@@ -512,7 +512,8 @@ impl SyncStore for PgStore {
         set_parent(&tx, t, s, u.parent).await?;
         upsert_members(&tx, t, s, &u.members).await?;
         insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
-        tx.commit().await.pg()
+        tx.commit().await.pg()?;
+        Ok(info)
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<PgWrite, StoreError> {
@@ -625,7 +626,7 @@ impl SyncStore for PgStore {
         Ok(SnapshotPage { as_of: info.seq, records, next })
     }
 
-    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+    async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
@@ -634,17 +635,21 @@ impl SyncStore for PgStore {
             )
             .await
             .pg()?;
-        let own = client
+        client
             .query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&a.as_bytes()[..]])
             .await
             .pg()?
             .as_ref()
             .map(|r| row::member_at(r, 0))
-            .transpose()?;
+            .transpose()
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        let own = self.own_membership(t, s, a).await?;
         if own.is_some_and(|m| m.state == MemberState::Active) {
             return Ok(own);
         }
-        Ok(parent_members(&client, t, s, Some(a)).await?.pop().or(own))
+        Ok(parent_members(&self.client().await?, t, s, Some(a)).await?.pop().or(own))
     }
 
     async fn account_space_count(

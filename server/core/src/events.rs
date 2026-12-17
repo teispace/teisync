@@ -636,8 +636,8 @@ impl Events {
         self.emit(&d, None, now_ms)
     }
 
-    /// The event for a space that moved to another parent, or out of one (`space.parent`): the `parent` it has now and the
-    /// one `before`, each absent for none. Its members change with it, without an event each.
+    /// The event for a space that moved to another `parent`, or out of one (then it has none) (`space.parent`). Its
+    /// members change with it, without an event each.
     pub fn space_parent(
         &self,
         tenant: TenantId,
@@ -648,10 +648,8 @@ impl Events {
     ) -> Result<Vec<NewOutboxEvent>, CoreError> {
         let r = SpaceRef::from(space);
         let mut extra = Map::new();
-        for (key, p) in [("parent", parent), ("before", space.parent)] {
-            if let Some(p) = p {
-                extra.insert(key.into(), p.to_string().into());
-            }
+        if let Some(p) = parent {
+            extra.insert("parent".into(), p.to_string().into());
         }
         if let Some(by) = actor.account {
             extra.insert("by".into(), by.to_string().into());
@@ -662,12 +660,11 @@ impl Events {
 
     /// The event for a deleted space: `cause` says how (`admin`: the admin API; `member`: an admin of a private
     /// space, on its signed word; `account.erased`: the erasure of the only account in it), and `by` names the
-    /// account for the last two. `children` are the spaces that lost it as their parent.
+    /// account for the last two.
     pub fn space_deleted(
         &self,
         tenant: TenantId,
         space: &SpaceInfo,
-        children: &[SpaceId],
         actor: Actor,
         now_ms: u64,
     ) -> Result<Vec<NewOutboxEvent>, CoreError> {
@@ -677,10 +674,6 @@ impl Events {
         extra.insert("cause".into(), cause.into());
         if let Some(by) = actor.account {
             extra.insert("by".into(), by.to_string().into());
-        }
-        if !children.is_empty() {
-            let ids: Vec<String> = children.iter().map(ToString::to_string).collect();
-            extra.insert("children".into(), ids.into());
         }
         let d = Draft { kind: "space.deleted", tenant, space: Some(&r), actor, collection: None, extra, values: None };
         self.emit(&d, None, now_ms)

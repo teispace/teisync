@@ -144,6 +144,16 @@ fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
 }
 
+/// Whether an account event is a membership signal (joined, left, or a new role in a space it follows).
+fn is_membership(d: &Delivery) -> bool {
+    match d {
+        Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(p) => {
+            matches!(signal::Signal::decode(p), Some(signal::Signal::Joined(_) | signal::Signal::Left(_)))
+        }
+        _ => false,
+    }
+}
+
 /// The bus topic a sync-rule bucket's changes are announced on.
 fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
@@ -557,14 +567,27 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 regrant_at.get_or_insert(soon);
                             }
                             let before = session.spaces.clone();
+                            let membership = is_membership(&d);
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
-                            // Joined or left a space: every sync-rule subscription resolves again, so the device
-                            // drops what it held of a space it left.
-                            if ok && before != session.spaces {
+                            // Joined or left a space, or a role changed: every sync-rule subscription resolves
+                            // again, so the device drops what it held of a space it left, and moves to the
+                            // visibility buckets of its new role (design §6.3.2).
+                            if ok && (before != session.spaces || membership) {
                                 let ids: Vec<u64> = rules.0.keys().copied().collect();
                                 let mut ok = true;
                                 for id in ids {
                                     ok = ok && self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, None).await;
+                                }
+                                // Windows cut restricted records by role too: each is sent again for the new one.
+                                if membership {
+                                    for (&id, (stream, params, _, have)) in &mut windows.0 {
+                                        let held = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                                            continue;
+                                        };
+                                        *have = listed.into_iter().collect();
+                                        ok = ok && conn.send(vec![reply]).await;
+                                    }
                                 }
                                 ok
                             } else {
@@ -653,12 +676,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         match d {
             Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(&p) => {
                 match signal::Signal::decode(&p) {
-                    Some(signal::Signal::Joined(space)) => self.join(conn, session, space, live).await,
-                    // Fail closed: leaving needs no lookup.
+                    // It may have brought the space's children too.
+                    Some(signal::Signal::Joined(_)) => self.refollow(conn, session, live, eph).await,
+                    // Fail closed: leaving needs no lookup. The account may still be in the space through its parent,
+                    // and is out of the space's children unless it is in them itself: storage says.
                     Some(signal::Signal::Left(space)) => {
                         live.leave(session, space);
                         eph.leave(space).await;
-                        true
+                        self.refollow(conn, session, live, eph).await
                     }
                     Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
                         conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
@@ -684,26 +709,47 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Follows `space` if the account is an active member of it now (signals are hints; storage decides), and
-    /// pokes the device to pull it. `false` ends the connection.
-    async fn join(&self, conn: &mut Conn, session: &mut Session, space: SpaceId, live: &mut Live) -> bool {
-        if live.follows(space) {
-            return true;
+    /// Follows exactly the spaces the account is an active member of now, itself or through a parent (signals are hints;
+    /// storage decides), and pokes the device to pull each one it joined. When storage can't say, the connection ends
+    /// (fail closed); the device reconnects. `false` ends the connection.
+    async fn refollow(
+        &self,
+        conn: &mut Conn,
+        session: &mut Session,
+        live: &mut Live,
+        eph: &mut ephemeral::Ephemerals<B>,
+    ) -> bool {
+        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
+            return conn.close("error", ErrorKind::Retry, "reconnect").await;
+        };
+        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
+        for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
+            live.leave(session, gone);
+            eph.leave(gone).await;
         }
-        match self.server.store().membership(session.tenant, space, session.account).await {
-            Ok(Some(m)) if m.state == MemberState::Active => {}
-            Ok(_) => return true,
-            // Can't tell: a fresh connection will.
-            Err(_) => return conn.close("error", ErrorKind::Retry, "reconnect").await,
+        for space in now {
+            if live.follows(space) {
+                continue;
+            }
+            if !self.forward(session.tenant, session.account, Some(space), live).await {
+                return conn.close("error", ErrorKind::Retry, "the server is busy").await;
+            }
+            session.spaces.push(space);
+            let mut pokes = Vec::new();
+            if let Ok(h) = self.server.store().space_head(session.tenant, space).await {
+                pokes.push(Incoming::Poke { space, seq: h.seq });
+            }
+            // A private space joined through its parent: nothing else tells the device of its key log.
+            if let Ok(seq) = self.server.store().key_head(session.tenant, space).await
+                && seq > teisync_foundation::Seq::ZERO
+            {
+                pokes.push(Incoming::KeyPoke { space, seq });
+            }
+            if !pokes.is_empty() && !conn.send(pokes).await {
+                return false;
+            }
         }
-        if !self.forward(session.tenant, session.account, Some(space), live).await {
-            return conn.close("error", ErrorKind::Retry, "the server is busy").await;
-        }
-        session.spaces.push(space);
-        match self.server.store().space_head(session.tenant, space).await {
-            Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
-            Err(_) => true,
-        }
+        true
     }
 
     /// Pokes what moved on after a handshake's catch-up was read: a space's log or key log whose head is now
@@ -727,8 +773,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         pokes.is_empty() || conn.send(pokes).await
     }
 
-    /// After lost account events: follows exactly the spaces the account is an active member of, from storage,
-    /// and pokes every key log. When storage can't say, the connection ends (fail closed); the device reconnects.
+    /// After lost account events: follows the account's spaces from storage, and pokes every key log.
     async fn resync(
         &self,
         conn: &mut Conn,
@@ -736,18 +781,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         live: &mut Live,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
-        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
-            return conn.close("error", ErrorKind::Retry, "reconnect").await;
-        };
-        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
-        for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
-            live.leave(session, gone);
-            eph.leave(gone).await;
-        }
-        for space in now {
-            if !self.join(conn, session, space, live).await {
-                return false;
-            }
+        if !self.refollow(conn, session, live, eph).await {
+            return false;
         }
         match self.server.key_pokes(session.tenant, session.account).await {
             Ok(pokes) => conn.send(pokes).await,
@@ -1065,51 +1100,33 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         true
     }
 
-    /// Tells the open connections of each of `members` about its membership of `space` and of the spaces that have it as
-    /// their parent: an active member's connections follow the space at once, anyone else's stop following it. Call it
-    /// after any membership change (the admin API, key events, a new space).
+    /// Tells the open connections of each of `members` about its membership of `space`: an active member's
+    /// connections follow the space (and its children) at once, anyone else's stop following it. Call it after any
+    /// membership change (the admin API, key events, a new space).
     pub async fn publish_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
-        if members.is_empty() {
-            return;
-        }
-        self.publish_members_of(tenant, space, members).await;
-        match self.server.store().space_children(tenant, space).await {
-            Ok(children) => {
-                for child in children {
-                    self.publish_members_of(tenant, child, members).await;
-                }
-            }
-            // The store refuses a removed member's pulls and pushes; its next handshake lists its spaces again.
-            Err(e) => {
-                tracing::warn!(%space, error = %e, "open connections weren't told of a change in a parent space");
-            }
-        }
-    }
-
-    /// [`Gateway::publish_members`] for `space` alone.
-    async fn publish_members_of(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
         for m in members {
-            // Out of the space itself, the account may still be in it through the parent. A lookup that fails counts
-            // as out: the next handshake puts it right.
-            let active = m.state == MemberState::Active
-                || matches!(self.server.store().membership(tenant, space, m.account).await,
-                    Ok(Some(e)) if e.state == MemberState::Active);
-            let sig = if active { signal::Signal::Joined(space) } else { signal::Signal::Left(space) };
+            let sig = if m.state == MemberState::Active {
+                signal::Signal::Joined(space)
+            } else {
+                signal::Signal::Left(space)
+            };
             self.signal(tenant, m.account, sig).await;
         }
     }
 
-    /// Tells open connections that `space` moved from the parent whose members were `before` to its parent now: its
-    /// members join or leave it at once, and get their list of spaces again.
-    pub async fn publish_parent(&self, tenant: TenantId, space: SpaceId, before: &[Member]) {
-        let before: Vec<Member> = before.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
-        self.publish_members_of(tenant, space, &before).await;
-        match self.server.store().members(tenant, space).await {
-            Ok(now) => {
-                let now: Vec<Member> = now.into_iter().filter(|m| m.state == MemberState::Active).collect();
-                self.publish_members_of(tenant, space, &now).await;
+    /// Tells open connections that `space` has another parent now, or none (`before`: the one it had): everyone in it
+    /// now or through the old parent looks up its spaces again, joining or leaving it at once. Call it after the
+    /// change is stored.
+    pub async fn publish_parent(&self, tenant: TenantId, space: SpaceId, before: Option<SpaceId>) {
+        let mut accounts = std::collections::BTreeSet::new();
+        for s in std::iter::once(space).chain(before) {
+            match self.server.store().members(tenant, s).await {
+                Ok(m) => accounts.extend(m.iter().filter(|m| m.state == MemberState::Active).map(|m| m.account)),
+                Err(e) => tracing::warn!(%space, error = %e, "open connections weren't told of a space's new parent"),
             }
-            Err(e) => tracing::warn!(%space, error = %e, "open connections weren't told of a space's new parent"),
+        }
+        for a in accounts {
+            self.signal(tenant, a, signal::Signal::Joined(space)).await;
         }
     }
 
