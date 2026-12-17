@@ -18,7 +18,7 @@ use std::io::{BufRead, Write};
 
 use rusqlite::params;
 use serde_json::{Map, Value as Json, json};
-use teisync_foundation::{FieldTag, Points, RecordId, SpaceId, Value};
+use teisync_foundation::{BlobRefBytes, FieldTag, Points, RecordId, SpaceId, Value};
 use teisync_merge::Record;
 pub use teisync_schema::json::{FileIn, FileOut};
 use teisync_schema::json::{field_json, json_value, untyped_json};
@@ -75,6 +75,27 @@ impl Store {
         out: &mut dyn Write,
         file: FileOut<'_>,
     ) -> Result<ExportCounts, StoreError> {
+        self.lines(space, out, file, teisync_schema::Field::may_export)
+    }
+
+    /// Calls `each` with every file reference `space` holds on this device (in records, Trash too, kv entries and
+    /// append chunks), whatever its field's class: what must be kept, not what may be shown.
+    pub fn file_refs(&self, space: SpaceId, each: &mut dyn FnMut(&BlobRefBytes)) -> Result<(), StoreError> {
+        let mut file = |b: &BlobRefBytes| {
+            each(b);
+            Json::Null
+        };
+        self.lines(space, &mut std::io::sink(), &mut file, |_| true).map(|_| ())
+    }
+
+    /// [`Store::export_lines`] with the fields `carries` lets through.
+    fn lines(
+        &self,
+        space: SpaceId,
+        out: &mut dyn Write,
+        file: FileOut<'_>,
+        carries: fn(&teisync_schema::Field) -> bool,
+    ) -> Result<ExportCounts, StoreError> {
         let mut n = ExportCounts::default();
         let s = space.as_bytes().as_slice();
         for c in sorted(&self.schema) {
@@ -86,7 +107,7 @@ impl Store {
                                 .fields
                                 .iter()
                                 .filter_map(|(k, v)| {
-                                    let f = c.fields.get(k).filter(|f| f.may_export())?;
+                                    let f = c.fields.get(k).filter(|f| carries(f))?;
                                     Some((k.clone(), field_json(&f.ty, v, file)))
                                 })
                                 .collect();

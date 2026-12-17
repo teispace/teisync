@@ -168,11 +168,19 @@ fn an_import_skips_what_the_schema_lacks_and_refuses_bad_lines() {
 fn secret_fields_stay_out_of_an_export() {
     let mut s = device(
         "version = 1\n[collections.door]\nid = 1\n[collections.door.fields]\n\
-         name = { tag = 1, type = \"text\", class = \"c3\" }\ncode = { tag = 2, type = \"text\", class = \"c4\" }",
+         name = { tag = 1, type = \"text\", class = \"c3\" }\ncode = { tag = 2, type = \"text\", class = \"c4\" }\n\
+         scan = { tag = 3, type = \"blob\", class = \"c4\" }",
     );
     let space = SpaceId::new_v7(1);
-    s.write(space, |w| w.create("door", [("name", "garage".into()), ("code", "4821".into())])).unwrap();
+    let scan = BlobRefBytes(vec![9, 8, 7]);
+    let fields = [("name", "garage".into()), ("code", "4821".into()), ("scan", Value::Blob(scan.clone()))];
+    s.write(space, |w| w.create("door", fields)).unwrap();
     let (lines, n) = export(&s, space);
     assert_eq!(n.records, 1);
     assert!(lines.contains("garage") && !lines.contains("code") && !lines.contains("4821"), "{lines}");
+    assert!(!lines.contains("scan"), "{lines}");
+    // The file is still in use, so the device must not take it for an orphan.
+    let mut held = Vec::new();
+    s.file_refs(space, &mut |b| held.push(b.clone())).unwrap();
+    assert_eq!(held, [scan]);
 }
