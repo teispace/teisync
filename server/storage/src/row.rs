@@ -12,8 +12,8 @@ use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, Space
 
 use crate::{
     DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError,
-    StoredKeyEvent,
+    PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus,
+    StoreError, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -216,6 +216,25 @@ pub fn notify_job<B>(r: &impl Columns<B>) -> Result<NotifyJob, StoreError> {
         created_ms: r.int(2)?,
         attempts: r.int_as(3, "attempts")?,
         payload: r.bytes(4)?,
+    })
+}
+
+/// The columns [`scheduled`] reads.
+pub const SCHEDULED_COLUMNS: &str =
+    "tenant_id, account_id, name, space_id, due_ms, silence_ms, generation, created_ms, payload";
+
+/// A scheduled notification from a row of [`SCHEDULED_COLUMNS`].
+pub fn scheduled<B>(r: &impl Columns<B>) -> Result<ScheduledNotify, StoreError> {
+    Ok(ScheduledNotify {
+        tenant: r.id(0, TenantId::from_slice, "tenant id")?,
+        account: r.id(1, AccountId::from_slice, "account id")?,
+        name: r.text(2)?,
+        space: r.id(3, SpaceId::from_slice, "space id")?,
+        due_ms: r.int(4)?,
+        silence_ms: r.int(5)?,
+        generation: r.int(6)?,
+        created_ms: r.int(7)?,
+        payload: r.bytes(8)?,
     })
 }
 

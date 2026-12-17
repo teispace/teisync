@@ -82,6 +82,23 @@ impl Running {
         tokio::time::timeout(within, self.child.wait()).await.ok().map(Result::unwrap)
     }
 
+    /// Kills the server (no clean shutdown, as a crash would) and starts it again on the same directory and
+    /// database, with `opts`, on fresh ports.
+    pub(crate) async fn restart(&mut self, opts: &Options<'_>) {
+        let _ = self.child.kill().await;
+        for _ in 0..5 {
+            if let Some(mut fresh) = try_start(&self.dir, opts).await {
+                std::mem::swap(&mut self.child, &mut fresh.child);
+                self.addr.clone_from(&fresh.addr);
+                self.metrics.clone_from(&fresh.metrics);
+                // `fresh` now holds the killed process; the directory stays ours.
+                fresh.dir = PathBuf::new();
+                return;
+            }
+        }
+        panic!("teisync-server didn't start again in 5 tries");
+    }
+
     /// Stops the server and returns what it logged (when started with `logs`).
     pub(crate) async fn stop_and_logs(mut self) -> String {
         let _ = self.child.start_kill();

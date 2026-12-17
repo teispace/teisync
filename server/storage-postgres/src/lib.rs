@@ -17,18 +17,19 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
-    session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS,
+    SHARE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord,
+    ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error,
+    plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -59,10 +60,20 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_identity_changes_by_old.sql"),
     include_str!("migrations/0022_records_expired.sql"),
     include_str!("migrations/0023_share_links.sql"),
+    include_str!("migrations/0024_scheduled_notify.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
 const MIGRATE_LOCK: i64 = 0x0074_6569_7379_6e63;
+
+/// The first half of the two-key advisory lock that serialises an account's scheduled-notification puts ("sn").
+const SCHEDULED_LOCK: i32 = 0x736e;
+
+/// The second half: from the account id. Two accounts that share it only wait for each other.
+fn account_lock_key(a: AccountId) -> i32 {
+    let b = a.as_bytes();
+    i32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
 
 /// A Postgres server store.
 pub struct PgStore {
@@ -2046,6 +2057,157 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(n > 0)
+    }
+
+    async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab, sb) = (&s.tenant.as_bytes()[..], &s.account.as_bytes()[..], &s.space.as_bytes()[..]);
+        // One put per account at a time (a lock for the transaction), so two can't both pass the cap.
+        tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&SCHEDULED_LOCK, &account_lock_key(s.account)])
+            .await
+            .pg()?;
+        let others: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name <> $3",
+                &[&tb, &ab, &s.name],
+            )
+            .await
+            .pg()?
+            .get(0);
+        if others >= i64::from(max_per_account) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
+                                           created_ms, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+             ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = EXCLUDED.space_id,
+                 due_ms = EXCLUDED.due_ms, silence_ms = EXCLUDED.silence_ms,
+                 generation = scheduled_notify.generation + 1, payload = EXCLUDED.payload",
+            &[&tb, &ab, &s.name, &sb, &s.due_ms, &s.silence_ms, &s.created_ms, &s.payload],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn scheduled_get(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+    ) -> Result<Option<ScheduledNotify>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                &format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify
+                     WHERE tenant_id = $1 AND account_id = $2 AND name = $3"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name],
+            )
+            .await
+            .pg()?;
+        row.as_ref().map(row::scheduled).transpose()
+    }
+
+    async fn scheduled_list(&self, t: TenantId, a: AccountId) -> Result<Vec<ScheduledNotify>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2
+                     ORDER BY name"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::scheduled).collect()
+    }
+
+    async fn scheduled_extend(&self, t: TenantId, a: AccountId, name: &str, due_ms: i64) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE scheduled_notify SET due_ms = $4, generation = generation + 1
+                 WHERE tenant_id = $1 AND account_id = $2 AND name = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name, &due_ms],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<ScheduledNotify>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "UPDATE scheduled_notify SET due_ms = $2
+                     WHERE (tenant_id, account_id, name) IN (
+                         SELECT tenant_id, account_id, name FROM scheduled_notify WHERE due_ms <= $1 ORDER BY due_ms
+                         LIMIT $3 FOR UPDATE SKIP LOCKED)
+                     RETURNING {SCHEDULED_COLUMNS}"
+                ),
+                &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::scheduled).collect()
+    }
+
+    async fn scheduled_fire(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let tb = &t.as_bytes()[..];
+        let n = tx
+            .execute(
+                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $4",
+                &[&tb, &&a.as_bytes()[..], &name, &generation],
+            )
+            .await
+            .pg()?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some(payload) = notify {
+            tx.execute(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)",
+                &[&tb, &now_ms, &payload],
+            )
+            .await
+            .pg()?;
+        }
+        tx.commit().await.pg()?;
+        Ok(true)
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {

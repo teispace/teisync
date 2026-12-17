@@ -33,6 +33,7 @@ mod push;
 mod queue;
 mod records;
 mod rest;
+mod scheduled;
 mod sessions;
 mod shares;
 mod signal;

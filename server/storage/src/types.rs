@@ -734,6 +734,31 @@ pub struct NotifyJob {
     pub payload: Vec<u8>,
 }
 
+/// A notification an account armed to go out later (design §14.2 B6, dead-man alerts): at a set time, or once the
+/// account has been silent for a while. Storage keeps its payload opaque, like a [`NotifyJob`]'s.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScheduledNotify {
+    /// The tenant it belongs to.
+    pub tenant: TenantId,
+    /// The account that armed it, which alone extends or cancels it.
+    pub account: AccountId,
+    /// Its name, chosen by the account (1 to 64 bytes), unique per account.
+    pub name: String,
+    /// The space whose members it notifies.
+    pub space: SpaceId,
+    /// When it fires (Unix milliseconds); while leased, when the lease ends.
+    pub due_ms: i64,
+    /// How long a silence fires it, in milliseconds: every extend makes it due that long from then. 0 for a timer
+    /// that fires at a set time.
+    pub silence_ms: i64,
+    /// Goes up with every arm and extend, so a firing that raced one of them doesn't go through.
+    pub generation: i64,
+    /// When it was first armed (Unix milliseconds).
+    pub created_ms: i64,
+    /// What to send, for the server.
+    pub payload: Vec<u8>,
+}
+
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the
 /// devices it keeps).
 #[derive(Clone, Debug, PartialEq, Eq)]

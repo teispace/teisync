@@ -15,6 +15,7 @@ mod notify;
 mod otel;
 mod repair;
 mod retention;
+mod scheduled;
 mod share_sweep;
 
 use std::collections::HashMap;
@@ -286,6 +287,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds));
     if let Some(n) = &config.notify {
         notify::start(store.clone(), clock.clone(), n)?;
+        scheduled::start(server.clone(), clock.clone(), std::time::Duration::from_millis(n.poll_ms));
         info!("notifications on");
     }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).

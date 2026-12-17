@@ -15,9 +15,9 @@ use crate::types::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice,
-    StoredFeed, StoredIdentityChange, StoredWindow,
+    RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
+    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -369,6 +369,72 @@ pub trait SyncStore: Send + Sync + 'static {
         id: u64,
         due_ms: i64,
         payload: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Arms or re-arms the account's scheduled notification `s.name` (design §14.2 B6, dead-man alerts) with
+    /// `s`'s space, due time, silence and payload; re-arming keeps `created_ms` and raises the generation. `false`,
+    /// storing nothing, when the account already has `max_per_account` other ones. Erasing the account or deleting
+    /// the space removes them.
+    fn scheduled_put(
+        &self,
+        s: &ScheduledNotify,
+        max_per_account: u32,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// One of the account's scheduled notifications.
+    fn scheduled_get(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<ScheduledNotify>, StoreError>> + Send;
+
+    /// The account's scheduled notifications, by name.
+    fn scheduled_list(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
+
+    /// Makes a scheduled notification due at `due_ms` and raises its generation; whether it was there (one that
+    /// fired or was cancelled isn't).
+    fn scheduled_extend(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+        due_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Cancels a scheduled notification; whether it was there.
+    fn scheduled_cancel(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Leases up to `limit` due scheduled notifications, earliest first, across tenants: each one is not due again
+    /// for `lease_ms` (its generation stays), so concurrent nodes never fire the same one at once, and one whose
+    /// node died fires once the lease ends.
+    fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
+
+    /// Fires a leased scheduled notification: in one transaction, removes it if its generation is still
+    /// `generation` (no arm or extend since the lease) and then queues `notify` for the notify worker, due at once
+    /// (nothing when `None`: it is dropped). Whether it fired; `false` leaves it as it is.
+    fn scheduled_fire(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// An account's devices, active and revoked, oldest first.
