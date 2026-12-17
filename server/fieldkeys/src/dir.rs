@@ -16,6 +16,7 @@ use crate::{CipherError, CipherFuture, FieldCipher, NewKey};
 /// environment variable, a secret mount).
 ///
 /// ```text
+/// <dir>/teisync-field-keys                                                              marks a key directory
 /// <dir>/<tenant>/<last byte of the scope's id>/<scope code>-<scope id>-<generation>.key     the sealed key
 ///                                              …-<generation>.destroyed                     empty: it was destroyed
 /// ```
@@ -41,12 +42,31 @@ impl std::fmt::Debug for Inner {
     }
 }
 
+/// The file that marks a key directory. When it is gone (an unmounted volume), nothing is read, made or destroyed.
+const MARKER: &str = "teisync-field-keys";
+
 impl KeyDir {
-    /// Keys in `dir` (made if missing, readable by this user only), sealed under `master`: 32 random bytes.
+    /// Keys in `dir`, sealed under `master`: 32 random bytes. A missing or empty directory is set up, readable by
+    /// this user only; one that holds something else is refused.
+    ///
+    /// This can't tell a new directory from the wrong one (an unmounted volume is empty too). Before using it with a
+    /// database that has keys, open one of them: in the wrong directory it is [`CipherError::Missing`].
     pub fn open(dir: impl Into<PathBuf>, master: Secret32) -> Result<Self, CipherError> {
-        let dir = dir.into();
-        make_dir(&dir).map_err(|e| io_error(&e))?;
-        Ok(Self { inner: Arc::new(Inner { dir, master }) })
+        let inner = Inner { dir: dir.into(), master };
+        let set_up = || {
+            make_dir(&inner.dir)?;
+            if !inner.dir.join(MARKER).try_exists()? {
+                if fs::read_dir(&inner.dir)?.next().is_some() {
+                    return Ok(false);
+                }
+                inner.write_new(&inner.dir.join(MARKER), b"")?;
+            }
+            Ok(true)
+        };
+        if !set_up().map_err(|e| io_error(&e))? {
+            return Err(CipherError::Refused("the directory holds files that aren't field keys".into()));
+        }
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     /// Runs `f` off the async threads: it syncs files to disk.
@@ -57,7 +77,12 @@ impl KeyDir {
     ) -> CipherFuture<'static, T> {
         let (inner, name) = (self.inner.clone(), *name);
         Box::pin(async move {
-            let run = tokio::task::spawn_blocking(move || f(&inner, &name));
+            let run = tokio::task::spawn_blocking(move || {
+                if !exists(&inner.dir.join(MARKER))? {
+                    return Err(CipherError::Unavailable("the key directory isn't there".into()));
+                }
+                f(&inner, &name)
+            });
             run.await.map_err(|_| CipherError::Unavailable("the key task stopped".into()))?
         })
     }
@@ -105,15 +130,20 @@ impl Inner {
     }
 
     fn create(&self, name: &FieldKeyName) -> Result<Secret32, CipherError> {
-        // Made already: by another node, or before a database write that failed.
+        let (key, mark) = self.paths(name);
+        // Made already: by another node, or before a database write that failed. Whoever made it may not have synced
+        // its name yet, and the caller is about to seal with it.
         match self.read(name) {
             Err(CipherError::Missing) => {}
-            found => return found,
+            Ok(secret) => {
+                self.sync_up(&key).map_err(|e| io_error(&e))?;
+                return Ok(secret);
+            }
+            Err(e) => return Err(e),
         }
         let random = |_| CipherError::Unavailable("no randomness".into());
         let secret = Secret32::random().map_err(random)?;
         let sealed = wrap_key(&self.master, name, &secret).map_err(random)?;
-        let (key, mark) = self.paths(name);
         let made = self.write_new(&key, &sealed).map_err(|e| io_error(&e))?;
         // A destroy that came meanwhile has left its mark and may have looked for the file before it was there.
         if exists(&mark)? {
@@ -127,6 +157,10 @@ impl Inner {
         let (key, mark) = self.paths(name);
         let run = || {
             self.write_new(&mark, b"")?;
+            // A crash while the key was made may have left its bytes under a temporary name.
+            for temp in temps(&key)? {
+                remove(&temp)?;
+            }
             remove(&key)
         };
         run().map_err(|e| io_error(&e))
@@ -137,7 +171,9 @@ impl Inner {
         let Some(parent) = path.parent() else { return Err(io::ErrorKind::InvalidInput.into()) };
         make_dir(parent)?;
         let nonce = Secret32::random().map_err(|_| io::Error::other("no randomness"))?;
-        let temp = parent.join(format!("{}.tmp", hex(&nonce.expose()[..16])));
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(format!(".{}.tmp", hex(&nonce.expose()[..16])));
+        let temp = PathBuf::from(temp);
         let written = (|| {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -153,35 +189,71 @@ impl Inner {
                 Err(e) => Err(e),
             }
         })();
-        let _ = fs::remove_file(&temp);
+        // A second name for a key would outlive its destruction. (A destroy may have removed it already.)
+        let removed = remove(&temp);
         let made = written?;
-        // The file's name must be on disk too, up to the key directory itself.
-        for dir in parent.ancestors().take_while(|d| d.starts_with(&self.dir)) {
-            sync_dir(dir)?;
-        }
+        removed?;
+        self.sync_up(path)?;
         Ok(made)
     }
+
+    /// Puts a file's name on disk: syncs the directories from it up to the key directory itself.
+    fn sync_up(&self, path: &Path) -> io::Result<()> {
+        path.ancestors().skip(1).take_while(|d| d.starts_with(&self.dir)).try_for_each(sync_dir)
+    }
+}
+
+/// The temporary files [`Inner::write_new`] made for `path` and a crash left behind.
+fn temps(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let rest = file.to_str().and_then(|f| f.strip_prefix(name));
+        if rest.is_some_and(|r| r.starts_with('.') && r.strip_suffix(".tmp").is_some()) {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
 }
 
 fn exists(path: &Path) -> Result<bool, CipherError> {
     path.try_exists().map_err(|e| io_error(&e))
 }
 
-/// Removes a file, for good once it returns; a missing one is fine.
+/// Removes a file, for good once it returns. A missing one is fine, but whoever removed it may not have synced yet.
 fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => path.parent().map_or(Ok(()), sync_dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => path.parent().map_or(Ok(()), sync_dir),
     }
 }
 
+/// Makes a directory and its missing parents, their names on disk once it returns.
 fn make_dir(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    for d in dir.ancestors().filter(|d| !d.as_os_str().is_empty()) {
+        if d.try_exists()? {
+            break;
+        }
+        missing.push(d);
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    builder.create(dir)?;
+    for d in missing {
+        let parent = d.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 /// Directories are synced on Unix only; elsewhere the file system keeps its own order.
@@ -251,7 +323,7 @@ mod tests {
         assert_ne!(again.create(&space).await.unwrap().secret, made.secret, "a space with a person's id");
 
         let files = temp.files();
-        assert_eq!(files.len(), 3, "no temporary files left: {files:?}");
+        assert_eq!(files.len(), 4, "three keys and the marker, no temporary files: {files:?}");
         for f in &files {
             let bytes = fs::read(f).unwrap();
             assert!(!bytes.windows(32).any(|w| w == made.secret.expose()), "sealed on disk");
@@ -291,6 +363,55 @@ mod tests {
         let (_, mark) = keys.inner.paths(&half);
         fs::write(mark, b"").unwrap();
         assert_eq!(keys.open(&half, &[]).await, Err(CipherError::Destroyed));
+    }
+
+    #[tokio::test]
+    async fn a_destroy_finds_what_a_crash_left() {
+        let temp = Temp::new();
+        let keys = temp.keys(1);
+        for id in [7, 8] {
+            keys.create(&name(id, 1)).await.unwrap();
+            // Killed between the link and the removal of the temporary name.
+            let (key, _) = keys.inner.paths(&name(id, 1));
+            fs::hard_link(&key, format!("{}.00ff.tmp", key.display())).unwrap();
+        }
+        // Generation 11 shares a prefix with generation 1.
+        keys.create(&name(7, 11)).await.unwrap();
+        keys.destroy(&name(7, 1)).await.unwrap();
+        let of = |n: &FieldKeyName| {
+            let stem = keys.inner.paths(n).0.with_extension("");
+            let stem = format!("{}.", stem.display());
+            temp.files().into_iter().filter(|f| f.to_str().unwrap().starts_with(&stem)).count()
+        };
+        assert_eq!(of(&name(7, 1)), 1, "only the mark");
+        assert_eq!((of(&name(8, 1)), of(&name(7, 11))), (2, 1), "the others are left alone");
+    }
+
+    #[tokio::test]
+    async fn the_wrong_directory_is_not_taken_for_an_empty_one() {
+        let temp = Temp::new();
+        let keys = temp.keys(1);
+        keys.create(&name(7, 1)).await.unwrap();
+        // The volume goes away under a running server: its mount point is empty.
+        let away = temp.0.with_extension("away");
+        fs::rename(&temp.0, &away).unwrap();
+        fs::create_dir(&temp.0).unwrap();
+        let gone = |r: Result<(), CipherError>| assert!(matches!(r, Err(CipherError::Unavailable(_))), "{r:?}");
+        gone(keys.open(&name(7, 1), &[]).await.map(|_| ()));
+        gone(keys.create(&name(8, 1)).await.map(|_| ()));
+        gone(keys.destroy(&name(7, 1)).await);
+        assert_eq!(temp.files(), Vec::<PathBuf>::new(), "nothing written to the mount point");
+        // A server started on the mount point sets it up, and then misses the key.
+        assert_eq!(temp.keys(1).open(&name(7, 1), &[]).await, Err(CipherError::Missing));
+        fs::remove_dir_all(&temp.0).unwrap();
+        fs::rename(&away, &temp.0).unwrap();
+        assert!(keys.open(&name(7, 1), &[]).await.is_ok());
+
+        let other = Temp::new();
+        fs::create_dir(&other.0).unwrap();
+        fs::write(other.0.join("data.db"), b"x").unwrap();
+        let refused = KeyDir::open(&other.0, Secret32::from_bytes([1; 32]));
+        assert!(matches!(refused, Err(CipherError::Refused(_))), "{refused:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

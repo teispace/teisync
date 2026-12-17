@@ -74,6 +74,7 @@ pub trait FieldCipher: Send + Sync + std::fmt::Debug {
     fn open<'a>(&'a self, name: &'a FieldKeyName, wrapped: &'a [u8]) -> CipherFuture<'a, Secret32>;
 
     /// Destroys the key `name`, for good. Once it returns, nothing can open it: not this backend, and not a restored
-    /// copy of the sync database. Destroying a key twice, or one never made, is fine.
+    /// copy of the sync database. Destroying a key twice, or one never made, is fine, so the caller must know that this
+    /// is the key service its keys are in: open one of them at start ([`CipherError::Missing`] when it isn't).
     fn destroy<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, ()>;
 }

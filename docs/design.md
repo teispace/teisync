@@ -913,7 +913,8 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
 - **What bounds a destroy:** a backup of the key directory holds keys. Back it up apart from the database, and keep
   those copies only as long as a destroyed key may linger. Losing the directory loses every encrypted field.
 - A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
-  directory, or with an old copy of it.
+  directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
+  mount point of a volume that went away.
 
 ## 8. Server
 
