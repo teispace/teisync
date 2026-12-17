@@ -23,7 +23,7 @@
 //! are read.
 
 use std::collections::BTreeSet;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use teisync_foundation::{AccountId, CollectionId, FieldTag, Value};
 use teisync_merge::Record;
@@ -179,7 +179,7 @@ impl Collection {
         fields.sort();
         let mut out = format!("{}", self.visibility);
         for (tag, v) in fields {
-            out.push_str(&format!(";{}={v}", tag.0));
+            let _ = write!(out, ";{}={v}", tag.0);
         }
         out
     }
@@ -367,12 +367,12 @@ by = { buyer = "account" }
         assert_eq!(ledger.name, "@visible/ledger");
         assert_eq!(ledger.streams().count(), 2);
         assert!(ledger.stream_for(3).is_none() && ledger.stream_for(2).is_none());
-        let (a, w) = (ledger.stream_for(1).unwrap(), ledger.stream_for(4).unwrap());
-        assert_ne!(a.id, w.id, "a role class change moves the reader to another bucket");
+        let (admin, auditor) = (ledger.stream_for(1).unwrap(), ledger.stream_for(4).unwrap());
+        assert_ne!(admin.id, auditor.id, "a role class change moves the reader to another bucket");
         let r = create(&s, "ledger", vec![(1, Value::I64(5))]);
         let none = BTreeMap::new();
         let me = AccountId::from_bytes([9; 16]);
-        assert_eq!(a.buckets_of(&r), vec![a.bucket_for(me, &none).unwrap()]);
+        assert_eq!(admin.buckets_of(&r), vec![admin.bucket_for(me, &none).unwrap()]);
 
         // Orders: keyed by the buyer, one bucket per class (margin readers or not).
         let orders = s.visible_for(CollectionId(1)).unwrap();
@@ -443,9 +443,10 @@ by = { buyer = "account" }
             assert!(matches!(err, SchemaError::Invalid(_)), "{extra}: {err}");
             assert!(err.to_string().contains(want), "{extra}: {err}");
         }
-        let many: String = (1..=9)
-            .map(|i| format!("f{i} = {{ tag = {i}, type = \"i64\", visibility = \"roles:[{i}]\" }}\n"))
-            .collect();
+        let mut many = String::new();
+        for i in 1..=9 {
+            let _ = writeln!(many, "f{i} = {{ tag = {i}, type = \"i64\", visibility = \"roles:[{i}]\" }}");
+        }
         let err = Schema::from_toml(&format!("{base}[collections.c.fields]\n{many}")).unwrap_err().to_string();
         assert!(err.contains("role lists"), "{err}");
         // Sets of ids and text ids are subjects too.

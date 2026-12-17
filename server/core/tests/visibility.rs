@@ -319,7 +319,7 @@ async fn restricted_collections_leave_the_log_snapshots_windows_and_reads() {
     assert!(!bobs.records[0].record.fields.contains_key(&BIRTH));
     let alices = read(Reader::Account(alice), "person").await.unwrap();
     assert!(alices.records[0].record.fields.contains_key(&BIRTH));
-    assert!(read(Reader::Account(bob), "ledger").await.unwrap().records.is_empty());
+    assert_eq!(read(Reader::Account(bob), "ledger").await.unwrap().records, vec![]);
     assert_eq!(read(Reader::Backend, "ledger").await.unwrap().records.len(), 1);
     let json = bobs.json(&w.schema).to_string();
     assert!(!json.contains("1990"), "{json}");

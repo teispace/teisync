@@ -114,7 +114,7 @@ impl<S: SyncStore> Server<S> {
             let reader = member.as_ref().map(|m| Reader { role: m.role, account: session.account });
             // The stream and bucket this subscriber reads in this space, if it may read the collection here.
             let (stream, bucket) = match (declared, visible, reader) {
-                (Some(s), _, _) if !coll.is_some_and(|c| c.restricted()) => (s, bucket),
+                (Some(s), _, _) if !coll.is_some_and(teisync_schema::Collection::restricted) => (s, bucket),
                 (Some(s), _, Some(r)) if roles_allow(coll.map(|c| &c.visibility), r.role) => (s, bucket),
                 (None, Some(v), Some(r)) => match v.stream_for(r.role) {
                     Some(s) => (s, s.bucket_for(session.account, params).ok()),

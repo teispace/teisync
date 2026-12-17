@@ -251,13 +251,7 @@ impl Schema {
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
             }
             check_franking(name, kind, &fields)?;
-            let visibility = visibility_of(name, None, rc.visibility.as_deref(), &fields)?;
-            for (fname, rf) in &rc.fields {
-                let v = visibility_of(name, Some(fname), rf.visibility.as_deref(), &fields)?;
-                if let Some(f) = fields.get_mut(fname) {
-                    f.visibility = v;
-                }
-            }
+            let visibility = resolve_visibility(name, rc, &mut fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -312,17 +306,7 @@ impl Schema {
         for (name, rs) in &raw.streams {
             streams.insert(name.clone(), validate_stream(name, rs, &collections)?);
         }
-        let mut visible = BTreeMap::new();
-        for c in collections.values() {
-            check_visibility(c)?;
-            let subject_ty = match &c.visibility {
-                Visibility::Subject(tag) => c.field_by_tag(*tag).map(|f| element(&f.ty)),
-                _ => None,
-            };
-            if let Some(v) = Visible::of(c, subject_ty) {
-                visible.insert(v.name.clone(), v);
-            }
-        }
+        let visible = visible_streams(&collections)?;
         Ok(Schema { version: raw.version, collections, channels, streams, spaces, visible })
     }
 }
@@ -484,20 +468,27 @@ fn validate_stream(
         Some("anyone") => Who::Anyone,
         Some(w) => return Err(at(format!("unknown who `{w}` (members, anyone)"))),
     };
+    stream_sees(coll, &keys, who).map_err(at)?;
+    let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
+    Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
+}
+
+/// A declared stream must not read past a collection's visibility: no `who = "anyone"` over a restricted
+/// collection, and a `subject:` collection's streams key on the subject with `account`.
+fn stream_sees(coll: &Collection, keys: &[Key], who: Who) -> Result<(), String> {
     if coll.restricted() && who == Who::Anyone {
-        return Err(at(format!("collection `{}` has visibility: `who = \"anyone\"` would bypass it", coll.name)));
+        return Err(format!("collection `{}` has visibility: `who = \"anyone\"` would bypass it", coll.name));
     }
     if let Visibility::Subject(tag) = &coll.visibility
         && !keys.iter().any(|k| k.tag == *tag && k.from == KeyFrom::Account)
     {
         let subject = coll.field_by_tag(*tag).map_or("", |f| f.name.as_str());
-        return Err(at(format!(
+        return Err(format!(
             "collection `{}` is visible to its subjects only: the stream must key on `{subject}` with `account`",
             coll.name
-        )));
+        ));
     }
-    let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
-    Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
+    Ok(())
 }
 
 /// A stream's `since`: an i64 field (Unix ms) and a window of 1–36500 days.
@@ -594,6 +585,22 @@ fn element(ty: &FieldType) -> FieldType {
     }
 }
 
+/// The collection's visibility, with each field's set on it.
+fn resolve_visibility(
+    name: &str,
+    rc: &RawCollection,
+    fields: &mut BTreeMap<String, Field>,
+) -> Result<Visibility, SchemaError> {
+    let visibility = visibility_of(name, None, rc.visibility.as_deref(), fields)?;
+    for (fname, rf) in &rc.fields {
+        let v = visibility_of(name, Some(fname), rf.visibility.as_deref(), fields)?;
+        if let Some(f) = fields.get_mut(fname) {
+            f.visibility = v;
+        }
+    }
+    Ok(visibility)
+}
+
 /// A collection's or field's `visibility`, its subject field resolved among the collection's fields: a live `uuid`
 /// or `text` field, or a set or list of them.
 fn visibility_of(
@@ -621,6 +628,22 @@ fn visibility_of(
             Ok(Visibility::Subject(f.tag))
         }
     }
+}
+
+/// The implicit visibility stream of each restricted collection, checked, by name.
+fn visible_streams(collections: &BTreeMap<String, Collection>) -> Result<BTreeMap<String, Visible>, SchemaError> {
+    let mut visible = BTreeMap::new();
+    for c in collections.values() {
+        check_visibility(c)?;
+        let subject_ty = match &c.visibility {
+            Visibility::Subject(tag) => c.field_by_tag(*tag).map(|f| element(&f.ty)),
+            _ => None,
+        };
+        if let Some(v) = Visible::of(c, subject_ty) {
+            visible.insert(v.name.clone(), v);
+        }
+    }
+    Ok(visible)
 }
 
 /// Visibility only where the server can enforce it: table collections it can read, with few enough role lists.
