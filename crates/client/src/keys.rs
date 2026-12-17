@@ -1327,7 +1327,8 @@ impl Keyring for StoreKeyring {
         self.read(|s| s.devices.get(&(space, device)).copied()).flatten()
     }
 
-    /// This device's own changes always count (only it holds its signing key). Another device's count when the
+    /// This device's own changes always count: [`Keyring::device_public`] answers this device's own key for its
+    /// id whatever certificates name it, so nothing else signs as it. Another device's count when the
     /// account that certified it held a writing role from `epoch` on, by the log here; a device certified before
     /// this store kept accounts counts as before, on its certificate alone.
     fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool {
@@ -2120,6 +2121,27 @@ mod tests {
         assert!(open(space, &bob_0, &again, WRITERS).is_ok());
         // The space kind decides who writes: where readers write too, Rita's change opens.
         assert!(open(space, &by_rita, &again, &[ROLE_ADMIN, 2, 3]).is_ok());
+    }
+
+    #[test]
+    fn an_admin_steps_down_to_reader_and_starts_the_epoch_it_can_no_longer_write_in() {
+        let [mut sa, mut sc] = std::array::from_fn(|_| store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        log.extend(alice.add_events(space, &carol.card().unwrap(), ROLE_ADMIN).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&carol, &mut sc, space, &log);
+        // Alice is no admin once her own step-down applies, yet she starts the next epoch and hands out its key.
+        let me = alice.account().identity_public();
+        log.extend(alice.set_role_events(space, me, 3, &[ROLE_ADMIN, 2]).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&carol, &mut sc, space, &log);
+        assert_eq!(carol.members(space).into_iter().find(|(m, _)| *m == me).unwrap().1.role, 3);
+        assert_eq!(carol.current(space).unwrap().epoch, 1, "carol took the new epoch's key from its rotator");
+        assert!(!carol.log(space).unwrap().held_since(&me, 1, |r| r == ROLE_ADMIN || r == 2));
     }
 
     #[test]

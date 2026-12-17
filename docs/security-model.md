@@ -233,7 +233,9 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
 - **R1. Write rights in private spaces are bounded by epoch on devices.**
   - Devices open a sealed change under epoch E only if the account that certified its device held a writing role
     (the space kind's `write_roles`) at some point of the log from E's start on (#246). A reader's changes never
-    open, under any epoch.
+    open while it stays a reader. Promoted later, it could have a colluding server deliver changes it sealed as a
+    reader under earlier epochs: a promoted writer's device may still seal with an older epoch's key, so devices
+    can't refuse those without refusing valid history.
   - A sealed change carries its epoch, not a position in the key log, and the server orders both logs. So a removed
     or demoted member, with a colluding server, can still add changes under the epochs in which it could write: they
     look the same as ones it wrote then. A removal and a demotion each start a new epoch, which ends that window.

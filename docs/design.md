@@ -716,7 +716,8 @@ signed.
   server took the change while its author could write, in epoch E or a later one, so this never refuses valid
   history. A change that fails is quarantined like one without its key, and opens if the device's log was behind
   (a promotion it hadn't seen). A removal and a demotion each start a new epoch, so a removed or demoted member
-  can only add changes under epochs in which it could still write, and a reader none at all. A revoked device
+  can only add changes under epochs in which it could still write, and a reader none while it stays one (once
+  promoted, under any epoch up to the promotion's: its device may still seal with an older key). A revoked device
   whose account stays a writer is bounded the same way: it lacks the keys of epochs after the revocation. The
   server refuses changes from roles outside `write_roles` in private spaces up front, so it and devices agree.
   Limits: the kind a device checks against is the one the server lists at the handshake; a device certified

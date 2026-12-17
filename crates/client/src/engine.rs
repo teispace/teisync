@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -555,22 +555,38 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// The handshake's answer: the account's spaces, then pushes and subscriptions go out.
+    fn welcome(
+        &mut self,
+        store: &mut Store,
+        server_ms: u64,
+        account: AccountId,
+        spaces: &[SpaceGrant],
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        store.set_server_time(server_ms);
+        store.set_grants(account, spaces)?;
+        self.keyring.granted(store, spaces)?;
+        // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
+        // refused under the old answer are tried again.
+        self.reopen_quarantined(store)?;
+        self.conn = Conn::Live;
+        self.failures = 0;
+        self.spaces.extend(spaces.iter().map(|g| g.space));
+        let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        for s in spaces {
+            self.push_next(store, s, out)?;
+        }
+        for sub in store.subscriptions()? {
+            out.push(Action::Send(self.subscribe_msg(sub)));
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
             Incoming::Welcome { server_ms, account, spaces } => {
-                store.set_server_time(server_ms);
-                store.set_grants(account, &spaces)?;
-                self.keyring.granted(store, &spaces)?;
-                self.conn = Conn::Live;
-                self.failures = 0;
-                self.spaces.extend(spaces.iter().map(|g| g.space));
-                let spaces: Vec<_> = self.spaces.iter().copied().collect();
-                for s in spaces {
-                    self.push_next(store, s, out)?;
-                }
-                for sub in store.subscriptions()? {
-                    out.push(Action::Send(self.subscribe_msg(sub)));
-                }
+                self.welcome(store, server_ms, account, &spaces, out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {

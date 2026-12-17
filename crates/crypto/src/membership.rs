@@ -239,14 +239,15 @@ impl Log {
         let own_pq = matches!(&b.action, Action::BindPq { account, .. } if *account == b.author);
         // Checked in `apply`: the chain names who moves.
         let repin = matches!(b.action, Action::Repin { .. });
-        // A member that isn't an admin rotates only right after moving its own box (it revoked a device) or
-        // publishing its ML-KEM key (so the epoch other devices might have recorded classic wraps of ends).
+        // A member that isn't an admin rotates only right after moving its own box (it revoked a device),
+        // publishing its ML-KEM key (so the epoch other devices might have recorded classic wraps of ends), or
+        // stepping down from admin itself (so the epochs it may write in end, as for any demotion).
         let after_own_box = self.members.contains_key(&b.author.0)
             && self.entries.last().is_some_and(|l| {
                 l.body.author == b.author
                     && match &l.body.action {
                         Action::SetBox { .. } | Action::Repin { .. } => true,
-                        Action::BindPq { account, .. } => *account == b.author,
+                        Action::BindPq { account, .. } | Action::SetRole { account, .. } => *account == b.author,
                         _ => false,
                     }
             });

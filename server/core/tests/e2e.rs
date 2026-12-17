@@ -438,27 +438,31 @@ async fn a_device_without_the_key_quarantines_and_catches_up_when_it_arrives() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_private_space_takes_changes_only_from_the_roles_its_kind_lets_write() {
-    // The `test` kind lets only admins write: members' devices would refuse a writer's change, so the server does.
-    let (admin, writer) = (AccountId::new_random(), AccountId::new_random());
-    let mut w = World::with_schema(&[admin, writer], &format!("{SCHEMA}\n[spaces.test]\nwrite_roles = [1]")).await;
+    // The `test` kind lets admins and an app role (4) write, not writers: members' devices would refuse a writer's
+    // change, so the server does, and the default policy lets role 4 through.
+    let (admin, editor, writer) = (AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let schema = format!("{SCHEMA}\n[spaces.test]\nwrite_roles = [1, 4]");
+    let mut w = World::with_schema(&[admin, editor, writer], &schema).await;
     let space = w
         .space(
             SpaceMode::Private,
             vec![
                 Member { account: admin, role: ROLE_ADMIN, state: MemberState::Active },
+                Member { account: editor, role: 4, state: MemberState::Active },
                 Member { account: writer, role: ROLE_WRITER, state: MemberState::Active },
             ],
         )
         .await;
-    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
-    w.act(0, Event::Start).await;
-    w.act(1, Event::Start).await;
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true, true]).await;
+    for i in 0..3 {
+        w.act(i, Event::Start).await;
+    }
     let schema = Schema::from_toml(SCHEMA).unwrap();
     let outcome = |p: teisync_server_core::Pushed| {
         let Incoming::PushResult { results, .. } = p.reply else { panic!() };
         results[0].1.clone()
     };
-    for (i, accepted) in [(0, true), (1, false)] {
+    for (i, accepted) in [(0, true), (1, true), (2, false)] {
         w.devs[i].store.write(space, |x| x.create("note", [("body", "x".into())])).unwrap();
         let cs = w.devs[i].store.pending(space, 1).unwrap().remove(0);
         let session = w.devs[i].session.clone().unwrap();
