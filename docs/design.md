@@ -450,6 +450,15 @@ connected members and are never stored, logged or replayed: a device that is off
   that message only. Fan-out rides the space's bus topic, so it works across nodes.
 - **Leave:** when a connection closes, the server sends an empty message with TTL 0 on every channel it spoke on,
   so presence disappears at once rather than at the TTL.
+- **From the background** (`POST /v1/ephemeral`; `Client::send_ephemeral_http(batch)`, C ABI 220): a device the
+  system keeps in the background, where it can't hold a socket (live location from a phone in a pocket), posts a
+  batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"}]}`. The token must
+  be bound to a device (server-issued sessions are; others get `403`, a removed device `401`), since the server
+  stamps the sending device. The SDK seals each message as on a socket. Only the newest message per space and
+  channel in a batch goes, and only it counts against the channel's rate, held per device on the node (`per_second`,
+  bursts of twice that). Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
+  (a later one in the batch is on the same channel), `dropped` (over the rate) or `refused` with `kind` and
+  `error`, checked as on a socket. No "left" message follows an HTTP sender: its presence lapses at its TTL.
 - **Receive:** `Client::ephemeral()` streams other devices' messages (a device never hears itself);
   `Client::presence(space, channel)` gives each device's latest unexpired message. Presence clears when the
   connection drops, since it can no longer be kept current.
@@ -1815,4 +1824,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
 | 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
+| 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

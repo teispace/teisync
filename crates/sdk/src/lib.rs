@@ -61,7 +61,7 @@ mod transport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use ephemeral::Ephemeral;
+pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
@@ -425,6 +425,8 @@ pub struct Client {
     ring: Option<Arc<teisync_client::StoreKeyring>>,
     #[cfg(feature = "private")]
     keys: Option<Arc<private::Keys>>,
+    #[cfg(feature = "http")]
+    http: Option<Arc<ephemeral::Http>>,
 }
 
 impl Client {
@@ -503,6 +505,11 @@ impl Client {
             }
             None => None,
         };
+        #[cfg(feature = "http")]
+        let http = match &config.server {
+            Some(url) => Some(Arc::new(ephemeral::Http::new(url, &config.token)?)),
+            None => None,
+        };
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
@@ -519,6 +526,8 @@ impl Client {
             ring,
             #[cfg(feature = "private")]
             keys,
+            #[cfg(feature = "http")]
+            http,
         })
     }
 
@@ -561,6 +570,10 @@ impl Client {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move { k.set_token(&t).await });
             }
+        }
+        #[cfg(feature = "http")]
+        if let Some(h) = &self.http {
+            h.set_token(&token);
         }
         let _ = self.cmds.send(Cmd::Token(token));
     }
@@ -704,6 +717,39 @@ impl Client {
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
         let payload = ephemeral::encode(value);
         self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms });
+    }
+
+    /// Sends a batch of ephemeral messages over HTTP (`POST /v1/ephemeral`), for an app the system keeps in the
+    /// background, where it can't hold the connection open (live location from a phone in a pocket). Needs
+    /// [`Config::server`] and a token bound to this device (a server-issued session's). Messages in a private space
+    /// are sealed here, as on the connection; one this device has no key for yet is refused without being sent.
+    /// Only the newest message per space and channel goes (the others are [`Delivery::Superseded`]) and counts
+    /// against the channel's rate. Answers one [`Published`] per message, in order; `Err` when the request as a
+    /// whole failed (the network, the token), so the caller may send the batch again.
+    #[cfg(feature = "http")]
+    pub async fn send_ephemeral_http(&self, messages: Vec<EphemeralOut>) -> Result<Vec<Published>, Error> {
+        use teisync_client::Keyring;
+        let http = self.http.clone().ok_or(Error::NotConfigured("ephemeral messages over HTTP need Config::server"))?;
+        let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
+        let out = messages
+            .into_iter()
+            .map(|m| {
+                let payload = ephemeral::encode(m.value.clone());
+                let payload = match self.ring.as_deref() {
+                    Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
+                        Some(key) => teisync_crypto::ephemeral::seal_ephemeral(&key, &m.channel, device, &payload)
+                            .map_err(|e| Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() })),
+                        None => Err(Published::new(Delivery::Refused {
+                            kind: ErrorKind::NotFound,
+                            message: "no key for this space on this device yet".into(),
+                        })),
+                    },
+                    _ => Ok(payload),
+                };
+                (m, payload)
+            })
+            .collect();
+        http.post(out).await
     }
 
     /// Other devices' ephemeral messages as they arrive (a `None` value: that device left). A receiver more than

@@ -40,7 +40,6 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// The response's JSON body, or the server's refusal as [`Error::Server`].
-#[cfg(feature = "private")]
 pub(crate) async fn json(r: Result<reqwest::Response, reqwest::Error>) -> Result<serde_json::Value, Error> {
     let r = r.map_err(|e| Error::Network(e.to_string()))?;
     let status = r.status();
