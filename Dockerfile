@@ -12,7 +12,8 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p teisync-server \
-    && install -D -s target/release/teisync-server /out/teisync-server
+    && install -D -s target/release/teisync-server /out/teisync-server \
+    && install -d -m 0750 -o 65532 -g 65532 /out/var/lib/teisync /out/var/lib/teisync/files
 
 # distroless/cc: glibc, libgcc, CA certificates and tzdata; no shell and no package manager.
 FROM gcr.io/distroless/cc-debian12:nonroot
@@ -21,7 +22,11 @@ LABEL org.opencontainers.image.title="teisync-server" \
       org.opencontainers.image.source="https://github.com/teispace/teisync" \
       org.opencontainers.image.licenses="Apache-2.0 OR MIT"
 COPY --from=build /out/teisync-server /usr/local/bin/teisync-server
-# 65532 is distroless's nonroot user. Mount the configuration read-only; the server writes nothing to the image.
+# The default `[files] dir` (and a SQLite file's place), owned by the server's user: a volume mounted on
+# /var/lib/teisync/files starts with this owner, so `store = "fs"` uploads work. A bind mount needs
+# `chown -R 65532:65532` on the host directory instead.
+COPY --from=build --chown=65532:65532 /out/var/lib/ /var/lib/
+# 65532 is distroless's nonroot user. Mount the configuration read-only; the server writes only to its volumes.
 USER 65532:65532
 EXPOSE 8080 9464
 ENV TEISYNC_CONFIG=/etc/teisync/teisync.toml

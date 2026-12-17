@@ -1,0 +1,100 @@
+# teisync on one machine: Caddy (TLS on 443) in front of the server, Postgres and Valkey. Secrets come from deploy/.env,
+# never from this file or teisync.toml. docs/operations.md, "Production compose", walks through it.
+#   cp deploy/.env.example deploy/.env && chmod 600 deploy/.env        # fill it in
+#   cp deploy/teisync.example.toml deploy/teisync.toml                 # tenants, [files] public_url, [events]
+#   docker compose -f deploy/compose.prod.yml build
+#   docker compose -f deploy/compose.prod.yml up -d
+# The server's ports are on 127.0.0.1 only: 8080 for the app's backend on this machine (the admin API, which Caddy
+# keeps off the internet) and 9464 for metrics and probes.
+name: teisync
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 50m, max-file: "5" }
+
+services:
+  caddy:
+    image: caddy:2.10
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      TEISYNC_DOMAIN: ${TEISYNC_DOMAIN:?set TEISYNC_DOMAIN in deploy/.env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # certificates and the ACME account: keep it, or Let's Encrypt's rate limits bite
+      - caddy_config:/config
+    depends_on:
+      teisync: { condition: service_healthy }
+    logging: *logging
+
+  teisync:
+    image: ${TEISYNC_IMAGE:-teisync-server:local}
+    build: ..
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:8080", "127.0.0.1:9464:9464"]
+    # Every variable in .env reaches the server, so a feed's secret_env or AWS_* needs no change here; the two URLs
+    # below are built from the passwords.
+    env_file: [.env]
+    environment:
+      TEISYNC_DATABASE_URL: postgres://teisync:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/teisync
+      TEISYNC_BUS_URL: redis://:${VALKEY_PASSWORD:?set VALKEY_PASSWORD in deploy/.env}@valkey:6379
+      TEISYNC_ADMIN_TOKEN: ${TEISYNC_ADMIN_TOKEN:?set TEISYNC_ADMIN_TOKEN in deploy/.env}
+    volumes:
+      - ./teisync.toml:/etc/teisync/teisync.toml:ro
+      # [files] dir with store = "fs". The image owns this path as 65532, so a new volume starts writable by the
+      # server. Not needed with store = "s3".
+      - files:/var/lib/teisync/files
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 } # one per sync connection, and then some
+    # Room for the graceful drain: at least [shutdown] delay_secs + drain_secs (0 + 25 by default).
+    stop_grace_period: 30s
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    logging: *logging
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: teisync
+      POSTGRES_DB: teisync
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    # Sized for the R1 machine (8 GB shared with the server and the app's backend; docs/operations.md, "R1 on one
+    # machine"). max_connections covers teisync's pool ([storage] max_connections = 64) and room for the rest.
+    command: ["postgres", "-c", "max_connections=150", "-c", "shared_buffers=2GB", "-c", "effective_cache_size=4GB", "-c", "wal_compression=on"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U teisync -d teisync"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 60s
+    logging: *logging
+
+  # The bus between server nodes: pub/sub only, nothing durable, so no volume and no snapshots. A single node can
+  # leave it out (drop TEISYNC_BUS_URL above); keep it to add a second node later without a config change.
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:?set VALKEY_PASSWORD in deploy/.env}", "--save", "", "--appendonly", "no"]
+    environment:
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?set VALKEY_PASSWORD in deploy/.env}
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$$VALKEY_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+
+volumes:
+  pgdata:
+  files:
+  caddy_data:
+  caddy_config:

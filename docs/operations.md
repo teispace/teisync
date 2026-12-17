@@ -22,9 +22,81 @@ docker build -t teisync-server .
 docker run -p 8080:8080 -v ./teisync.toml:/etc/teisync/teisync.toml:ro teisync-server
 ```
 
-`deploy/compose.yml` runs Postgres, Valkey and the server together; add `--profile observability` for Prometheus and
-Grafana ([metrics](metrics.md)). Without Docker: `cargo build --release -p teisync-server` and run
-`teisync-server /path/to/teisync.toml` (or set `TEISYNC_CONFIG`).
+Three ways to run it, from the `deploy/` directory:
+
+- **Production on one machine** (R1): `deploy/compose.prod.yml`, with Caddy for TLS, secrets in `deploy/.env`, and
+  volumes for Postgres and the file store ([Production compose](#production-compose)).
+- **Without Docker**: the binary under systemd with `deploy/systemd/teisync.service` ([systemd](#systemd)).
+- **A local stack** to try it: `deploy/compose.yml` runs Postgres, Valkey and the server on :8080 with the example's
+  values; add `--profile observability` for Prometheus and Grafana ([metrics](metrics.md)). Not for production: the
+  Postgres password is in the file and nothing terminates TLS.
+
+The binary builds with `cargo build --release --locked -p teisync-server` and runs as
+`teisync-server /path/to/teisync.toml` (or with `TEISYNC_CONFIG` set).
+
+### Production compose
+
+`deploy/compose.prod.yml` runs Caddy, the server, Postgres and Valkey on one machine. Caddy takes ports 80 and 443,
+gets a Let's Encrypt certificate for `TEISYNC_DOMAIN` and proxies to the server; nothing else listens publicly.
+
+```sh
+cd deploy
+cp .env.example .env && chmod 600 .env       # fill in every value: openssl rand -hex 32 for each secret
+cp teisync.example.toml teisync.toml          # your [[tenants]], [files] public_url = "https://<TEISYNC_DOMAIN>", [events]
+docker compose -f compose.prod.yml build      # tag it: set TEISYNC_IMAGE in .env first (teisync-server:<commit>)
+docker compose -f compose.prod.yml up -d
+docker compose -f compose.prod.yml ps         # every service healthy
+curl -fsS https://<TEISYNC_DOMAIN>/readyz
+```
+
+- **Secrets** live in `deploy/.env` (git ignores it; `.env.example` lists every one with how to make it). The server
+  gets every variable in it, so a feed's `secret_env` or the `AWS_*` set needs no change to the compose file.
+  `teisync.toml` holds no secrets: `TEISYNC_DATABASE_URL`, `TEISYNC_BUS_URL` and `TEISYNC_ADMIN_TOKEN` override what
+  it says.
+- **TLS and the proxy** (`deploy/Caddyfile`): WebSocket upgrades on `/v1/sync` pass through and an open stream has
+  no proxy timeout, so the server's own `[timeouts] idle_secs` applies. Caddy only sends to a node whose `/readyz`
+  answers 200, and answers 404 for `/v1/admin` so the admin API stays off the internet. Keep the `caddy_data`
+  volume: it holds the certificates and the ACME account.
+- **The app's backend on the same machine** (Teiride's NestJS) calls the admin API on `http://127.0.0.1:8080`
+  (published on loopback only), or on `http://teisync:8080` from a container on the same compose network. Point
+  `[[events.feeds]] url` at it. To serve it through the same Caddy, uncomment the second site in the Caddyfile.
+- **Files** (`store = "fs"`): the `files` volume is mounted on `[files] dir` (`/var/lib/teisync/files`). The image
+  creates that directory owned by its user (65532), and a new volume takes that owner, so uploads work. Bind-mount a
+  host directory instead only after `chown -R 65532:65532` on it. `public_url` must be the public `https://` name:
+  devices upload to and download from signed URLs under it.
+- **Files in S3** (`store = "s3"`, required once there is a second node): set `bucket` in `[files]`, put the `AWS_*`
+  variables in `.env` and drop the `files` volume. Devices use presigned URLs on `AWS_ENDPOINT` directly, so it must
+  be reachable from phones over `https`. For MinIO on this machine, put it behind Caddy on its own name (Caddy keeps
+  the `Host` header, which the signatures cover), set `AWS_ENDPOINT=https://<that name>`, `AWS_REGION=us-east-1` and
+  create the bucket first; path-style requests are the default, as MinIO wants. `AWS_ALLOW_HTTP=true` is only for a
+  plain-`http` endpoint, which phones should never see.
+- **Valkey** carries pub/sub between nodes and holds nothing durable, so it has no volume. One node can leave out
+  `TEISYNC_BUS_URL` (and Valkey); keeping it means a second node needs no configuration change.
+- **Postgres** is tuned in the compose file for the R1 machine ([R1 on one machine](#r1-on-one-machine)); set up its
+  backups as in [Backups and restore](#backups-and-restore). The file store's volume is `teisync_files`:
+  `docker run --rm -v teisync_files:/f:ro -v "$PWD":/b busybox tar czf /b/files-$(date +%F).tgz -C /f .`
+
+### systemd
+
+`deploy/systemd/teisync.service` runs the binary directly: a user made for the service at each start
+(`DynamicUser`), `/var/lib/teisync` as its only writable place (`StateDirectory`; `[files] dir` and a SQLite file go
+there), the rest of the system read-only, no capabilities, a filtered set of system calls, and secrets from
+`/etc/teisync/teisync.env`, which systemd reads before the server starts so it stays root's and `0600`.
+
+```sh
+install -m 0755 target/release/teisync-server /opt/teisync/<version>/teisync-server
+ln -sfn /opt/teisync/<version>/teisync-server /usr/local/bin/teisync-server
+install -d /etc/teisync
+install -m 0644 teisync.toml /etc/teisync/teisync.toml                 # no secrets in it
+install -m 0600 deploy/systemd/teisync.env.example /etc/teisync/teisync.env   # then fill it in
+install -m 0644 deploy/systemd/teisync.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now teisync
+journalctl -u teisync -f
+```
+
+It restarts on failure (3 s apart, at most 5 times in 2 minutes), gives the drain 40 s on stop, and allows 65,536
+open files. Put a TLS proxy in front (the Caddyfile works with `reverse_proxy 127.0.0.1:8080`), or set `[tls]` and
+follow the unit's comments for the key and for ports below 1024.
 
 ## Configuration checklist
 
@@ -34,7 +106,8 @@ Grafana ([metrics](metrics.md)). Without Docker: `cargo build --release -p teisy
    `openssl rand -base64 32`.
 2. **Secrets from the environment**, not the file: `TEISYNC_DATABASE_URL`, `TEISYNC_BUS_URL`,
    `TEISYNC_ADMIN_TOKEN` (32+ characters), `TEISYNC_FILES_SECRET`, `TEISYNC_SESSION_KEY`, webhook secrets via each
-   feed's `secret_env`, `TEISYNC_FRANKING_SECRET`.
+   feed's `secret_env`, `TEISYNC_FRANKING_SECRET`. Every variable is in
+   [Environment variables](#environment-variables).
 3. **Schema** (`schema = ...`) when the app has readable spaces: it enables validation and server-side records.
 4. **TLS**: terminate at your load balancer, or set `[tls]` (TLS 1.3, hybrid post-quantum key exchange preferred;
    certificates reload every `reload_secs`). A proxy must pass WebSocket upgrades on `/v1/sync` and should allow
@@ -50,6 +123,39 @@ Grafana ([metrics](metrics.md)). Without Docker: `cargo build --release -p teisy
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
    push its edits through the log (90 by default). Devices offline longer catch up from records.
 9. **Logs**: `[log] format = "json"` for collectors. Logs never carry private values; keep `level = "info"`.
+
+## Environment variables
+
+Every variable the server reads. A variable that is set wins over the file, even when it is empty, so leave unused
+ones out rather than empty. Every key of the file is in `deploy/teisync.example.toml` (a test keeps it complete).
+
+| Variable | What it sets | Notes |
+|---|---|---|
+| `TEISYNC_CONFIG` | The configuration file, when no path is given on the command line | `teisync.toml` in the working directory by default; the image sets `/etc/teisync/teisync.toml` |
+| `TEISYNC_DATABASE_URL` | `[storage] url` | Secret (holds the password) |
+| `TEISYNC_BUS_URL` | `[bus] url` | Secret when Valkey has a password |
+| `TEISYNC_ADMIN_TOKEN` | `[admin] token` | Secret; 32 characters or more. Unset and not in the file: no admin API |
+| `TEISYNC_METRICS_LISTEN` | `[metrics] listen` | An address such as `127.0.0.1:9464`; anything else stops the start |
+| `TEISYNC_FILES_SECRET` | `[files] secret` (`store = "fs"`) | Secret; 64 hex characters |
+| `TEISYNC_SESSION_KEY` | `[sessions] key` | Secret; 32 bytes as base64 |
+| `TEISYNC_FRANKING_SECRET` | `[franking]` secret when neither `secret` nor `secret_env` is given | Secret; 32 to 256 bytes |
+| Any name a `secret_env` gives | `[[events.feeds]] secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET` and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
+| `TEISYNC_ALLOW_DEV_SECRETS` | `1` allows a tenant's `hs256_dev_secret` | Development and CI only; never in production |
+| `RUST_LOG` | `[log] level` | A `tracing` filter (`info`, `info,teisync_gateway=debug`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `[otel] endpoint` | Only with `[otel]` set, in a server built with `--features otel` |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_RESOURCE_ATTRIBUTES` (and the `_TRACES_` forms) | Read by the OpenTelemetry SDK when `[otel]` is on | Headers carry a hosted collector's key: a secret |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The bucket's credentials (`store = "s3"`) | Secret. Leave both out on a machine with an instance role |
+| `AWS_SESSION_TOKEN` | Temporary credentials' token | Secret; with keys from STS |
+| `AWS_REGION` (or `AWS_DEFAULT_REGION`) | The bucket's region | `us-east-1` for MinIO and most S3-compatible services; `auto` for R2 |
+| `AWS_ENDPOINT` (or `AWS_ENDPOINT_URL`) | An S3-compatible service instead of AWS | Devices fetch presigned URLs from it: it must be reachable from phones |
+| `AWS_ALLOW_HTTP` | `true` allows a plain-`http` endpoint | Only on a private network; phones would get `http` URLs |
+| `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | `true` for `<bucket>.<endpoint>` addressing | Path-style by default |
+| Other `AWS_*` the [object_store](https://docs.rs/object_store/latest/object_store/aws/enum.AmazonS3ConfigKey.html) crate knows | IAM roles (`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`), encryption (`AWS_SERVER_SIDE_ENCRYPTION`, `AWS_SSE_KMS_KEY_ID`) | The bucket itself comes from `[files] bucket`, not `AWS_BUCKET` |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | A proxy for outbound requests: JWKS, event webhooks, the push relay | Leave unset for direct connections |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | Extra or replacement CA certificates for those requests (Linux) | The system's roots by default; the image carries Debian's |
+
+Push senders from [#253](https://github.com/teispace/teisync/pull/253) (`[notify.apns]`, `[notify.fcm]`,
+`TEISYNC_APNS_KEY`, `TEISYNC_FCM_CREDENTIALS`) aren't merged yet; that change adds its rows here.
 
 ## Several nodes
 
@@ -85,6 +191,45 @@ lock on Postgres, `GET_LOCK` on MySQL), so several nodes starting together apply
    migrations are additive (new tables and columns) within a release line.
 
 Rolling back a release that migrated means restoring the backup taken in step 1.
+
+`SELECT max(version) FROM teisync_migrations;` (Postgres and MySQL) says which migrations a database has: compare it
+before and after to know whether a release migrated. A binary older than the database starts anyway (it applies
+only migrations it knows and doesn't refuse newer ones), so swapping the binary back is enough when nothing
+migrated, and works for additive migrations; restore the backup when the release notes say a migration changed
+existing data.
+
+**With the production compose:**
+
+```sh
+cd deploy
+git pull                                                    # the release
+sed -i 's/^TEISYNC_IMAGE=.*/TEISYNC_IMAGE=teisync-server:<new>/' .env
+docker compose -f compose.prod.yml build teisync
+docker compose -f compose.prod.yml exec -T postgres pg_dump -U teisync -Fc teisync > teisync-$(date +%F-%H%M).dump
+docker compose -f compose.prod.yml up -d teisync           # the old container drains, the new one migrates and starts
+docker compose -f compose.prod.yml ps teisync              # healthy
+docker compose -f compose.prod.yml logs --since 5m teisync
+```
+
+Devices are asked to reconnect (WebSocket close 1012) and catch up from their cursors. To roll back, set
+`TEISYNC_IMAGE` to the previous tag (the old image is still there) and `up -d teisync` again. If the database must go
+back too: `docker compose -f compose.prod.yml stop teisync`, then
+`docker compose -f compose.prod.yml exec -T postgres pg_restore -U teisync -d teisync --clean --if-exists < <dump>`,
+delete the stored epoch as in [Restoring](#backups-and-restore), and start the previous image. Writes accepted
+between the upgrade and the restore are gone from the server, as in any restore.
+
+**With systemd:** keep each release in its own directory and point the symlink at the one to run.
+
+```sh
+install -D -m 0755 teisync-server /opt/teisync/<new>/teisync-server
+pg_dump -Fc -h 127.0.0.1 -U teisync teisync > teisync-$(date +%F-%H%M).dump   # or note the time for PITR
+ln -sfn /opt/teisync/<new>/teisync-server /usr/local/bin/teisync-server
+systemctl restart teisync                                  # drains, then the new binary migrates and starts
+journalctl -u teisync --since -5min
+```
+
+To roll back, `ln -sfn` to the previous release and `systemctl restart teisync`; restore the dump first (with the
+service stopped) when the database must go back too, as above.
 
 ## Backups and restore
 
@@ -136,3 +281,40 @@ Measured numbers are in [benchmarks](benchmarks.md). The database does the heavy
 change logs within the history window plus current records, and watch `teisync_storage_seconds` p95. Connections are
 cheap per node (memory per connection is bounded by `[connection]`); add nodes for connection count and CPU, and
 database capacity for write rate.
+
+### R1 on one machine
+
+Teiride's first release runs teisync, Postgres, Valkey, Caddy and the app's NestJS backend on one VM. What
+[load_r1](benchmarks.md#r1-load-test-10000-devices-on-one-node-serverbintestsload_r1rs) measured, with 10,000
+devices, 1,000 ride groups and 200 pushes a second, on a shared 10-core Mac running the devices too:
+
+- **Server memory**: about 20 KiB per idle connection once settled, 70 KiB just after the connect burst: about
+  200 MiB for 10,000 devices, 700 MiB at the burst.
+- **Server CPU**: under 1% of a core with 10,000 idle connections; about 16% of one core at 200 pushes a second.
+- **Postgres pool**: 64 connections kept push p95 at 91 ms and p99 at 144 ms; 16 let p95 reach 976 ms.
+- **Reconnects**: 10,000 devices connected in 11 to 23 s.
+
+Estimated from those numbers and the schema, not measured; the VM run should confirm them:
+
+| | Size | Why |
+|---|---|---|
+| vCPU | 4 | teisync needs under one core at R1; the rest is Postgres commits, TLS handshakes when every device reconnects after a restart, and the backend |
+| RAM | 8 GB | teisync up to 1 GB at the connect burst; Postgres 2 GB `shared_buffers` and its connections (the compose file's settings); Valkey and Caddy under 100 MB each; 1 to 2 GB for the backend; the rest page cache |
+| Postgres disk | 200 GB SSD to start, on its own volume | See below |
+
+Each accepted change adds a `changes` row (ids, and a body of a few hundred bytes for a small edit) and a `dedupe`
+row, each with two indexes: roughly 0.5 to 1 KB. The log keeps `[retention] history_days` (90) of them, so:
+
+> disk ≈ average pushes per second × 86,400 × history_days × 1 KB, plus current records, WAL and 30% headroom
+
+The 200 pushes a second of the load test is a peak. Held around the clock for 90 days it would be about 1.5 TB; an
+average of 20 a second is about 150 GB, which is where the 200 GB start comes from. Measure the real cost per change
+in the first week and resize before 70% full:
+
+```sql
+SELECT (pg_total_relation_size('changes') + pg_total_relation_size('dedupe')) / greatest(count(*), 1) AS bytes_per_change
+FROM changes;
+```
+
+Files (`store = "fs"`) take their own space on the `files` volume: plan it from the app's attachment sizes, apart
+from the database.
