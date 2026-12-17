@@ -13,7 +13,8 @@ use teisync_storage::{
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore,
 };
 
 use crate::metrics;
@@ -805,6 +806,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         timed("outbox_stats", self.0.outbox_stats()).await
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        timed("storage_size", self.0.storage_size()).await
     }
 
     async fn series_chunks(

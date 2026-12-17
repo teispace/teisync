@@ -89,6 +89,19 @@ async fn probes_metrics_request_ids_and_json_logs() {
         assert!(text.contains(want), "{want} missing:\n{text}");
     }
     assert!(!text.contains(&space.to_string()), "ids never become labels");
+    // The database's size, sampled when the server starts.
+    assert!(
+        common::eventually_async(|| async {
+            let text = get(&metrics, "/metrics").await.2;
+            text.lines().any(|l| l.starts_with("teisync_storage_database_bytes ") && !l.ends_with(" 0"))
+                && ["changes", "records", "outbox"].iter().all(|t| {
+                    text.contains(&format!("teisync_storage_table_bytes{{table=\"{t}\"}}"))
+                        && text.contains(&format!("teisync_storage_table_rows{{table=\"{t}\"}}"))
+                })
+        })
+        .await,
+        "storage size sampled"
+    );
 
     // The device leaves: the connection is counted closed.
     drop(c);

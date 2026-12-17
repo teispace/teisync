@@ -65,6 +65,8 @@ pub(crate) struct Running {
     pub(crate) metrics: String,
     pub(crate) dir: PathBuf,
     child: tokio::process::Child,
+    /// Standard error, read as it comes (a full pipe would block the server's logging), when started with `logs`.
+    stderr: Option<tokio::task::JoinHandle<Vec<u8>>>,
 }
 
 impl Running {
@@ -102,11 +104,9 @@ impl Running {
     /// Stops the server and returns what it logged (when started with `logs`).
     pub(crate) async fn stop_and_logs(mut self) -> String {
         let _ = self.child.start_kill();
-        let mut out = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut out).await;
-        }
-        out
+        let Some(reader) = self.stderr.take() else { return String::new() };
+        let bytes = tokio::time::timeout(Duration::from_secs(10), reader).await.unwrap().unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
@@ -239,7 +239,14 @@ listen = "{metrics}"
     if child.try_wait().unwrap().is_some() {
         return None;
     }
-    Some(Running { addr, metrics, dir: dir.to_path_buf(), child })
+    let stderr = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            let mut out = Vec::new();
+            let _ = err.read_to_end(&mut out).await;
+            out
+        })
+    });
+    Some(Running { addr, metrics, dir: dir.to_path_buf(), child, stderr })
 }
 
 /// Polls `f` for up to 5 s.
