@@ -307,8 +307,9 @@ const fn limited_op(msg: &Outgoing) -> Option<Limited> {
     match msg {
         Outgoing::Push { .. } => Some(Limited::Push),
         Outgoing::Pull { .. } | Outgoing::PullKeys { .. } => Some(Limited::Pull),
-        // Watching a channel is a subscription of sorts: each one looks up the membership.
-        Outgoing::Subscribe { .. } | Outgoing::Watch { .. } => Some(Limited::Subscribe),
+        // Not `Watch`: a refusal would name no request and so close the connection; a connection's watches are
+        // capped instead.
+        Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
         _ => None,
     }
 }
@@ -536,6 +537,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 _ = refresh.tick(), if eph.active() => {
+                    for (space, channel) in eph.pending() {
+                        if self.server.may_watch(&session, space, &channel).await.is_ok() {
+                            eph.watch(space, channel).await;
+                        }
+                    }
                     let told = eph.refresh(None).await;
                     if !told.is_empty() && !conn.send(told).await {
                         return;
@@ -800,8 +806,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             match result {
                 Ok(_) => eph.watch(space, channel).await,
                 // Not answered: a watch names no request, and an error about none would close the connection.
-                // Nobody counts it, which is all a refusal would say.
-                Err(e) => log_failure(op, &e),
+                // Nobody counts it, which is all a refusal would say. Not a member yet (an invite just accepted):
+                // tried again at the next refreshes.
+                Err(e) => {
+                    log_failure(op, &e);
+                    if e.kind() != ErrorKind::NotFound {
+                        eph.watch_later(space, channel);
+                    }
+                }
             }
             return true;
         }

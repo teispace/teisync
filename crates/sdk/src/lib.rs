@@ -756,9 +756,12 @@ impl Client {
             .collect();
         let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _)| (m.space, m.channel.clone())).collect();
         let results = http.post(out).await?;
-        for ((space, channel), p) in keys.into_iter().zip(&results) {
-            if let Some(n) = p.watchers {
-                self.presence.told(space, channel, n);
+        // While live the connection says when a count changes; an answer here would only go stale under it.
+        if *self.status.borrow() != SyncStatus::Live {
+            for ((space, channel), p) in keys.into_iter().zip(&results) {
+                if let Some(n) = p.watchers {
+                    self.presence.told(space, channel, n);
+                }
             }
         }
         Ok(results)
@@ -773,9 +776,9 @@ impl Client {
     }
 
     /// How many other devices watch `channel` in `space` ([`Client::watch`]), as the server last told this device
-    /// after it sent there (on the connection, or in [`Client::send_ephemeral_http`]'s answers); `None` before
-    /// that. On the connection a change reaches the sender within a few seconds. Lets a phone send its location
-    /// less often while nobody looks.
+    /// after it sent there: on the connection while live (a change arrives within a few seconds), else in
+    /// [`Client::send_ephemeral_http`]'s answers; `None` before that, and again when the connection drops. Lets a
+    /// phone send its location less often while nobody looks.
     pub fn watchers(&self, space: SpaceId, channel: &str) -> Option<u32> {
         self.presence.watchers(space, channel)
     }

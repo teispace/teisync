@@ -464,14 +464,17 @@ connected members and are never stored, logged or replayed: a device that is off
 - **Watchers** (the battery saver: a phone posts its location less often while nobody looks):
   `Client::watch(space, channel)` returns a guard; while one is held the device tells the server `Watch` on every
   connection (`Unwatch` when the last guard goes; C ABI 221 and 222, counted per call). The server checks the
-  channel is declared and the account an active member, and keeps the device in the bus's watcher set for the
-  channel (`Bus::watch`: a Valkey sorted set scored by expiry, or memory on one node), refreshed every 2 s and
-  lapsing after 5 s; it leaves the set when the connection closes or the member is removed. A connection that spoke
-  on a channel in the last 5 minutes hears how many *other* devices watch it when it first speaks there and whenever
-  the count changes (checked every 2 s), as an `Ephemeral` with `watchers` set, the receiving device's own id and no
-  payload, so an older device drops it as its own. The HTTP answer carries `watchers` per message. The device keeps
-  the last count, `Client::watchers(space, channel)` (C ABI 223), so it reaches a sender on a connection within
-  5 s; a sender in the background learns it with its next post.
+  channel is declared and the account an active member (a watch refused for want of membership is tried again for a
+  minute, so one sent just after an invite is accepted counts), and keeps `device/connection` in the bus's watcher
+  set for the channel (`Bus::watch`: a Valkey sorted set scored by expiry, or memory on one node), refreshed every
+  2 s and lapsing after 5 s; it leaves the set when the connection closes or the member is removed. Devices count
+  once however many connections they watch from. A connection that spoke on a channel in the last 5 minutes hears
+  how many *other* devices watch it when it first speaks there and whenever the count changes (checked every 2 s),
+  as an `Ephemeral` with `watchers` set, the receiving device's own id and no payload, so an older device drops it
+  as its own. A connection watches, and hears counts for, at most 64 channels. The HTTP answer carries `watchers`
+  per message. The device keeps the last count, `Client::watchers(space, channel)` (C ABI 223), from the connection
+  while live and from HTTP answers otherwise, and forgets it when the connection drops; it reaches a sender on a
+  connection within 5 s, and one in the background with its next post.
 - **Receive:** `Client::ephemeral()` streams other devices' messages (a device never hears itself);
   `Client::presence(space, channel)` gives each device's latest unexpired message. Presence clears when the
   connection drops, since it can no longer be kept current.

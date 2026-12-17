@@ -236,7 +236,7 @@ async fn a_device_in_the_background_sends_over_http() {
 }
 
 /// The battery saver (#179): a device sending on a channel learns within 5 s how many other devices watch it, when
-/// one starts, stops, or goes away; a device that isn't a member can't count.
+/// one starts, stops, or goes away; a device that isn't a member counts only once it is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watcher_count_reaches_the_sender_within_five_seconds() {
     let server = common::start(SCHEMA).await;
@@ -291,6 +291,11 @@ async fn a_watcher_count_reaches_the_sender_within_five_seconds() {
     assert!(eventually(|| a.watchers(group, "location") == Some(1)).await);
     drop(b);
     assert!(eventually(|| a.watchers(group, "location") == Some(0)).await);
+
+    // Cara, who asked to watch before she was a member, is added: her watch counts from then on.
+    let add = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{cara}","role":2}}]}}"#);
+    assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{group}/members"), ADMIN, &add).await.0, 204);
+    assert!(eventually(|| a.watchers(group, "location") == Some(1)).await, "{:?}", a.watchers(group, "location"));
 
     drop((a, c, mine, stranger, again));
     drop(server);

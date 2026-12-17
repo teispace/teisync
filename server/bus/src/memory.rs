@@ -1,6 +1,6 @@
 //! The single-node bus: per-topic tokio broadcast channels inside the process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -98,7 +98,15 @@ impl Bus for MemoryBus {
     fn watchers(&self, topic: &Topic, except: &str) -> impl Future<Output = Result<u32, BusError>> + Send {
         let now = Instant::now();
         let w = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = w.topics.get(topic).map_or(0, |m| m.iter().filter(|(k, until)| **until > now && *k != except).count());
+        let n = w.topics.get(topic).map_or(0, |m| {
+            let who: HashSet<&str> = m
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(k, _)| crate::who(k))
+                .filter(|w| *w != except)
+                .collect();
+            who.len()
+        });
         ready(Ok(u32::try_from(n).unwrap_or(u32::MAX)))
     }
 }

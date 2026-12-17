@@ -81,9 +81,10 @@ impl Presence {
         }
     }
 
-    /// Forgets everyone (the connection is gone, so what we knew is stale).
+    /// Forgets everyone, and the watcher counts (the connection is gone, so what we knew is stale).
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// The devices present in `space` on `channel` at `now_ms`, newest first; expired ones are dropped.

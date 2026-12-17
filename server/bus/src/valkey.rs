@@ -159,11 +159,17 @@ impl Bus for ValkeyBus {
     }
 }
 
-/// Drops the members that lapsed and counts the rest, but `ARGV[2]`.
+/// Drops the members that lapsed and counts the `who`s of the rest (`who/instance`), but `ARGV[2]`.
 const WATCHERS: &str = r"
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-local n = redis.call('ZCARD', KEYS[1])
-if ARGV[2] ~= '' and redis.call('ZSCORE', KEYS[1], ARGV[2]) then n = n - 1 end
+local seen, n = {}, 0
+for _, m in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+  local who = string.match(m, '^[^/]*')
+  if who ~= ARGV[2] and not seen[who] then
+    seen[who] = true
+    n = n + 1
+  end
+end
 return n
 ";
 

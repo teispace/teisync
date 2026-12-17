@@ -126,4 +126,13 @@ async fn watchers_are_shared_across_nodes_and_lapse_at_their_ttl() {
     assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 1, "the laptop lapsed");
     node_b.unwatch(&t, "tablet").await.unwrap();
     assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 0);
+    // `who/instance`: one device on two connections (two nodes) counts once, and each comes and goes on its own.
+    node_a.watch(&t, "tablet/1", Duration::from_secs(5)).await.unwrap();
+    node_b.watch(&t, "tablet/2", Duration::from_secs(5)).await.unwrap();
+    node_b.watch(&t, "phone/3", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 1);
+    node_a.unwatch(&t, "tablet/1").await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 1, "its other connection still watches");
+    node_b.unwatch(&t, "tablet/2").await.unwrap();
+    assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 0);
 }

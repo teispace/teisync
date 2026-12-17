@@ -138,4 +138,13 @@ async fn watchers_are_counted_but_the_asker_and_lapse_at_their_ttl() {
     bus.unwatch(&t, "tablet").await.unwrap();
     bus.unwatch(&t, "nobody").await.unwrap();
     assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 0);
+    // `who/instance`: one device on two connections counts once, and each comes and goes on its own.
+    bus.watch(&t, "tablet/1", Duration::from_secs(5)).await.unwrap();
+    bus.watch(&t, "tablet/2", Duration::from_secs(5)).await.unwrap();
+    bus.watch(&t, "phone/3", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 1);
+    bus.unwatch(&t, "tablet/1").await.unwrap();
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 1, "its other connection still watches");
+    bus.unwatch(&t, "tablet/2").await.unwrap();
+    assert_eq!(bus.watchers(&t, "phone").await.unwrap(), 0);
 }

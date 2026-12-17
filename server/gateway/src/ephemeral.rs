@@ -2,10 +2,14 @@
 //! space's bus topic, and a "left" message for every channel the connection spoke on when it closes, so presence
 //! disappears at once instead of waiting for the TTL.
 //!
-//! Watchers: a connection that watches a channel (`Watch`) holds an entry on the bus, refreshed every
-//! [`REFRESH`] and lapsing after [`WATCH_TTL`]; one that spoke on a channel in the last [`SPOKEN`] is told how many
-//! other devices watch it when it first speaks there and whenever the count changes (checked every [`REFRESH`]),
-//! so the count reaches it within a few seconds.
+//! Watchers: a connection that watches a channel (`Watch`) holds an entry on the bus as `device/connection`,
+//! refreshed every [`REFRESH`] and lapsing after [`WATCH_TTL`], so a reconnecting device's old connection can't
+//! remove its new one's watch; devices are counted once however many connections they watch from. A watch refused
+//! because the account isn't a member yet (an invite just accepted) is tried again at each refresh for
+//! [`PENDING`]. One that spoke on a channel in the last [`SPOKEN`] is told how many other devices watch it when it
+//! first speaks there and whenever the count changes (checked every [`REFRESH`]), so the count reaches it within a
+//! few seconds. At most [`MAX_WATCHED`] channels are watched, and as many of the latest spoken ones counted, per
+//! connection.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -25,6 +29,10 @@ pub(crate) const REFRESH: Duration = Duration::from_secs(2);
 pub(crate) const WATCH_TTL: Duration = Duration::from_secs(5);
 /// How long after it last spoke on a channel a connection keeps hearing its watcher count.
 const SPOKEN: Duration = Duration::from_secs(300);
+/// How long a refused watch is tried again.
+const PENDING: Duration = Duration::from_secs(60);
+/// The most channels one connection watches, and the most it hears counts for; more are ignored.
+pub(crate) const MAX_WATCHED: usize = 64;
 
 /// A channel's allowance on this connection: refills at `per_second`, holds up to twice that. Also when the
 /// connection last spoke there, and the watcher count it was last told.
@@ -49,6 +57,10 @@ pub(crate) struct Ephemerals<B: Bus> {
     epoch: [u8; 16],
     buckets: HashMap<(SpaceId, String), Bucket>,
     watching: HashSet<(SpaceId, String)>,
+    /// Watches refused for now (not a member yet), since when.
+    pending: HashMap<(SpaceId, String), Instant>,
+    /// This connection's name on the bus: `device/connection`.
+    member: String,
 }
 
 impl<B: Bus> std::fmt::Debug for Ephemerals<B> {
@@ -62,7 +74,9 @@ impl<B: Bus> std::fmt::Debug for Ephemerals<B> {
 
 impl<B: Bus> Ephemerals<B> {
     pub(crate) fn new(bus: Arc<B>, tenant: TenantId, device: DeviceId, account: AccountId, epoch: [u8; 16]) -> Self {
-        Self { bus, tenant, device, account, epoch, buckets: HashMap::new(), watching: HashSet::new() }
+        let member = format!("{device}/{}", teisync_telemetry::next_id());
+        let (buckets, watching, pending) = (HashMap::new(), HashSet::new(), HashMap::new());
+        Self { bus, tenant, device, account, epoch, buckets, watching, pending, member }
     }
 
     /// Whether the connection may send one more message on `channel` in `space` now.
@@ -84,45 +98,68 @@ impl<B: Bus> Ephemerals<B> {
         }
     }
 
-    /// Starts watching `channel` in `space` (the caller checked the device may).
+    /// Starts watching `channel` in `space` (the caller checked the device may); past [`MAX_WATCHED`], ignored.
     pub(crate) async fn watch(&mut self, space: SpaceId, channel: String) {
+        self.pending.remove(&(space, channel.clone()));
+        if self.watching.len() >= MAX_WATCHED && !self.watching.contains(&(space, channel.clone())) {
+            return;
+        }
         let topic = watch_topic(self.tenant, space, &channel);
         self.watching.insert((space, channel));
         // Lost: the next refresh puts it back.
-        let _ = self.bus.watch(&topic, &self.device.to_string(), WATCH_TTL).await;
+        let _ = self.bus.watch(&topic, &self.member, WATCH_TTL).await;
+    }
+
+    /// A watch refused for now (the account isn't an active member yet): tried again at each refresh for a while.
+    pub(crate) fn watch_later(&mut self, space: SpaceId, channel: String) {
+        if self.pending.len() < MAX_WATCHED {
+            self.pending.entry((space, channel)).or_insert_with(Instant::now);
+        }
+    }
+
+    /// The refused watches to try again now; the ones tried long enough are forgotten.
+    pub(crate) fn pending(&mut self) -> Vec<(SpaceId, String)> {
+        let now = Instant::now();
+        self.pending.retain(|_, since| now.duration_since(*since) < PENDING);
+        self.pending.keys().cloned().collect()
     }
 
     /// Stops watching `channel` in `space`.
     pub(crate) async fn unwatch(&mut self, space: SpaceId, channel: &str) {
+        self.pending.remove(&(space, channel.to_owned()));
         if self.watching.remove(&(space, channel.to_owned())) {
-            let _ = self.bus.unwatch(&watch_topic(self.tenant, space, channel), &self.device.to_string()).await;
+            let _ = self.bus.unwatch(&watch_topic(self.tenant, space, channel), &self.member).await;
         }
     }
 
     /// Whether there is anything to refresh or check every [`REFRESH`].
     pub(crate) fn active(&self) -> bool {
-        !self.watching.is_empty() || !self.buckets.is_empty()
+        !self.watching.is_empty() || !self.buckets.is_empty() || !self.pending.is_empty()
     }
 
     /// Refreshes what this connection watches, and answers with the watcher count of each channel it spoke on
     /// lately whose count it hasn't been told (`only`: just that channel, when it first speaks there).
     pub(crate) async fn refresh(&mut self, only: Option<(SpaceId, &str)>) -> Vec<Incoming> {
-        let me = self.device.to_string();
         if only.is_none() {
             for (space, channel) in &self.watching {
-                let _ = self.bus.watch(&watch_topic(self.tenant, *space, channel), &me, WATCH_TTL).await;
+                let _ = self.bus.watch(&watch_topic(self.tenant, *space, channel), &self.member, WATCH_TTL).await;
             }
         }
         let now = Instant::now();
-        let mut out = Vec::new();
-        for ((space, channel), b) in &mut self.buckets {
-            let wanted = match only {
+        let mut due: Vec<(&(SpaceId, String), &mut Bucket)> = self
+            .buckets
+            .iter_mut()
+            .filter(|((space, channel), b)| match only {
                 Some((s, c)) => *space == s && channel == c && b.told.is_none(),
                 None => now.duration_since(b.at) < SPOKEN,
-            };
-            if !wanted {
-                continue;
-            }
+            })
+            .collect();
+        // The channels spoken on most lately, if there are too many.
+        due.sort_by_key(|(_, b)| std::cmp::Reverse(b.at));
+        due.truncate(MAX_WATCHED);
+        let me = self.device.to_string();
+        let mut out = Vec::new();
+        for ((space, channel), b) in due {
             // Can't tell now: asked again at the next refresh.
             let Ok(n) = self.bus.watchers(&watch_topic(self.tenant, *space, channel), &me).await else { continue };
             if b.told != Some(n) {
@@ -143,6 +180,7 @@ impl<B: Bus> Ephemerals<B> {
     /// every channel it spoke on there, instead of leaving its presence until the TTL, and forgets those channels
     /// and what it watched there.
     pub(crate) async fn leave(&mut self, space: SpaceId) {
+        self.pending.retain(|(s, _), _| *s != space);
         let watched: Vec<String> =
             self.watching.iter().filter(|(s, _)| *s == space).map(|(_, channel)| channel.clone()).collect();
         for channel in watched {
@@ -191,10 +229,11 @@ impl<B: Bus> Drop for Ephemerals<B> {
             (self.bus.clone(), self.tenant, self.device, self.account, self.epoch);
         let spoken: Vec<(SpaceId, String)> = self.buckets.drain().map(|(k, _)| k).collect();
         let watched: Vec<(SpaceId, String)> = self.watching.drain().collect();
+        let member = std::mem::take(&mut self.member);
         rt.spawn(async move {
             for (space, channel) in watched {
                 // Lost: it lapses at its TTL.
-                let _ = bus.unwatch(&watch_topic(tenant, space, &channel), &device.to_string()).await;
+                let _ = bus.unwatch(&watch_topic(tenant, space, &channel), &member).await;
             }
             for (space, channel) in spoken {
                 if let Some(ev) = event(tenant, space, gone(space, channel, device, account), epoch) {
