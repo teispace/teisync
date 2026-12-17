@@ -5,8 +5,9 @@
 //! - `POST /v1/spaces/{space}/shares` `{"id": "<hex16>", "body": "<base64>", "ttl_ms": n, "max_opens": n?,
 //!   "pin_check": "<hex32>"?}` stores a link. The body is the sealed snapshot, 1 MiB at most. The link lasts
 //!   `ttl_ms` (a minute to 30 days) and opens at most `max_opens` times (left out: no cap). With `pin_check` set,
-//!   an open must send the same check. 201 `{"expires_ms": n}`. 403 when not an admin, 409 when the id is taken,
-//!   403 `kind: quota` when the space has 32 live links, 413 for a larger body.
+//!   an open must send the same check. 201 `{"expires_ms": n, "tenant": "<uuid>"}` (the tenant goes in the
+//!   link). 403 when not an admin, 409 when the id is taken, 403 `kind: quota` when the space has 32 live links,
+//!   413 for a larger body.
 //! - `GET /v1/spaces/{space}/shares` lists the live links, oldest first: `{"shares": [{"id", "created_by",
 //!   "created_ms", "expires_ms", "max_opens", "opens", "pin", "locked"}]}`.
 //! - `DELETE /v1/spaces/{space}/shares/{id}` revokes a link: the link and its body are deleted, and the next open is
@@ -18,6 +19,11 @@
 //!   the sealed body (`application/octet-stream`). It is a POST so link previews in chat apps don't spend an open.
 //!   401 when the link needs its PIN check and none came; 403 for a wrong one (counted: 5 and the link stops
 //!   opening).
+//!
+//! The reader, for browsers: `GET /s/{tenant}/{id}` serves one static page (with `/s/reader.js` and
+//! `/s/reader.css`) whatever the link. The page reads the secret from the fragment, checks the id against it, asks
+//! for the PIN when the link has one, opens the body with WebCrypto, and shows it. The page runs only its own
+//! script, under a strict content security policy.
 //!
 //! Both public routes answer 404 alike when a link lapsed, ran out of opens, was revoked, is locked by wrong PINs,
 //! its maker is no longer an admin, or it never existed. Their answers are `Cache-Control: no-store`, so a revoke
@@ -70,7 +76,32 @@ pub fn shares_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, 
         .route("/v1/spaces/{space}/shares/{id}", delete(revoke::<S, A, B>))
         .route("/v1/shares/{tenant}/{id}", get(status::<S, A, B>).options(preflight))
         .route("/v1/shares/{tenant}/{id}/open", post(open::<S, A, B>).options(preflight))
+        .route("/s/reader.js", get(|| async { asset("text/javascript; charset=utf-8", READER_JS) }))
+        .route("/s/reader.css", get(|| async { asset("text/css; charset=utf-8", READER_CSS) }))
+        .route("/s/{tenant}/{id}", get(|| async { asset("text/html; charset=utf-8", READER_HTML) }))
         .with_state(gw)
+}
+
+/// The reader page: the same for every link, so serving it reads nothing and learns nothing.
+const READER_HTML: &str = include_str!("reader/index.html");
+/// The reader's script: WebCrypto only, no third-party code.
+const READER_JS: &str = include_str!("reader/reader.js");
+const READER_CSS: &str = include_str!("reader/reader.css");
+/// The reader runs only its own script and style, talks only to this server, and shows images from blob URLs.
+const READER_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+    img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// A reader file, with headers that keep the page to itself: no framing, no referrer, its own script only.
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(READER_CSP));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 fn share_refusal(e: &CoreError) -> Response {
@@ -152,7 +183,10 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let share = NewShare { id, body: sealed, ttl_ms: body.ttl_ms, max_opens: body.max_opens, pin_check };
     match gw.server.create_share(p.tenant, p.account, space, share).await {
-        Ok(link) => (StatusCode::CREATED, Json(serde_json::json!({ "expires_ms": link.expires_ms }))).into_response(),
+        Ok(link) => {
+            let out = serde_json::json!({ "expires_ms": link.expires_ms, "tenant": p.tenant.to_string() });
+            (StatusCode::CREATED, Json(out)).into_response()
+        }
         Err(e) => share_refusal(&e),
     }
 }

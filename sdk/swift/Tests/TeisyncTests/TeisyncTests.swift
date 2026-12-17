@@ -306,6 +306,19 @@ final class TeisyncTests: XCTestCase {
         }
         let members = try await client.members(space: space)
         XCTAssertTrue(members.isEmpty)
+        // Share links need the server; a malformed link is refused before anything is sent.
+        do {
+            _ = try await client.createShare(space: space, contentType: "text/plain", title: "t", body: Data("x".utf8))
+            XCTFail("share links need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.readShare(url: "https://example.com/s/no-fragment")
+            XCTFail("not a share link")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
         do {
             _ = try await client.sealForSpace(space: space, label: "test/v1/alert", plaintext: Data("x".utf8))

@@ -69,6 +69,10 @@ macro_rules! remote_methods {
             | Method::RevokeDevice
             | Method::FileUsage
             | Method::ExportSpace
+            | Method::CreateShare
+            | Method::Shares
+            | Method::RevokeShare
+            | Method::ReadShare
     };
 }
 
@@ -445,6 +449,49 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let id: [u8; 16] = convert::array(&r.id, "id")?;
             client.revoke_invite(convert::space(&r.space)?, id).await.map_err(sdk)?;
             pb::RevokeInviteReply {}.encode_to_vec()
+        }
+        Method::CreateShare => {
+            let r: pb::CreateShareRequest = decode(req)?;
+            let content = teisync::ShareContent { content_type: r.content_type, title: r.title, body: r.body };
+            let options = teisync::ShareOptions {
+                ttl: std::time::Duration::from_millis(r.ttl_ms),
+                max_opens: Some(r.max_opens).filter(|&n| n > 0),
+                pin: Some(r.pin).filter(|p| !p.is_empty()),
+            };
+            let made = client.create_share(convert::space(&r.space)?, &content, &options).await.map_err(sdk)?;
+            pb::CreateShareReply { url: made.url.clone(), id: made.id.to_vec(), expires_ms: made.expires_ms }
+                .encode_to_vec()
+        }
+        Method::Shares => {
+            let space = convert::space(&decode::<pb::SharesRequest>(req)?.space)?;
+            let shares = client
+                .shares(space)
+                .await
+                .map_err(sdk)?
+                .into_iter()
+                .map(|l| pb::ShareLinkInfo {
+                    id: l.id.to_vec(),
+                    created_ms: l.created_ms,
+                    expires_ms: l.expires_ms,
+                    max_opens: l.max_opens.unwrap_or(0),
+                    opens: l.opens,
+                    pin: l.pin,
+                    locked: l.locked,
+                })
+                .collect();
+            pb::SharesReply { shares }.encode_to_vec()
+        }
+        Method::RevokeShare => {
+            let r: pb::RevokeShareRequest = decode(req)?;
+            let id: [u8; 16] = convert::array(&r.id, "id")?;
+            client.revoke_share(convert::space(&r.space)?, id).await.map_err(sdk)?;
+            pb::RevokeShareReply {}.encode_to_vec()
+        }
+        Method::ReadShare => {
+            let r: pb::ReadShareRequest = decode(req)?;
+            let pin = Some(r.pin.as_str()).filter(|p| !p.is_empty());
+            let got = teisync::read_share(&r.url, pin).await.map_err(sdk)?;
+            pb::ReadShareReply { content_type: got.content_type, title: got.title, body: got.body }.encode_to_vec()
         }
         Method::RedeemInvite => {
             let r: pb::RedeemInviteRequest = decode(req)?;
