@@ -442,20 +442,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         let space = info.id;
         // Read before the delete: afterwards nobody knows who was in it.
         let members = self.store.members(tenant, space).await.map_err(|e| store_fail(&e))?;
-        let children = self.store.space_children(tenant, space).await.map_err(|e| store_fail(&e))?;
-        let events = self
-            .gw
-            .server
-            .events()
-            .space_deleted(tenant, info, &children, actor, now_ms())
-            .map_err(|e| core_fail(&e))?;
+        let events = self.gw.server.events().space_deleted(tenant, info, actor, now_ms()).map_err(|e| core_fail(&e))?;
         let orphans = self.store.space_delete(tenant, space, events).await.map_err(|e| store_fail(&e))?;
         let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
         self.gw.publish_members(tenant, space, &gone).await;
-        // Its children have no parent now: who was in them through it leaves.
-        for child in children {
-            self.gw.publish_parent(tenant, child, &members).await;
-        }
         // The rows are gone; files that fail to go now are only unreachable bytes, reported for a retry by hand.
         let (mut objects, mut failed) = (0u64, Vec::new());
         if let Some(store) = &self.objects {
@@ -515,10 +505,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         if info.parent == parent {
             return Ok(None);
         }
-        let before = match info.parent {
-            Some(p) => self.store.members(tenant, p).await.map_err(|e| store_fail(&e))?,
-            None => Vec::new(),
-        };
         let events = self
             .gw
             .server
@@ -530,9 +516,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             events,
             ..SpaceUpdate::default()
         };
-        self.store.update_space(tenant, space, update).await.map_err(|e| store_fail(&e))?;
-        self.gw.publish_parent(tenant, space, &before).await;
-        Ok(Some(info.parent))
+        // The parent it replaced, not the one read above: another call may have moved the space in between.
+        let before = self.store.update_space(tenant, space, update).await.map_err(|e| store_fail(&e))?.parent;
+        self.gw.publish_parent(tenant, space, before).await;
+        Ok(Some(before))
     }
 
     /// Erases one tenant's account (see [`erase_account`]). `None` when there was nothing to erase.
@@ -554,6 +541,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                         .map_err(|e| core_fail(&e))?;
                     left += 1;
                 } else {
+                    // Its children are shared through it only with this account: those nobody else is in go too.
+                    for child in self.store.space_children(tenant, space).await.map_err(|e| store_fail(&e))? {
+                        if !self.has_others(tenant, child, account, true).await?
+                            && let Some(info) = self.store.space(tenant, child).await.map_err(|e| store_fail(&e))?
+                        {
+                            self.remove_space(tenant, &info, Actor::erasing(account)).await?;
+                            deleted += 1;
+                        }
+                    }
                     self.remove_space(tenant, &info, Actor::erasing(account)).await?;
                     deleted += 1;
                 }
@@ -650,7 +646,7 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(()) => {
             a.gw.publish_members(tenant, id, &members).await;
             if parent.is_some() {
-                a.gw.publish_parent(tenant, id, &[]).await;
+                a.gw.publish_parent(tenant, id, None).await;
             }
             a.audit(rid, Some(tenant), "space.create", id, detail).await;
             (StatusCode::CREATED, Json(serde_json::json!({ "id": id.to_string() }))).into_response()
@@ -718,8 +714,14 @@ const PRIVATE_PARENT: &str = "a private space gets its parent from an admin's de
 #[serde(deny_unknown_fields)]
 pub(crate) struct ParentIn {
     tenant: String,
-    /// The new parent; `null` for none.
+    /// The new parent; `null` for none. Left out is an error: it would take everyone in through the parent out.
+    #[serde(deserialize_with = "nullable")]
     parent: Option<String>,
+}
+
+/// A field that may be `null` but not left out.
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// `PUT /v1/admin/spaces/{space}/parent`: the parent's active members become members of the space, and those of the

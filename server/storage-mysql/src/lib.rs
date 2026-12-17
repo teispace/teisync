@@ -596,7 +596,7 @@ impl SyncStore for MyStore {
         read_space(&mut self.conn().await?, t, s, false).await
     }
 
-    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
         let mut tx = self.write_tx().await?;
         // From here on, an error drops `tx`, which rolls back.
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
@@ -611,7 +611,8 @@ impl SyncStore for MyStore {
         set_parent(&mut tx, t, s, u.parent).await?;
         upsert_members(&mut tx, t, s, &u.members).await?;
         insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
-        tx.commit().await.my()
+        tx.commit().await.my()?;
+        Ok(info)
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<MyWrite, StoreError> {
@@ -700,22 +701,25 @@ impl SyncStore for MyStore {
         Ok(SnapshotPage { as_of: info.seq, records, next })
     }
 
-    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+    async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let mut c = self.conn().await?;
-        let own = c
-            .exec_first::<Row, _, _>(
-                "SELECT account_id, role, state FROM members WHERE tenant_id = ? AND space_id = ? AND account_id = ?",
-                (b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes())),
-            )
-            .await
-            .my()?
-            .as_ref()
-            .map(|r| row::member_at(r, 0))
-            .transpose()?;
+        c.exec_first::<Row, _, _>(
+            "SELECT account_id, role, state FROM members WHERE tenant_id = ? AND space_id = ? AND account_id = ?",
+            (b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes())),
+        )
+        .await
+        .my()?
+        .as_ref()
+        .map(|r| row::member_at(r, 0))
+        .transpose()
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        let own = self.own_membership(t, s, a).await?;
         if own.is_some_and(|m| m.state == MemberState::Active) {
             return Ok(own);
         }
-        Ok(parent_members(&mut c, t, s, Some(a)).await?.pop().or(own))
+        Ok(parent_members(&mut self.conn().await?, t, s, Some(a)).await?.pop().or(own))
     }
 
     async fn account_space_count(

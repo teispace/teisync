@@ -61,25 +61,27 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
     ) -> impl Future<Output = Result<Option<SpaceInfo>, StoreError>> + Send;
 
-    /// Changes a space's status (admin).
+    /// Changes a space's status (admin). See [`SyncStore::update_space`].
     fn set_space_status(
         &self,
         tenant: TenantId,
         space: SpaceId,
         status: SpaceStatus,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.update_space(tenant, space, SpaceUpdate { status: Some(status), ..SpaceUpdate::default() })
+        let update = SpaceUpdate { status: Some(status), ..SpaceUpdate::default() };
+        async move { self.update_space(tenant, space, update).await.map(drop) }
     }
 
     /// Changes a space itself and its members, in one transaction that holds the space's lock. It works whatever the
     /// space's status: status stops changes to the space's data, not its administration. Fails with
-    /// [`StoreError::SpaceNotFound`]; then nothing is written.
+    /// [`StoreError::SpaceNotFound`], or [`StoreError::Invalid`] for a parent the space can't have; then nothing is
+    /// written. Returns the space as it was before.
     fn update_space(
         &self,
         tenant: TenantId,
         space: SpaceId,
         update: SpaceUpdate,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    ) -> impl Future<Output = Result<SpaceInfo, StoreError>> + Send;
 
     /// Locks an active space for writing and reads its head. Concurrent writers to the same space wait here, so
     /// commits are ordered. Fails with [`StoreError::SpaceNotFound`] or [`StoreError::NotWritable`].
@@ -134,6 +136,14 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
         async move { Ok(self.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i.id, m)).collect()) }
     }
+
+    /// One account's own row in a space, without what it inherits from the space's parent.
+    fn own_membership(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<Member>, StoreError>> + Send;
 
     /// [`SyncStore::account_spaces`] with each space, in space id order: what a device is told of them.
     fn account_space_infos(

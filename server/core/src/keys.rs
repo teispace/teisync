@@ -552,7 +552,8 @@ impl<S: SyncStore> Server<S> {
             return Err(invalid("a space kind is 1 to 64 bytes"));
         }
         let max = self.config.limits.max_spaces_per_account;
-        let mine = self.store.account_spaces(tenant, account).await?;
+        // Its own: joining a family with many spaces must not use up what it may make.
+        let mine = self.store.account_spaces_in(tenant, account, MemberState::Active).await?;
         // A retry of a create that went through is not a new space.
         if mine.len() >= max && !mine.iter().any(|(s, _)| *s == space) {
             return Err(refused(ErrorKind::Quota, format!("an account is in at most {max} spaces")));
@@ -912,7 +913,7 @@ impl<S: SyncStore> Server<S> {
 
         let now = self.clock.now_ms();
         let actor = crate::Actor::account(account);
-        let events = self.events.space_deleted(tenant, &info, &[], actor, now)?;
+        let events = self.events.space_deleted(tenant, &info, actor, now)?;
         let orphans = self.store.space_delete(tenant, space, events).await?;
         let now_ms = i64::try_from(now).unwrap_or(i64::MAX);
         for blob in &orphans {

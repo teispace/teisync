@@ -1737,6 +1737,7 @@ pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
     let mut all = vec![m(ana, 1, active), m(ben, 1, active), m(dee, 2, active)];
     all.sort_by_key(|m| m.account);
     assert_eq!(store.members(t, bike).await.unwrap(), all);
+    assert_eq!(store.own_membership(t, bike, ana).await.unwrap(), Some(m(ana, 2, MemberState::Left)));
     let own = store.members_page(t, bike, None, 10).await.unwrap();
     assert!(own.contains(&m(ana, 2, MemberState::Left)), "a page lists the space's own rows");
 
@@ -1771,7 +1772,7 @@ pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
     assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
 
     // To another parent, out of it, and back.
-    store.update_space(t, bike, attach(other.id)).await.unwrap();
+    assert_eq!(store.update_space(t, bike, attach(other.id)).await.unwrap().parent, Some(family), "as it was before");
     assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 2, MemberState::Left)));
     assert_eq!(store.membership(t, bike, cy).await.unwrap(), Some(m(cy, 2, active)));
     let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };

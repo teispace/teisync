@@ -23,10 +23,11 @@ const LEN: usize = 2 + 16;
 /// What changed for an account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Signal {
-    /// The account is an active member of the space now: its connections follow the space.
+    /// The account's membership of the space, or the space's parent, changed and it may be in: its connections follow
+    /// exactly the spaces it is in now.
     Joined(SpaceId),
     /// The account is no longer an active member (removed, left, invited again): its connections stop following
-    /// the space at once.
+    /// the space at once, and then follow exactly the spaces it is in.
     Left(SpaceId),
     /// The device was removed: its connections close.
     DeviceRemoved(DeviceId),

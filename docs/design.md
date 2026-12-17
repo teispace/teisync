@@ -1010,7 +1010,7 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   any status.
 - **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
   `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
-  a `space.parent` event carrying `parent` and `before`).
+  a `space.parent` event carrying the new `parent`).
   - **Members.** The parent's active members are active members of the space, with the role number they have in the
     parent. A member's own active row in the space wins, which is how one gets another role there. Any other row of
     its own (left, removed) doesn't keep a member of the parent out. Invitations aren't inherited, and a space's own
@@ -1023,8 +1023,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     `space.parent`), not one per child.
   - **One level.** A parent has no parent itself, so a membership check stays at most two lookups. Storage refuses
     anything else, and a parent that doesn't exist.
-  - **Deleting** a parent leaves its children without one, with their own members only; `space.deleted` lists them
-    (`children`).
+  - **Deleting** a parent leaves its children without one, with their own members only. Erasing an account deletes
+    the children nobody else is in with the parent.
+  - **Quotas.** Spaces an account is in only through a parent don't count towards how many it may make.
+  - **Upgrade.** A `parent` stored before this only named another space, unchecked. The migration clears it, so no
+    space opens to anyone by upgrading; set it again.
   - **Private spaces** can't get a parent through the admin API: the server has no key to wrap theirs with.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
@@ -1251,9 +1254,9 @@ from **events**, so it can notify, index, moderate, count and audit.
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
   absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
-  (`status`, and the one `before`), `space.parent` (`parent` and `before`, each absent for none), `space.deleted`
+  (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
-  account in it was erased); `by` for the last two; `children` that lost it as their parent), `device.registered`, `device.revoked` (the
+  account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size

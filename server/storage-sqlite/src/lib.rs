@@ -437,7 +437,7 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| read_space(conn, t, s)).await
     }
 
-    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
@@ -453,7 +453,8 @@ impl SyncStore for SqliteStore {
                 upsert_member(&tx, t, s, m)?;
             }
             insert_events(&tx, t, s, &u.events, |_| info.seq)?;
-            tx.commit().db()
+            tx.commit().db()?;
+            Ok(info)
         })
         .await
     }
@@ -550,20 +551,24 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+    async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT account_id, role, state FROM members WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
                 )
                 .db()?;
-            let own = one(&mut stmt, params![t.as_bytes(), s.as_bytes(), a.as_bytes()], |r| row::member_at(r, 0))?;
-            if own.is_some_and(|m| m.state == MemberState::Active) {
-                return Ok(own);
-            }
-            Ok(parent_members(conn, t, s, Some(a))?.pop().or(own))
+            one(&mut stmt, params![t.as_bytes(), s.as_bytes(), a.as_bytes()], |r| row::member_at(r, 0))
         })
         .await
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        let own = self.own_membership(t, s, a).await?;
+        if own.is_some_and(|m| m.state == MemberState::Active) {
+            return Ok(own);
+        }
+        Ok(call(&self.reader, move |conn| parent_members(conn, t, s, Some(a))).await?.pop().or(own))
     }
 
     async fn account_space_count(
