@@ -19,6 +19,9 @@ pub use fs::{FsBlobStore, fs_routes};
 pub use s3::S3BlobStore;
 use teisync_foundation::ErrorKind;
 
+/// An object's bytes, a piece at a time ([`BlobStore::get`]).
+pub type ObjectStream = futures_util::stream::BoxStream<'static, Result<bytes::Bytes, BlobStoreError>>;
+
 /// A request the device makes itself.
 #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize)]
 pub struct Presigned {
@@ -65,6 +68,9 @@ pub trait BlobStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Presigned, BlobStoreError>> + Send;
     /// A URL to download `key`.
     fn presign_get(&self, key: &str, ttl: Duration) -> impl Future<Output = Result<Presigned, BlobStoreError>> + Send;
+    /// The object's bytes, streamed a piece at a time, or `None` when it isn't there. For the server's own reads (an
+    /// export writes files into its archive); devices download through [`BlobStore::presign_get`].
+    fn get(&self, key: &str) -> impl Future<Output = Result<Option<ObjectStream>, BlobStoreError>> + Send;
     /// The object's size, or `None` when it isn't there.
     fn head(&self, key: &str) -> impl Future<Output = Result<Option<u64>, BlobStoreError>> + Send;
     /// Deletes the object (no error when it's already gone).
