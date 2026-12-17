@@ -38,7 +38,14 @@
 //! server mirrors into its member table. The admin API still creates readable and server spaces, and can create a
 //! private space for an app's backend: its first admin member then writes the log's first entry with
 //! [`Client::start_private_space`](crate::Client::start_private_space).
+//!
+//! **Opening a space the server made private** ([`Client::open_private_space`](crate::Client::open_private_space)):
+//! a private personal space, say. The device marks it private at once, so writes made before the first connection
+//! wait sealed, and keeps a pending start in its keyring; the background task posts the log's first events once a
+//! handshake lists the space as private with this account as admin. A space's mode is fixed: nothing here migrates a
+//! readable space.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -50,9 +57,10 @@ use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::identity::{IdentityChange, IdentityLink};
 use teisync_crypto::invite::InviteCode;
 use teisync_crypto::keys::{AccountKeys, DeviceCert};
+use teisync_crypto::membership::ROLE_ADMIN;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
-use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
+use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode};
 use teisync_store::Store;
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -126,6 +134,51 @@ pub struct RedeemedInvite {
     pub history: bool,
 }
 
+/// How far a private space is on this device ([`Client::private_state`](crate::Client::private_state)), for a space
+/// opened with [`Client::open_private_space`](crate::Client::open_private_space). A query: read it again when the UI
+/// shows it (after [`Client::changes`](crate::Client::changes) or a status change, say).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrivateState {
+    /// Not private on this device: it was never opened here, and no key of it arrived.
+    NotOpened,
+    /// Private on this device, without a key yet: waiting for the first connection, for the server to list the
+    /// space, or for its key log to start (here, or on another device of the account). Writes wait on this device
+    /// and are sealed once the key arrives.
+    Waiting,
+    /// This device holds a key of the space: writes are sealed and sync.
+    Private,
+    /// Failed: the server keeps the space readable (or server mode). A space's mode is fixed, so it never becomes
+    /// private. At the handshake that tells, the space is plain on this device again, unless writes made while it
+    /// was private here wait: they never go up plain, so they stay here until the app discards them.
+    NotPrivateOnServer,
+    /// Failed: the space has no key log yet and this account isn't its admin, so it can't start one.
+    NotAdmin,
+    /// Failed: the last handshake didn't list the space for this account (a wrong id, or not a member). Looked at
+    /// again at every handshake.
+    NotMember,
+}
+
+impl PrivateState {
+    /// The state of `space` from this device's keyring and the spaces of its last handshake (`grants`; `listed`:
+    /// a handshake happened).
+    pub(crate) fn of(ring: &StoreKeyring, grants: &[SpaceGrant], listed: bool, space: SpaceId) -> Self {
+        if ring.holds_any_key(space) {
+            return Self::Private;
+        }
+        // Opened here: still private here, or made plain again once the server listed it readable.
+        if !ring.is_private(space) && !ring.start_pending(space) {
+            return Self::NotOpened;
+        }
+        match grants.iter().find(|g| g.space == space) {
+            Some(g) if g.mode != SpaceMode::Private => Self::NotPrivateOnServer,
+            Some(g) if g.role != u32::from(ROLE_ADMIN) && ring.log(space).is_none() => Self::NotAdmin,
+            None if listed => Self::NotMember,
+            _ => Self::Waiting,
+        }
+    }
+}
+
 /// The keys half of a client: device registration, announcements, and membership changes.
 pub(crate) struct Keys {
     http: reqwest::Client,
@@ -149,6 +202,9 @@ pub(crate) struct Keys {
     /// The account moved to another root key here: this client does no more key work (open it again with the new
     /// key).
     retired: AtomicBool,
+    /// Spaces whose first key events the server refused (or found started) on this connection: not posted again
+    /// until the next one.
+    start_refused: Mutex<HashSet<SpaceId>>,
 }
 
 impl Drop for Keys {
@@ -194,6 +250,7 @@ impl Keys {
             passes: AtomicU64::new(0),
             received: p.received,
             retired: AtomicBool::new(false),
+            start_refused: Mutex::new(HashSet::new()),
         })
     }
 
@@ -518,6 +575,9 @@ impl Keys {
                     status_open = live;
                     if live {
                         failures = 0;
+                        if let Some(k) = keys.upgrade() {
+                            k.start_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                        }
                     }
                 }
             }
@@ -595,7 +655,7 @@ impl Keys {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
             self.post(space, vec![event]).await?;
         }
-        Ok(())
+        self.resume_starts().await
     }
 
     /// Runs a membership change built from this device's copy of a space's log (`attempt` builds and posts it). When
@@ -774,6 +834,65 @@ impl Keys {
         json(self.http.post(format!("{}/v1/spaces", self.url)).bearer_auth(self.token()).json(&body).send().await)
             .await?;
         Ok(())
+    }
+
+    /// Opens `space` as private here (see [`Client::open_private_space`](crate::Client::open_private_space)) and
+    /// wakes the background task, which starts its key log when it can.
+    pub(crate) fn open_space(&self, space: SpaceId) -> Result<(), Error> {
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.grants()?.iter().any(|g| g.space == space && g.mode != SpaceMode::Private) {
+                return Err(Error::Keys(teisync_client::KeysError::Membership(
+                    "the server keeps this space readable, and a space's mode is fixed: create a private space instead",
+                )));
+            }
+            self.ring.open_private(&mut store, space)?;
+        }
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Finishes the pending starts of spaces opened private here: forgets those whose key log reached this device,
+    /// and posts the first key events of the others once the last handshake listed them as private with this
+    /// account as admin. A conflict (another device of the account started the log first; it comes on the sync
+    /// connection) or another refusal (the space changed on the server since) isn't posted again until the next
+    /// connection. A failure in one space doesn't hold up the others; the first comes back, so the pass is retried.
+    async fn resume_starts(&self) -> Result<(), Error> {
+        let pending = self.ring.pending_starts();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let grants = self.store.lock().unwrap_or_else(PoisonError::into_inner).grants()?;
+        let mut first = None;
+        for (space, started) in pending {
+            if started {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.drop_start(&mut store, space)?;
+                continue;
+            }
+            let admin = grants
+                .iter()
+                .any(|g| g.space == space && g.mode == SpaceMode::Private && g.role == u32::from(ROLE_ADMIN));
+            let refused = self.start_refused.lock().unwrap_or_else(PoisonError::into_inner).contains(&space);
+            // Holding: posted already, and waiting for the events to come back.
+            if !admin || refused || self.ring.holding(space) {
+                continue;
+            }
+            let posted = match self.ring.create_events(space, self.clock.now_ms()) {
+                Ok(events) => self.post(space, events).await,
+                Err(e) => Err(Error::Keys(e)),
+            };
+            match posted {
+                Ok(()) => {}
+                Err(Error::Server { status: 400..=499, .. }) => {
+                    self.start_refused.lock().unwrap_or_else(PoisonError::into_inner).insert(space);
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Marks the space private here and posts its first key events.

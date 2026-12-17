@@ -84,6 +84,8 @@ fn method_ids_are_frozen() {
         (Method::Franking, 74),
         (Method::FrankingOpeningKey, 75),
         (Method::FrankingCommitment, 76),
+        (Method::OpenPrivateSpace, 160),
+        (Method::PrivateState, 161),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

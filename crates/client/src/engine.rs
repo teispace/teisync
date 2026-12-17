@@ -560,6 +560,7 @@ impl SyncEngine {
             Incoming::Welcome { server_ms, account, spaces } => {
                 store.set_server_time(server_ms);
                 store.set_grants(account, &spaces)?;
+                self.keyring.granted(store, &spaces)?;
                 self.conn = Conn::Live;
                 self.failures = 0;
                 self.spaces.extend(spaces.iter().map(|g| g.space));

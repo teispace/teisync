@@ -13,7 +13,7 @@ use teisync_crypto::CryptoError;
 use teisync_crypto::franking::Franking;
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
 use teisync_crypto::sealed::{SealInput, SealedChange};
-use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, Value};
+use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceGrant, SpaceId, Value};
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
@@ -155,6 +155,11 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     /// whether keys changed. Events that don't check out are skipped, and the cursor moves past them.
     fn receive(&self, _store: &mut Store, _space: SpaceId, _seq: Seq, _payload: &[u8]) -> Result<bool, StoreError> {
         Ok(false)
+    }
+    /// A handshake listed this account's spaces (`grants`), before anything of theirs is pulled or pushed: the
+    /// keyring corrects what it assumed about them ahead of time. The default does nothing.
+    fn granted(&self, _store: &mut Store, _grants: &[SpaceGrant]) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 

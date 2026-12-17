@@ -602,6 +602,16 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
         }
+        Ok(Method::OpenPrivateSpace) => {
+            let space = convert::space(&decode::<pb::OpenPrivateSpaceRequest>(req)?.space)?;
+            client.open_private_space(space).map_err(sdk)?;
+            pb::OpenPrivateSpaceReply {}.encode_to_vec()
+        }
+        Ok(Method::PrivateState) => {
+            let space = convert::space(&decode::<pb::PrivateStateRequest>(req)?.space)?;
+            let state = convert::private_state(client.private_state(space).map_err(sdk)?);
+            pb::PrivateStateReply { state: state.into() }.encode_to_vec()
+        }
         Ok(Method::SealForSpace) => {
             let r: pb::SealForSpaceRequest = decode(req)?;
             let space = convert::space(&r.space)?;

@@ -196,6 +196,12 @@ enum Method {
   // ResetAccountRequest -> RecoverReply. Starts the account fresh with a new root key on its sign-in alone
   // (design §7.3). Needs the network.
   METHOD_RESET_ACCOUNT = 86;
+  // OpenPrivateSpaceRequest -> OpenPrivateSpaceReply. Opens a space the server already created private (a private
+  // personal space): local, before the first connection too; its key log starts in the background. Needs
+  // OpenRequest.account_root and api_url.
+  METHOD_OPEN_PRIVATE_SPACE = 160;
+  // PrivateStateRequest -> PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
+  METHOD_PRIVATE_STATE = 161;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1897,4 +1903,50 @@ message FrankingCommitmentRequest {
 message FrankingCommitmentReply {
   // 32 bytes.
   bytes commitment = 1;
+}
+
+// Opens a space the server already created private, such as the personal space of a server with
+// `[personal_space] mode = "private"`, or a private space the app's backend created with this account as admin. Local
+// and offline: call it before the first write. Writes wait on this device and are sealed once the space's first key
+// exists, never sent plain; the engine starts the key log once a handshake lists the space as private with this
+// account as admin, and resumes after a restart. Calling it again changes nothing. A space's mode is fixed: fails with
+// INVALID when the last handshake listed the space as readable.
+message OpenPrivateSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space is private on this device; follow it with METHOD_PRIVATE_STATE.
+message OpenPrivateSpaceReply {}
+
+// How far a space opened with METHOD_OPEN_PRIVATE_SPACE is on this device.
+message PrivateStateRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// How far a private space is on this device.
+enum PrivateState {
+  // Not sent.
+  PRIVATE_STATE_UNSPECIFIED = 0;
+  // Not private on this device: never opened here, and no key of it arrived.
+  PRIVATE_STATE_NOT_OPENED = 1;
+  // Private here without a key yet: waiting for the first connection, the server, or the key log to start. Writes
+  // wait on this device.
+  PRIVATE_STATE_WAITING = 2;
+  // This device holds a key of the space: writes are sealed and sync.
+  PRIVATE_STATE_PRIVATE = 3;
+  // Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. The space is plain
+  // on this device again, unless writes made while it was private here wait: those stay here until discarded.
+  PRIVATE_STATE_NOT_PRIVATE_ON_SERVER = 4;
+  // Failed: the space has no key log yet and this account isn't its admin.
+  PRIVATE_STATE_NOT_ADMIN = 5;
+  // Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
+  PRIVATE_STATE_NOT_MEMBER = 6;
+}
+
+// The state.
+message PrivateStateReply {
+  // Where it is.
+  PrivateState state = 1;
 }

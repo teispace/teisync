@@ -29,6 +29,8 @@ public typealias Ephemeral = Teisync_Client_V1_Ephemeral
 public typealias EphemeralItem = Teisync_Client_V1_EphemeralItem
 public typealias SpaceGrant = Teisync_Client_V1_SpaceGrant
 public typealias SpaceMode = Teisync_Client_V1_SpaceMode
+/// How far a private space is on this device (`privateState(space:)`).
+public typealias PrivateState = Teisync_Client_V1_PrivateState
 public typealias SpaceStatus = Teisync_Client_V1_SpaceStatus
 public typealias Invitation = Teisync_Client_V1_Invitation
 /// An invite code an admin made: `code` to pass on, `id` to list or revoke it, `expiresMs`.
@@ -1119,6 +1121,29 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_StartPrivateSpaceRequest()
         req.space = space
         let _: Teisync_Client_V1_StartPrivateSpaceReply = try await call(.startPrivateSpace, req)
+    }
+
+    /// Opens a space the server already created private, such as the personal space of a server with
+    /// `[personal_space] mode = "private"`, or a private space the app's backend created with this account as admin.
+    /// Local and offline: call it before the first write, even before the first connection. Writes wait on this device
+    /// and are sealed once the space's first key exists, never sent plain; the engine starts the key log once a
+    /// handshake lists the space as private with this account as admin, and resumes after a restart. Calling it again
+    /// changes nothing. A space's mode is fixed: throws `.invalid` when the last handshake listed the space as
+    /// readable. Follow it with `privateState(space:)`.
+    public func openPrivateSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_OpenPrivateSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_OpenPrivateSpaceReply = try await call(.openPrivateSpace, req)
+    }
+
+    /// How far `space` is on this device as a private space: not opened, waiting for its first key, private, or failed
+    /// (the server keeps it readable; this account isn't its admin and no key log exists). Local; poll it while the UI
+    /// shows it.
+    public func privateState(space: Data) async throws -> PrivateState {
+        var req = Teisync_Client_V1_PrivateStateRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_PrivateStateReply = try await call(.privateState, req)
+        return reply.state
     }
 
     /// Adds the account of `card` to `space` with `role` and gives it every key this device holds for the space.

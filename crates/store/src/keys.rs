@@ -127,6 +127,13 @@ impl Store {
         set_meta(&self.conn, &format!("{HOLD}{space}"), &upto.0.to_le_bytes())
     }
 
+    /// Marks `space` plain again: a space opened private ahead of time that the server keeps readable, with no key
+    /// and nothing waiting to go ([`KeyringUpdate::private`] alone never unmarks).
+    pub fn keyring_unmark_private(&mut self, space: SpaceId) -> Result<(), StoreError> {
+        self.conn.exec("UPDATE _ts_key_space SET private = 0 WHERE space = ?1", [space.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
     /// Lifts `space`'s hold.
     pub fn clear_key_hold(&mut self, space: SpaceId) -> Result<(), StoreError> {
         self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [format!("{HOLD}{space}")])?;
@@ -228,6 +235,8 @@ mod tests {
         assert_eq!(rows.devices, vec![(s, d, [3; 32])]);
         assert_eq!(store.key_cursor(s).unwrap(), Seq(3));
         assert_eq!(store.key_cursor(SpaceId::new_v7(2)).unwrap(), Seq::ZERO);
+        store.keyring_unmark_private(s).unwrap();
+        assert_eq!(store.keyring_rows().unwrap().spaces, vec![(s, false, Seq(3))], "unmarked on its own");
         assert_eq!(store.keyring_secret("device").unwrap(), None);
         store.set_keyring_secret("device", &[9]).unwrap();
         assert_eq!(store.keyring_secret("device").unwrap(), Some(vec![9]));

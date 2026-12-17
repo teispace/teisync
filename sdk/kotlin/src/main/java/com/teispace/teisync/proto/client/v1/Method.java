@@ -717,6 +717,24 @@ public enum Method
    * <code>METHOD_RESET_ACCOUNT = 86;</code>
    */
   METHOD_RESET_ACCOUNT(86),
+  /**
+   * <pre>
+   * OpenPrivateSpaceRequest -&gt; OpenPrivateSpaceReply. Opens a space the server already created private (a private
+   * personal space): local, before the first connection too; its key log starts in the background. Needs
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PRIVATE_SPACE = 160;</code>
+   */
+  METHOD_OPEN_PRIVATE_SPACE(160),
+  /**
+   * <pre>
+   * PrivateStateRequest -&gt; PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
+   * </pre>
+   *
+   * <code>METHOD_PRIVATE_STATE = 161;</code>
+   */
+  METHOD_PRIVATE_STATE(161),
   UNRECOGNIZED(-1),
   ;
 
@@ -1421,6 +1439,24 @@ public enum Method
    * <code>METHOD_RESET_ACCOUNT = 86;</code>
    */
   public static final int METHOD_RESET_ACCOUNT_VALUE = 86;
+  /**
+   * <pre>
+   * OpenPrivateSpaceRequest -&gt; OpenPrivateSpaceReply. Opens a space the server already created private (a private
+   * personal space): local, before the first connection too; its key log starts in the background. Needs
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PRIVATE_SPACE = 160;</code>
+   */
+  public static final int METHOD_OPEN_PRIVATE_SPACE_VALUE = 160;
+  /**
+   * <pre>
+   * PrivateStateRequest -&gt; PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
+   * </pre>
+   *
+   * <code>METHOD_PRIVATE_STATE = 161;</code>
+   */
+  public static final int METHOD_PRIVATE_STATE_VALUE = 161;
 
 
   @java.lang.Override
@@ -1530,6 +1566,8 @@ public enum Method
       case 84: return METHOD_ADOPT_ACCOUNT_CHANGE;
       case 85: return METHOD_IDENTITY_CHANGES;
       case 86: return METHOD_RESET_ACCOUNT;
+      case 160: return METHOD_OPEN_PRIVATE_SPACE;
+      case 161: return METHOD_PRIVATE_STATE;
       default: return null;
     }
   }
