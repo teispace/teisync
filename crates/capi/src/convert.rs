@@ -173,6 +173,20 @@ pub(crate) fn window(w: Window) -> pb::Window {
     }
 }
 
+/// A private space's state for the wire.
+pub(crate) fn private_state(s: teisync::PrivateState) -> pb::PrivateState {
+    use teisync::PrivateState as S;
+    match s {
+        S::NotOpened => pb::PrivateState::NotOpened,
+        S::Waiting => pb::PrivateState::Waiting,
+        S::Private => pb::PrivateState::Private,
+        S::NotPrivateOnServer => pb::PrivateState::NotPrivateOnServer,
+        S::NotAdmin => pb::PrivateState::NotAdmin,
+        // A state this binding doesn't know yet.
+        _ => pb::PrivateState::Unspecified,
+    }
+}
+
 /// An upload's state for the wire.
 pub(crate) fn upload_state(s: UploadState) -> pb::UploadState {
     let (phase, attempts, error) = match s {

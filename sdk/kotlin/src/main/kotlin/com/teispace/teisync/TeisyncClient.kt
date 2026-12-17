@@ -40,6 +40,7 @@ import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OpenReply
 import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
+import com.teispace.teisync.proto.client.v1.PrivateStateReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
@@ -96,11 +97,13 @@ import com.teispace.teisync.proto.client.v1.linkRequestsRequest
 import com.teispace.teisync.proto.client.v1.listRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
+import com.teispace.teisync.proto.client.v1.openPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.openRequest
 import com.teispace.teisync.proto.client.v1.openSealedRequest
 import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
+import com.teispace.teisync.proto.client.v1.privateStateRequest
 import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
@@ -179,6 +182,9 @@ public typealias IdentityChange = com.teispace.teisync.proto.client.v1.IdentityC
 public typealias Ephemeral = com.teispace.teisync.proto.client.v1.Ephemeral
 public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
 public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
+
+/** How far a private space is on this device ([TeisyncClient.privateState]). */
+public typealias PrivateState = com.teispace.teisync.proto.client.v1.PrivateState
 public typealias SpaceStatus = com.teispace.teisync.proto.client.v1.SpaceStatus
 public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
 
@@ -1083,6 +1089,27 @@ public class TeisyncClient(
     public suspend fun startPrivateSpace(space: ByteString) {
         call(Method.METHOD_START_PRIVATE_SPACE, startPrivateSpaceRequest { this.space = space })
     }
+
+    /**
+     * Opens a space the server already created private, such as the personal space of a server with
+     * `[personal_space] mode = "private"`, or a private space the app's backend created with this account as admin.
+     * Local and offline: call it before the first write, even before the first connection. Writes wait on this device
+     * and are sealed once the space's first key exists, never sent plain; the engine starts the key log once a
+     * handshake lists the space as private with this account as admin, and resumes after a restart. Calling it again
+     * changes nothing. A space's mode is fixed: throws [ErrorCode.ERROR_CODE_INVALID] when the last handshake listed
+     * the space as readable. Follow it with [privateState].
+     */
+    public suspend fun openPrivateSpace(space: ByteString) {
+        call(Method.METHOD_OPEN_PRIVATE_SPACE, openPrivateSpaceRequest { this.space = space })
+    }
+
+    /**
+     * How far [space] is on this device as a private space: not opened, waiting for its first key, private, or failed
+     * (the server keeps it readable; this account isn't its admin and no key log exists). Local; poll it while the UI
+     * shows it.
+     */
+    public suspend fun privateState(space: ByteString): PrivateState =
+        PrivateStateReply.parseFrom(call(Method.METHOD_PRIVATE_STATE, privateStateRequest { this.space = space })).state
 
     /**
      * Adds an account to [space] with [role], by its [card] or its [account] id (exactly one), and gives it every key

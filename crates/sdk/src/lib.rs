@@ -63,7 +63,7 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
-pub use private::{AccountDevice, CreatedInvite, OpenInvite, RedeemedInvite};
+pub use private::{AccountDevice, CreatedInvite, OpenInvite, PrivateState, RedeemedInvite};
 pub use signout::Unsynced;
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
@@ -820,6 +820,32 @@ impl Client {
     #[cfg(feature = "private")]
     pub async fn start_private_space(&self, space: SpaceId) -> Result<(), Error> {
         self.keys()?.start_space(space).await
+    }
+
+    /// Opens a space the server already created private, such as the personal space
+    /// ([`SpaceId::personal`]) of a server with `[personal_space] mode = "private"`, or a private space the app's
+    /// backend created with this account as its admin. Local and offline: call it before the first write, even
+    /// before the first connection. The space is private on this device from now on: writes wait here and are
+    /// sealed once its first key exists, never sent plain. The background task starts its key log (the first epoch
+    /// key and this account as the log's admin) once a handshake lists the space as private with this account as
+    /// admin, or takes the log another device of the account started. The pending start is stored and resumed when
+    /// the client opens again; calling this again changes nothing. Follow it with [`Client::private_state`].
+    ///
+    /// A space's mode is fixed: this never migrates a readable space. It fails (invalid) when the last handshake
+    /// listed the space as readable or server mode; to move data into end-to-end encryption, create a private space
+    /// and copy the records across.
+    #[cfg(feature = "private")]
+    pub fn open_private_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.keys()?.open_space(space)
+    }
+
+    /// How far `space` is on this device as a private space (see [`PrivateState`]): not opened, waiting for its
+    /// first key, private, or failed. Local and offline; poll it while the UI shows it.
+    #[cfg(feature = "private")]
+    pub fn private_state(&self, space: SpaceId) -> Result<PrivateState, Error> {
+        let ring = self.ring()?;
+        let grants = self.read(Store::grants)?;
+        Ok(PrivateState::of(ring, &grants, space))
     }
 
     /// The card of an account, from the server (checked: signed by the account's identity).

@@ -484,6 +484,15 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
     assert!(!has.has_key);
     let members = e.call::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).unwrap();
     assert_eq!(members.members, Vec::new());
+    // A space never opened private here; opening one needs the server, which starts its key log.
+    let state =
+        e.call::<pb::PrivateStateReply>(Method::PrivateState, &pb::PrivateStateRequest { space: space.clone() });
+    assert_eq!(state.unwrap().state(), pb::PrivateState::NotOpened);
+    let open = pb::OpenPrivateSpaceRequest { space: space.clone() };
+    assert_eq!(
+        e.call::<pb::OpenPrivateSpaceReply>(Method::OpenPrivateSpace, &open).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
     // Sealing for a space needs its key; opening needs a sealed payload and the key of the epoch it names.
     let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
     let seal = pb::SealForSpaceRequest {

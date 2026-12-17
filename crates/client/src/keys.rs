@@ -111,6 +111,8 @@ struct State {
     previous_boxes: Vec<BoxKeys>,
     /// The identity links from the earliest identity to this one, oldest first.
     chain: Vec<IdentityLink>,
+    /// Spaces opened private here ([`StoreKeyring::open_private`]) whose key log hasn't reached this device yet.
+    starts: BTreeSet<SpaceId>,
 }
 
 /// A member's move to a new identity in a private space ([`StoreKeyring::identity_changes`]): the same account,
@@ -184,6 +186,7 @@ const PREVIOUS_BOXES: &str = "previous-boxes";
 const IDENTITY_CHAIN: &str = "identity-chain";
 const PENDING_ROOT: &str = "pending-root";
 const RESETS: &str = "resets";
+const STARTS: &str = "starts";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
 /// The most invite claims kept waiting for this device to act on them.
@@ -213,6 +216,18 @@ fn parked_from(mut b: &[u8]) -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
         b = &rest[len..];
     }
     Ok(out)
+}
+
+fn spaces_bytes(spaces: &BTreeSet<SpaceId>) -> Vec<u8> {
+    spaces.iter().flat_map(|s| *s.as_bytes()).collect()
+}
+
+fn spaces_from(b: &[u8]) -> Result<BTreeSet<SpaceId>, KeysError> {
+    let (chunks, rest) = b.as_chunks::<16>();
+    if !rest.is_empty() {
+        return Err(KeysError::Crypto(CryptoError::Malformed("pending starts")));
+    }
+    Ok(chunks.iter().map(|c| SpaceId::from_bytes(*c)).collect())
 }
 
 fn epoch_ctx(space: SpaceId, epoch: u32) -> Vec<u8> {
@@ -283,6 +298,9 @@ impl StoreKeyring {
         }
         if let Some(b) = store.keyring_secret(RESETS)? {
             st.resets = parked_from(&b)?;
+        }
+        if let Some(b) = store.keyring_secret(STARTS)? {
+            st.starts = spaces_from(&b)?;
         }
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
@@ -749,6 +767,48 @@ impl StoreKeyring {
             s.private.insert(space);
         });
         Ok(())
+    }
+
+    /// Opens `space` as private on this device: marks it private ([`Self::mark_private`]), so writes wait for a key
+    /// and never go out plain, and keeps a pending start of its key log until the log reaches this device
+    /// ([`Self::pending_starts`]). Both are stored, so a restart before the first connection resumes it. Calling it
+    /// again changes nothing.
+    pub fn open_private(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
+        self.mark_private(store, space)?;
+        let mut starts = self.read(|s| s.starts.clone()).unwrap_or_default();
+        if starts.insert(space) {
+            store.set_keyring_secret(STARTS, &spaces_bytes(&starts))?;
+            self.write(|s| s.starts = starts);
+        }
+        Ok(())
+    }
+
+    /// The spaces opened private here ([`Self::open_private`]) that are still waiting for their key log, and
+    /// whether this device has the log now. Once it has, [`Self::drop_start`]; until then an admin's device posts
+    /// [`Self::create_events`] when the server lists the space as private.
+    pub fn pending_starts(&self) -> Vec<(SpaceId, bool)> {
+        self.read(|s| s.starts.iter().map(|space| (*space, s.logs.contains_key(space))).collect()).unwrap_or_default()
+    }
+
+    /// Forgets the pending start of `space` (its key log reached this device).
+    pub fn drop_start(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
+        let mut starts = self.read(|s| s.starts.clone()).unwrap_or_default();
+        if starts.remove(&space) {
+            store.set_keyring_secret(STARTS, &spaces_bytes(&starts))?;
+            self.write(|s| s.starts = starts);
+        }
+        Ok(())
+    }
+
+    /// Whether `space` waits for its key log on this device ([`Self::open_private`]).
+    pub fn start_pending(&self, space: SpaceId) -> bool {
+        self.read(|s| s.starts.contains(&space)).unwrap_or(false)
+    }
+
+    /// Whether this device holds a key of any epoch of `space` (it has been private here since its first key, even
+    /// while a rotation it waits for keeps it from sealing).
+    pub fn holds_any_key(&self, space: SpaceId) -> bool {
+        self.read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some()).unwrap_or(false)
     }
 
     /// Spaces this account is a member of where this device's certificate hasn't come back yet: send
@@ -1372,6 +1432,42 @@ mod tests {
             k.receive(store, space, Seq(seq), e).unwrap();
         }
         seq
+    }
+
+    #[test]
+    fn a_space_opened_private_stays_pending_across_a_restart_until_its_log_arrives() {
+        let (mut s1, mut s2) = (store(), store());
+        let alice = Arc::new(AccountKeys::generate().unwrap());
+        let (space, other) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        assert!(!d1.is_private(space) && d1.pending_starts().is_empty());
+        d1.open_private(&mut s1, space).unwrap();
+        d1.open_private(&mut s1, space).unwrap();
+        d1.open_private(&mut s1, other).unwrap();
+        assert!(d1.is_private(space) && d1.current(space).is_none(), "writes wait for a key, never go out plain");
+        assert_eq!(d1.pending_starts(), [(space, false), (other, false)], "once each, however often it's opened");
+
+        // A restart before the first connection: still private, still pending.
+        drop(d1);
+        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        assert!(d1.is_private(space) && d1.start_pending(space));
+        assert_eq!(d1.pending_starts(), [(space, false), (other, false)]);
+
+        // Another device of the account started the log: it arrives here, and the start is done.
+        let d2 = StoreKeyring::open(&mut s2, alice.clone()).unwrap();
+        let events = d2.create_events(space, 1).unwrap();
+        feed(&d1, &mut s1, space, &events, 0);
+        assert!(d1.holds_any_key(space) && d1.current(space).is_some());
+        assert_eq!(d1.pending_starts(), [(space, true), (other, false)]);
+        d1.drop_start(&mut s1, space).unwrap();
+        assert_eq!(d1.pending_starts(), [(other, false)]);
+        assert!(!d1.holds_any_key(other));
+
+        // Stored: a restart keeps only what is still pending.
+        drop(d1);
+        let d1 = StoreKeyring::open(&mut s1, alice).unwrap();
+        assert_eq!(d1.pending_starts(), [(other, false)]);
+        assert!(d1.is_private(other) && !d1.start_pending(space));
     }
 
     #[test]

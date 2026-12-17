@@ -251,6 +251,15 @@ final class TeisyncTests: XCTestCase {
         let space = newSpace()
         let hasKey = try await client.hasKey(space: space)
         XCTAssertFalse(hasKey)
+        // A space never opened private here; opening one needs the server, which starts its key log.
+        let state = try await client.privateState(space: space)
+        XCTAssertEqual(state, .notOpened)
+        do {
+            try await client.openPrivateSpace(space)
+            XCTFail("opening a private space needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         let members = try await client.members(space: space)
         XCTAssertTrue(members.isEmpty)
         // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.

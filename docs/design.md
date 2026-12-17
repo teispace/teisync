@@ -692,6 +692,16 @@ signed.
   explain triggers `PullKeys`. Accounts publish a signed **card** (AIK + ABK) when they register a device, and
   members look cards up by account (`GET /v1/accounts/{id}/card`). Any signed-in account can create a private
   space (`POST /v1/spaces`) as its first admin; the admin API can still create one for an app's backend.
+- **Opening a space the server made private** (#139, `Client::open_private_space`): a personal space with
+  `[personal_space] mode = "private"`, or a private space the admin API made with this account as admin, has no key
+  log until a device starts it. The call marks the space private on the device, so writes made before the first
+  connection wait sealed instead of going up plain, and stores a pending start beside the space's keyring state,
+  resumed on every open. The device's key task posts the log's first events once a handshake lists the space as
+  private with this account as admin; a `409` means another device of the account started it first, and its log
+  comes on the sync connection. A space's mode stays fixed: the call never migrates a readable space or re-seals
+  what was written plain, and refuses one the device already knows is readable (apps copy records into a new
+  private space themselves). `Client::private_state` is the progress, a query: not opened, waiting, private, or
+  failed (the server keeps the space readable; the account isn't its admin and no log exists).
 - **On the device** the keyring lives in the local database: epoch keys and device seeds sealed under the AVK, the
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
@@ -1675,4 +1685,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.3: start fresh: `PUT /v1/account/reset` re-pins on the sign-in alone (recorded unsigned), drops every device and recovery wrap, and puts a `ResetNotice` in each private space; members show it and an admin re-adds the card; an earlier identity still maps to its account | Every device and the recovery code lost: the account needs a new root key without the old one (#151) |
 | 2026-12-17 | §8.1, §9b: the admin API appends a chunk to a series (`POST /v1/admin/spaces/{space}/series/{collection}/{parent}`), numbered after the series' last, as the server; readable and server spaces; audited as `series.append` | An app's backend seeds tracks for demo and review accounts; private spaces are seeded on the device (#122) |
 | 2026-12-17 | §8b: the store is keyed on open: `Store::open_keyed`, `Config::store_key`, `OpenRequest.store_key` (11), Swift and Kotlin `storeKey`; fails closed without a codec | Apps keep the store encrypted at rest without a SQLite auto extension (#217) |
+| 2026-12-17 | §7.3: `Client::open_private_space` starts the key log of a space the server already made private (a private personal space), resumed across restarts; `Client::private_state` reports its progress; no mode migration | Apps write into a private personal space before the first connection (#139) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

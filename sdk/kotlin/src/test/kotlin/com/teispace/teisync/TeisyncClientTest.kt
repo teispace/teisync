@@ -384,6 +384,14 @@ class TeisyncClientTest {
             val space = newSpace()
             assertFalse(client.hasKey(space))
             assertTrue(client.members(space).isEmpty())
+            // A space never opened private here; opening one needs the server, which starts its key log.
+            assertEquals(PrivateState.PRIVATE_STATE_NOT_OPENED, client.privateState(space))
+            try {
+                client.openPrivateSpace(space)
+                fail("opening a private space needs apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
             // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
             try {
                 client.sealForSpace(space, "test/v1/alert", ByteString.EMPTY, ByteString.copyFromUtf8("x"))
