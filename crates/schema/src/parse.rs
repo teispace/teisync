@@ -11,6 +11,7 @@ use teisync_foundation::Value;
 use crate::model::{
     Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
 };
+use crate::protect::{self, FieldClass, ServerEncrypt};
 use crate::rules::{DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
 
 /// Why a schema was refused. Every message names the collection and field.
@@ -101,6 +102,8 @@ struct RawCollection {
     on_delete: Option<String>,
     #[serde(default = "default_sync")]
     sync: bool,
+    #[serde(default)]
+    subject: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +126,10 @@ struct RawField {
     retired: bool,
     #[serde(default)]
     franking: bool,
+    #[serde(default)]
+    class: Option<FieldClass>,
+    #[serde(default)]
+    server_encrypt: Option<ServerEncrypt>,
 }
 
 fn default_sync() -> bool {
@@ -155,6 +162,19 @@ fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Fi
         return Err(bad(format!("collection `{name}`: only table collections have a franking field")));
     }
     Ok(())
+}
+
+/// The field a collection's `subject` names: a live one.
+fn subject_of(
+    coll: &str,
+    rc: &RawCollection,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Option<FieldTag>, SchemaError> {
+    let Some(name) = &rc.subject else { return Ok(None) };
+    match fields.get(name) {
+        Some(f) if !f.retired => Ok(Some(f.tag)),
+        _ => Err(bad(format!("collection `{coll}`: subject: no live field `{name}`"))),
+    }
 }
 
 /// An append collection's parent (`parent`, `on_delete`): a table collection of the same schema.
@@ -257,23 +277,24 @@ impl Schema {
                     }
                 }
             }
-            collections.insert(
-                name.clone(),
-                Collection {
-                    name: name.clone(),
-                    id: CollectionId(rc.id),
-                    kind,
-                    load,
-                    privacy,
-                    write: rc.write.clone(),
-                    retention_days: rc.retention_days,
-                    delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
-                    fields,
-                    indexes: rc.indexes.clone(),
-                    parent,
-                    sync: rc.sync,
-                },
-            );
+            let subject = subject_of(name, rc, &fields)?;
+            let collection = Collection {
+                name: name.clone(),
+                id: CollectionId(rc.id),
+                kind,
+                load,
+                privacy,
+                write: rc.write.clone(),
+                retention_days: rc.retention_days,
+                delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
+                fields,
+                indexes: rc.indexes.clone(),
+                parent,
+                sync: rc.sync,
+                subject,
+            };
+            protect::check(&collection)?;
+            collections.insert(name.clone(), collection);
         }
         let mut channels = BTreeMap::new();
         for (name, rc) in &raw.channels {
@@ -385,9 +406,7 @@ fn validate_stream(
     if rs.filters.len() > STREAM_MAX_PARTS || rs.by.len() > STREAM_MAX_PARTS {
         return Err(at(format!("at most {STREAM_MAX_PARTS} filters and {STREAM_MAX_PARTS} keys")));
     }
-    let field = |f: &str| -> Result<&Field, SchemaError> {
-        coll.fields.get(f).filter(|f| !f.retired).ok_or_else(|| at(format!("no live field `{f}` in `{}`", coll.name)))
-    };
+    let field = |f: &str| stream_field(coll, f).map_err(&at);
     let mut filters = Vec::new();
     for (fname, spec) in &rs.filters {
         let f = field(fname)?;
@@ -462,6 +481,17 @@ fn validate_stream(
     };
     let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
     Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
+}
+
+/// A field a stream selects by: a live one whose values the server's database holds in clear.
+fn stream_field<'a>(coll: &'a Collection, name: &str) -> Result<&'a Field, String> {
+    match coll.fields.get(name) {
+        Some(f) if f.server_encrypt.is_some() => {
+            Err(format!("field `{name}` is encrypted on the server, which can't select by it"))
+        }
+        Some(f) if !f.retired => Ok(f),
+        _ => Err(format!("no live field `{name}` in `{}`", coll.name)),
+    }
 }
 
 /// A stream's `since`: an i64 field (Unix ms) and a window of 1–36500 days.
@@ -546,6 +576,8 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         variants: rf.variants.clone(),
         retired: rf.retired,
         franking: rf.franking,
+        class: rf.class,
+        server_encrypt: rf.server_encrypt,
     })
 }
 

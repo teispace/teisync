@@ -21,7 +21,8 @@
 //! (`member`: account, role, state; `by`: the acting account, when one acted; `cause`), `space.created`,
 //! `space.deleted` (`cause`: `admin`, `member` or `account.erased`; `by`),
 //! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
-//! spaces, only for collections the feed lists in `values`, never for collections marked private.
+//! spaces, only for collections the feed lists in `values`, never for collections marked private. Sensitive, secret and
+//! server-encrypted fields (design §5.1) are left out and named in `fields_withheld`: the outbox keeps events in clear.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -331,8 +332,15 @@ struct Draft<'a> {
     actor: Actor,
     collection: Option<String>,
     extra: Map<String, Json>,
-    /// The fields, when some feed wants them: (collection's privacy allows it, the values).
-    values: Option<Json>,
+    /// The fields, when some feed wants them and the collection's privacy allows it.
+    values: Option<Values>,
+}
+
+/// The field values an event carries.
+struct Values {
+    fields: Json,
+    /// Fields left out because of their class or encryption ([`teisync_schema::Field::may_emit`]).
+    withheld: Vec<String>,
 }
 
 /// The feeds this server writes events for, and the turning of what happened into their outbox rows.
@@ -467,11 +475,14 @@ impl Events {
             o.insert(k.clone(), v.clone());
         }
         if with_values && let Some(values) = &d.values {
-            let size = serde_json::to_vec(values).map_or(usize::MAX, |v| v.len());
+            let size = serde_json::to_vec(&values.fields).map_or(usize::MAX, |v| v.len());
             if size <= self.limits.max_values_bytes {
-                o.insert("fields".into(), values.clone());
+                o.insert("fields".into(), values.fields.clone());
             } else {
                 o.insert("fields_omitted".into(), true.into());
+            }
+            if !values.withheld.is_empty() {
+                o.insert("fields_withheld".into(), values.withheld.clone().into());
             }
         }
         // Serialising a map of JSON values can't fail.
@@ -546,7 +557,9 @@ impl Events {
                             Err(_) => extra.insert("key_hex".into(), hex(key).into()),
                         };
                         let readable = coll.is_some_and(|c| c.privacy != Privacy::Private);
-                        let values = value.filter(|_| readable).map(|v| json!({ "value": value_json(v) }));
+                        let values = value
+                            .filter(|_| readable)
+                            .map(|v| Values { fields: json!({ "value": value_json(v) }), withheld: Vec::new() });
                         (if value.is_some() { "entry.changed" } else { "entry.deleted" }, values)
                     }
                 };
@@ -793,17 +806,15 @@ fn touched(ops: &[Op]) -> Vec<Target<'_>> {
     out
 }
 
-/// A record's live fields by name, from the commit's materialised records.
-fn record_values(schema: Option<&Schema>, records: &[RecordUpsert], key: RecordKey) -> Option<Json> {
+/// A record's live fields by name, from the commit's materialised records, without the ones that events may not carry.
+fn record_values(schema: Option<&Schema>, records: &[RecordUpsert], key: RecordKey) -> Option<Values> {
     let coll = schema?.by_id(key.coll)?;
     let row = records.iter().find(|r| r.key == key)?;
     let rec: Record = postcard::from_bytes(&row.body).ok()?;
-    let fields: Map<String, Json> = coll
-        .live_fields()
-        .into_iter()
-        .map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v))))
-        .collect();
-    Some(Json::Object(fields))
+    let (emitted, withheld): (Vec<_>, Vec<_>) = coll.live_fields().into_iter().partition(|f| f.may_emit());
+    let fields: Map<String, Json> =
+        emitted.into_iter().map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v)))).collect();
+    Some(Values { fields: Json::Object(fields), withheld: withheld.into_iter().map(|f| f.name.clone()).collect() })
 }
 
 /// An outbox event as delivered: its payload with `seq` (and `pos`, for pulls) added.

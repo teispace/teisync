@@ -12,6 +12,7 @@ name = "teisync-codegen"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 teisync-merge.workspace = true
 teisync-schema.workspace = true
 thiserror.workspace = true

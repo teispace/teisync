@@ -211,6 +211,9 @@ enum Verdict {
 
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
+    ///
+    /// It doesn't seal `server_encrypt` fields yet (design §5.1): don't serve a schema that has any
+    /// ([`Schema::server_encrypts`]), or their values are stored in clear.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),

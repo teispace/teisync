@@ -67,7 +67,8 @@ fn sorted(schema: &teisync_schema::Schema) -> Vec<&Collection> {
 
 impl Store {
     /// Writes every record, append chunk, kv entry and series chunk of `space` this device holds as JSON lines
-    /// (records in Trash too; expired kv entries not). `file` writes each file reference.
+    /// (records in Trash too; expired kv entries not). `file` writes each file reference. Secret fields
+    /// (`class = "c4"`) are left out.
     pub fn export_lines(
         &self,
         space: SpaceId,
@@ -84,7 +85,10 @@ impl Store {
                             let fields: Map<String, Json> = row
                                 .fields
                                 .iter()
-                                .filter_map(|(k, v)| Some((k.clone(), field_json(&c.fields.get(k)?.ty, v, file))))
+                                .filter_map(|(k, v)| {
+                                    let f = c.fields.get(k).filter(|f| f.may_export())?;
+                                    Some((k.clone(), field_json(&f.ty, v, file)))
+                                })
                                 .collect();
                             line(
                                 out,

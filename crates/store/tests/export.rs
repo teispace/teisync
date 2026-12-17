@@ -163,3 +163,16 @@ fn an_import_skips_what_the_schema_lacks_and_refuses_bad_lines() {
     let err = s.import_lines(synced, &mut lines.as_bytes(), &mut file_in).unwrap_err();
     assert!(matches!(err, StoreError::Invalid(_)), "{err}");
 }
+
+#[test]
+fn secret_fields_stay_out_of_an_export() {
+    let mut s = device(
+        "version = 1\n[collections.door]\nid = 1\n[collections.door.fields]\n\
+         name = { tag = 1, type = \"text\", class = \"c3\" }\ncode = { tag = 2, type = \"text\", class = \"c4\" }",
+    );
+    let space = SpaceId::new_v7(1);
+    s.write(space, |w| w.create("door", [("name", "garage".into()), ("code", "4821".into())])).unwrap();
+    let (lines, n) = export(&s, space);
+    assert_eq!(n.records, 1);
+    assert!(lines.contains("garage") && !lines.contains("code") && !lines.contains("4821"), "{lines}");
+}
