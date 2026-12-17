@@ -2398,6 +2398,29 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        // Before every key: no tenant, the first scope code, generation 0.
+        let after =
+            after.unwrap_or(FieldKeyName { tenant: TenantId::nil(), scope: FieldKeyScope::Check, generation: 0 });
+        let (kind, scope) = after.scope.to_parts();
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT {} FROM field_keys
+                 WHERE shredded_ms <> 0 AND (tenant_id, scope_kind, scope_id, generation) > (?1, ?2, ?3, ?4)
+                 ORDER BY tenant_id, scope_kind, scope_id, generation LIMIT ?5",
+                row::FIELD_KEY_NAME_COLUMNS
+            );
+            let mut stmt = conn.prepare_cached(&sql).db()?;
+            let from = params![after.tenant.as_bytes(), kind, scope, after.generation, limit];
+            all(&mut stmt, from, |r| row::field_key_name(r))
+        })
+        .await
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn

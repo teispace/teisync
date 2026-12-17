@@ -1120,7 +1120,8 @@ the key, when it was made, when it was destroyed). `field_key_put` adds a genera
 scope's, and `field_keys_shred` marks them destroyed and forgets what opened them; a scope that had no key gets a
 destroyed first generation, so a server about to make one loses. Rows are never deleted, not with the space or the
 account either: they are the record that a key is gone. A restored backup may say a destroyed key is in use; the key
-service then says it isn't.
+service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
+the one that was restored.
 
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
@@ -1931,5 +1932,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
-| 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
+| 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

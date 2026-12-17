@@ -2388,6 +2388,31 @@ impl SyncStore for PgStore {
         rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
     }
 
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        // Before every key: no tenant, the first scope code, generation 0.
+        let after =
+            after.unwrap_or(FieldKeyName { tenant: TenantId::nil(), scope: FieldKeyScope::Check, generation: 0 });
+        let (kind, scope) = after.scope.to_parts();
+        let client = self.client().await?;
+        let sql = format!(
+            "SELECT {} FROM field_keys
+             WHERE shredded_ms <> 0 AND (tenant_id, scope_kind, scope_id, generation) > ($1, $2, $3, $4)
+             ORDER BY tenant_id, scope_kind, scope_id, generation LIMIT $5",
+            row::FIELD_KEY_NAME_COLUMNS
+        );
+        let stmt = client.prepare_cached(&sql).await.pg()?;
+        let (kind, generation) = (i16::from(kind), i64::from(after.generation));
+        let rows = client
+            .query(&stmt, &[&&after.tenant.as_bytes()[..], &kind, &&scope[..], &generation, &i64::from(limit)])
+            .await
+            .pg()?;
+        rows.iter().map(row::field_key_name).collect()
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         let client = self.client().await?;
         let stmt = client

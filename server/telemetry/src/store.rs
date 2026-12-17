@@ -663,6 +663,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("field_keys_shred", self.0.field_keys_shred(t, scope, now_ms)).await
     }
 
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        timed("field_keys_shredded", self.0.field_keys_shredded(after, limit)).await
+    }
+
     async fn audit_append(&self, entry: AuditEntry) -> Result<u64, StoreError> {
         timed("audit_append", self.0.audit_append(entry)).await
     }
