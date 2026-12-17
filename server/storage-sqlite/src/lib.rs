@@ -22,10 +22,11 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit,
+    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
+    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    outbox_error, plan_commit, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -197,6 +198,29 @@ where
         Ok((g, r)) => (Some(g), r),
         Err(e) => (None, Err(StoreError::backend(ErrorKind::Internal, e))),
     }
+}
+
+/// The database's size: its pages, and each sized table's rows (counted) and pages with its indexes' (from the
+/// `dbstat` table).
+fn sqlite_size(conn: &Connection) -> Result<StorageSize, StoreError> {
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).db()?;
+    let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).db()?;
+    let mut names =
+        conn.prepare("SELECT name FROM sqlite_schema WHERE tbl_name = ?1 AND type IN ('table', 'index')").db()?;
+    let mut pgsize =
+        conn.prepare("SELECT coalesce(sum(pgsize), 0) FROM dbstat WHERE name = ?1 AND aggregate = TRUE").db()?;
+    let mut rows = Vec::with_capacity(SIZED_TABLES.len());
+    for table in SIZED_TABLES {
+        // The table names are constants, never input.
+        let n: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).db()?;
+        let mut bytes = 0u64;
+        for name in all(&mut names, [table], |r| r.text(0))? {
+            let b: i64 = pgsize.query_row([name], |r| r.get(0)).db()?;
+            bytes += b.max(0) as u64;
+        }
+        rows.push((table.to_owned(), n.max(0) as u64, bytes));
+    }
+    Ok(storage_size((page_size.max(0) as u64).saturating_mul(pages.max(0) as u64), rows))
 }
 
 async fn call<T, F>(conn: &Shared, f: F) -> Result<T, StoreError>
@@ -2883,6 +2907,18 @@ impl SyncStore for SqliteStore {
         })
         .await?;
         Ok(teisync_storage::feed_stats(rows.into_iter().map(|(f, st, n, oldest)| (f, st, n as u64, oldest))))
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        // Counting reads the tables, so it runs on a connection of its own: the shared reader stays free for sync.
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).db()?;
+            conn.busy_timeout(std::time::Duration::from_secs(5)).db()?;
+            sqlite_size(&conn)
+        })
+        .await
+        .map_err(|e| StoreError::backend(ErrorKind::Internal, e))?
     }
 
     async fn series_chunks(

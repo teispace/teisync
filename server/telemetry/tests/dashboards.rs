@@ -36,6 +36,7 @@ fn families() -> BTreeSet<String> {
     m.events_acked("test", 1);
     m.events_dead_lettered("test", 1);
     m.events_dropped("test", 1);
+    m.storage_size(&teisync_storage::storage_size(1, [("changes".to_owned(), 1, 1)]));
     m.encode()
         .lines()
         .filter_map(|l| l.strip_prefix("# TYPE "))

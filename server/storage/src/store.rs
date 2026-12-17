@@ -16,8 +16,8 @@ use crate::types::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StoreCaps,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize,
+    StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -957,6 +957,11 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// How many events each feed holds, by state (feeds that hold none are left out).
     fn outbox_stats(&self) -> impl Future<Output = Result<Vec<FeedStats>, StoreError>> + Send;
+
+    /// How big the database is: its bytes on disk and each of the [`SIZED_TABLES`](crate::SIZED_TABLES)' rows and
+    /// bytes, for the storage-growth metrics. Cheap enough to ask for every few minutes: Postgres and MySQL answer
+    /// from their catalogs and statistics (row counts are estimates there), SQLite counts.
+    fn storage_size(&self) -> impl Future<Output = Result<StorageSize, StoreError>> + Send;
 
     /// One page of a sync rule's bucket (design §6.3): its rows after `read.after` in `(seq, coll, rec)` order, each
     /// with the record's state while it is in the bucket. The head and floor are read before the rows, in the

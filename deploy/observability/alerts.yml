@@ -71,3 +71,15 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Bus deliveries are lost to lag: devices catch up from the log, slower"
+
+      # With retention on, a change log settles at about the history window's worth of writes; doubling in a week
+      # past 1 GB means writes grew, or retention isn't keeping up (see TeisyncRetentionFailing).
+      - alert: TeisyncChangeLogGrowing
+        expr: |
+          max(teisync_storage_table_bytes{table="changes"}) > 1e9
+            and max(teisync_storage_table_bytes{table="changes"})
+              > 2 * max(teisync_storage_table_bytes{table="changes"} offset 7d)
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The change log doubled in a week, past 1 GB"

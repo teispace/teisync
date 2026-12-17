@@ -217,7 +217,10 @@ pub(crate) struct Worker<S> {
 
 /// A post that didn't go through.
 struct Failure {
+    /// Why, as kept with the events (the admin API shows it): with the start of the receiver's reply.
     error: String,
+    /// Why, as logged: never the receiver's reply, which may echo the events' values back.
+    logged: String,
     /// The receiver's `Retry-After`, in seconds.
     retry_after: Option<Duration>,
 }
@@ -395,7 +398,7 @@ impl<S: SyncStore> Worker<S> {
                     failures = failures.saturating_add(1);
                     self.failed(&id, &leased, &f).await;
                     let pause = backoff(failures, self.s.max_backoff).max(f.retry_after.unwrap_or_default());
-                    info!(feed = id.0, error = f.error, pause_ms = pause.as_millis() as u64, "webhook post failed");
+                    info!(feed = id.0, error = f.logged, pause_ms = pause.as_millis() as u64, "webhook post failed");
                     tokio::time::sleep(pause.min(self.s.max_backoff)).await;
                 }
             }
@@ -421,7 +424,7 @@ impl<S: SyncStore> Worker<S> {
             match self.store.outbox_fail(id, &dead, None, &f.error, now).await {
                 Ok(_) => {
                     metrics().events_dead_lettered(&id.0, dead.len());
-                    warn!(feed = id.0, events = dead.len(), error = f.error, "events ran out of attempts");
+                    warn!(feed = id.0, events = dead.len(), error = f.logged, "events ran out of attempts");
                 }
                 Err(e) => warn!(feed = id.0, "giving up on events: {e}"),
             }
@@ -430,7 +433,7 @@ impl<S: SyncStore> Worker<S> {
 
     /// One signed post of `events` to the feed's URL.
     async fn post(&self, feed: &Feed, events: &[OutboxEvent]) -> Result<(), Failure> {
-        let fail = |error: String| Failure { error, retry_after: None };
+        let fail = |error: String| Failure { logged: error.clone(), error, retry_after: None };
         let (Some(url), Some(secret)) = (&feed.spec.url, &feed.spec.secret) else {
             return Err(fail("the feed has no url or secret".into()));
         };
@@ -468,7 +471,7 @@ impl<S: SyncStore> Worker<S> {
                     .map(Duration::from_secs);
                 let text = r.text().await.unwrap_or_default();
                 let text: String = text.chars().take(300).collect();
-                Err(Failure { error: format!("HTTP {status}: {text}"), retry_after })
+                Err(Failure { error: format!("HTTP {status}: {text}"), logged: format!("HTTP {status}"), retry_after })
             }
             Err(e) => {
                 // The cause chain names what went wrong (refused, timed out, a TLS failure); never the URL.
