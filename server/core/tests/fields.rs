@@ -352,6 +352,14 @@ async fn nothing_encrypted_is_stored_in_clear_and_every_reader_gets_it() {
     let Incoming::Rows { records, .. } = &rows.msgs[0] else { panic!("{rows:?}") };
     assert_eq!(records, &vec![got.clone()]);
 
+    let info = w.server.store().space(w.tenant, w.space).await.unwrap().unwrap();
+    let mut export = w.server.export_lines(w.tenant, info).unwrap();
+    let mut lines = Vec::new();
+    while let Some(page) = export.next(&mut |_| serde_json::Value::Null).await.unwrap() {
+        lines.extend(page);
+    }
+    assert!(holds(&lines, "BIRTH-1990-04-01") && holds(&lines, "PLACE-Pokhara"), "a person's copy is readable");
+
     // A window names a record by the fingerprint of what the device holds, not of what is stored.
     w.server.publish_window(w.tenant, "top", "", w.space, &[RecordKey { coll: PROFILE, rec }]).await.unwrap();
     let none = Have::default();

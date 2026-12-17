@@ -14,6 +14,7 @@ s3 = ["dep:object_store", "object_store/aws"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio", "query"] }
+bytes.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 object_store = { workspace = true, optional = true }
