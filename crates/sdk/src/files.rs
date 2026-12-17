@@ -826,11 +826,10 @@ impl Files {
 /// The ids of the files that the records, kv entries and append chunks of `space` hold on this device.
 pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16]>, StoreError> {
     let mut ids = BTreeSet::new();
-    store.export_lines(space, &mut std::io::sink(), &mut |b| {
+    store.file_refs(space, &mut |b| {
         if let Ok(r) = BlobRef::from_bytes(b) {
             ids.insert(*r.blob_id.as_bytes());
         }
-        serde_json::Value::Null
     })?;
     Ok(ids)
 }

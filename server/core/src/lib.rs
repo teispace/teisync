@@ -21,6 +21,7 @@
 //! Not yet: re-running named mutations on the server, quotas and rates.
 
 mod access;
+mod contacts;
 mod devices;
 mod error;
 pub mod events;
@@ -48,6 +49,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
+pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
@@ -213,6 +215,9 @@ enum Verdict {
 
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
+    ///
+    /// It doesn't seal `server_encrypt` fields yet (design §5.1): don't serve a schema that has any
+    /// ([`Schema::server_encrypts`]), or their values are stored in clear.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
@@ -965,7 +970,7 @@ impl<S: SyncStore> Server<S> {
             accounts,
             class: req.class,
             collapse_key: req.collapse_key,
-            sealed: json::hex(&req.sealed),
+            sealed: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &req.sealed),
             disclosed: req.disclosed,
             created_ms: now_ms,
             done: Vec::new(),

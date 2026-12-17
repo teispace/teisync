@@ -8,10 +8,10 @@ use teisync_foundation::{
 };
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
     SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StoreCaps,
     StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
 };
@@ -581,6 +581,33 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
         timed("account_identity", self.0.account_identity(t, a)).await
+    }
+
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        timed("ask_create", self.0.ask_create(t, ask, max_open, now_ms)).await
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        timed("asks", self.0.asks(t, a, now_ms)).await
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        timed("ask", self.0.ask(t, id, now_ms)).await
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("ask_step", self.0.ask_step(t, id, step, value, now_ms)).await
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("ask_delete", self.0.ask_delete(t, id)).await
     }
 
     async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {

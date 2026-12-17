@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
+use crate::protect::{FieldClass, ServerEncrypt};
 use crate::rules::{DEFAULT_WRITE_ROLES, SpaceKind, Stream, SyncMode};
 use crate::visibility::{Visibility, Visible};
 
@@ -198,8 +199,15 @@ pub struct Field {
     /// Bytes fields: holds the message franking commitment (design §7.6). In a private space, a change that
     /// writes it carries the record and the commitment in its sealed header, for the server to tag.
     pub franking: bool,
+    /// How sensitive its values are (design §5.1); `None` when the schema doesn't say.
+    pub class: Option<FieldClass>,
+    /// The key the server seals its values with in readable and server spaces; `None` keeps them plain there.
+    pub server_encrypt: Option<ServerEncrypt>,
     /// Who may read its values, within those who see the record (design §6.3.2).
     pub visibility: Visibility,
+    /// Device-only (`local = true`): written and read like any field, never uploaded, and kept on this device
+    /// across merges (in a side table).
+    pub local: bool,
 }
 
 /// One collection.
@@ -234,6 +242,9 @@ pub struct Collection {
     /// Whether its data syncs (the default). `sync = false` keeps it on the device: its writes never enter the
     /// outbox and no server ever sees them (device settings, peripheral ids, captures).
     pub sync: bool,
+    /// The field that says whose data a record is (an account, or any id the app gives a person): the key of
+    /// `server_encrypt = "subject_key"` fields. Immutable.
+    pub subject: Option<FieldTag>,
 }
 
 /// The owner of an append collection's series.

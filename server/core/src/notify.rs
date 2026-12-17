@@ -83,7 +83,7 @@ pub struct Notice {
     /// Replaces earlier notifications with the same key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse_key: Option<String>,
-    /// The sealed payload, hex.
+    /// The sealed payload, base64 (standard, padded): what every push carries.
     pub sealed: String,
     /// Plaintext fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -21,12 +21,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
-    session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
+    SHARE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0017_identity_changes_by_old.sql"),
     include_str!("migrations/0018_records_expired.sql"),
     include_str!("migrations/0019_share_links.sql"),
+    include_str!("migrations/0020_contact_asks.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1572,6 +1573,117 @@ impl SyncStore for MyStore {
         )
         .await
         .my()?;
+        Ok(c.affected_rows() == 1)
+    }
+
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ob) = (b(t.as_bytes()), b(ask.owner.as_bytes()));
+        // The owner's row in account_identities orders concurrent asks of one account.
+        tx.exec_drop(
+            "SELECT 1 FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+            (tb.clone(), ob.clone()),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            "DELETE FROM contact_asks WHERE tenant_id = ? AND account_id = ? AND expires_ms <= ?",
+            (tb.clone(), ob.clone(), int(now_ms)),
+        )
+        .await
+        .my()?;
+        let open: Option<i64> = tx
+            .exec_first(
+                "SELECT COUNT(*) FROM contact_asks WHERE tenant_id = ? AND account_id = ?",
+                (tb.clone(), ob.clone()),
+            )
+            .await
+            .my()?;
+        if open.unwrap_or(0) >= i64::from(max_open) {
+            tx.rollback().await.my()?;
+            return Ok(false);
+        }
+        let l = &ask.link;
+        tx.exec_drop(
+            "INSERT IGNORE INTO contact_asks
+             (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                tb,
+                b(&l.id),
+                ob,
+                b(ask.contact.as_bytes()),
+                b(&l.public),
+                b(&l.commitment),
+                int(l.created_ms),
+                int(l.expires_ms),
+            ),
+        )
+        .await
+        .my()?;
+        let n = tx.affected_rows();
+        tx.commit().await.my()?;
+        Ok(n == 1)
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks
+                     WHERE tenant_id = ? AND (account_id = ? OR contact_id = ?) AND expires_ms > ?
+                     ORDER BY created_ms, link_id"
+                ),
+                (b(t.as_bytes()), b(a.as_bytes()), b(a.as_bytes()), int(now_ms)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::contact_ask).collect()
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(
+                format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks WHERE tenant_id = ? AND link_id = ? AND expires_ms > ?"
+                ),
+                (b(t.as_bytes()), b(&id), int(now_ms)),
+            )
+            .await
+            .my()?;
+        row.as_ref().map(row::contact_ask).transpose()
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            format!(
+                "UPDATE contact_asks SET {col} = ?
+                 WHERE tenant_id = ? AND link_id = ? AND expires_ms > ? AND {col} IS NULL{after}"
+            ),
+            (b(&value), b(t.as_bytes()), b(&id), int(now_ms)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() == 1)
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop("DELETE FROM contact_asks WHERE tenant_id = ? AND link_id = ?", (b(t.as_bytes()), b(&id)))
+            .await
+            .my()?;
         Ok(c.affected_rows() == 1)
     }
 

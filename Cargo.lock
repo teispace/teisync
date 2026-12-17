@@ -3794,6 +3794,7 @@ dependencies = [
 name = "teisync-codegen"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "teisync-merge",
  "teisync-schema",
  "thiserror",
@@ -3818,6 +3819,17 @@ dependencies = [
  "thiserror",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "teisync-fieldkeys"
+version = "0.1.0"
+dependencies = [
+ "teisync-crypto",
+ "teisync-foundation",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3852,6 +3864,7 @@ dependencies = [
  "teisync-bus",
  "teisync-client",
  "teisync-foundation",
+ "teisync-merge",
  "teisync-proto",
  "teisync-schema",
  "teisync-server-core",
@@ -3972,6 +3985,7 @@ dependencies = [
 name = "teisync-server-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "postcard",
  "serde",
  "serde_json",
