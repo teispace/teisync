@@ -1611,27 +1611,7 @@ impl Sim {
             }
         }
         self.report.board_held = held;
-        // Visibility: each device holds exactly the orders its account buys, cut to its role's fields; nothing
-        // another reader may see reached it.
-        let orders = self.server_orders()?;
-        let mut held = 0;
-        for (i, d) in self.devs.iter().enumerate() {
-            if Some(i) == self.revocation.device {
-                continue;
-            }
-            let want = self.orders_want(&orders, i)?;
-            let have = held_rows(&d.store, self.board, "c_order")?;
-            held += have.len() as u64;
-            if have != want {
-                return Err(format!(
-                    "dev{i}: the board's orders differ from what it may see: {} extra, {} missing, {} stale",
-                    have.keys().filter(|k| !want.contains_key(*k)).count(),
-                    want.keys().filter(|k| !have.contains_key(*k)).count(),
-                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
-                ));
-            }
-        }
-        self.report.orders_held = held;
+        self.check_orders()?;
         // The private space: every device that holds its key agrees.
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
@@ -1739,6 +1719,31 @@ impl Sim {
             })
             .map(|(id, r)| Ok((id.clone(), postcard::to_stdvec(r).map_err(err("encode"))?)))
             .collect()
+    }
+
+    /// Visibility: each device holds exactly the orders its account buys, cut to its role's fields; nothing
+    /// another reader may see reached it.
+    fn check_orders(&mut self) -> R<()> {
+        let orders = self.server_orders()?;
+        let mut held = 0;
+        for (i, d) in self.devs.iter().enumerate() {
+            if Some(i) == self.revocation.device {
+                continue;
+            }
+            let want = self.orders_want(&orders, i)?;
+            let have = held_rows(&d.store, self.board, "c_order")?;
+            held += have.len() as u64;
+            if have != want {
+                return Err(format!(
+                    "dev{i}: the board's orders differ from what it may see: {} extra, {} missing, {} stale",
+                    have.keys().filter(|k| !want.contains_key(*k)).count(),
+                    want.keys().filter(|k| !have.contains_key(*k)).count(),
+                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                ));
+            }
+        }
+        self.report.orders_held = held;
+        Ok(())
     }
 
     /// The orders device `i` may see, as its role and account see them (live ones: a deleted order leaves).
