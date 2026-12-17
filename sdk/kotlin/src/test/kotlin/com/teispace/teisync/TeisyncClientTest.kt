@@ -397,6 +397,33 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun exportAndImportIntoALocalSpace() = test {
+        val dir = createTempDirectory("teisync-export").toFile()
+        try {
+            TeisyncClient(schema).use { client ->
+                val space = newSpace()
+                val id = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("exported"))))).getCreated(0)
+                val path = File(dir, "space.zip").path
+                val out = client.exportSpace(space, path)
+                assertEquals(1L, out.counts.records)
+                assertTrue(out.missingFilesList.isEmpty())
+                val back = client.importSpace(path)
+                assertEquals(1L, back.counts.records)
+                assertNotEquals(space, back.space)
+                assertEquals("exported", client.get(back.space, "note", id)?.fieldsMap?.get("body")?.textValue)
+                try {
+                    client.importSpace(File(dir, "nope.zip").path)
+                    fail("no such file")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_IO, e.code)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun accountsAndDerivedIds() = test {
         TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
             val card = client.accountCard()

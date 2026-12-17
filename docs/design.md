@@ -1253,6 +1253,31 @@ export class TeisyncEvents {
   - `copy_to_local(target, filter)` copies records and kv entries into a local space, each field with its stamp.
     The filter picks what is pending, some pending changes, or a whole space ("keep a copy" at sign-out).
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
+- **Export and import** (`export_space(space, path)`, `import_space(path)`; C ABI 190 and 191), the person's copy of
+  their data (GDPR, DPDP, Nepal's privacy act). An export is a zip, format `teisync-export` version 1:
+  - `data.jsonl`: one JSON line per record (`{"type":"record","collection","id","deleted","fields"}`, Trash
+    included), append chunk (`"items"`), kv entry (`"kv"`, with `key` as text or `key_bytes` when not UTF-8, and
+    `value`) and series chunk (`"series"`, with `parent`, `seq` and `points` as rows of integers), collections in id
+    order. Fields go by their schema names; values as the admin API writes them (ids as UUID text, bytes as arrays
+    of numbers, sets and lists as arrays, maps as objects, floats JSON can't hold as null). A value with no declared
+    type (an `any` field, a kv value, an append item) tags bytes as `{"$bytes": [...]}` and ids as
+    `{"$uuid": "..."}`, so they read back as they were. A file is `{"file": "files/<blob id>", "media_type", "name",
+    "size", "sha256"}`, never its key (an object is a file only with both `file` and `sha256`);
+  - `files/<blob id>`: each file's plain bytes (variants such as thumbnails are left out);
+  - `export.json`, written last: `format`, `version`, `space`, `kind`, `mode` (`private`, `readable`, `server` or
+    `local`; null when this device holds no grant for it), `schema_version`, `exported_ms`, `counts`, `files` and
+    `missing_files`.
+
+  The device exports what it holds, decrypted; files it doesn't have are downloaded and opened, and one it can't
+  get is listed rather than failing the export. The zip appears only once complete. An import reads such a zip
+  (from this device, another, or a server) into a new local space of the manifest's kind: record and append chunk
+  ids stay, values are new writes of this device (no merge state travels), series chunks are numbered again in
+  order, and files are attached in the local space. Lines, collections and fields the schema doesn't have are
+  skipped and counted; a line that doesn't fit its field's type fails the import, and the new space is deleted.
+  Later additions to the format are new keys and line types, which older readers skip.
+- **Files of a local space** are staged on the device and never queued for upload. Releasing one, or deleting the
+  space, deletes the staged copy unless an upload still waits for it (a synced space's file copied in) or another
+  local space holds it.
 - **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
   (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
   and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
@@ -1657,7 +1682,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - a separate admin listener;
     - a sync inspector that never shows private values;
     - a deletion ledger outside the main database, re-applied after a restore;
-    - device export of private data;
+    - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
     - `governor` rate limits plus a Valkey script for cluster-wide limits.
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.
   - **Later P2P:** iroh, with `device_seq` and `prev_hash` kept mandatory.
@@ -1727,4 +1752,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.3: `Client::open_private_space` starts the key log of a space the server already made private (a private personal space), resumed across restarts; `Client::private_state` reports its progress; no mode migration | Apps write into a private personal space before the first connection (#139) |
 | 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
 | 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
+| 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

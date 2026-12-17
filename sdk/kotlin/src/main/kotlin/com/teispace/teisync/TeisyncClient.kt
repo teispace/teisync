@@ -41,6 +41,8 @@ import com.teispace.teisync.proto.client.v1.OpenReply
 import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.PrivateStateReply
+import com.teispace.teisync.proto.client.v1.ExportSpaceReply
+import com.teispace.teisync.proto.client.v1.ImportSpaceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
@@ -104,6 +106,8 @@ import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
 import com.teispace.teisync.proto.client.v1.privateStateRequest
+import com.teispace.teisync.proto.client.v1.exportSpaceRequest
+import com.teispace.teisync.proto.client.v1.importSpaceRequest
 import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
@@ -185,6 +189,12 @@ public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
 
 /** How far a private space is on this device ([TeisyncClient.privateState]). */
 public typealias PrivateState = com.teispace.teisync.proto.client.v1.PrivateState
+
+/** What [TeisyncClient.exportSpace] wrote: `counts`, `files`, and `missingFilesList` (blob ids it couldn't get). */
+public typealias ExportSummary = ExportSpaceReply
+
+/** What [TeisyncClient.importSpace] read: the new local `space`, `counts`, `files` and `missingFiles`. */
+public typealias ImportSummary = ImportSpaceReply
 public typealias SpaceStatus = com.teispace.teisync.proto.client.v1.SpaceStatus
 public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
 
@@ -1110,6 +1120,28 @@ public class TeisyncClient(
      */
     public suspend fun privateState(space: ByteString): PrivateState =
         PrivateStateReply.parseFrom(call(Method.METHOD_PRIVATE_STATE, privateStateRequest { this.space = space })).state
+
+    /**
+     * Exports [space] to a zip at [path] for the person whose data it is: every record, append chunk, kv entry and
+     * series chunk this device holds, decrypted, as JSON lines named by the schema, each file's bytes, and a manifest
+     * (`export.json`). Files this device doesn't have are downloaded; one it can't get is listed in
+     * `missingFilesList` rather than failing the export. [path] appears only once complete.
+     */
+    public suspend fun exportSpace(space: ByteString, path: String): ExportSummary =
+        ExportSpaceReply.parseFrom(
+            call(Method.METHOD_EXPORT_SPACE, exportSpaceRequest {
+                this.space = space
+                this.path = path
+            }),
+        )
+
+    /**
+     * Imports a zip made by [exportSpace] (on this device or another, or by a server) into a new local space of its
+     * kind: records keep their ids, files are attached in the new space and stay on this device. Lines, collections
+     * and fields this schema doesn't have are skipped and counted. Local; on failure nothing is kept.
+     */
+    public suspend fun importSpace(path: String): ImportSummary =
+        ImportSpaceReply.parseFrom(call(Method.METHOD_IMPORT_SPACE, importSpaceRequest { this.path = path }))
 
     /**
      * Adds an account to [space] with [role], by its [card] or its [account] id (exactly one), and gives it every key

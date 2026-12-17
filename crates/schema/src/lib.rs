@@ -8,6 +8,7 @@
 //!
 //! Evolution is additive: new collections, new tags, new mutation versions. A field is retired, never reused.
 
+pub mod json;
 mod model;
 mod parse;
 pub mod rules;

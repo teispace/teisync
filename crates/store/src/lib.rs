@@ -14,6 +14,7 @@ mod cipher;
 mod codec;
 mod engine;
 mod error;
+mod export;
 mod files;
 mod franking;
 mod grants;
@@ -32,6 +33,7 @@ mod write;
 
 pub use cipher::StoreKey;
 pub use error::StoreError;
+pub use export::{ExportCounts, FileIn, FileOut};
 pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
 pub use franking::Franked;
 pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};

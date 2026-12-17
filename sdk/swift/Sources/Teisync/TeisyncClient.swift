@@ -31,6 +31,10 @@ public typealias SpaceGrant = Teisync_Client_V1_SpaceGrant
 public typealias SpaceMode = Teisync_Client_V1_SpaceMode
 /// How far a private space is on this device (`privateState(space:)`).
 public typealias PrivateState = Teisync_Client_V1_PrivateState
+/// What `exportSpace(_:to:)` wrote: `counts`, `files`, and `missingFiles` (blob ids it couldn't get).
+public typealias ExportSummary = Teisync_Client_V1_ExportSpaceReply
+/// What `importSpace(from:)` read: the new local `space`, `counts`, `files` and `missingFiles`.
+public typealias ImportSummary = Teisync_Client_V1_ImportSpaceReply
 public typealias SpaceStatus = Teisync_Client_V1_SpaceStatus
 public typealias Invitation = Teisync_Client_V1_Invitation
 /// An invite code an admin made: `code` to pass on, `id` to list or revoke it, `expiresMs`.
@@ -1144,6 +1148,26 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         let reply: Teisync_Client_V1_PrivateStateReply = try await call(.privateState, req)
         return reply.state
+    }
+
+    /// Exports `space` to a zip at `path` for the person whose data it is: every record, append chunk, kv entry and
+    /// series chunk this device holds, decrypted, as JSON lines named by the schema, each file's bytes, and a manifest
+    /// (`export.json`). Files this device doesn't have are downloaded; one it can't get is listed in `missingFiles`
+    /// rather than failing the export. `path` appears only once complete.
+    public func exportSpace(_ space: Data, to path: String) async throws -> ExportSummary {
+        var req = Teisync_Client_V1_ExportSpaceRequest()
+        req.space = space
+        req.path = path
+        return try await call(.exportSpace, req)
+    }
+
+    /// Imports a zip made by `exportSpace(_:to:)` (on this device or another, or by a server) into a new local space
+    /// of its kind: records keep their ids, files are attached in the new space and stay on this device. Lines,
+    /// collections and fields this schema doesn't have are skipped and counted. Local; on failure nothing is kept.
+    public func importSpace(from path: String) async throws -> ImportSummary {
+        var req = Teisync_Client_V1_ImportSpaceRequest()
+        req.path = path
+        return try await call(.importSpace, req)
     }
 
     /// Adds the account of `card` to `space` with `role` and gives it every key this device holds for the space.

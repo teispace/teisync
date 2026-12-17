@@ -68,6 +68,7 @@ macro_rules! remote_methods {
             | Method::Devices
             | Method::RevokeDevice
             | Method::FileUsage
+            | Method::ExportSpace
     };
 }
 
@@ -136,6 +137,20 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let value = convert::value(r.value)?;
             client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
             pb::FetchToPathReply {}.encode_to_vec()
+        }
+        Method::ExportSpace => {
+            let r: pb::ExportSpaceRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("export_space needs a path"));
+            }
+            let space = convert::space(&r.space)?;
+            let s = client.export_space(space, std::path::Path::new(&r.path)).await.map_err(sdk)?;
+            pb::ExportSpaceReply {
+                counts: Some(convert::export_counts(s.counts)),
+                files: s.files,
+                missing_files: s.missing_files,
+            }
+            .encode_to_vec()
         }
         Method::FileUsage => {
             let r: pb::FileUsageRequest = decode(req)?;
@@ -601,6 +616,20 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
+        }
+        Ok(Method::ImportSpace) => {
+            let r: pb::ImportSpaceRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("import_space needs a path"));
+            }
+            let s = client.import_space(std::path::Path::new(&r.path)).map_err(sdk)?;
+            pb::ImportSpaceReply {
+                space: s.space.as_bytes().to_vec(),
+                counts: Some(convert::export_counts(s.counts)),
+                files: s.files,
+                missing_files: s.missing_files,
+            }
+            .encode_to_vec()
         }
         Ok(Method::OpenPrivateSpace) => {
             let space = convert::space(&decode::<pb::OpenPrivateSpaceRequest>(req)?.space)?;
