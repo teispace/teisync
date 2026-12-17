@@ -101,3 +101,61 @@ fn a_private_space_refuses_restricted_writes() {
     assert!(matches!(err, StoreError::Invalid(_)), "{err}");
     assert!(s.write(space, |w| w.create("note", [("title", Value::from("ok"))])).is_ok());
 }
+
+/// A store on disk for `schema`, so it can be opened again with another.
+fn open_at(path: &std::path::Path, schema: &str) -> Store {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    Store::open(path, Arc::new(Schema::from_toml(schema).unwrap()), wall).unwrap()
+}
+
+#[test]
+fn records_synced_before_a_collection_was_restricted_go_unless_held() {
+    let dir = std::env::temp_dir().join(format!("teisync-visibility-{}", SpaceId::new_v7(0)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("db");
+    let open_schema = SCHEMA.replace("visibility = \"subject:buyer\"\n", "");
+    let (space, sealed) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let (mine, theirs, note, kept) =
+        (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3), RecordId::new_v7(4));
+    {
+        let mut s = open_at(&path, &open_schema);
+        assert_eq!(s.subscriptions().unwrap().len(), 0);
+        let grant = |space, mode| SpaceGrant {
+            space,
+            kind: "home".into(),
+            mode,
+            status: SpaceStatus::Active,
+            role: 2,
+            parent: None,
+        };
+        s.set_grants(AccountId::new_random(), &[grant(space, SpaceMode::Readable), grant(sealed, SpaceMode::Private)])
+            .unwrap();
+        let order = |id| record(ORDER, id, 2, Value::I64(5));
+        let n = record(NOTE, note, 1, Value::from("milk"));
+        s.apply_snapshot(space, Seq(2), true, b"", b"p1", &[order(mine), order(theirs), n], false).unwrap();
+        s.apply_snapshot(sealed, Seq(2), true, b"", b"p1", &[order(kept)], false).unwrap();
+    }
+
+    // The app's next version restricts orders. Offline nothing changes; the stream's answer then holds only ours.
+    let mut s = open_at(&path, SCHEMA);
+    assert_eq!(ids(&s, space, "order").len(), 2);
+    let id = s.subscriptions().unwrap()[0].id;
+    let bucket = BucketId([7; 16]);
+    let order = record(ORDER, mine, 2, Value::I64(5));
+    s.apply_rows(id, space, bucket, BucketPos::START, BucketPos::at(Seq(2)), &[order], &[], false).unwrap();
+    s.set_stream_buckets(id, &[(space, bucket)], None).unwrap();
+    assert_eq!(ids(&s, space, "order"), vec![mine], "another buyer's order goes");
+    assert_eq!(ids(&s, space, "note"), vec![note]);
+    assert_eq!(ids(&s, sealed, "order"), vec![kept], "a private space's log still carries them");
+    drop(s);
+
+    // Opened again, what the subscription holds stays; without the rule, the stream goes and the record stays.
+    let s = open_at(&path, SCHEMA);
+    assert!(!s.holds_own(space).unwrap());
+    drop(s);
+    let s = open_at(&path, &open_schema);
+    assert_eq!(s.subscriptions().unwrap().len(), 0);
+    assert_eq!(ids(&s, space, "order"), vec![mine]);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

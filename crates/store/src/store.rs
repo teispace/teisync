@@ -98,13 +98,36 @@ impl Store {
             None => HlcClock::new(),
         };
         let mut store = Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS };
-        // Every restricted collection's records come through its visibility stream (design §6.3.2), so the device
-        // always reads it (subscribing again is a no-op).
-        let visible: Vec<String> = store.schema.visible.keys().cloned().collect();
-        for name in visible {
-            store.subscribe(&name, &std::collections::BTreeMap::new())?;
-        }
+        store.follow_visibility()?;
         Ok(store)
+    }
+
+    /// Subscribes to the visibility stream of every restricted collection (design §6.3.2): its records come through
+    /// that stream alone, so the device always reads it. Subscribing again is a no-op.
+    ///
+    /// A collection that became restricted since the store was last open may have records here from the space's log,
+    /// which this account may not see any more. They go like own writes: at the next stream status, unless a
+    /// subscription holds them by then. Private spaces keep theirs, since the server can't send them any other way.
+    /// Streams the schema no longer has are let go of.
+    fn follow_visibility(&mut self) -> Result<(), StoreError> {
+        use teisync_schema::visibility::VISIBLE_PREFIX;
+        let schema = Arc::clone(&self.schema);
+        let subs = self.subscriptions()?;
+        for sub in subs.iter().filter(|s| s.stream.starts_with(VISIBLE_PREFIX) && schema.visible(&s.stream).is_none()) {
+            self.unsubscribe(sub.id)?;
+        }
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        for (name, v) in schema.visible.iter().filter(|(name, _)| !subs.iter().any(|s| s.stream == **name)) {
+            // Marked before subscribing, so a crash in between marks them again rather than never.
+            self.conn.exec(
+                "INSERT INTO _ts_own (space, coll, id, at_ms) SELECT b.space, b.coll, b.id, ?2 FROM _ts_base b \
+                 JOIN _ts_grant g ON g.space = b.space WHERE b.coll = ?1 AND g.mode <> ?3 \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+                params![v.collection.0, now, SpaceMode::Private.code()],
+            )?;
+            self.subscribe(name, &std::collections::BTreeMap::new())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn now_ms(&self) -> u64 {

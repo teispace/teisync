@@ -427,6 +427,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   is kept like an own write in a space that syncs by rules: after its ack (or when the log brings it back first,
   without its restricted ops, which then come from the outbox copy), until the next `StreamStatus`, which the
   device asks for once the space's queue drains. A write for another buyer therefore leaves the writer's device.
+  When a schema update restricts a collection the device already synced, its old records go the same way: at the next
+  `StreamStatus`, unless the subscription holds them (private spaces keep theirs). When an update lifts the
+  restriction, the device ends the subscription and keeps what it held.
 
 ### 6.4 Server-owned data, for offline social features
 
