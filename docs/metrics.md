@@ -4,9 +4,10 @@ The server serves Prometheus metrics (OpenMetrics text) at `/metrics` on its met
 or `TEISYNC_METRICS_LISTEN`), apart from the public API. The same listener answers `/healthz` (the process is up) and
 `/readyz` (storage answers; drained during shutdown).
 
-Labels are small fixed sets (operations, outcomes, error kinds, route templates, the event feed names the operator
-chose), never ids or values, so the number of series doesn't grow with users or data, and no private value can reach
-a metric.
+Labels are small fixed sets (operations, outcomes, error kinds, route templates, table names, the event feed names
+the operator chose), never ids or values, so the number of series doesn't grow with users or data, and no private
+value can reach a metric. What logs and traces may carry is listed by field class in the
+[security model](security-model.md#69-logs-metrics-and-traces-193).
 
 ## Running Prometheus and Grafana
 
@@ -31,7 +32,7 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 
 | Metric | Type | Labels | What |
 |---|---|---|---|
-| `connections_open` | gauge | | Open sync connections |
+| `connections_open` | gauge | | Open sync connections. A device holds one while it syncs, so across nodes this is close to the number of connected devices (see below) |
 | `connections_opened_total` | counter | | Connections that completed the handshake |
 | `connections_closed_total` | counter | `reason` | Connections closed |
 | `frames_total` | counter | `direction` (`in`, `out`) | Sync frames |
@@ -64,6 +65,17 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `retention_pruned_changes_total` | counter | | Changes dropped from logs past the history window |
 | `retention_passes_total` | counter | `outcome` | Retention passes |
 | `retention_pass_seconds` | histogram | | How long a pass took |
+| `storage_database_bytes` | gauge | | The database's size on disk, as last sampled |
+| `storage_table_rows` | gauge | `table` | Rows in each table that grows with use, as last sampled |
+| `storage_table_bytes` | gauge | `table` | Bytes on disk of each such table, indexes included, as last sampled |
+
+The `storage_*` gauges are sampled every `[metrics] storage_size_secs` (300 by default, 0 turns them off) while the
+metrics listener is on, and once at start. `table` is one of `changes` (the change logs), `records`, `series`,
+`bucket_rows` (sync-rule buckets), `key_events` (private spaces' key logs) and `outbox` (events for the app's
+backend). Postgres answers from its statistics (`pg_stat_user_tables.n_live_tup`, `pg_total_relation_size`,
+`pg_database_size`) and MySQL from `information_schema.TABLES`, so neither reads a table and their row counts are
+estimates; SQLite counts the rows and sums the tables' pages (`dbstat`) on a connection of its own, which is fine at
+the sizes SQLite serves. Every node samples the same database: take the `max` across nodes, not the sum.
 
 ### Events for the app's backend
 
@@ -90,10 +102,50 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 ```promql
 # Sync p95 latency, by operation
 histogram_quantile(0.95, sum by (le, op) (rate(teisync_request_seconds_bucket[5m])))
-# Connected devices across nodes
+# Connected devices across nodes (connections: a device that just moved nodes may count twice for a moment)
 sum(teisync_connections_open)
 # Share of failed sync requests
 sum(rate(teisync_requests_total{outcome="error"}[5m])) / sum(rate(teisync_requests_total[5m]))
 # Storage p95, by operation
 histogram_quantile(0.95, sum by (le, op) (rate(teisync_storage_seconds_bucket[5m])))
+# Database growth per day, and the change log's share of the database
+deriv(max(teisync_storage_database_bytes)[1d:5m]) * 86400
+max(teisync_storage_table_bytes{table="changes"}) / max(teisync_storage_database_bytes)
 ```
+
+Connected devices are counted as connections: the gateway doesn't keep a set of device ids per node, and summing
+per-node distinct counts would count the same thing. A device syncs over one connection, so the two differ only
+while a device reconnects to another node and the old connection hasn't timed out yet.
+
+## OpenTelemetry
+
+Traces: a server built with `--features otel` sends its spans over OTLP/HTTP to the collector in `[otel] endpoint`
+(see `deploy/teisync.example.toml`). Spans carry what the logs carry: connection and request ids, operations, route
+templates, never private values.
+
+Metrics: `/metrics` is the one source; there is no OTLP metrics exporter. To put the metrics in an OpenTelemetry
+pipeline, scrape `/metrics` with the collector's `prometheus` receiver (in the collector's contrib distribution)
+and export them wherever the pipeline goes:
+
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: teisync
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["teisync-1:9464", "teisync-2:9464"]  # every node's [metrics] listen
+exporters:
+  otlphttp:
+    endpoint: https://otlp.example.com
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      exporters: [otlphttp]
+```
+
+Depending on its settings, the receiver may normalise names (dropping `_total` or a unit suffix); the dashboard and
+the alert rules here expect the names as `/metrics` serves them, so point them at a backend that keeps those names
+or adjust the queries.

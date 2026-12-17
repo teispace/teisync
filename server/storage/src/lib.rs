@@ -61,6 +61,9 @@ pub const SPACE_TABLES: [&str; 17] = [
     "space_limits",
     "spaces",
 ];
+/// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
+/// records, series chunks, sync-rule buckets, the key logs and the event outbox.
+pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
@@ -69,6 +72,6 @@ pub use types::{
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
     RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    feed_stats, outbox_error, window_ids, window_ids_from,
+    SpaceStatus, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, TableSize, feed_stats, outbox_error, storage_size, window_ids, window_ids_from,
 };
