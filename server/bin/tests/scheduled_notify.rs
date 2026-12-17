@@ -219,11 +219,12 @@ async fn timers_fire_at_a_time_and_are_cancelled_and_checked() {
     let extra = format!("{}[limits.notify]\naccount = {{ per_sec = 100, burst = 100 }}\n", relay(&url));
     let server = common::start_with(SCHEMA, &common::Options { extra: &extra, ..Default::default() }).await;
     let addr = server.addr.clone();
-    let (ann, bo, cy) = (subject("ann"), subject("bo"), subject("cy"));
+    let (ann, bo, cy, eve) = (subject("ann"), subject("bo"), subject("cy"), subject("eve"));
     let tenant: teisync::TenantId = TENANT.parse().unwrap();
     let account = |who: &str| teisync_auth::account_id(tenant, "https://auth.test", who).to_string();
-    let space = family(&addr, &[&ann, &bo]).await;
+    let space = family(&addr, &[&ann, &bo, &eve]).await;
     device(&addr, &bo, "bo-phone").await;
+    device(&addr, &eve, "eve-phone").await;
     let arm = |name: &str, body: &Value, who: &str| {
         let (addr, path, who, body) = (addr.clone(), format!("/v1/scheduled/{name}"), token(who), body.to_string());
         async move { http(&addr, "PUT", &path, &who, &body).await.0 }
@@ -248,6 +249,19 @@ async fn timers_fire_at_a_time_and_are_cancelled_and_checked() {
     assert!(pushes[0].0 >= later, "not at the first time");
     assert_eq!(pushes[0].1["account"], account(&bo));
     assert_eq!(pushes[0].1["class"], "time_sensitive");
+
+    // One of the people an alert names leaves before it fires: it still reaches the rest.
+    let mut to_both = check_in(now_ms() + 1_500);
+    to_both["to"] = json!([account(&bo), account(&eve)]);
+    assert_eq!(arm("both", &to_both, &ann).await, 200);
+    let removal = json!({ "tenant": TENANT, "members": [{ "subject": eve, "role": 1, "removed": true }] });
+    let members = format!("/v1/admin/spaces/{space}/members");
+    assert_eq!(http(&addr, "PUT", &members, ADMIN, &removal.to_string()).await.0, 204);
+    assert!(backend.wait_for(&space, 2, Duration::from_secs(6)).await, "it went out");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pushes = backend.pushes(&space);
+    assert_eq!(pushes.len(), 2, "to Bo only: {pushes:#?}");
+    assert_eq!(pushes[1].1["account"], account(&bo));
 
     // Refused like a notification: by when, by name, by who sends it and who gets it.
     let mut both = check_in(now_ms() + 60_000);
@@ -290,7 +304,7 @@ async fn timers_fire_at_a_time_and_are_cancelled_and_checked() {
     assert!(far["due_ms"].as_u64().unwrap() > now_ms() + 500_000);
     let (_, bo_list) = http(&addr, "GET", "/v1/scheduled", &token(&bo), "").await;
     assert_eq!(serde_json::from_str::<Value>(&bo_list).unwrap()["scheduled"], json!([]));
-    assert_eq!(backend.pushes(&space).len(), 1, "nothing else went out");
+    assert_eq!(backend.pushes(&space).len(), 2, "nothing else went out");
     drop(server);
 }
 

@@ -71,6 +71,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, 
 fn refusal(e: &CoreError) -> Response {
     match e {
         CoreError::Refused(ErrorKind::Conflict, why) => fail_kind(StatusCode::CONFLICT, ErrorKind::Conflict, why),
+        CoreError::Refused(ErrorKind::Retry, why) => fail_kind(StatusCode::SERVICE_UNAVAILABLE, ErrorKind::Retry, why),
         e => notify_refusal(e),
     }
 }

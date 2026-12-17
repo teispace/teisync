@@ -2109,9 +2109,13 @@ impl SyncStore for MyStore {
     }
 
     async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
+        // Repeatable read, not the usual read committed: only then does the locking read below take the gap where
+        // the account's rows go too (next-key locks), so two puts, even to an account with none yet, can't both
+        // pass the cap. Two at once may deadlock instead; the loser is refused as a retry.
+        let mut o = TxOpts::default();
+        o.with_isolation_level(IsolationLevel::RepeatableRead);
+        let mut tx = self.tx(o).await?;
         let (tb, ab) = (b(s.tenant.as_bytes()), b(s.account.as_bytes()));
-        // Locks the account's rows and the gaps around them, so two puts can't both pass the cap.
         let _: Vec<String> = tx
             .exec(
                 "SELECT name FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
@@ -2185,12 +2189,19 @@ impl SyncStore for MyStore {
         rows.iter().map(row::scheduled).collect()
     }
 
-    async fn scheduled_extend(&self, t: TenantId, a: AccountId, name: &str, due_ms: i64) -> Result<bool, StoreError> {
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
         let mut c = self.conn().await?;
         c.exec_drop(
             "UPDATE scheduled_notify SET due_ms = ?, generation = generation + 1
-             WHERE tenant_id = ? AND account_id = ? AND name = ?",
-            (int(due_ms), b(t.as_bytes()), b(a.as_bytes()), Value::from(name)),
+             WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?",
+            (int(due_ms), b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation)),
         )
         .await
         .my()?;

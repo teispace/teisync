@@ -6,8 +6,8 @@
 //! The account names each timer; the name is what extends or cancels it, and arming the same name again replaces
 //! it, so a phone whose arming answer was lost can still cancel. The notification is a [`NotifyRequest`]: sealed on
 //! the device, stored and forwarded by the server, never read. It is checked like a notification when armed, and
-//! again when it fires (the account and the recipients must still be active members), then queued for the notify
-//! worker in the same transaction that removes the timer.
+//! again when it fires (the account must still be an active member; recipients who left are passed over), then
+//! queued for the notify worker in the same transaction that removes the timer.
 //!
 //! [`Server::fire_scheduled`] fires one leased timer; the timer loop in the server binary leases them as they come
 //! due.
@@ -169,7 +169,7 @@ impl<S: SyncStore> Server<S> {
             When::Silence(s) => (now.saturating_add(s), s),
         };
         // The same checks as a notification sent now; the recipients are found again when it fires.
-        self.notice(tenant, Some(account), req.notify.clone()).await?;
+        self.notice(tenant, Some(account), req.notify.clone(), false).await?;
         let timer = ScheduledNotify {
             tenant,
             account,
@@ -198,20 +198,24 @@ impl<S: SyncStore> Server<S> {
         fire_at: Option<u64>,
     ) -> Result<u64, CoreError> {
         let gone = || refuse(ErrorKind::NotFound, "no such scheduled notification: it fired or was cancelled");
-        let timer = self.store.scheduled_get(tenant, account, name).await?.ok_or_else(gone)?;
-        let now = self.clock.now_ms();
-        let due = match (fire_at, u64::try_from(timer.silence_ms).unwrap_or(0)) {
-            (Some(at), _) if at > now.saturating_add(MAX_AHEAD_MS) => {
-                return Err(refuse(ErrorKind::Invalid, "fire_at_ms is at most 30 days ahead"));
+        // Against the generation read, so a re-arm in between (a new silence, or a set time) isn't overwritten with
+        // a time from the old settings: read again and recompute.
+        for _ in 0..4 {
+            let timer = self.store.scheduled_get(tenant, account, name).await?.ok_or_else(gone)?;
+            let now = self.clock.now_ms();
+            let due = match (fire_at, u64::try_from(timer.silence_ms).unwrap_or(0)) {
+                (Some(at), _) if at > now.saturating_add(MAX_AHEAD_MS) => {
+                    return Err(refuse(ErrorKind::Invalid, "fire_at_ms is at most 30 days ahead"));
+                }
+                (Some(at), _) => at,
+                (None, 0) => return Err(refuse(ErrorKind::Invalid, "this one fires at a set time: give fire_at_ms")),
+                (None, silence) => now.saturating_add(silence),
+            };
+            if self.store.scheduled_extend(tenant, account, name, timer.generation, ms(due)).await? {
+                return Ok(due);
             }
-            (Some(at), _) => at,
-            (None, 0) => return Err(refuse(ErrorKind::Invalid, "this one fires at a set time: give fire_at_ms")),
-            (None, silence) => now.saturating_add(silence),
-        };
-        if !self.store.scheduled_extend(tenant, account, name, ms(due)).await? {
-            return Err(gone());
         }
-        Ok(due)
+        Err(refuse(ErrorKind::Retry, "the scheduled notification keeps changing; try again"))
     }
 
     /// Cancels one of the account's scheduled notifications; whether it was armed.
@@ -225,15 +229,17 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Fires a timer the timer loop leased: checks it as a notification from its account now, and in one
-    /// transaction removes it and queues the notification for the notify worker. One whose account or recipients
-    /// may no longer be notified (no longer members, the space gone or closed) is dropped instead. A storage error
+    /// transaction removes it and queues the notification for the notify worker. Named recipients who have left
+    /// the space are passed over, and the space's status (read-only, frozen) doesn't stop it: it was armed while
+    /// the space took notifications, and the people left should still hear. It is dropped instead when its
+    /// account is no longer an active member, or nobody is left to reach. A storage error
     /// leaves it to fire when the lease ends.
     pub async fn fire_scheduled(&self, timer: &ScheduledNotify) -> Result<Fired, CoreError> {
         let (t, a) = (timer.tenant, timer.account);
         let now = ms(self.clock.now_ms());
         let request = serde_json::from_slice::<Armed>(&timer.payload).ok().and_then(|armed| armed.request(timer.space));
         let notice = match request {
-            Some(req) => match self.notice(t, Some(a), req).await {
+            Some(req) => match self.notice(t, Some(a), req, true).await {
                 Ok(n) => Some(n).filter(|n| !n.accounts.is_empty()),
                 Err(CoreError::Refused(..)) => None,
                 Err(e) => return Err(e),
@@ -258,7 +264,7 @@ impl<S: SyncStore> Server<S> {
 pub enum Fired {
     /// Its notification is queued for the notify worker.
     Sent,
-    /// It was dropped: its account or recipients may no longer be notified, or it reached nobody.
+    /// It was dropped: its account is no longer an active member, or none of its recipients is left.
     Dropped,
     /// It was extended, re-armed or cancelled since the lease: nothing happened.
     Moved,

@@ -396,13 +396,15 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
 
-    /// Makes a scheduled notification due at `due_ms` and raises its generation; whether it was there (one that
-    /// fired or was cancelled isn't).
+    /// Makes a scheduled notification due at `due_ms` and raises its generation, if its generation is still
+    /// `generation` (the one the caller read). `false` when it isn't there (it fired or was cancelled) or was armed
+    /// again since.
     fn scheduled_extend(
         &self,
         tenant: TenantId,
         account: AccountId,
         name: &str,
+        generation: i64,
         due_ms: i64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 

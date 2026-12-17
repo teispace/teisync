@@ -1119,14 +1119,21 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn scheduled_extend(&self, t: TenantId, a: AccountId, name: &str, due_ms: i64) -> Result<bool, StoreError> {
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
         let name = name.to_owned();
         call(&self.writer, move |conn| {
             let n = conn
                 .execute(
                     "UPDATE scheduled_notify SET due_ms = ?4, generation = generation + 1
-                     WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3",
-                    params![t.as_bytes(), a.as_bytes(), name, due_ms],
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3 AND generation = ?5",
+                    params![t.as_bytes(), a.as_bytes(), name, due_ms, generation],
                 )
                 .db()?;
             Ok(n > 0)

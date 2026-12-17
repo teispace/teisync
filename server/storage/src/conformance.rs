@@ -106,6 +106,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
     scheduled_notify_fires_once(&*store).await;
+    scheduled_notify_cap_holds_under_races(store.clone()).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -868,7 +869,8 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
     assert_eq!(mine(store.scheduled_lease(now + 60_999, 60_000, 100).await.unwrap()), vec![], "held for the lease");
 
     // An extend after the lease wins over the firing it raced.
-    assert!(store.scheduled_extend(t, a, "b", now + 90_000).await.unwrap());
+    assert!(!store.scheduled_extend(t, a, "b", 2, now + 90_000).await.unwrap(), "not the generation read");
+    assert!(store.scheduled_extend(t, a, "b", 1, now + 90_000).await.unwrap());
     assert!(!store.scheduled_fire(t, a, "b", 1, Some(vec![7]), now + 1_000).await.unwrap(), "extended since");
     let b_timer = store.scheduled_get(t, a, "b").await.unwrap().unwrap();
     assert_eq!((b_timer.due_ms, b_timer.generation), (now + 90_000, 2));
@@ -876,7 +878,7 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
     assert!(store.scheduled_fire(t, a, "c", 1, Some(vec![8, 8]), now + 1_000).await.unwrap());
     assert!(!store.scheduled_fire(t, a, "c", 1, Some(vec![8, 8]), now + 1_000).await.unwrap(), "only once");
     assert_eq!(store.scheduled_get(t, a, "c").await.unwrap(), None);
-    assert!(!store.scheduled_extend(t, a, "c", now + 2_000).await.unwrap(), "already fired");
+    assert!(!store.scheduled_extend(t, a, "c", 1, now + 2_000).await.unwrap(), "already fired");
     // Dropped without a notification.
     assert!(store.scheduled_fire(t, b, "a", 1, None, now + 1_000).await.unwrap());
     let jobs: Vec<_> =
@@ -888,7 +890,7 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
     assert!(store.scheduled_put(&timer(a, "c", k, now + 1_000), 3).await.unwrap());
     assert!(store.scheduled_cancel(t, a, "c").await.unwrap());
     assert!(!store.scheduled_cancel(t, a, "c").await.unwrap(), "already cancelled");
-    assert!(!store.scheduled_extend(t, a, "c", now).await.unwrap());
+    assert!(!store.scheduled_extend(t, a, "c", 1, now).await.unwrap());
 
     // Deleting a space takes its timers; erasing an account takes the rest of its own.
     assert!(store.scheduled_put(&timer(b, "kept", k, now + 1_000), 3).await.unwrap());
@@ -897,6 +899,44 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
     store.account_erase(t, a, "scheduled".into(), true, vec![]).await.unwrap();
     assert_eq!(store.scheduled_list(t, a).await.unwrap(), vec![]);
     assert_eq!(names(store.scheduled_list(t, b).await.unwrap()), ["kept"]);
+}
+
+/// Racing arms of an account that has no timers yet never pass its cap (a backend may refuse some as a retry).
+pub async fn scheduled_notify_cap_holds_under_races<S: SyncStore>(store: Arc<S>) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let timer = ScheduledNotify {
+                    tenant: t,
+                    account: a,
+                    name: format!("race-{i}"),
+                    space: s,
+                    due_ms: NOW_MS + 3_600_000,
+                    silence_ms: 0,
+                    generation: 0,
+                    created_ms: NOW_MS,
+                    payload: vec![i],
+                };
+                store.scheduled_put(&timer, 3).await
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(true) => stored += 1,
+            Ok(false) => {}
+            Err(e) => assert_eq!(e.kind(), ErrorKind::Retry, "{e}"),
+        }
+    }
+    let armed = store.scheduled_list(t, a).await.unwrap().len();
+    assert_eq!(armed, stored);
+    assert!(armed <= 3, "{armed} armed past a cap of 3");
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.
