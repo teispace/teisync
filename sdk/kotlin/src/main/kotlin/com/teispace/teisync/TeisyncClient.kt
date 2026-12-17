@@ -41,6 +41,8 @@ import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OpenReply
 import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
+import com.teispace.teisync.proto.client.v1.SendEphemeralHttpReply
+import com.teispace.teisync.proto.client.v1.WatchersReply
 import com.teispace.teisync.proto.client.v1.PrivateStateReply
 import com.teispace.teisync.proto.client.v1.ExportSpaceReply
 import com.teispace.teisync.proto.client.v1.ImportSpaceReply
@@ -142,7 +144,11 @@ import com.teispace.teisync.proto.client.v1.deletePasskeyWrapRequest
 import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
+import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
+import com.teispace.teisync.proto.client.v1.unwatchRequest
+import com.teispace.teisync.proto.client.v1.watchRequest
+import com.teispace.teisync.proto.client.v1.watchersRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
 import com.teispace.teisync.proto.client.v1.setRoleRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
@@ -189,6 +195,14 @@ public typealias Member = com.teispace.teisync.proto.client.v1.Member
 /** A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys. */
 public typealias IdentityChange = com.teispace.teisync.proto.client.v1.IdentityChange
 public typealias Ephemeral = com.teispace.teisync.proto.client.v1.Ephemeral
+/**
+ * What the server did with one message of [TeisyncClient.sendEphemeralHttp]: `delivery`, `error` when refused, and
+ * `watchers` (with `hasWatchers()`): how many other devices watch the channel.
+ */
+public typealias EphemeralPublished = com.teispace.teisync.proto.client.v1.EphemeralPublished
+
+/** Sent, superseded by a newer message on the same channel, dropped over the channel's rate, or refused. */
+public typealias EphemeralDelivery = com.teispace.teisync.proto.client.v1.EphemeralDelivery
 public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
 public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
 
@@ -232,6 +246,12 @@ public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 public typealias AccountDevice = com.teispace.teisync.proto.client.v1.AccountDevice
 /** A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`. */
 public typealias Unsealed = com.teispace.teisync.proto.client.v1.OpenSealedReply
+
+/**
+ * One message of [TeisyncClient.sendEphemeralHttp]: what to say on a [channel] the schema declares in [space]; [ttlMs]
+ * 0 for the channel's own.
+ */
+public data class EphemeralMessage(val space: ByteString, val channel: String, val value: Value, val ttlMs: Int = 0)
 
 /** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
 public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
@@ -525,6 +545,62 @@ public class TeisyncClient(
             this.ttlMs = ttlMs
         }
         call(Method.METHOD_SEND, request)
+    }
+
+    /**
+     * Sends a batch of ephemeral messages over HTTP, for an app the system keeps in the background, where it can't hold
+     * the connection open (live location from a phone in a pocket). Needs `apiUrl` and a token bound to this device (a
+     * server-issued session's). Messages in a private space are sealed here; one this device has no key for yet is
+     * refused without being sent. Only the newest message per space and channel goes (the others are superseded) and
+     * counts against the channel's rate. Answers one result per message, in order; throws when the request as a whole
+     * failed (the network, the token), so the batch can be sent again.
+     */
+    public suspend fun sendEphemeralHttp(messages: List<EphemeralMessage>): List<EphemeralPublished> {
+        val request = sendEphemeralHttpRequest {
+            this.messages += messages.map { m ->
+                sendRequest {
+                    space = m.space
+                    channel = m.channel
+                    value = m.value
+                    ttlMs = m.ttlMs
+                }
+            }
+        }
+        return SendEphemeralHttpReply.parseFrom(call(Method.METHOD_SEND_EPHEMERAL_HTTP, request)).resultsList
+    }
+
+    /**
+     * Watches an ephemeral [channel] while it is on screen (a map that is open): the devices sending on it learn
+     * someone watches, through [watchers] on theirs, and can send more often. Told to the server now and on every
+     * connection. Each call is ended by one [unwatch]; the last one stops watching.
+     */
+    public suspend fun watch(space: ByteString, channel: String) {
+        call(Method.METHOD_WATCH, watchRequest {
+            this.space = space
+            this.channel = channel
+        })
+    }
+
+    /** Ends one [watch] of the [channel]. */
+    public suspend fun unwatch(space: ByteString, channel: String) {
+        call(Method.METHOD_UNWATCH, unwatchRequest {
+            this.space = space
+            this.channel = channel
+        })
+    }
+
+    /**
+     * How many other devices watch [channel] in [space], as the server last told this device after it sent there (on
+     * the connection, or in [sendEphemeralHttp]'s answers); null before that. On the connection a change arrives within
+     * a few seconds. Lets a phone send its location less often while nobody looks.
+     */
+    public suspend fun watchers(space: ByteString, channel: String): Int? {
+        val request = watchersRequest {
+            this.space = space
+            this.channel = channel
+        }
+        val reply = WatchersReply.parseFrom(call(Method.METHOD_WATCHERS, request))
+        return if (reply.hasWatchers()) reply.watchers else null
     }
 
     /** Who is present in [space] on [channel] now: each device's latest unexpired message, newest first. */

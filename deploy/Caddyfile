@@ -1,0 +1,30 @@
+# TLS in front of teisync (deploy/compose.prod.yml). Caddy gets and renews a certificate for TEISYNC_DOMAIN on its
+# own: the domain's DNS must point at this machine and ports 80 and 443 must be open. Both variables come from
+# deploy/.env.
+{
+	email {$ACME_EMAIL}
+}
+
+{$TEISYNC_DOMAIN} {
+	# The admin API stays off the internet. The app's backend calls it directly: http://127.0.0.1:8080 from the
+	# host, or http://teisync:8080 from a container on this compose network.
+	@admin path /v1/admin /v1/admin/*
+	respond @admin 404
+
+	# Everything else, the sync WebSocket (/v1/sync) and signed file URLs included. Caddy passes WebSocket upgrades
+	# as they are and puts no timeout on an open stream, so teisync's own [timeouts] idle_secs (90 s) applies.
+	reverse_proxy teisync:8080 {
+		# Only a ready node gets requests: /readyz answers 503 while the node drains on SIGTERM.
+		health_uri /readyz
+		health_interval 5s
+		# On a Caddy reload, open WebSockets close over the next minute instead of all at once; devices reconnect.
+		stream_close_delay 1m
+	}
+}
+
+# The app's backend on the same machine (Teiride's API, say), with its own certificate. Uncomment, set the domain,
+# and add `extra_hosts: ["host.docker.internal:host-gateway"]` to the caddy service when the backend runs on the
+# host rather than in this compose project.
+# api.example.com {
+# 	reverse_proxy host.docker.internal:3000
+# }

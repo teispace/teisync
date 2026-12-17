@@ -155,6 +155,21 @@ pub enum Outgoing {
         /// How long receivers keep it; 0 asks for the channel's own.
         ttl_ms: u32,
     },
+    /// This device shows an ephemeral channel (a map that is open): devices sending on it learn someone watches.
+    /// Held while the connection lasts, until [`Outgoing::Unwatch`].
+    Watch {
+        /// The space.
+        space: SpaceId,
+        /// The channel, as declared in the schema.
+        channel: String,
+    },
+    /// This device no longer shows the channel.
+    Unwatch {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+    },
     /// Subscribes to a named stream (design §6.3), such as a ranked feed.
     Subscribe {
         /// Chosen by the client; names the subscription in later messages.
@@ -255,6 +270,20 @@ pub enum Incoming {
         payload: Vec<u8>,
         /// How long to keep it.
         ttl_ms: u32,
+    },
+    /// How many other devices watch a channel this device sends on. On the wire an ephemeral message with the
+    /// receiving device's own id and no payload, so a device that doesn't know it drops it as its own.
+    Watchers {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// The receiving device.
+        device: DeviceId,
+        /// The receiving account.
+        account: AccountId,
+        /// How many other devices watch it.
+        watchers: u32,
     },
     /// A subscription failed (a stream that doesn't exist, or no access).
     StreamError {

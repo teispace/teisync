@@ -363,6 +363,19 @@ final class TeisyncTests: XCTestCase {
         try await client.send(space: space, channel: "location", .text("27.7,85.3"))
         let present = try await client.presence(space: space, channel: "location")
         XCTAssertTrue(present.isEmpty)
+        do {
+            let here = EphemeralMessage(space: space, channel: "location", .text("27.7,85.3"))
+            _ = try await client.sendEphemeralHTTP([here])
+            XCTFail("sending over HTTP needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Watching works offline; no count before the server tells one.
+        try await client.watch(space: space, channel: "location")
+        try await client.unwatch(space: space, channel: "location")
+        try await client.unwatch(space: space, channel: "location")
+        let watchers = try await client.watchers(space: space, channel: "location")
+        XCTAssertNil(watchers)
         let heard = try client.ephemeral()
 
         let code = try await client.newRecoveryCode()

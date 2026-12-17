@@ -10,6 +10,9 @@
 //! - **One upstream subscription per topic per node.** Any number of local [`Subscription`]s to one [`Topic`] share
 //!   one channel (and, for `ValkeyBus`, one Valkey subscription); dropping the last one unsubscribes.
 //! - **Reused later** for presence and ephemeral channels (§14.2 B6): a [`Topic`] has an optional bucket string.
+//! - **Watchers** ([`Bus::watch`], [`Bus::watchers`]): who shows an ephemeral channel now, shared by every node. Each
+//!   entry lapses at its TTL unless refreshed, so a node that stops leaves its watchers to expire.
+
 //!
 //! Backends: [`MemoryBus`] for a single node and tests; `ValkeyBus` (feature `valkey`) for clusters.
 
@@ -21,6 +24,7 @@ mod memory;
 mod valkey;
 
 use std::future::Future;
+use std::time::Duration;
 
 pub use error::BusError;
 pub use event::{BusEvent, Delivery, FRAME_VERSION, MAX_INLINE_PAYLOAD, Topic};
@@ -46,4 +50,20 @@ pub trait Bus: Send + Sync + 'static {
 
     /// Checks the backend answers (readiness probes).
     fn ping(&self) -> impl Future<Output = Result<(), BusError>> + Send;
+
+    /// Notes that `member` watches `topic` for the next `ttl`, on every node; call again before it lapses to keep
+    /// watching. A member is `who/instance` (a device and one of its connections): instances of one `who` count
+    /// once, and each comes and goes on its own.
+    fn watch(&self, topic: &Topic, member: &str, ttl: Duration) -> impl Future<Output = Result<(), BusError>> + Send;
+
+    /// `member` no longer watches `topic`.
+    fn unwatch(&self, topic: &Topic, member: &str) -> impl Future<Output = Result<(), BusError>> + Send;
+
+    /// How many `who`s watch `topic` now, but `except` (the asking device), on every node.
+    fn watchers(&self, topic: &Topic, except: &str) -> impl Future<Output = Result<u32, BusError>> + Send;
+}
+
+/// The `who` of a watcher `who/instance`.
+pub(crate) fn who(member: &str) -> &str {
+    member.split_once('/').map_or(member, |(who, _)| who)
 }

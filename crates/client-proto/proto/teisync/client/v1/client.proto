@@ -217,6 +217,16 @@ enum Method {
   // ReadShareRequest -> ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
   // open. Needs no account; needs the network.
   METHOD_READ_SHARE = 203;
+  // SendEphemeralHttpRequest -> SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+  // §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+  METHOD_SEND_EPHEMERAL_HTTP = 220;
+  // WatchRequest -> WatchReply. This device shows an ephemeral channel (a map that is open), so the devices sending
+  // on it learn someone watches. Counted per call: each WATCH is ended by one UNWATCH. Local.
+  METHOD_WATCH = 221;
+  // UnwatchRequest -> UnwatchReply. Ends one WATCH of the channel; the last one stops watching. Local.
+  METHOD_UNWATCH = 222;
+  // WatchersRequest -> WatchersReply. How many other devices watch a channel this device sends on. Local.
+  METHOD_WATCHERS = 223;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2107,4 +2117,80 @@ message ReadShareReply {
   string title = 2;
   // The bytes.
   bytes body = 3;
+}
+
+// A batch of ephemeral messages sent over HTTP (POST /v1/ephemeral), for an app the system keeps in the background,
+// where it can't hold the connection open. Sealed here in private spaces. Only the newest message per space and
+// channel goes, and counts against the channel's rate.
+message SendEphemeralHttpRequest {
+  // The messages, oldest first.
+  repeated SendRequest messages = 1;
+}
+
+// What the server did with one message.
+enum EphemeralDelivery {
+  // An answer this build doesn't know.
+  EPHEMERAL_DELIVERY_UNSPECIFIED = 0;
+  // Handed to the space's connected members.
+  EPHEMERAL_DELIVERY_SENT = 1;
+  // A later message in the batch is on the same space and channel; only the newest goes.
+  EPHEMERAL_DELIVERY_SUPERSEDED = 2;
+  // Over the channel's rate: dropped. The next one replaces it.
+  EPHEMERAL_DELIVERY_DROPPED = 3;
+  // Refused (see `error`): an undeclared channel, too large, not a member, or no key yet for a private space.
+  EPHEMERAL_DELIVERY_REFUSED = 4;
+}
+
+// The answer for one message.
+message EphemeralPublished {
+  // What happened to it.
+  EphemeralDelivery delivery = 1;
+  // Why, when refused.
+  Error error = 2;
+  // How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+  // nobody does.
+  optional uint32 watchers = 3;
+}
+
+// One answer per message, in the order sent.
+message SendEphemeralHttpReply {
+  // The answers.
+  repeated EphemeralPublished results = 1;
+}
+
+// Watches an ephemeral channel.
+message WatchRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+}
+
+// Watching (told to the server now, or when next connected).
+message WatchReply {}
+
+// Ends one WATCH of a channel.
+message UnwatchRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel.
+  string channel = 2;
+}
+
+// Done; UNWATCH without a WATCH left does nothing.
+message UnwatchReply {}
+
+// How many other devices watch a channel this device sends on.
+message WatchersRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel.
+  string channel = 2;
+}
+
+// As the server last told this device after it sent on the channel; a change reaches it within a few seconds on
+// the connection.
+message WatchersReply {
+  // Absent before the first answer.
+  optional uint32 watchers = 1;
 }

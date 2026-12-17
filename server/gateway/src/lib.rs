@@ -22,6 +22,7 @@
 
 mod devices;
 mod ephemeral;
+mod ephemeral_http;
 mod files;
 mod http;
 mod invites;
@@ -44,6 +45,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub use devices::devices_router;
+pub use ephemeral_http::{MAX_BATCH as MAX_EPHEMERAL_BATCH, ephemeral_router};
 pub use files::{
     FilePolicy, Files, GcReport, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router,
 };
@@ -92,6 +94,8 @@ pub struct Gateway<S, A, B> {
     pub drain: Drain,
     /// What one connection may hold.
     pub bounds: Bounds,
+    /// The channel rates of accounts sending ephemeral messages over HTTP.
+    ephemeral_rates: ephemeral_http::HttpRates,
 }
 
 impl<S, A, B> Gateway<S, A, B> {
@@ -105,6 +109,7 @@ impl<S, A, B> Gateway<S, A, B> {
             timeouts: Timeouts::default(),
             drain: Drain::default(),
             bounds: Bounds::default(),
+            ephemeral_rates: ephemeral_http::HttpRates::default(),
         }
     }
 
@@ -303,6 +308,8 @@ const fn limited_op(msg: &Outgoing) -> Option<Limited> {
     match msg {
         Outgoing::Push { .. } => Some(Limited::Push),
         Outgoing::Pull { .. } | Outgoing::PullKeys { .. } => Some(Limited::Pull),
+        // Not `Watch`: a refusal would name no request and so close the connection; a connection's watches are
+        // capped instead.
         Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
         _ => None,
     }
@@ -318,6 +325,8 @@ fn op_name(msg: &Outgoing) -> &'static str {
         Outgoing::Unsubscribe { .. } => "unsubscribe",
         Outgoing::Hello { .. } => "hello",
         Outgoing::Ephemeral { .. } => "ephemeral",
+        Outgoing::Watch { .. } => "watch",
+        Outgoing::Unwatch { .. } => "unwatch",
         _ => "other",
     }
 }
@@ -467,6 +476,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
         let mut idle_at = Instant::now() + self.timeouts.idle;
+        // What the connection watches is refreshed, and the watcher counts of channels it speaks on are checked.
+        let mut refresh = tokio::time::interval(ephemeral::REFRESH);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         if *stop.borrow_and_update() {
             return self.go_elsewhere(&mut conn).await;
         }
@@ -522,6 +534,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         }
                     };
                     if !ok {
+                        return;
+                    }
+                }
+                _ = refresh.tick(), if eph.active() => {
+                    for (space, channel) in eph.pending() {
+                        if self.server.may_watch(&session, space, &channel).await.is_ok() {
+                            eph.watch(space, channel).await;
+                        }
+                    }
+                    let told = eph.refresh(None).await;
+                    if !told.is_empty() && !conn.send(told).await {
                         return;
                     }
                 }
@@ -767,7 +790,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     if eph.allow(space, &channel, declared.per_second) {
                         eph.fan_out(space, out).await;
                     }
-                    true
+                    // The first time it speaks there, the device hears at once how many watch.
+                    let told = eph.refresh(Some((space, &channel))).await;
+                    told.is_empty() || conn.send(told).await
                 }
                 Err(e) => {
                     log_failure(op, &e);
@@ -775,6 +800,28 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     true
                 }
             };
+        }
+        if let Outgoing::Watch { space, channel } = msg {
+            let result = self.server.may_watch(session, space, &channel).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            match result {
+                Ok(_) => eph.watch(space, channel).await,
+                // Not answered: a watch names no request, and an error about none would close the connection.
+                // Nobody counts it, which is all a refusal would say. Not a member yet (an invite just accepted):
+                // tried again at the next refreshes.
+                Err(e) => {
+                    log_failure(op, &e);
+                    if e.kind() != ErrorKind::NotFound {
+                        eph.watch_later(space, channel);
+                    }
+                }
+            }
+            return true;
+        }
+        if let Outgoing::Unwatch { space, channel } = &msg {
+            eph.unwatch(*space, channel).await;
+            metrics().request(op, true, start.elapsed());
+            return true;
         }
         if let Outgoing::Subscribe { .. } = msg {
             return self.on_subscribe(conn, session, msg, subs, op, start).await;

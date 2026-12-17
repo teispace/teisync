@@ -1,5 +1,5 @@
-# teisync-server configuration. Secrets can come from the environment instead:
-# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN, TEISYNC_METRICS_LISTEN.
+# teisync-server configuration. Every key is here, set or commented out (a test keeps it so). Secrets belong in the
+# environment, not this file: docs/operations.md, "Environment variables", lists every variable the server reads.
 
 listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
@@ -74,6 +74,7 @@ listen = "0.0.0.0:9464"
 # [limits.subscribe]  # 10/50, 20/100, 1000/2000
 # [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
 # [limits.invite]     # invite-code claims, on top of http, per account and tenant: 1/10, 50/200
+# [limits.notify]     # notify requests, per account and tenant: 1/20, 500/2000
 # [limits.share]      # public share-link reads (no account), per link (the account scope) and tenant: 2/20, 200/1000
 
 [timeouts]
@@ -164,7 +165,7 @@ listen = "0.0.0.0:9464"
 # or 5xx to be asked again later.
 # [notify.relay]
 # url = "https://api.example.com/teisync/push"
-# secret_env = "TEISYNC_PUSH_RELAY_SECRET"
+# secret_env = "TEISYNC_PUSH_RELAY_SECRET"   # or secret = "..." (16 to 256 bytes)
 
 [retention]
 # How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the
@@ -193,7 +194,10 @@ dir = "/var/lib/teisync/files"
 public_url = "https://sync.example.com"
 # 64 hex characters; TEISYNC_FILES_SECRET overrides.
 # secret = "..."
-# Or an S3-compatible bucket (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT):
+# The directory must be writable by the server's user: the image creates it for its user (65532), a volume mounted
+# there takes that owner; the systemd unit's StateDirectory makes /var/lib/teisync.
+# Or an S3-compatible bucket (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT, AWS_ALLOW_HTTP; see
+# docs/operations.md). Devices fetch presigned URLs from AWS_ENDPOINT, so it must be reachable from phones.
 # store = "s3"
 # bucket = "teisync-files"
 
@@ -227,6 +231,7 @@ subject_is_account = true         # `sub` is the account id (a UUID); only when 
 # Or static keys instead of JWKS:
 # ed25519_public_keys = ["base64..."]
 # rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
+# es256_pem = ["-----BEGIN PUBLIC KEY-----..."]   # P-256
 # For local development only (needs TEISYNC_ALLOW_DEV_SECRETS=1):
 # hs256_dev_secret = "at least thirty-two bytes of secret"
 

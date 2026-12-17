@@ -502,6 +502,14 @@ class TeisyncClientTest {
         assertNull(client.account())
         client.send(space, "location", Values.text("27.7,85.3"))
         assertTrue(client.presence(space, "location").isEmpty())
+        // Over HTTP it needs apiUrl.
+        val here = EphemeralMessage(space, "location", Values.text("27.7,85.3"))
+        assertInvalid { client.sendEphemeralHttp(listOf(here)) }
+        // Watching works offline; no count before the server tells one.
+        client.watch(space, "location")
+        client.unwatch(space, "location")
+        client.unwatch(space, "location")
+        assertNull(client.watchers(space, "location"))
 
         val code = client.newRecoveryCode()
         assertEquals(26 + 6, code.length)
