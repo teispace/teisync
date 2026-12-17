@@ -3821,6 +3821,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-fieldkeys"
+version = "0.1.0"
+dependencies = [
+ "teisync-crypto",
+ "teisync-foundation",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "teisync-foundation"
 version = "0.1.0"
 dependencies = [

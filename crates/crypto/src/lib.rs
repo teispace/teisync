@@ -12,6 +12,7 @@
 //! - [`franking`]: message franking: the server's tag binding a sealed message to its sender, for abuse reports.
 //! - [`identity`]: a new account root key ("lock everything"): identity links and the new key for kept devices.
 //! - [`invite`]: invite codes for private spaces, claimed through the server without exposing account ids.
+//! - [`field`]: server-side field encryption: values sealed in the server's own database (design §5.1).
 //! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
@@ -21,6 +22,7 @@ mod code;
 pub mod delivery;
 pub mod ephemeral;
 mod error;
+pub mod field;
 pub mod franking;
 pub mod identity;
 pub mod invite;

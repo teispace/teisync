@@ -988,6 +988,33 @@ shape the IETF MIMI work proposes for MLS).
 
 ---
 
+### 7.7 Server-side field encryption: keys and formats
+
+In readable and server spaces the server can seal chosen fields in its own database, with keys it can destroy (the
+schema's `server_encrypt`, #171). It protects what the server stores (the database, its backups, a stolen disk), not
+the data from the server, which holds the keys while it runs. Private spaces (§7.2) are the way to keep data from the
+server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
+
+- **Keys.** One per scope: a space, or a subject (a person) across a tenant's spaces. A key's name is
+  `tenant (16) ‖ scope code (1: 1 space, 2 subject) ‖ scope id (16) ‖ generation (4)`. Generations count from 1; a new
+  one is made only after the one before was destroyed.
+- **A sealed value** is `"tsf" 0x01 ‖ scope code ‖ scope id ‖ generation ‖ nonce (24) ‖ ciphertext`, with
+  `XChaCha20-Poly1305(HKDF(key, "teisync/v1/field/value"), nonce, padded value)`. The nonce is random. The associated
+  data is `"teisync/v1/field/value" ‖ key name ‖ space ‖ collection ‖ record ‖ field tag`, so a value copied to another
+  place doesn't open. Values are padded to a multiple of 32 bytes.
+- **What a destroy removes is never in the sync database**, since a database backup would bring it back. A
+  `FieldCipher` makes, opens and destroys keys somewhere else:
+
+  | Backend | Where a key lives | A destroy |
+  |---|---|---|
+  | `KeyDir` (local) | a file per key in a directory, sealed under a master key the operator holds (`HKDF(master, "teisync/v1/field/wrap")`, the key's name as associated data) | leaves a mark, then deletes the file; the mark stays, so the key is never made again |
+
+- **What bounds a destroy:** a backup of the key directory holds keys. Back it up apart from the database, and keep
+  those copies only as long as a destroyed key may linger. Losing the directory loses every encrypted field.
+- A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
+  directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
+  mount point of a volume that went away.
+
 ## 8. Server
 
 ### 8.1 Shape
@@ -1622,7 +1649,8 @@ teisync/
 │  ├─ storage         SyncStore trait + conformance suite
 │  ├─ storage-postgres, storage-mysql, storage-sqlite, storage-kv
 │  ├─ bus             Bus trait: memory, valkey, nats
-│  └─ blobstore       BlobStore trait: s3, fs
+│  ├─ blobstore       BlobStore trait: s3, fs
+│  └─ fieldkeys       FieldCipher trait: keys for server-side field encryption (§7.7)
 ├─ bindings/          swift, kotlin, js (wasm + node), react-native, flutter, python, dotnet, go, c (§11)
 ├─ sim/               deterministic simulation (phase H)
 ├─ xtask/             build and package: xcframework, aar, wasm, npm, wheels, size budgets, proto checks
@@ -1946,4 +1974,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
 | 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
+| 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
