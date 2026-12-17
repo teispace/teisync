@@ -25,10 +25,11 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error,
+    plan_commit, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -2653,6 +2654,25 @@ impl SyncStore for PgStore {
             .map(|r| Ok((get::<String>(r, 0)?, get::<i16>(r, 1)?, get::<i64>(r, 2)? as u64, get(r, 3)?)))
             .collect::<Result<Vec<_>, StoreError>>()?;
         Ok(feed_stats(rows))
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        let client = self.client().await?;
+        // From the statistics and the files' sizes: nothing here reads a table.
+        let db: i64 = get(&client.query_one("SELECT pg_database_size(current_database())", &[]).await.pg()?, 0)?;
+        let rows = client
+            .query(
+                "SELECT relname::text, n_live_tup, pg_total_relation_size(relid) FROM pg_stat_user_tables \
+                 WHERE schemaname = current_schema() AND relname::text = ANY($1)",
+                &[&SIZED_TABLES.as_slice()],
+            )
+            .await
+            .pg()?;
+        let rows = rows
+            .iter()
+            .map(|r| Ok((get::<String>(r, 0)?, get::<i64>(r, 1)?.max(0) as u64, get::<i64>(r, 2)?.max(0) as u64)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(storage_size(db.max(0) as u64, rows))
     }
 
     async fn bucket_page(

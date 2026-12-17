@@ -67,7 +67,8 @@
         },
         "colorMode": "value",
         "graphMode": "area"
-      }
+      },
+      "description": "Sync connections that completed the handshake, across nodes. A device holds one connection while it syncs, so this is close to the number of connected devices (a device that reconnects to another node may count twice for a moment)."
     },
     {
       "id": 2,
@@ -723,7 +724,7 @@
     {
       "id": 17,
       "type": "timeseries",
-      "title": "File bytes committed (storage growth)",
+      "title": "File bytes committed",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1042,6 +1043,101 @@
           "refId": "B",
           "expr": "sum(rate(teisync_bus_publish_errors_total[$__rate_interval]))",
           "legendFormat": "publish errors",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Storage growth: database and table bytes",
+      "description": "The database's size on disk and the tables that grow with use, indexes included, as last sampled ([metrics] storage_size_secs). Every node reports the same database, hence max.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 76,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(teisync_storage_database_bytes)",
+          "legendFormat": "database",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (table) (teisync_storage_table_bytes)",
+          "legendFormat": "{{table}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Stored rows, by table",
+      "description": "Rows in the tables that grow with use, as last sampled: counted on SQLite, the statistics' estimate on Postgres and MySQL.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (table) (teisync_storage_table_rows)",
+          "legendFormat": "{{table}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"

@@ -122,7 +122,9 @@ follow the unit's comments for the key and for ports below 1024.
    stale timestamps and de-duplicate by event `id`.
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
    push its edits through the log (90 by default). Devices offline longer catch up from records.
-9. **Logs**: `[log] format = "json"` for collectors. Logs never carry private values; keep `level = "info"`.
+9. **Logs**: `[log] format = "json"` for collectors. Logs and traces never carry private values (what they may
+   carry, by field class: [security model §6.9](security-model.md#69-logs-metrics-and-traces-193)); keep
+   `level = "info"`.
 
 ## Environment variables
 
@@ -170,7 +172,8 @@ idempotent. Files must use `store = "s3"` once there is more than one node.
   `/readyz` and the orchestrator's liveness check at `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
   does the same check.
 - Scrape `/metrics` on every node and load `deploy/observability/alerts.yml`; see [metrics](metrics.md) for each
-  metric and the dashboard.
+  metric and the dashboard. An OpenTelemetry collector takes the same metrics through its `prometheus` receiver,
+  and traces over OTLP from a server built with `otel` ([metrics § OpenTelemetry](metrics.md#opentelemetry)).
 
 ## Shutdown and rolling restarts
 
@@ -286,9 +289,10 @@ All admin routes take `Authorization: Bearer <admin token>`; keep the admin API 
 ## Capacity notes
 
 Measured numbers are in [benchmarks](benchmarks.md). The database does the heavy lifting: size its disk for the
-change logs within the history window plus current records, and watch `teisync_storage_seconds` p95. Connections are
-cheap per node (memory per connection is bounded by `[connection]`); add nodes for connection count and CPU, and
-database capacity for write rate.
+change logs within the history window plus current records, and watch `teisync_storage_seconds` p95 and the
+database's growth (`teisync_storage_database_bytes`, `teisync_storage_table_bytes`; the "Storage growth" panel).
+Connections are cheap per node (memory per connection is bounded by `[connection]`); add nodes for connection count
+and CPU, and database capacity for write rate.
 
 ### R1 on one machine
 

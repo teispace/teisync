@@ -741,11 +741,34 @@ impl Shutdown {
 }
 
 /// The metrics listener: `/metrics`, `/healthz` and `/readyz` on their own address, away from the public API.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Metrics {
     /// Such as `127.0.0.1:9464`; absent turns the listener off. `TEISYNC_METRICS_LISTEN` overrides it.
     pub listen: Option<SocketAddr>,
+    /// How often the database's size is sampled for the storage-growth metrics, in seconds (10 to 86400; 0 turns
+    /// sampling off). Only while the listener is on.
+    #[serde(default = "default_storage_size_secs")]
+    pub storage_size_secs: u64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self { listen: None, storage_size_secs: default_storage_size_secs() }
+    }
+}
+
+const fn default_storage_size_secs() -> u64 {
+    300
+}
+
+impl Metrics {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.storage_size_secs != 0 && !(10..=86_400).contains(&self.storage_size_secs) {
+            return Err(ConfigError::Invalid("metrics.storage_size_secs: 0 (off) or 10 to 86400".into()));
+        }
+        Ok(())
+    }
 }
 
 /// OpenTelemetry: traces of requests and sync work, exported over OTLP/HTTP to a collector. Span fields are the
@@ -1159,6 +1182,7 @@ impl Config {
         if let Some(n) = &c.notify {
             n.check()?;
         }
+        c.metrics.check()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }
@@ -1376,6 +1400,17 @@ mod tests {
         assert!(r("max_changes_per_space = 1").is_err());
         let c: Config = toml::from_str(include_str!("../../../deploy/teisync.example.toml")).unwrap();
         assert_eq!((c.retention.history_days, c.retention.interval_secs), (90, 3600));
+    }
+
+    #[test]
+    fn storage_size_sampling_is_checked() {
+        let m = |t: &str| toml::from_str::<Metrics>(t).unwrap();
+        assert_eq!(m("").storage_size_secs, 300);
+        assert_eq!(Metrics::default().storage_size_secs, 300);
+        assert!(m("storage_size_secs = 0").check().is_ok(), "off");
+        assert!(m("storage_size_secs = 60").check().is_ok());
+        assert!(m("storage_size_secs = 1").check().is_err());
+        assert!(m("storage_size_secs = 100000").check().is_err());
     }
 
     #[test]
