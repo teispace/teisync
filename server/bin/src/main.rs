@@ -10,6 +10,7 @@ mod admin_shares;
 mod config;
 mod events;
 mod export;
+mod export_zip;
 mod notify;
 #[cfg(feature = "otel")]
 mod otel;

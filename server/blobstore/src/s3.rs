@@ -7,7 +7,7 @@ use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::signer::Signer;
 
-use crate::{BlobStore, BlobStoreError, Presigned, check_key, now_ms};
+use crate::{BlobStore, BlobStoreError, ObjectStream, Presigned, check_key, now_ms};
 
 /// An S3 bucket (AWS, R2, MinIO…). Configure with the usual `AWS_*` variables or the builder.
 #[derive(Debug)]
@@ -50,6 +50,16 @@ impl BlobStore for S3BlobStore {
 
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<Presigned, BlobStoreError> {
         self.sign("GET", key, ttl).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<ObjectStream>, BlobStoreError> {
+        use futures_util::{StreamExt, TryStreamExt};
+        check_key(key)?;
+        match self.s3.get(&Path::from(key)).await {
+            Ok(r) => Ok(Some(r.into_stream().map_err(backend).boxed())),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(backend(e)),
+        }
     }
 
     async fn head(&self, key: &str) -> Result<Option<u64>, BlobStoreError> {
