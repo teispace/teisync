@@ -299,9 +299,8 @@ id = 4
 [collections.note.fields]
 title = { tag = 1, type = "text" }
 
-[streams.my_orders]
-collection = "order"
-by = { buyer = "account" }
+[streams.notes]
+collection = "note"
 "#;
 
     fn create(schema: &Schema, coll: &str, fields: Vec<(u32, Value)>) -> Record {
@@ -387,7 +386,7 @@ by = { buyer = "account" }
         // Unrestricted collections have no implicit stream; the streams are named for subscribing.
         assert!(s.visible_for(CollectionId(4)).is_none());
         assert!(s.stream("@visible/person").is_none(), "implicit streams resolve per role, not by name");
-        assert!(s.visible("@visible/person").is_some() && s.stream("my_orders").is_some());
+        assert!(s.visible("@visible/person").is_some() && s.stream("notes").is_some());
         assert_eq!(s.rule_streams().count(), 1 + 2 + 2 + 2);
     }
 
@@ -437,6 +436,21 @@ by = { buyer = "account" }
                 "[collections.c.fields]\no = { tag = 1, type = \"uuid\", visibility = \"roles:[1]\" }\n\
                  [streams.s]\ncollection = \"c\"\nwho = \"anyone\"\n",
                 "anyone",
+            ),
+            (
+                "[collections.c.fields]\no = { tag = 1, type = \"uuid\", visibility = \"roles:[1]\" }\n\
+                 [streams.s]\ncollection = \"c\"\n",
+                "@visible/c",
+            ),
+            (
+                "[collections.c.fields]\nme = { tag = 1, type = \"uuid\" }\nn = { tag = 2, type = \"i64\", \
+                 visibility = \"subject:me\" }\n[streams.s]\ncollection = \"c\"\nwhere = { n = { gt = 100 } }\n",
+                "can't filter",
+            ),
+            (
+                "[collections.c.fields]\nme = { tag = 1, type = \"uuid\" }\nn = { tag = 2, type = \"i64\", \
+                 visibility = \"subject:me\" }\n[streams.s]\ncollection = \"c\"\nby = { n = \"param:n\" }\n",
+                "can't filter",
             ),
         ] {
             let err = Schema::from_toml(&format!("{base}{extra}")).unwrap_err();

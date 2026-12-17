@@ -48,9 +48,8 @@ id = 4
 [collections.note.fields]
 title = { tag = 1, type = "text" }
 
-[streams.my_orders]
-collection = "order"
-by = { buyer = "account" }
+[streams.people]
+collection = "person"
 "#;
 const ORDER: CollectionId = CollectionId(1);
 const PERSON: CollectionId = CollectionId(2);
@@ -250,12 +249,6 @@ async fn readers_get_only_their_records_and_fields_and_follow_changes() {
     assert_eq!(held(&da, shop, "order"), [o3].into());
     assert_eq!(da.get(shop, "order", o3).unwrap().unwrap().get("margin"), Value::Null);
 
-    // A declared stream over a restricted collection cuts fields the same way.
-    let mine = da.subscribe("my_orders", &none).unwrap();
-    let got = sync(&w.server, &sa, &mut da, mine).await.0;
-    assert_eq!(got.iter().map(|r| r.id).collect::<BTreeSet<_>>(), [o3].into());
-    assert!(got.iter().all(|r| !r.fields.contains_key(&MARGIN)));
-
     // Nothing bob was ever sent was someone else's or held the margin.
     for r in &seen_by_bob {
         assert_eq!(r.coll, ORDER, "bob never reads the ledger");
@@ -302,6 +295,21 @@ async fn restricted_collections_leave_the_log_snapshots_windows_and_reads() {
     let id = da.subscribe("@visible/person", &none).unwrap();
     sync(&w.server, &sa, &mut da, id).await;
     assert_eq!(da.get(home, "person", p).unwrap().unwrap().get("birth"), Value::I64(1990));
+    // A declared stream over it cuts the same way.
+    let people = db.subscribe("people", &none).unwrap();
+    let got = sync(&w.server, &sb, &mut db, people).await.0;
+    assert!(got.len() == 1 && !got[0].fields.contains_key(&BIRTH));
+
+    // In a space that syncs in full, the log keeps its records on the device, but not a restricted collection's:
+    // an order handed to another buyer leaves this one's device.
+    db.set_cursor(home, b"synced").unwrap();
+    let order = w.create(home, ORDER, vec![(1, uuid(bob)), (2, Value::I64(9))]).await;
+    let orders = db.subscribe("@visible/order", &none).unwrap();
+    sync(&w.server, &sb, &mut db, orders).await;
+    assert_eq!(held(&db, home, "order"), [order].into());
+    w.set(home, ORDER, order, BUYER, uuid(alice)).await;
+    sync(&w.server, &sb, &mut db, orders).await;
+    assert_eq!(held(&db, home, "order"), BTreeSet::new());
 
     // A window over them grants nothing more: the ledger isn't listed to a writer, the birth is cut.
     let keys =

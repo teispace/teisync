@@ -395,7 +395,10 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 - **Schema errors.** Visibility on a `privacy = "private"` collection or its fields (the server can't read them),
   on key-value or append collections, a subject field that isn't a live account-holding field, an empty role list,
   more than 8 distinct role lists in one collection, a stream over a `subject:` collection that doesn't key on the
-  subject with `account`, and a `who = "anyone"` stream over a restricted collection.
+  subject with `account`, a `who = "anyone"` stream over a restricted collection, a stream that filters, keys or
+  windows on a field with visibility (its buckets would tell the hidden value), and a declared stream over a
+  collection with fields visible by role (its bucket is the same for every role, so a role change wouldn't resend
+  its rows; the visibility stream has a bucket per role class).
 - **Buckets.** A *restricted* collection (any declaration other than `space`, on it or a field) never travels in its
   space's log: the change sets the server sends (pulls, live `Changes`, the handshake's catch-up) lose its ops, and
   bootstrap snapshots leave it out; the seqs stay, so a device's log position still moves on. Its records travel as
@@ -403,20 +406,23 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   collection's role lists hold the role) that may see the records, keyed by the subject field from `account` when
   records have subjects. A subscriber's role and account name exactly one bucket per space, so its rows never
   overlap. Rows of a restricted collection, from any stream, are cut to the reader's fields when read
-  (`Collection::view`), and windows list such records only to members who see them, cut the same way.
+  (`Collection::view`), and windows list such records only to members who see them, cut the same way. The record's
+  header stays whole: its `created` and `updated` stamps (time and device) show that a record changed, even when
+  the change was to a field the reader can't see.
 - **Narrowing and widening** use the frames of §6.3.1, with no `Evict` frame: a record whose subject changes gets an
   "out" row in the old subject's bucket (the device drops it) and is sent whole to the new one; a role that loses
   the collection resolves to no bucket there, and `StreamStatus` drops what the device held; a role that moves to
   another class reads that class's bucket from the start with `reset`, so fields it lost go. Open connections
-  re-resolve their subscriptions on every membership signal, a role change included; offline devices do when they
-  subscribe again. Changing a declaration gives new buckets (the definition is in the rule id), built at start-up.
+  re-resolve their subscriptions and resend their windows on every membership signal, a role change included;
+  offline devices do when they subscribe again. On a device, a restricted collection's records stay only while a
+  subscription holds them, also in spaces that sync in full. Changing a declaration gives new buckets (the definition is in the rule id), built at start-up.
 - **Reads.** The read API (§8.1) gives an account the same records and fields; the backend without `subject`, and
   the admin export, read everything (they are the app's own view). A device export holds what the device was sent.
 - **Private spaces** sync in full and sealed, so the server can't enforce visibility there: a device refuses writes
   to restricted collections in a private space (part 2).
 - **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
-  subscribes them automatically and keeps restricted records only while a subscription holds them in spaces that
-  sync in full.
+  subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
+  refuses restricted writes in private spaces.
 
 ### 6.4 Server-owned data, for offline social features
 

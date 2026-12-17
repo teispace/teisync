@@ -531,6 +531,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 for id in ids {
                                     ok = ok && self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, None).await;
                                 }
+                                // Windows cut restricted records by role too: each is sent again for the new one.
+                                if membership {
+                                    for (&id, (stream, params, _, have)) in &mut windows.0 {
+                                        let held = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                                            continue;
+                                        };
+                                        *have = listed.into_iter().collect();
+                                        ok = ok && conn.send(vec![reply]).await;
+                                    }
+                                }
                                 ok
                             } else {
                                 ok

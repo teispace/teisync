@@ -468,16 +468,30 @@ fn validate_stream(
         Some("anyone") => Who::Anyone,
         Some(w) => return Err(at(format!("unknown who `{w}` (members, anyone)"))),
     };
-    stream_sees(coll, &keys, who).map_err(at)?;
+    let used: Vec<FieldTag> =
+        filters.iter().map(|f| f.tag).chain(keys.iter().map(|k| k.tag)).chain(since.map(|s| s.tag)).collect();
+    stream_sees(coll, &used, &keys, who).map_err(at)?;
     let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
     Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
 }
 
 /// A declared stream must not read past a collection's visibility: no `who = "anyone"` over a restricted
 /// collection, and a `subject:` collection's streams key on the subject with `account`.
-fn stream_sees(coll: &Collection, keys: &[Key], who: Who) -> Result<(), String> {
+fn stream_sees(coll: &Collection, used: &[FieldTag], keys: &[Key], who: Who) -> Result<(), String> {
     if coll.restricted() && who == Who::Anyone {
         return Err(format!("collection `{}` has visibility: `who = \"anyone\"` would bypass it", coll.name));
+    }
+    // Which buckets hold a record would tell what a hidden field holds.
+    if let Some(f) = used.iter().filter_map(|t| coll.field_by_tag(*t)).find(|f| f.visibility.is_restricted()) {
+        return Err(format!("field `{}` has visibility: a stream can't filter, key or window on it", f.name));
+    }
+    // A declared stream's bucket is the same for every role, so a role change wouldn't send its rows again: what
+    // a role sees of the fields would go stale. The visibility stream has a bucket per role class.
+    if coll.fields.values().any(|f| matches!(f.visibility, Visibility::Roles(_))) {
+        return Err(format!(
+            "collection `{}` has fields visible by role: subscribe to `@visible/{}` instead",
+            coll.name, coll.name
+        ));
     }
     if let Visibility::Subject(tag) = &coll.visibility
         && !keys.iter().any(|k| k.tag == *tag && k.from == KeyFrom::Account)
