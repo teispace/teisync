@@ -1065,17 +1065,51 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         true
     }
 
-    /// Tells the open connections of each of `members` about its membership of `space`: an active member's
-    /// connections follow the space at once, anyone else's stop following it. Call it after any membership change
-    /// (the admin API, key events, a new space).
+    /// Tells the open connections of each of `members` about its membership of `space` and of the spaces that have it as
+    /// their parent: an active member's connections follow the space at once, anyone else's stop following it. Call it
+    /// after any membership change (the admin API, key events, a new space).
     pub async fn publish_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
+        if members.is_empty() {
+            return;
+        }
+        self.publish_members_of(tenant, space, members).await;
+        match self.server.store().space_children(tenant, space).await {
+            Ok(children) => {
+                for child in children {
+                    self.publish_members_of(tenant, child, members).await;
+                }
+            }
+            // The store refuses a removed member's pulls and pushes; its next handshake lists its spaces again.
+            Err(e) => {
+                tracing::warn!(%space, error = %e, "open connections weren't told of a change in a parent space");
+            }
+        }
+    }
+
+    /// [`Gateway::publish_members`] for `space` alone.
+    async fn publish_members_of(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
         for m in members {
-            let sig = if m.state == MemberState::Active {
-                signal::Signal::Joined(space)
-            } else {
-                signal::Signal::Left(space)
-            };
+            // Out of the space itself, the account may still be in it through the parent. A lookup that fails counts
+            // as out: the next handshake puts it right.
+            let active = m.state == MemberState::Active
+                || matches!(self.server.store().membership(tenant, space, m.account).await,
+                    Ok(Some(e)) if e.state == MemberState::Active);
+            let sig = if active { signal::Signal::Joined(space) } else { signal::Signal::Left(space) };
             self.signal(tenant, m.account, sig).await;
+        }
+    }
+
+    /// Tells open connections that `space` moved from the parent whose members were `before` to its parent now: its
+    /// members join or leave it at once, and get their list of spaces again.
+    pub async fn publish_parent(&self, tenant: TenantId, space: SpaceId, before: &[Member]) {
+        let before: Vec<Member> = before.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
+        self.publish_members_of(tenant, space, &before).await;
+        match self.server.store().members(tenant, space).await {
+            Ok(now) => {
+                let now: Vec<Member> = now.into_iter().filter(|m| m.state == MemberState::Active).collect();
+                self.publish_members_of(tenant, space, &now).await;
+            }
+            Err(e) => tracing::warn!(%space, error = %e, "open connections weren't told of a space's new parent"),
         }
     }
 

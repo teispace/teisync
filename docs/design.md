@@ -958,6 +958,24 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
   server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
   any status.
+- **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
+  `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
+  a `space.parent` event carrying `parent` and `before`).
+  - **Members.** The parent's active members are active members of the space, with the role number they have in the
+    parent. A member's own active row in the space wins, which is how one gets another role there. Any other row of
+    its own (left, removed) doesn't keep a member of the parent out. Invitations aren't inherited, and a space's own
+    members aren't members of its parent.
+  - **Nothing is copied.** Storage works it out on each read (`membership`, `members`, `account_spaces`), so joining a
+    family with fifty bikes is one row, and it can't go stale. `GET …/members` and the export list a space's own
+    members.
+  - **Live.** A membership change in a parent, and a new or cleared parent, make the connections of those concerned
+    join or leave the children at once. Events report the change that was made (`member.changed` in the parent,
+    `space.parent`), not one per child.
+  - **One level.** A parent has no parent itself, so a membership check stays at most two lookups. Storage refuses
+    anything else, and a parent that doesn't exist.
+  - **Deleting** a parent leaves its children without one, with their own members only; `space.deleted` lists them
+    (`children`).
+  - **Private spaces** can't get a parent through the admin API: the server has no key to wrap theirs with.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -1182,9 +1200,9 @@ from **events**, so it can notify, index, moderate, count and audit.
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
   absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
-  (`status`, and the one `before`), `space.deleted`
+  (`status`, and the one `before`), `space.parent` (`parent` and `before`, each absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
-  account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
+  account in it was erased); `by` for the last two; `children` that lost it as their parent), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
   `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
@@ -1865,4 +1883,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
 | 2026-12-17 | §8.1, §14.1 G9: space status: `PUT /v1/admin/spaces/{space}/status`, a `deleting` status, a `space.status` event; a space that isn't active refuses writes for now, not for good, and its members can still change; open connections get `Welcome` again when the account's spaces, roles or a space's status change (one added enum value, no new frame) | Space lifecycle (#165) |
+| 2026-12-17 | §8.1, §14.1 G9/G22: parent spaces on the server: a space's members include its parent's active members, worked out on each read; one level; set, moved and cleared through the admin API, live on open connections; an index on `spaces.parent` | Family bikes inherit family members (#165) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

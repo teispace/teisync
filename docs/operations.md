@@ -270,6 +270,8 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`. A server
   from before `deleting` existed can't read a space that has it, so first upgrade every node, and take it back
   (`active`) before rolling one back.
+- **Give a space a parent**: `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}` (`null` takes it out).
+  The parent's active members are then members of the space too, at once. Readable and server spaces only.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces).
 - **Records**: `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…` reads a readable or server space's
   records a page at a time (`after`, `limit` up to 1000, `deleted=true` for Trash). Add `subject` to read as that

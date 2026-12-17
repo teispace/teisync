@@ -108,12 +108,24 @@ pub struct NewSpace {
     pub kind: String,
     /// Its mode; fixed for the life of the space.
     pub mode: SpaceMode,
-    /// The parent space, whose members it inherits.
+    /// The parent space, whose active members are members of it too. It must exist and have no parent itself.
     pub parent: Option<SpaceId>,
     /// Server time in Unix milliseconds (stores never read a database clock).
     pub created_ms: i64,
     /// Its first members.
     pub members: Vec<Member>,
+}
+
+/// What happens to a space's parent (design §14.1, G9/G22).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ParentUpdate {
+    /// Nothing.
+    #[default]
+    Keep,
+    /// The space gets this parent (instead of the one it had): the parent's active members are members of it too.
+    Attach(SpaceId),
+    /// The space has no parent any more: only its own members are left.
+    Detach,
 }
 
 /// What [`SyncStore::update_space`](crate::SyncStore::update_space) changes about a space, all in one transaction.
@@ -122,6 +134,8 @@ pub struct NewSpace {
 pub struct SpaceUpdate {
     /// The new status.
     pub status: Option<SpaceStatus>,
+    /// What happens to its parent. Parents are one level deep: a space with a parent can't be one.
+    pub parent: ParentUpdate,
     /// Members to add or change.
     pub members: Vec<Member>,
     /// Outbox events to write with it (each carries the space's head).

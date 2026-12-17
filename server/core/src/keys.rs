@@ -844,6 +844,10 @@ impl<S: SyncStore> Server<S> {
         if !self.store.membership(tenant, space, account).await?.is_some_and(|m| m.state == MemberState::Active) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
+        // Its children's members read them through it: that ends on each child's own log.
+        if !self.store.space_children(tenant, space).await?.is_empty() {
+            return Err(refused(ErrorKind::Conflict, "the space has children: detach or delete them first"));
+        }
         let card = self.store.account_card(tenant, account).await?.ok_or_else(|| {
             refused(ErrorKind::Forbidden, "this account has no card yet: register the device with its card")
         })?;
@@ -908,7 +912,7 @@ impl<S: SyncStore> Server<S> {
 
         let now = self.clock.now_ms();
         let actor = crate::Actor::account(account);
-        let events = self.events.space_deleted(tenant, &info, actor, now)?;
+        let events = self.events.space_deleted(tenant, &info, &[], actor, now)?;
         let orphans = self.store.space_delete(tenant, space, events).await?;
         let now_ms = i64::try_from(now).unwrap_or(i64::MAX);
         for blob in &orphans {

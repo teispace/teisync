@@ -298,11 +298,11 @@ impl<S: SyncStore> Server<S> {
             return Err(CoreError::Refused(ErrorKind::Unauthorized, "this device was removed".into()));
         }
         let sign_key = registered.map(|d| SignPublic(d.sign_key));
-        let memberships = self.store.account_spaces(tenant, account).await?;
-        let mut spaces: Vec<SpaceId> = memberships.iter().map(|(s, _)| *s).collect();
+        let mut listed: Vec<(SpaceInfo, u16)> =
+            self.store.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i, m.role)).collect();
         if let Some(p) = &self.config.personal_space {
             let id = SpaceId::personal(tenant, account);
-            if !spaces.contains(&id) {
+            if !listed.iter().any(|(i, _)| i.id == id) {
                 let ns = NewSpace {
                     id,
                     kind: p.kind.clone(),
@@ -315,22 +315,18 @@ impl<S: SyncStore> Server<S> {
                     self.events.space_created(tenant, &ns, Actor::device(account, *device), self.clock.now_ms())?;
                 match self.store.create_space_with(tenant, ns, events).await {
                     // Another device of the account made it first.
-                    Ok(()) | Err(StoreError::SpaceExists) => spaces.push(id),
+                    Ok(()) | Err(StoreError::SpaceExists) => {
+                        listed.extend(self.store.space(tenant, id).await?.map(|i| (i, ROLE_ADMIN)));
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
         }
+        let spaces: Vec<SpaceId> = listed.iter().map(|(i, _)| i.id).collect();
         let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
-        let mut grants = Vec::with_capacity(spaces.len());
-        let mut by_rules = HashSet::new();
-        for &space in &spaces {
-            let Some(info) = self.store.space(tenant, space).await? else { continue };
-            if self.syncs_by_rules(&info) {
-                by_rules.insert(space);
-            }
-            let role = memberships.iter().find(|(s, _)| *s == space).map_or(ROLE_ADMIN, |(_, m)| m.role);
-            grants.push(grant(info, role));
-        }
+        let by_rules: HashSet<SpaceId> =
+            listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
+        let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.

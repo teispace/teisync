@@ -117,7 +117,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<SnapshotPage, StoreError>> + Send;
 
-    /// One account's membership of a space.
+    /// One account's membership of a space: its own active row, else the one it inherits from the space's parent (as an
+    /// active member there, with its role there), else its own row in another state.
     fn membership(
         &self,
         tenant: TenantId,
@@ -125,29 +126,28 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Option<Member>, StoreError>> + Send;
 
-    /// The spaces an account is an active member of, with its membership (the handshake lists them).
+    /// The spaces an account is an active member of, itself or through a parent, with its membership.
     fn account_spaces(
         &self,
         tenant: TenantId,
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
-        self.account_spaces_in(tenant, account, MemberState::Active)
+        async move { Ok(self.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i.id, m)).collect()) }
     }
 
-    /// The spaces an account is an active member of, each with its membership: what a device is told of them.
+    /// [`SyncStore::account_spaces`] with each space, in space id order: what a device is told of them.
     fn account_space_infos(
         &self,
         tenant: TenantId,
         account: AccountId,
-    ) -> impl Future<Output = Result<Vec<(SpaceInfo, Member)>, StoreError>> + Send {
-        async move {
-            let mut out = Vec::new();
-            for (space, m) in self.account_spaces(tenant, account).await? {
-                out.extend(self.space(tenant, space).await?.map(|i| (i, m)));
-            }
-            Ok(out)
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<(SpaceInfo, Member)>, StoreError>> + Send;
+
+    /// The spaces whose parent is `space`, in id order.
+    fn space_children(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<SpaceId>, StoreError>> + Send;
 
     /// The outcomes already stored for `ids` in `space`, whatever its status (unknown ids are left out): what a
     /// retried push into a space that takes no writes is answered with.
@@ -168,7 +168,8 @@ pub trait SyncStore: Send + Sync + 'static {
         role: u16,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
-    /// The spaces where an account's membership is in `state` (for example its open invitations).
+    /// The spaces where an account's own membership is in `state` (for example its open invitations), without those it
+    /// only inherits.
     fn account_spaces_in(
         &self,
         tenant: TenantId,
@@ -798,7 +799,7 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SpaceInfo>, StoreError>> + Send;
 
-    /// A page of a space's members in account id order, after `after` (`None`: from the start).
+    /// A page of a space's own members (not the ones it inherits) in account id order, after `after` (`None`: from the start).
     fn members_page(
         &self,
         tenant: TenantId,
@@ -808,7 +809,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 
     /// Deletes a space and everything in it, in one transaction: its changes, dedupe and device rows, members,
-    /// records, key log, windows, outbox events (pending or kept) and file references; then writes `events` to the
+    /// records, key log, windows, outbox events (pending or kept) and file references. Its children stay, without a
+    /// parent. Then writes `events` to the
     /// outbox (with the space's last head). Returns the files no other space of the tenant holds, for the caller
     /// to delete from object storage. [`StoreError::SpaceNotFound`] when absent.
     fn space_delete(
@@ -833,7 +835,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<AuditRecord>, StoreError>> + Send;
 
-    /// Every member of a space, by account id.
+    /// Every member of a space, by account id: its own rows, and its parent's active members (an account's own active row
+    /// wins).
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 

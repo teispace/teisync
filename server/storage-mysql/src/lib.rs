@@ -29,10 +29,10 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0017_identity_changes_by_old.sql"),
     include_str!("migrations/0018_records_expired.sql"),
     include_str!("migrations/0019_share_links.sql"),
+    include_str!("migrations/0020_space_parents.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -331,6 +332,55 @@ async fn read_space<Q: Queryable>(
     row::space_at(&r, s, 0).map(Some)
 }
 
+/// Whether `s` may have `parent` ([`row::check_parent`]). Locks the parent's row, so two spaces can't become each
+/// other's parent.
+async fn check_parent<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId, parent: SpaceId) -> Result<(), StoreError> {
+    let parent = read_space(q, t, parent, true).await?;
+    let is_parent = !children(q, t, s).await?.is_empty();
+    row::check_parent(s, parent.as_ref(), is_parent)
+}
+
+async fn children<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId) -> Result<Vec<SpaceId>, StoreError> {
+    let sql = "SELECT space_id FROM spaces WHERE tenant_id = ? AND parent = ? ORDER BY space_id";
+    let rows: Vec<Row> = q.exec(sql, (b(t.as_bytes()), b(s.as_bytes()))).await.my()?;
+    rows.iter().map(|r| Columns::id(r, 0, SpaceId::from_slice, "space id")).collect()
+}
+
+async fn set_parent<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId, update: ParentUpdate) -> Result<(), StoreError> {
+    let parent = match update {
+        ParentUpdate::Keep => return Ok(()),
+        ParentUpdate::Attach(p) => {
+            check_parent(q, t, s, p).await?;
+            Some(p)
+        }
+        ParentUpdate::Detach => None,
+    };
+    let parent = opt_b(parent.as_ref().map(|p| &p.as_bytes()[..]));
+    let sql = "UPDATE spaces SET parent = ? WHERE tenant_id = ? AND space_id = ?";
+    q.exec_drop(sql, (parent, b(t.as_bytes()), b(s.as_bytes()))).await.my()
+}
+
+/// The active members of `s`'s parent (none without one): all of them, or only `account`.
+async fn parent_members<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    account: Option<AccountId>,
+) -> Result<Vec<Member>, StoreError> {
+    let mut sql = String::from(
+        "SELECT p.account_id, p.role, p.state FROM spaces c
+         JOIN members p ON p.tenant_id = c.tenant_id AND p.space_id = c.parent
+         WHERE c.tenant_id = ? AND c.space_id = ? AND p.state = ?",
+    );
+    let mut p = vec![b(t.as_bytes()), b(s.as_bytes()), int(MemberState::Active.code())];
+    if let Some(a) = &account {
+        sql.push_str(" AND p.account_id = ?");
+        p.push(b(a.as_bytes()));
+    }
+    let rows: Vec<Row> = q.exec(sql, p).await.my()?;
+    rows.iter().map(|r| row::member_at(r, 0)).collect()
+}
+
 /// Upserts members; the last entry per account wins.
 async fn upsert_members<Q: Queryable>(
     q: &mut Q,
@@ -534,6 +584,9 @@ impl SyncStore for MyStore {
             Err(e) if is_dup(&e) => return Err(StoreError::SpaceExists),
             r => r.my()?,
         }
+        if let Some(p) = space.parent {
+            check_parent(&mut tx, t, space.id, p).await?;
+        }
         upsert_members(&mut tx, t, space.id, &space.members).await?;
         insert_events(&mut tx, t, space.id, &events, |_| Seq::ZERO).await?;
         tx.commit().await.my()
@@ -555,6 +608,7 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         }
+        set_parent(&mut tx, t, s, u.parent).await?;
         upsert_members(&mut tx, t, s, &u.members).await?;
         insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
         tx.commit().await.my()
@@ -648,15 +702,20 @@ impl SyncStore for MyStore {
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let mut c = self.conn().await?;
-        c.exec_first::<Row, _, _>(
-            "SELECT account_id, role, state FROM members WHERE tenant_id = ? AND space_id = ? AND account_id = ?",
-            (b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes())),
-        )
-        .await
-        .my()?
-        .as_ref()
-        .map(|r| row::member_at(r, 0))
-        .transpose()
+        let own = c
+            .exec_first::<Row, _, _>(
+                "SELECT account_id, role, state FROM members WHERE tenant_id = ? AND space_id = ? AND account_id = ?",
+                (b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?
+            .as_ref()
+            .map(|r| row::member_at(r, 0))
+            .transpose()?;
+        if own.is_some_and(|m| m.state == MemberState::Active) {
+            return Ok(own);
+        }
+        Ok(parent_members(&mut c, t, s, Some(a)).await?.pop().or(own))
     }
 
     async fn account_space_count(
@@ -679,22 +738,35 @@ impl SyncStore for MyStore {
     }
 
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        const OWN: &str = "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+             m.account_id, m.role, m.state
+             FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+             WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ?";
+        const CHILDREN: &str =
+            "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
+             m.account_id, m.role, m.state
+             FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+             WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ?";
         let mut c = self.conn().await?;
-        let rows: Vec<Row> = c
-            .exec(
-                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
-                 m.account_id, m.role, m.state
-                 FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
-                 WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ? ORDER BY s.space_id",
-                (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code())),
-            )
-            .await
-            .my()?;
-        rows.iter()
-            .map(|r| {
-                Ok((row::space_at(r, Columns::id(r, 0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
-            })
-            .collect()
+        let mut read = Vec::with_capacity(2);
+        for sql in [OWN, CHILDREN] {
+            let p = (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code()));
+            let rows: Vec<Row> = c.exec(sql, p).await.my()?;
+            let spaces = rows
+                .iter()
+                .map(|r| {
+                    let id = Columns::id(r, 0, SpaceId::from_slice, "space id")?;
+                    Ok((row::space_at(r, id, 1)?, row::member_at(r, 9)?))
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            read.push(spaces);
+        }
+        let children = read.pop().unwrap_or_default();
+        Ok(row::with_children(read.pop().unwrap_or_default(), children))
+    }
+
+    async fn space_children(&self, t: TenantId, s: SpaceId) -> Result<Vec<SpaceId>, StoreError> {
+        children(&mut self.conn().await?, t, s).await
     }
 
     async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
@@ -2318,7 +2390,8 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.iter().map(|r| row::member_at(r, 0)).collect()
+        let own = rows.iter().map(|r| row::member_at(r, 0)).collect::<Result<_, _>>()?;
+        Ok(row::with_inherited(own, parent_members(&mut c, t, s, None).await?))
     }
 
     async fn spaces_page(&self, t: TenantId, after: Option<SpaceId>, limit: u32) -> Result<Vec<SpaceInfo>, StoreError> {
@@ -2383,6 +2456,7 @@ impl SyncStore for MyStore {
                 .await
                 .my()?;
         }
+        tx.exec_drop("UPDATE spaces SET parent = NULL WHERE tenant_id = ? AND parent = ?", key).await.my()?;
         insert_events(&mut tx, t, s, &events, |_| head).await?;
         tx.commit().await.my()?;
         Ok(orphans)
