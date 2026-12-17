@@ -23,8 +23,8 @@ use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreError, SyncStore,
+    RecoveryPut, Rejection, SeriesKey, SessionRotation, ShareLink, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -114,6 +114,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     identity_repin_races(store.clone()).await;
     device_links_step_once_and_lapse(&*store).await;
     space_invites_claim_once_and_lapse(&*store).await;
+    share_links_open_count_and_lapse(&*store).await;
+    share_links_open_once_under_races(store.clone()).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
     key_events_append_and_deliver(&*store).await;
@@ -1828,6 +1830,114 @@ pub async fn space_invites_claim_once_and_lapse<S: SyncStore>(store: &S) {
     assert!(store.invite_create(t, invite(5, s, now + 1000), 2, now).await.unwrap());
     store.space_delete(t, s, vec![]).await.unwrap();
     assert_eq!(store.invite(t, [5; 16], now).await.unwrap(), None);
+}
+
+/// Share links: capped per space, opened while live and with opens left (each open counted once, the last one
+/// dropping the body), locked by wrong PINs, revoked through their space, and gone with the space or the account
+/// that made them.
+pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (admin, other) = (AccountId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let link = |n: u8, by: AccountId, expires_ms: i64, max_opens: Option<u32>| ShareLink {
+        id: [n; 16],
+        space: s,
+        created_by: by,
+        created_ms: now + i64::from(n),
+        expires_ms,
+        max_opens,
+        opens: 0,
+        pin_check: n.is_multiple_of(2).then_some([n; 32]),
+        pin_failures: 0,
+    };
+    let body = |n: u8| vec![n; 100 + usize::from(n)];
+    assert!(store.share_create(t, link(1, admin, now + 1000, Some(2)), body(1), 2, now).await.unwrap());
+    assert!(store.share_create(t, link(2, admin, now + 10, None), body(2), 2, now).await.unwrap());
+    assert!(!store.share_create(t, link(3, admin, now + 1000, None), body(3), 2, now).await.unwrap(), "two live");
+    assert!(!store.share_create(t, link(1, admin, now + 1000, None), body(1), 5, now).await.unwrap(), "id taken");
+    assert_eq!(store.share(TenantId::new_random(), [1; 16], now).await.unwrap(), None, "per tenant");
+    assert_eq!(store.share_open(TenantId::new_random(), [1; 16], 5, now).await.unwrap(), None);
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap(), Some(link(1, admin, now + 1000, Some(2))));
+    assert_eq!(store.share(t, [2; 16], now).await.unwrap().unwrap().pin_check, Some([2; 32]));
+
+    let ids = |v: Vec<ShareLink>| v.iter().map(|l| l.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.shares(t, s, now).await.unwrap()), vec![1, 2]);
+    assert_eq!(ids(store.shares(t, s, now + 20).await.unwrap()), vec![1], "a lapsed link is gone");
+    assert_eq!(store.share(t, [2; 16], now + 10).await.unwrap(), None, "lapsed at its expiry");
+    assert_eq!(store.share_open(t, [2; 16], 5, now + 10).await.unwrap(), None);
+    // A lapsed one makes room for a new one.
+    assert!(store.share_create(t, link(3, other, now + 1000, None), body(3), 2, now + 20).await.unwrap());
+
+    // Opens count, and the last one takes the body with it.
+    assert_eq!(store.share_open(t, [1; 16], 5, now).await.unwrap(), Some(body(1)));
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap().unwrap().opens, 1);
+    assert_eq!(store.share_open(t, [1; 16], 5, now).await.unwrap(), Some(body(1)));
+    assert_eq!(store.share_open(t, [1; 16], 5, now).await.unwrap(), None, "no opens left");
+    let spent = store.share(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!((spent.opens, spent.max_opens), (2, Some(2)), "a spent link is still listed until it lapses");
+    for _ in 0..3 {
+        assert_eq!(store.share_open(t, [3; 16], 5, now).await.unwrap(), Some(body(3)), "no cap");
+    }
+
+    // Wrong PINs lock it.
+    assert!(store.share_pin_failed(t, [3; 16]).await.unwrap());
+    assert!(store.share_pin_failed(t, [3; 16]).await.unwrap());
+    assert!(!store.share_pin_failed(t, [9; 16]).await.unwrap(), "no such link");
+    assert_eq!(store.share(t, [3; 16], now).await.unwrap().unwrap().pin_failures, 2);
+    assert_eq!(store.share_open(t, [3; 16], 3, now).await.unwrap(), Some(body(3)), "under the cap");
+    assert_eq!(store.share_open(t, [3; 16], 2, now).await.unwrap(), None, "locked at the cap");
+
+    // Revoked only through its space.
+    assert!(!store.share_delete(t, SpaceId::new_v7(1), [3; 16]).await.unwrap());
+    assert!(store.share_delete(t, s, [3; 16]).await.unwrap());
+    assert!(!store.share_delete(t, s, [3; 16]).await.unwrap());
+    assert_eq!(store.share_open(t, [3; 16], 5, now).await.unwrap(), None, "revoked at once");
+
+    // Erasing the account that made one takes it; deleting the space takes the rest.
+    assert!(store.share_create(t, link(4, other, now + 1000, None), body(4), 5, now).await.unwrap());
+    store.account_erase(t, other, "other".into(), false, vec![]).await.unwrap();
+    assert_eq!(store.share(t, [4; 16], now).await.unwrap(), None);
+    assert_eq!(ids(store.shares(t, s, now).await.unwrap()), vec![1]);
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap(), None);
+}
+
+/// Concurrent opens of a link with one open left: exactly one gets the body.
+pub async fn share_links_open_once_under_races<S: SyncStore>(store: Arc<S>) {
+    let (t, s) = fresh(&*store).await;
+    let link = ShareLink {
+        id: [7; 16],
+        space: s,
+        created_by: AccountId::new_random(),
+        created_ms: NOW_MS,
+        expires_ms: NOW_MS + 1000,
+        max_opens: Some(1),
+        opens: 0,
+        pin_check: None,
+        pin_failures: 0,
+    };
+    assert!(store.share_create(t, link, vec![7; 64], 5, NOW_MS).await.unwrap());
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                loop {
+                    match store.share_open(t, [7; 16], 5, NOW_MS).await {
+                        Err(e) if e.kind() == ErrorKind::Retry => {}
+                        other => break other.unwrap(),
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut opened = 0;
+    for task in tasks {
+        if let Some(body) = task.await.unwrap() {
+            assert_eq!(body, vec![7; 64]);
+            opened += 1;
+        }
+    }
+    assert_eq!(opened, 1);
 }
 
 /// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the

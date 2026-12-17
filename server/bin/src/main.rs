@@ -5,6 +5,7 @@
 mod admin;
 mod admin_events;
 mod admin_limits;
+mod admin_shares;
 mod config;
 mod events;
 mod export;
@@ -26,7 +27,7 @@ use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
     Files, Gateway, IdleListener, SessionApi, TlsListener, devices_router, files_router, keys_router, links_router,
-    observe, ops_router, push_router, request_timeout, sessions_router,
+    observe, ops_router, push_router, request_timeout, sessions_router, shares_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -398,6 +399,7 @@ fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Ga
         .merge(push_router(gw.clone()))
         .merge(keys_router(gw.clone()))
         .merge(links_router(gw.clone()))
+        .merge(shares_router(gw.clone()))
 }
 
 /// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers

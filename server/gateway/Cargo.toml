@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 axum = { workspace = true, features = ["ws", "http1", "tokio", "json", "matched-path"] }
+base64.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 serde.workspace = true
 serde_json.workspace = true

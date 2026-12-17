@@ -14,8 +14,8 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SPACE_COLUMNS, corrupt,
-    session_owner, sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS,
+    SPACE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
@@ -23,9 +23,9 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
-    SyncStore, outbox_error, plan_commit,
+    SeriesKey, SessionRotation, ShareLink, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange,
+    StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -53,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0020_notify_jobs.sql"),
     include_str!("0021_identity_changes_by_old.sql"),
     include_str!("0022_records_expired.sql"),
+    include_str!("0023_share_links.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1531,6 +1532,148 @@ impl SyncStore for SqliteStore {
             let n = conn
                 .execute(
                     "DELETE FROM space_invites WHERE tenant_id = ?1 AND space_id = ?2 AND invite_id = ?3",
+                    params![t.as_bytes(), s.as_bytes(), id],
+                )
+                .db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn share_create(
+        &self,
+        t: TenantId,
+        l: ShareLink,
+        body: Vec<u8>,
+        max_live: u32,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            tx.execute(
+                "DELETE FROM share_links WHERE tenant_id = ?1 AND space_id = ?2 AND expires_ms <= ?3",
+                params![t.as_bytes(), l.space.as_bytes(), now_ms],
+            )
+            .db()?;
+            let live: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM share_links WHERE tenant_id = ?1 AND space_id = ?2",
+                    params![t.as_bytes(), l.space.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if live >= i64::from(max_live) {
+                return Ok(false);
+            }
+            let n = tx
+                .execute(
+                    "INSERT OR IGNORE INTO share_links
+                       (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
+                        pin_failures, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        t.as_bytes(),
+                        l.id,
+                        l.space.as_bytes(),
+                        l.created_by.as_bytes(),
+                        l.created_ms,
+                        l.expires_ms,
+                        l.max_opens_column(),
+                        i64::from(l.opens),
+                        l.pin_check.as_ref().map(|p| &p[..]),
+                        i64::from(l.pin_failures),
+                        body
+                    ],
+                )
+                .db()?;
+            tx.commit().db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn share(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ShareLink>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = ?1 AND link_id = ?2 AND expires_ms > ?3"
+                ))
+                .db()?;
+            one(&mut stmt, params![t.as_bytes(), id, now_ms], |r| row::share_link(r))
+        })
+        .await
+    }
+
+    async fn shares(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<ShareLink>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = ?1 AND space_id = ?2 AND expires_ms > ?3
+                     ORDER BY created_ms, link_id"
+                ))
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), s.as_bytes(), now_ms], |r| row::share_link(r))
+        })
+        .await
+    }
+
+    async fn share_open(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        max_pin_failures: u32,
+        now_ms: i64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
+                .execute(
+                    "UPDATE share_links SET opens = opens + 1
+                     WHERE tenant_id = ?1 AND link_id = ?2 AND expires_ms > ?3 AND pin_failures < ?4
+                       AND (max_opens = 0 OR opens < max_opens)",
+                    params![t.as_bytes(), id, now_ms, i64::from(max_pin_failures)],
+                )
+                .db()?;
+            if n != 1 {
+                return Ok(None);
+            }
+            let body: Vec<u8> = tx
+                .query_row(
+                    "SELECT body FROM share_links WHERE tenant_id = ?1 AND link_id = ?2",
+                    params![t.as_bytes(), id],
+                    |r| r.get(0),
+                )
+                .db()?;
+            tx.execute(
+                "UPDATE share_links SET body = X'' WHERE tenant_id = ?1 AND link_id = ?2 AND max_opens > 0
+                   AND opens >= max_opens",
+                params![t.as_bytes(), id],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(Some(body))
+        })
+        .await
+    }
+
+    async fn share_pin_failed(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ?1 AND link_id = ?2",
+                    params![t.as_bytes(), id],
+                )
+                .db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM share_links WHERE tenant_id = ?1 AND space_id = ?2 AND link_id = ?3",
                     params![t.as_bytes(), s.as_bytes(), id],
                 )
                 .db()?;

@@ -15,8 +15,8 @@ use crate::types::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed,
+    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed,
     StoredIdentityChange, StoredWindow,
 };
 
@@ -681,6 +681,56 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Deletes one of a space's invitations; `false` when there was none.
     fn invite_delete(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        id: [u8; 16],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Stores a new share link and its sealed body unless its space already has `max_live` that haven't lapsed, or
+    /// the id is taken (then `false`). Lapsed links of the space go first.
+    fn share_create(
+        &self,
+        tenant: TenantId,
+        link: ShareLink,
+        body: Vec<u8>,
+        max_live: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// A share link by id, if it hasn't lapsed (exhausted or locked ones too; the caller decides).
+    fn share(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ShareLink>, StoreError>> + Send;
+
+    /// A space's share links that haven't lapsed, oldest first.
+    fn shares(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<ShareLink>, StoreError>> + Send;
+
+    /// Opens a share link: in one step, counts one open and returns the sealed body, only while it hasn't lapsed,
+    /// has opens left and has fewer than `max_pin_failures` wrong PINs. `None` when it couldn't. The open that
+    /// spends the last one also drops the body, which nothing can read any more.
+    fn share_open(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        max_pin_failures: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// Counts a wrong PIN against a share link; `false` when there is no such link.
+    fn share_pin_failed(&self, tenant: TenantId, id: [u8; 16])
+    -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Deletes one of a space's share links and its body; `false` when there was none.
+    fn share_delete(
         &self,
         tenant: TenantId,
         space: SpaceId,

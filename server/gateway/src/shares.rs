@@ -1,0 +1,247 @@
+//! Share links over HTTP (#173, design §14.2 B4). The link key never reaches the server: it lives in the URL's
+//! fragment, which browsers never send. Devices post the snapshot already sealed.
+//!
+//! Space admins, with the same bearer token as sync:
+//! - `POST /v1/spaces/{space}/shares` `{"id": "<hex16>", "body": "<base64>", "ttl_ms": n, "max_opens": n?,
+//!   "pin_check": "<hex32>"?}` stores a link. The body is the sealed snapshot, 1 MiB at most. The link lasts
+//!   `ttl_ms` (a minute to 30 days) and opens at most `max_opens` times (left out: no cap). With `pin_check` set,
+//!   an open must send the same check. 201 `{"expires_ms": n}`. 403 when not an admin, 409 when the id is taken,
+//!   403 `kind: quota` when the space has 32 live links, 413 for a larger body.
+//! - `GET /v1/spaces/{space}/shares` lists the live links, oldest first: `{"shares": [{"id", "created_by",
+//!   "created_ms", "expires_ms", "max_opens", "opens", "pin", "locked"}]}`.
+//! - `DELETE /v1/spaces/{space}/shares/{id}` revokes a link: the link and its body are deleted, and the next open is
+//!   a 404. 204, or 404 when there is none.
+//!
+//! Anyone holding the link, without an account:
+//! - `GET /v1/shares/{tenant}/{id}` `{"pin": bool, "expires_ms": n, "opens_left": n | null}`. Counts nothing.
+//! - `POST /v1/shares/{tenant}/{id}/open` with an optional `{"pin_check": "<hex32>"}` counts one open and returns
+//!   the sealed body (`application/octet-stream`). It is a POST so link previews in chat apps don't spend an open.
+//!   401 when the link needs its PIN check and none came; 403 for a wrong one (counted: 5 and the link stops
+//!   opening).
+//!
+//! Both public routes answer 404 alike when a link lapsed, ran out of opens, was revoked, is locked by wrong PINs,
+//! its maker is no longer an admin, or it never existed. Their answers are `Cache-Control: no-store`, so a revoke
+//! takes effect on the next request. They allow any origin (no credentials), so an app's own reader page can call
+//! them. They have their own rate limit (`[limits.share]`), per link and per tenant.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use base64::Engine;
+use serde::Deserialize;
+use teisync_auth::Authenticator;
+use teisync_bus::Bus;
+use teisync_foundation::{AccountId, ErrorKind, SpaceId, TenantId};
+use teisync_server_core::{CoreError, Limited, NewShare};
+use teisync_storage::{StoreError, SyncStore};
+
+use crate::Gateway;
+use crate::devices::refusal;
+use crate::rest::{fail, fail_kind, hex, limited, principal, unhex};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareIn {
+    id: String,
+    body: String,
+    ttl_ms: u64,
+    #[serde(default)]
+    max_opens: Option<u32>,
+    #[serde(default)]
+    pin_check: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OpenIn {
+    #[serde(default)]
+    pin_check: Option<String>,
+}
+
+/// The routes, on the gateway's state.
+pub fn shares_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/spaces/{space}/shares", post(create::<S, A, B>).get(list::<S, A, B>))
+        .route("/v1/spaces/{space}/shares/{id}", delete(revoke::<S, A, B>))
+        .route("/v1/shares/{tenant}/{id}", get(status::<S, A, B>).options(preflight))
+        .route("/v1/shares/{tenant}/{id}/open", post(open::<S, A, B>).options(preflight))
+        .with_state(gw)
+}
+
+fn share_refusal(e: &CoreError) -> Response {
+    match e {
+        CoreError::Refused(ErrorKind::Conflict, why) => fail(StatusCode::CONFLICT, why),
+        CoreError::Refused(ErrorKind::NotFound, why) => fail(StatusCode::NOT_FOUND, why),
+        CoreError::Refused(ErrorKind::TooLarge, why) => fail(StatusCode::PAYLOAD_TOO_LARGE, why),
+        CoreError::Refused(ErrorKind::Unauthorized, why) => fail(StatusCode::UNAUTHORIZED, why),
+        CoreError::Refused(ErrorKind::Quota, why) => fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, why),
+        CoreError::Store(StoreError::SpaceNotFound) => fail(StatusCode::NOT_FOUND, "no such space"),
+        e => refusal(e),
+    }
+}
+
+/// The headers every public answer carries: never cached, readable from any origin, no referrer.
+fn public(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    res
+}
+
+async fn preflight() -> Response {
+    let mut res = public(StatusCode::NO_CONTENT.into_response());
+    let h = res.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type"));
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    res
+}
+
+/// The tenant and link id of a public route, within the link's and tenant's rate.
+fn public_link<S: SyncStore, A, B>(
+    gw: &Gateway<S, A, B>,
+    tenant: &str,
+    id: &str,
+) -> Result<(TenantId, [u8; 16]), Response> {
+    let (Ok(tenant), Some(id)) = (tenant.parse::<TenantId>(), unhex::<16>(id)) else {
+        return Err(fail(StatusCode::NOT_FOUND, "no such share link"));
+    };
+    // The account scope holds one bucket per link: nobody is signed in here.
+    gw.server
+        .limiter()
+        .check(Limited::Share, None, tenant, Some(AccountId::from_bytes(id)))
+        .map_err(|r| limited(&r))?;
+    Ok((tenant, id))
+}
+
+async fn create<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ShareIn>,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    let Some(id) = unhex::<16>(&body.id) else { return fail(StatusCode::BAD_REQUEST, "id must be 16 bytes of hex") };
+    let Ok(sealed) = base64::engine::general_purpose::STANDARD.decode(&body.body) else {
+        return fail(StatusCode::BAD_REQUEST, "body must be base64");
+    };
+    let pin_check = match body.pin_check.as_deref().map(unhex::<32>) {
+        Some(None) => return fail(StatusCode::BAD_REQUEST, "pin_check must be 32 bytes of hex"),
+        Some(Some(c)) => Some(c),
+        None => None,
+    };
+    let share = NewShare { id, body: sealed, ttl_ms: body.ttl_ms, max_opens: body.max_opens, pin_check };
+    match gw.server.create_share(p.tenant, p.account, space, share).await {
+        Ok(link) => (StatusCode::CREATED, Json(serde_json::json!({ "expires_ms": link.expires_ms }))).into_response(),
+        Err(e) => share_refusal(&e),
+    }
+}
+
+async fn list<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    match gw.server.shares(p.tenant, p.account, space).await {
+        Ok(list) => Json(serde_json::json!({ "shares": shares_json(&list) })).into_response(),
+        Err(e) => share_refusal(&e),
+    }
+}
+
+/// Share links as the member and admin APIs list them (never the PIN check).
+pub fn shares_json(list: &[teisync_storage::ShareLink]) -> Vec<serde_json::Value> {
+    list.iter()
+        .map(|l| {
+            serde_json::json!({
+                "id": hex(&l.id),
+                "created_by": l.created_by.to_string(),
+                "created_ms": l.created_ms,
+                "expires_ms": l.expires_ms,
+                "max_opens": l.max_opens,
+                "opens": l.opens,
+                "pin": l.pin_check.is_some(),
+                "locked": l.pin_failures >= teisync_server_core::MAX_PIN_FAILURES,
+            })
+        })
+        .collect()
+}
+
+async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path((space, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    let Some(id) = unhex::<16>(&id) else { return fail(StatusCode::BAD_REQUEST, "bad share link id") };
+    match gw.server.revoke_share(p.tenant, p.account, space, id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => fail(StatusCode::NOT_FOUND, "no such share link"),
+        Err(e) => share_refusal(&e),
+    }
+}
+
+async fn status<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path((tenant, id)): Path<(String, String)>,
+) -> Response {
+    let (tenant, id) = match public_link(&gw, &tenant, &id) {
+        Ok(v) => v,
+        Err(r) => return public(r),
+    };
+    public(match gw.server.share_status(tenant, id).await {
+        Ok(s) => Json(serde_json::json!({ "pin": s.pin, "expires_ms": s.expires_ms, "opens_left": s.opens_left }))
+            .into_response(),
+        Err(e) => share_refusal(&e),
+    })
+}
+
+async fn open<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path((tenant, id)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let (tenant, id) = match public_link(&gw, &tenant, &id) {
+        Ok(v) => v,
+        Err(r) => return public(r),
+    };
+    // An empty body is an open without a PIN; the reader may send JSON under any content type (a simple request).
+    let input = if body.iter().all(u8::is_ascii_whitespace) {
+        OpenIn::default()
+    } else {
+        match serde_json::from_slice::<OpenIn>(&body) {
+            Ok(v) => v,
+            Err(_) => return public(fail(StatusCode::BAD_REQUEST, "expected {\"pin_check\": \"<hex32>\"} or nothing")),
+        }
+    };
+    let pin_check = match input.pin_check.as_deref().map(unhex::<32>) {
+        Some(None) => return public(fail(StatusCode::BAD_REQUEST, "pin_check must be 32 bytes of hex")),
+        Some(Some(c)) => Some(c),
+        None => None,
+    };
+    public(match gw.server.open_share(tenant, id, pin_check).await {
+        Ok(sealed) => {
+            ([(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))], sealed).into_response()
+        }
+        Err(e) => share_refusal(&e),
+    })
+}

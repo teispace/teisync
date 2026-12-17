@@ -33,6 +33,7 @@ mod push;
 mod queue;
 mod rest;
 mod sessions;
+mod shares;
 mod signal;
 mod tls;
 
@@ -52,6 +53,7 @@ pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
 pub use push::{MAX_PER_DEVICE as MAX_PUSH_TARGETS, NotifyIn, ToIn, notify_refusal, push_router};
 pub use queue::{Bounds, OutRx, OutTx, outbound};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
+pub use shares::{shares_json, shares_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
 

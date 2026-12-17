@@ -11,9 +11,9 @@ use teisync_storage::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredDevice,
-    StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
+    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -270,6 +270,37 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
         timed("invite_delete", self.0.invite_delete(t, s, id)).await
+    }
+
+    async fn share_create(
+        &self,
+        t: TenantId,
+        l: ShareLink,
+        body: Vec<u8>,
+        max: u32,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        timed("share_create", self.0.share_create(t, l, body, max, now)).await
+    }
+
+    async fn share(&self, t: TenantId, id: [u8; 16], now: i64) -> Result<Option<ShareLink>, StoreError> {
+        timed("share", self.0.share(t, id, now)).await
+    }
+
+    async fn shares(&self, t: TenantId, s: SpaceId, now: i64) -> Result<Vec<ShareLink>, StoreError> {
+        timed("shares", self.0.shares(t, s, now)).await
+    }
+
+    async fn share_open(&self, t: TenantId, id: [u8; 16], max: u32, now: i64) -> Result<Option<Vec<u8>>, StoreError> {
+        timed("share_open", self.0.share_open(t, id, max, now)).await
+    }
+
+    async fn share_pin_failed(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("share_pin_failed", self.0.share_pin_failed(t, id)).await
+    }
+
+    async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("share_delete", self.0.share_delete(t, s, id)).await
     }
 
     async fn recovery_set(
