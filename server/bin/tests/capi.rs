@@ -448,6 +448,34 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let _: pb::RevokeInviteReply = alice.ok(Method::RevokeInvite, &revoke);
     let late = pb::RedeemInviteRequest { code: second.code };
     assert!(bob.call::<pb::RedeemInviteReply>(Method::RedeemInvite, &late).is_err(), "revoked");
+    // Share links (#173): Alice shares a snapshot of the trip; Bob's engine opens the URL as the browser reader
+    // would (no account needed), with its PIN; Alice lists it, revokes it, and it opens no more.
+    let share = pb::CreateShareRequest {
+        space: trip.clone(),
+        content_type: "text/plain".into(),
+        title: "Trip".into(),
+        body: b"meet at the pass at 9".to_vec(),
+        ttl_ms: 3_600_000,
+        max_opens: 3,
+        pin: "2468".into(),
+    };
+    let shared = alice.ok::<pb::CreateShareReply>(Method::CreateShare, &share);
+    assert_eq!(shared.id.len(), 16);
+    assert!(shared.url.contains("/s/") && shared.url.contains('#'), "{}", shared.url);
+    assert!(bob.call::<pb::CreateShareReply>(Method::CreateShare, &share).is_err(), "only admins share");
+    let read = pb::ReadShareRequest { url: shared.url.clone(), pin: "2468".into() };
+    let got = bob.ok::<pb::ReadShareReply>(Method::ReadShare, &read);
+    assert_eq!(
+        (got.content_type.as_str(), got.title.as_str(), got.body.as_slice()),
+        ("text/plain", "Trip", &b"meet at the pass at 9"[..])
+    );
+    let no_pin = pb::ReadShareRequest { url: shared.url.clone(), pin: String::new() };
+    assert_eq!(bob.call::<pb::ReadShareReply>(Method::ReadShare, &no_pin).unwrap_err().code(), ErrorCode::Unauthorized);
+    let listed = alice.ok::<pb::SharesReply>(Method::Shares, &pb::SharesRequest { space: trip.clone() }).shares;
+    assert_eq!((listed.len(), listed[0].opens, listed[0].max_opens, listed[0].pin), (1, 1, 3, true));
+    let _: pb::RevokeShareReply =
+        alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: shared.id });
+    assert_eq!(bob.call::<pb::ReadShareReply>(Method::ReadShare, &read).unwrap_err().code(), ErrorCode::NotFound);
 
     // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
     let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;

@@ -12,6 +12,7 @@
 //! - [`franking`]: message franking: the server's tag binding a sealed message to its sender, for abuse reports.
 //! - [`identity`]: a new account root key ("lock everything"): identity links and the new key for kept devices.
 //! - [`invite`]: invite codes for private spaces, claimed through the server without exposing account ids.
+//! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
@@ -31,6 +32,8 @@ pub mod pq;
 mod prim;
 pub mod recovery;
 pub mod sealed;
+#[cfg(feature = "share")]
+pub mod share;
 pub mod wrap;
 
 pub use error::CryptoError;

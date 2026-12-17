@@ -33,7 +33,7 @@ jobs:
       # Apps pick the SDK's features; each one, and each pair, must build alone.
       - name: SDK feature sets
         run: |
-          for f in "" ws files private ws,files ws,private files,private; do
+          for f in "" ws files private share ws,files ws,private files,private ws,share files,share; do
             echo "::group::teisync features [$f]"
             cargo clippy -p teisync --no-default-features --features "bundled-sqlite${f:+,$f}" -- -D warnings
             echo "::endgroup::"

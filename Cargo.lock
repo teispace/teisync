@@ -3624,6 +3624,7 @@ dependencies = [
 name = "teisync"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "flate2",
  "futures-util",
  "prost",
@@ -3801,6 +3802,7 @@ dependencies = [
 name = "teisync-crypto"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.4.3",

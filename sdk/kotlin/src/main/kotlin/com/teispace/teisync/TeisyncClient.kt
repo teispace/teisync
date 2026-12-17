@@ -13,6 +13,7 @@ import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
+import com.teispace.teisync.proto.client.v1.CreateShareReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
@@ -66,6 +67,7 @@ import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createInviteRequest
+import com.teispace.teisync.proto.client.v1.createShareRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
@@ -123,7 +125,10 @@ import com.teispace.teisync.proto.client.v1.adoptAccountChangeRequest
 import com.teispace.teisync.proto.client.v1.identityChangesRequest
 import com.teispace.teisync.proto.client.v1.resetAccountRequest
 import com.teispace.teisync.proto.client.v1.rotateAccountRequest
+import com.teispace.teisync.proto.client.v1.readShareRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
+import com.teispace.teisync.proto.client.v1.revokeShareRequest
+import com.teispace.teisync.proto.client.v1.sharesRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
 import com.teispace.teisync.proto.client.v1.PasskeyRefReply
@@ -206,6 +211,18 @@ public typealias OpenInvite = com.teispace.teisync.proto.client.v1.OpenInvite
 
 /** What a redeemed invite code offers: `space`, `role`, `history`. */
 public typealias RedeemedInvite = RedeemInviteReply
+
+/** A share link just made: `url` to hand out (its fragment carries the secret), `id` to revoke it, `expiresMs`. */
+public typealias CreatedShare = CreateShareReply
+
+/**
+ * One of a space's live share links: `id`, `createdMs`, `expiresMs`, `maxOpens` (0: no cap), `opens`, `pin`,
+ * `locked`.
+ */
+public typealias ShareLinkInfo = com.teispace.teisync.proto.client.v1.ShareLinkInfo
+
+/** What a share link shows: `contentType`, `title`, `body`. */
+public typealias SharedContent = com.teispace.teisync.proto.client.v1.ReadShareReply
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
@@ -1282,6 +1299,70 @@ public class TeisyncClient(
             },
         )
     }
+
+    /**
+     * Makes a share link for [space] (#173): [body] (of media type [contentType], shown under [title]) sealed under a
+     * new random secret that only the returned URL's fragment carries. Anyone holding the URL opens it in a browser
+     * without an account, for [ttlMs] (a minute to 30 days; a day by default), at most [maxOpens] times (0: no cap),
+     * and with [pin] when one is given (4 to 64 characters; hand it out apart from the link). The server never sees
+     * the secret or the content. Admins only. Needs the network.
+     */
+    public suspend fun createShare(
+        space: ByteString,
+        contentType: String,
+        title: String,
+        body: ByteString,
+        ttlMs: Long = 24L * 3600 * 1000,
+        maxOpens: Int = 0,
+        pin: String = "",
+    ): CreatedShare =
+        CreateShareReply.parseFrom(
+            call(
+                Method.METHOD_CREATE_SHARE,
+                createShareRequest {
+                    this.space = space
+                    this.contentType = contentType
+                    this.title = title
+                    this.body = body
+                    this.ttlMs = ttlMs
+                    this.maxOpens = maxOpens
+                    this.pin = pin
+                },
+            ),
+        )
+
+    /** The live share links of [space], oldest first (admins only). Needs the network. */
+    public suspend fun shares(space: ByteString): List<ShareLinkInfo> =
+        com.teispace.teisync.proto.client.v1.SharesReply
+            .parseFrom(call(Method.METHOD_SHARES, sharesRequest { this.space = space }))
+            .sharesList
+
+    /** Revokes a share link by its [id]: its next open fails (admins only). Needs the network. */
+    public suspend fun revokeShare(space: ByteString, id: ByteString) {
+        call(
+            Method.METHOD_REVOKE_SHARE,
+            revokeShareRequest {
+                this.space = space
+                this.id = id
+            },
+        )
+    }
+
+    /**
+     * Opens a share link from its [url], with its [pin] when it has one, and counts one open, as the browser reader
+     * does. Needs no account. Fails with `NOT_FOUND` when it can't be opened (lapsed, spent, revoked or locked),
+     * `UNAUTHORIZED` when it needs a PIN and `FORBIDDEN` for a wrong one (counted). Needs the network.
+     */
+    public suspend fun readShare(url: String, pin: String = ""): SharedContent =
+        SharedContent.parseFrom(
+            call(
+                Method.METHOD_READ_SHARE,
+                readShareRequest {
+                    this.url = url
+                    this.pin = pin
+                },
+            ),
+        )
 
     /**
      * Redeems an invite [code] (case, spaces and dashes don't matter): claims it for this account, once, and says what

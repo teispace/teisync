@@ -207,6 +207,16 @@ enum Method {
   METHOD_EXPORT_SPACE = 190;
   // ImportSpaceRequest -> ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
   METHOD_IMPORT_SPACE = 191;
+  // CreateShareRequest -> CreateShareReply. Makes a share link: the content sealed under a new secret that only the
+  // returned URL's fragment carries (#173). Admins only. Needs the network.
+  METHOD_CREATE_SHARE = 200;
+  // SharesRequest -> SharesReply. A space's live share links (admins only). Needs the network.
+  METHOD_SHARES = 201;
+  // RevokeShareRequest -> RevokeShareReply. Revokes a share link; its next open fails. Needs the network.
+  METHOD_REVOKE_SHARE = 202;
+  // ReadShareRequest -> ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
+  // open. Needs no account; needs the network.
+  METHOD_READ_SHARE = 203;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2008,4 +2018,93 @@ message ImportSpaceReply {
   uint64 files = 3;
   // File fields left empty (the file wasn't in the zip).
   uint64 missing_files = 4;
+}
+
+// Makes a share link (#173): `content` sealed under a new random secret, posted for `space`. Admins only, any
+// space mode. Anyone holding the returned URL opens it without an account, within the limits below; the server
+// never sees the secret or the content.
+message CreateShareRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The media type of `body` (`application/json`, `text/plain`, `image/jpeg`, …).
+  string content_type = 2;
+  // A short title the reader shows.
+  string title = 3;
+  // What the link shows.
+  bytes body = 4;
+  // How long the link lasts, in milliseconds (a minute to 30 days).
+  uint64 ttl_ms = 5;
+  // The most opens (0: no cap).
+  uint32 max_opens = 6;
+  // A PIN the reader must type (4 to 64 characters; empty: none). Hand it out apart from the link.
+  string pin = 7;
+}
+
+// A share link just made.
+message CreateShareReply {
+  // The link to hand out; its fragment carries the secret.
+  string url = 1;
+  // Its id (16 bytes), to revoke it.
+  bytes id = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+}
+
+// A space's live share links, oldest first (admins only).
+message SharesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The live share links.
+message SharesReply {
+  // The links.
+  repeated ShareLinkInfo shares = 1;
+}
+
+// One live share link, as the space's admins see it.
+message ShareLinkInfo {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // When it was made (Unix milliseconds).
+  int64 created_ms = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+  // The most opens (0: no cap).
+  uint32 max_opens = 4;
+  // How many times it was opened.
+  uint32 opens = 5;
+  // Whether it needs a PIN.
+  bool pin = 6;
+  // Whether wrong PINs locked it.
+  bool locked = 7;
+}
+
+// Revokes a share link of `space`.
+message RevokeShareRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The link's id (16 bytes).
+  bytes id = 2;
+}
+
+// Nothing: the link is revoked.
+message RevokeShareReply {}
+
+// Opens a share link from its URL and counts one open.
+message ReadShareRequest {
+  // The link, with its fragment.
+  string url = 1;
+  // Its PIN (empty: none).
+  string pin = 2;
+}
+
+// What the link shows.
+message ReadShareReply {
+  // The media type of `body`.
+  string content_type = 1;
+  // Its title.
+  string title = 2;
+  // The bytes.
+  bytes body = 3;
 }

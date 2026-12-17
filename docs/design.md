@@ -1669,6 +1669,15 @@ Frozen items are settled now. Additive ones land in the phase shown.
       that exist (`[limits.share]`).
     - The store decides and counts each open in one transaction. A sweep deletes lapsed links with their
       bodies every 10 minutes.
+    - On the device (`teisync-crypto` feature `share`, SDK `Client::create_share`, `shares`, `revoke_share`,
+      `read_share`; C ABI methods 200–203; Swift and Kotlin), the app's content is sealed as follows:
+      - `secret` is 32 random bytes, carried only in the URL fragment: `{server}/s/{tenant}/{id}#{base64url(secret)}`.
+      - `id = HKDF(secret, "teisync/v1/link/id")[..16]`.
+      - `body = 0x01 ‖ nonce (12) ‖ AES-256-GCM(HKDF(secret, "teisync/v1/link/body"), nonce, payload,
+        "teisync/v1/link" ‖ id)`.
+      - `pin_check = HMAC-SHA256(HKDF(secret, "teisync/v1/link/pin"), PIN)`.
+      - The payload is JSON `{"v": 1, "type", "title", "created_ms", "body": base64}`.
+      - AES-GCM, so a browser opens it with WebCrypto alone.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.
 - **B5 (files):** append chunks that compact into one sealed file (GPS tracks).
@@ -1766,4 +1775,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
 | 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
 | 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
+| 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203) | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

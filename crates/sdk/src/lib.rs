@@ -51,6 +51,8 @@ mod link;
 mod mailbox;
 #[cfg(feature = "private")]
 mod private;
+#[cfg(feature = "share")]
+mod share;
 mod signout;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
@@ -68,6 +70,8 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
 pub use private::{AccountDevice, CreatedInvite, OpenInvite, PrivateState, RedeemedInvite};
+#[cfg(feature = "share")]
+pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
 pub use signout::Unsynced;
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
@@ -981,6 +985,38 @@ impl Client {
     #[cfg(feature = "private")]
     pub async fn redeem_invite(&self, code: &str) -> Result<RedeemedInvite, Error> {
         self.keys()?.redeem(code).await
+    }
+
+    /// Makes a share link for `space` (admins only, any space mode): seals `content` under a new random secret,
+    /// posts the sealed body, and returns a URL with the secret in its fragment. Anyone holding the URL opens it in
+    /// a browser without an account, within `options` (expiry, opens, PIN); the server never sees the secret or the
+    /// content. Hand out a PIN apart from the link. Needs [`Config::server`] and [`Config::account`], and the
+    /// network.
+    #[cfg(feature = "share")]
+    pub async fn create_share(
+        &self,
+        space: SpaceId,
+        content: &ShareContent,
+        options: &ShareOptions,
+    ) -> Result<CreatedShare, Error> {
+        let k = self.keys()?;
+        let (http, url, token) = k.http_parts();
+        share::create(&http, &url, &token, space, content, options, k.now_ms()).await
+    }
+
+    /// The live share links of `space`, oldest first (admins only). Needs the network.
+    #[cfg(feature = "share")]
+    pub async fn shares(&self, space: SpaceId) -> Result<Vec<ShareLinkInfo>, Error> {
+        let (http, url, token) = self.keys()?.http_parts();
+        share::list(&http, &url, &token, space).await
+    }
+
+    /// Revokes a share link by its id ([`CreatedShare::id`], [`ShareLinkInfo::id`]): its next open fails (admins
+    /// only). Needs the network.
+    #[cfg(feature = "share")]
+    pub async fn revoke_share(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        let (http, url, token) = self.keys()?.http_parts();
+        share::revoke(&http, &url, &token, space, id).await
     }
 
     /// Declines the invitation to `space`. Needs the network.

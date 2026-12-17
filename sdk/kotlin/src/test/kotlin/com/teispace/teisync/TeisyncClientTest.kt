@@ -432,6 +432,19 @@ class TeisyncClientTest {
             val space = newSpace()
             assertFalse(client.hasKey(space))
             assertTrue(client.members(space).isEmpty())
+            // Share links need the server; a malformed link is refused before anything is sent.
+            try {
+                client.createShare(space, "text/plain", "t", ByteString.copyFromUtf8("x"))
+                fail("share links need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                client.readShare("https://example.com/s/no-fragment")
+                fail("not a share link")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
             // A space never opened private here; opening one needs the server, which starts its key log.
             assertEquals(PrivateState.PRIVATE_STATE_NOT_OPENED, client.privateState(space))
             try {

@@ -5,8 +5,9 @@
 //! - `POST /v1/spaces/{space}/shares` `{"id": "<hex16>", "body": "<base64>", "ttl_ms": n, "max_opens": n?,
 //!   "pin_check": "<hex32>"?}` stores a link. The body is the sealed snapshot, 1 MiB at most. The link lasts
 //!   `ttl_ms` (a minute to 30 days) and opens at most `max_opens` times (left out: no cap). With `pin_check` set,
-//!   an open must send the same check. 201 `{"expires_ms": n}`. 403 when not an admin, 409 when the id is taken,
-//!   403 `kind: quota` when the space has 32 live links, 413 for a larger body.
+//!   an open must send the same check. 201 `{"expires_ms": n, "tenant": "<uuid>"}` (the tenant goes in the
+//!   link). 403 when not an admin, 409 when the id is taken, 403 `kind: quota` when the space has 32 live links,
+//!   413 for a larger body.
 //! - `GET /v1/spaces/{space}/shares` lists the live links, oldest first: `{"shares": [{"id", "created_by",
 //!   "created_ms", "expires_ms", "max_opens", "opens", "pin", "locked"}]}`.
 //! - `DELETE /v1/spaces/{space}/shares/{id}` revokes a link: the link and its body are deleted, and the next open is
@@ -152,7 +153,10 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let share = NewShare { id, body: sealed, ttl_ms: body.ttl_ms, max_opens: body.max_opens, pin_check };
     match gw.server.create_share(p.tenant, p.account, space, share).await {
-        Ok(link) => (StatusCode::CREATED, Json(serde_json::json!({ "expires_ms": link.expires_ms }))).into_response(),
+        Ok(link) => {
+            let out = serde_json::json!({ "expires_ms": link.expires_ms, "tenant": p.tenant.to_string() });
+            (StatusCode::CREATED, Json(out)).into_response()
+        }
         Err(e) => share_refusal(&e),
     }
 }

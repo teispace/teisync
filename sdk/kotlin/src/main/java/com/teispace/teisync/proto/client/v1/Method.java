@@ -752,6 +752,40 @@ public enum Method
    * <code>METHOD_IMPORT_SPACE = 191;</code>
    */
   METHOD_IMPORT_SPACE(191),
+  /**
+   * <pre>
+   * CreateShareRequest -&gt; CreateShareReply. Makes a share link: the content sealed under a new secret that only the
+   * returned URL's fragment carries (#173). Admins only. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_SHARE = 200;</code>
+   */
+  METHOD_CREATE_SHARE(200),
+  /**
+   * <pre>
+   * SharesRequest -&gt; SharesReply. A space's live share links (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SHARES = 201;</code>
+   */
+  METHOD_SHARES(201),
+  /**
+   * <pre>
+   * RevokeShareRequest -&gt; RevokeShareReply. Revokes a share link; its next open fails. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SHARE = 202;</code>
+   */
+  METHOD_REVOKE_SHARE(202),
+  /**
+   * <pre>
+   * ReadShareRequest -&gt; ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
+   * open. Needs no account; needs the network.
+   * </pre>
+   *
+   * <code>METHOD_READ_SHARE = 203;</code>
+   */
+  METHOD_READ_SHARE(203),
   UNRECOGNIZED(-1),
   ;
 
@@ -1491,6 +1525,40 @@ public enum Method
    * <code>METHOD_IMPORT_SPACE = 191;</code>
    */
   public static final int METHOD_IMPORT_SPACE_VALUE = 191;
+  /**
+   * <pre>
+   * CreateShareRequest -&gt; CreateShareReply. Makes a share link: the content sealed under a new secret that only the
+   * returned URL's fragment carries (#173). Admins only. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_SHARE = 200;</code>
+   */
+  public static final int METHOD_CREATE_SHARE_VALUE = 200;
+  /**
+   * <pre>
+   * SharesRequest -&gt; SharesReply. A space's live share links (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SHARES = 201;</code>
+   */
+  public static final int METHOD_SHARES_VALUE = 201;
+  /**
+   * <pre>
+   * RevokeShareRequest -&gt; RevokeShareReply. Revokes a share link; its next open fails. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SHARE = 202;</code>
+   */
+  public static final int METHOD_REVOKE_SHARE_VALUE = 202;
+  /**
+   * <pre>
+   * ReadShareRequest -&gt; ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
+   * open. Needs no account; needs the network.
+   * </pre>
+   *
+   * <code>METHOD_READ_SHARE = 203;</code>
+   */
+  public static final int METHOD_READ_SHARE_VALUE = 203;
 
 
   @java.lang.Override
@@ -1604,6 +1672,10 @@ public enum Method
       case 161: return METHOD_PRIVATE_STATE;
       case 190: return METHOD_EXPORT_SPACE;
       case 191: return METHOD_IMPORT_SPACE;
+      case 200: return METHOD_CREATE_SHARE;
+      case 201: return METHOD_SHARES;
+      case 202: return METHOD_REVOKE_SHARE;
+      case 203: return METHOD_READ_SHARE;
       default: return null;
     }
   }

@@ -43,6 +43,13 @@ public typealias CreatedInvite = Teisync_Client_V1_CreateInviteReply
 public typealias OpenInvite = Teisync_Client_V1_OpenInvite
 /// What a redeemed invite code offers: `space`, `role`, `history`.
 public typealias RedeemedInvite = Teisync_Client_V1_RedeemInviteReply
+/// A share link just made: `url` to hand out (its fragment carries the secret), `id` to revoke it, `expiresMs`.
+public typealias CreatedShare = Teisync_Client_V1_CreateShareReply
+/// One of a space's live share links: `id`, `createdMs`, `expiresMs`, `maxOpens` (0: no cap), `opens`, `pin`,
+/// `locked`.
+public typealias ShareLinkInfo = Teisync_Client_V1_ShareLinkInfo
+/// What a share link shows: `contentType`, `title`, `body`.
+public typealias SharedContent = Teisync_Client_V1_ReadShareReply
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
@@ -1317,6 +1324,52 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         req.id = id
         let _: Teisync_Client_V1_RevokeInviteReply = try await call(.revokeInvite, req)
+    }
+
+    /// Makes a share link for `space` (#173): `body` (of media type `contentType`, shown under `title`) sealed
+    /// under a new random secret that only the returned URL's fragment carries. Anyone holding the URL opens it in
+    /// a browser without an account, for `ttlMs` (a minute to 30 days; a day by default), at most `maxOpens` times
+    /// (0: no cap), and with `pin` when one is given (4 to 64 characters; hand it out apart from the link). The
+    /// server never sees the secret or the content. Admins only. Needs the network.
+    public func createShare(
+        space: Data, contentType: String, title: String, body: Data, ttlMs: UInt64 = 24 * 3600 * 1000,
+        maxOpens: UInt32 = 0, pin: String = ""
+    ) async throws -> CreatedShare {
+        var req = Teisync_Client_V1_CreateShareRequest()
+        req.space = space
+        req.contentType = contentType
+        req.title = title
+        req.body = body
+        req.ttlMs = ttlMs
+        req.maxOpens = maxOpens
+        req.pin = pin
+        return try await call(.createShare, req)
+    }
+
+    /// The live share links of `space`, oldest first (admins only). Needs the network.
+    public func shares(space: Data) async throws -> [ShareLinkInfo] {
+        var req = Teisync_Client_V1_SharesRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_SharesReply = try await call(.shares, req)
+        return reply.shares
+    }
+
+    /// Revokes a share link by its id: its next open fails (admins only). Needs the network.
+    public func revokeShare(space: Data, id: Data) async throws {
+        var req = Teisync_Client_V1_RevokeShareRequest()
+        req.space = space
+        req.id = id
+        let _: Teisync_Client_V1_RevokeShareReply = try await call(.revokeShare, req)
+    }
+
+    /// Opens a share link from its `url`, with its `pin` when it has one, and counts one open, as the browser
+    /// reader does. Needs no account. Fails with `.notFound` when it can't be opened (lapsed, spent, revoked or
+    /// locked), `.unauthorized` when it needs a PIN and `.forbidden` for a wrong one (counted). Needs the network.
+    public func readShare(url: String, pin: String = "") async throws -> SharedContent {
+        var req = Teisync_Client_V1_ReadShareRequest()
+        req.url = url
+        req.pin = pin
+        return try await call(.readShare, req)
     }
 
     /// Redeems an invite code (case, spaces and dashes don't matter): claims it for this account, once, and says

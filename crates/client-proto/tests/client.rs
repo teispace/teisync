@@ -88,6 +88,10 @@ fn method_ids_are_frozen() {
         (Method::PrivateState, 161),
         (Method::ExportSpace, 190),
         (Method::ImportSpace, 191),
+        (Method::CreateShare, 200),
+        (Method::Shares, 201),
+        (Method::RevokeShare, 202),
+        (Method::ReadShare, 203),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");
