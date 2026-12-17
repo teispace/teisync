@@ -1206,7 +1206,8 @@ the key, when it was made, when it was destroyed). `field_key_put` adds a genera
 scope's, and `field_keys_shred` marks them destroyed and forgets what opened them; a scope that had no key gets a
 destroyed first generation, so a server about to make one loses. Rows are never deleted, not with the space or the
 account either: they are the record that a key is gone. A restored backup may say a destroyed key is in use; the key
-service then says it isn't.
+service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
+the one that was restored.
 
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
@@ -2019,6 +2020,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
-| 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
+| 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; mutation arguments dropped from changes that write encrypted fields | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -8,7 +8,9 @@
 //! The row types belong to the drivers, so a backend implements `Columns<B>` with a marker type `B` of its own (the
 //! orphan rule allows that); the decoders are generic over it and infer it from the row.
 
-use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, SpaceId, TenantId};
+use teisync_foundation::{
+    AccountId, CollectionId, DeviceId, FieldKeyName, FieldKeyScope, RecordId, Seq, SpaceId, TenantId,
+};
 
 use crate::{
     DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
@@ -202,6 +204,20 @@ pub fn push_target<B>(r: &impl Columns<B>) -> Result<PushTarget, StoreError> {
         topic: r.opt_text(4)?,
         kind: r.text(5)?,
         updated_ms: r.int(6)?,
+    })
+}
+
+/// The columns [`field_key_name`] reads.
+pub const FIELD_KEY_NAME_COLUMNS: &str = "tenant_id, scope_kind, scope_id, generation";
+
+/// A field key's name from a row of [`FIELD_KEY_NAME_COLUMNS`].
+pub fn field_key_name<B>(r: &impl Columns<B>) -> Result<FieldKeyName, StoreError> {
+    let id = r.id(2, |b| <[u8; 16]>::try_from(b).ok(), "field key scope")?;
+    Ok(FieldKeyName {
+        tenant: r.id(0, TenantId::from_slice, "tenant id")?,
+        scope: FieldKeyScope::from_parts(r.int_as(1, "field key scope")?, id)
+            .ok_or_else(|| corrupt("field key scope"))?,
+        generation: r.int_as(3, "field key generation")?,
     })
 }
 

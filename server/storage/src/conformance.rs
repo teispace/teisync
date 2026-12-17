@@ -2193,6 +2193,21 @@ pub async fn field_keys_are_made_once_and_stay_destroyed<S: SyncStore>(store: &S
     let second = StoredFieldKey { wrapped: vec![], shredded_ms: Some(20), ..made(2, &[]) };
     assert_eq!(store.field_keys(t, person).await.unwrap(), vec![gone, second]);
 
+    // Every destroyed key, a page at a time, whatever else the database holds.
+    let (mut after, mut mine) = (None, Vec::new());
+    loop {
+        let page = store.field_keys_shredded(after, 1).await.unwrap();
+        mine.extend(page.iter().copied().filter(|n| n.tenant == t));
+        match page.last() {
+            Some(last) => {
+                assert!(after.is_none_or(|a: FieldKeyName| a.to_bytes() < last.to_bytes()), "in order");
+                after = Some(*last);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(mine, vec![name(person, 1), name(person, 2)], "not the space's, which is in use");
+
     let never = FieldKeyScope::Subject([8; 16]);
     assert_eq!(store.field_keys_shred(t, never, 30).await.unwrap(), vec![1]);
     assert!(!store.field_key_put(name(never, 1), vec![5], 31).await.unwrap(), "destroyed before it was made");

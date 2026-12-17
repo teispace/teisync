@@ -2310,6 +2310,27 @@ impl SyncStore for MyStore {
         rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
     }
 
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        // Before every key: no tenant, the first scope code, generation 0.
+        let after =
+            after.unwrap_or(FieldKeyName { tenant: TenantId::nil(), scope: FieldKeyScope::Check, generation: 0 });
+        let (kind, scope) = after.scope.to_parts();
+        let sql = format!(
+            "SELECT {} FROM field_keys
+             WHERE shredded_ms <> 0 AND (tenant_id, scope_kind, scope_id, generation) > (?, ?, ?, ?)
+             ORDER BY tenant_id, scope_kind, scope_id, generation LIMIT ?",
+            row::FIELD_KEY_NAME_COLUMNS
+        );
+        let mut c = self.conn().await?;
+        let from = (b(after.tenant.as_bytes()), int(kind), b(&scope), int(after.generation), int(limit));
+        let rows: Vec<Row> = c.exec(sql, from).await.my()?;
+        rows.iter().map(row::field_key_name).collect()
+    }
+
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {
         let mut c = self.conn().await?;
         let rows: Vec<Row> = c

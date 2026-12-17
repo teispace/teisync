@@ -989,6 +989,14 @@ pub trait SyncStore: Send + Sync + 'static {
         scope: FieldKeyScope,
         now_ms: i64,
     ) -> impl Future<Output = Result<Vec<u32>, StoreError>> + Send;
+
+    /// A page of the field keys marked destroyed, every tenant's, in (tenant, scope code, scope id, generation) order
+    /// after `after`: what to destroy again once the key service itself was restored from a copy.
+    fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<FieldKeyName>, StoreError>> + Send;
 }
 
 /// An open write to one space (design §4.5). Reads see the state under the lock. Dropping it without
