@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, Stamp};
+use teisync_foundation::{
+    ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
+};
 use teisync_merge::{ChangeSet, Counted, KvEntry, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
@@ -95,7 +97,14 @@ impl Store {
             Some(b) => dec::<(u64, i64)>(&b).map(|(h, o)| HlcClock::resume(teisync_foundation::Hlc::from_u64(h), o))?,
             None => HlcClock::new(),
         };
-        Ok(Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS })
+        let mut store = Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS };
+        // Every restricted collection's records come through its visibility stream (design §6.3.2), so the device
+        // always reads it (subscribing again is a no-op).
+        let visible: Vec<String> = store.schema.visible.keys().cloned().collect();
+        for name in visible {
+            store.subscribe(&name, &std::collections::BTreeMap::new())?;
+        }
+        Ok(store)
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -168,6 +177,16 @@ impl Store {
             tx.commit()?;
             self.notify(&tags);
             return Ok((out, None));
+        }
+        // The server can't read a private space, so it couldn't keep a restricted collection's records from members
+        // who may not see them (design §6.3.2).
+        if let Some(c) = ops.iter().filter_map(|op| self.schema.by_id(op.collection())).find(|c| c.restricted())
+            && grant_mode(&tx, space)? == Some(SpaceMode::Private)
+        {
+            return Err(StoreError::Invalid(format!(
+                "collection {} has visibility, which a private space can't enforce",
+                c.name
+            )));
         }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(
@@ -252,7 +271,7 @@ impl Store {
         for (seq, cs) in changes {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
-            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance)?);
+            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
         for q in quarantine {
@@ -277,19 +296,22 @@ impl Store {
             self.conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
             return Ok(());
         }
-        if self.syncs_by_rules(space)? {
-            // In a space that syncs by rules, what this device wrote stays while a subscription selects it (or a
-            // window lists it); otherwise until the next stream status, or the window TTL if none comes.
-            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
-            let mut st = self.conn.prepare_cached(
-                "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
-            )?;
-            let records = cs.ops.iter().filter(|op| op.series_chunk().is_none());
-            for (coll, rec) in records.filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+        // In a space that syncs by rules, and for a restricted collection anywhere (design §6.3.2), what this device
+        // wrote stays while a subscription selects it (or a window lists it); otherwise until the next stream
+        // status, or the window TTL if none comes.
+        let by_rules = self.syncs_by_rules(space)?;
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        let mut st = self.conn.prepare_cached(
+            "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+        )?;
+        let records = cs.ops.iter().filter(|op| op.series_chunk().is_none());
+        for (coll, rec) in records.filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+            if by_rules || self.schema.restricted(coll) {
                 st.execute(params![space.as_bytes(), coll.0, rec.as_bytes(), now])?;
             }
         }
+        drop(st);
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 
@@ -535,6 +557,7 @@ fn apply_one(
     seq: Seq,
     cs: &ChangeSet,
     advance: bool,
+    now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let seen: bool = conn
@@ -547,10 +570,32 @@ fn apply_one(
         }
         return Ok(tags);
     }
+    // Our own change, back from the stream before its ack. The server sends changes without the ops of restricted
+    // collections (design §6.3.2), so those come from the outbox copy, and only a subscription keeps their records
+    // (as after an ack).
+    let mine = outbox_get(conn, cs.change_id)?;
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    let hidden: Vec<Op> = mine
+        .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
+        .into_iter()
+        .flatten()
+        .filter(|op| !cs.ops.contains(op))
+        .collect();
+    if !hidden.is_empty() {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut st = conn.prepare_cached(
+            "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+        )?;
+        for op in hidden.iter().filter(|op| op.series_chunk().is_none()) {
+            if let Some(rec) = op.record() {
+                st.execute(params![space.as_bytes(), op.collection().0, rec.as_bytes(), now])?;
+            }
+        }
+    }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
-    for op in &cs.ops {
+    for op in cs.ops.iter().chain(&hidden) {
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
             apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
@@ -854,4 +899,11 @@ fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Re
         tags.kv.insert((space, coll));
     }
     Ok(tags)
+}
+
+/// A space's mode from the last handshake's grants, if this device has one.
+fn grant_mode(conn: &Connection, space: SpaceId) -> Result<Option<SpaceMode>, StoreError> {
+    let mode: Option<i16> =
+        conn.row("SELECT mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?;
+    Ok(mode.and_then(SpaceMode::from_code))
 }

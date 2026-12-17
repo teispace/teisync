@@ -512,10 +512,13 @@ impl SyncEngine {
             self.retry.remove(&space);
             self.push_next(store, space, out)?;
         }
-        // A space synced by rules: once its queue has drained, read the subscriptions again. The answer holds
-        // every own write a stream selects, and its StreamStatus is the checkpoint that lets go of the rest
-        // (design §6.3).
-        if progress && !self.in_flight.contains_key(&space) && store.syncs_by_rules(space)? {
+        // A space synced by rules, or own writes to a restricted collection (design §6.3.2): once its queue has
+        // drained, read the subscriptions again. The answer holds every own write a stream selects, and its
+        // StreamStatus is the checkpoint that lets go of the rest (design §6.3).
+        if progress
+            && !self.in_flight.contains_key(&space)
+            && (store.syncs_by_rules(space)? || store.holds_own(space)?)
+        {
             for sub in store.subscriptions()? {
                 if sub.positions.iter().any(|(s, _, _)| *s == space) {
                     out.push(Action::Send(self.subscribe_msg(sub)));
