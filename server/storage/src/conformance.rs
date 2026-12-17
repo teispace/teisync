@@ -127,6 +127,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     trash_expiry_drops_tombstones_still_unchanged(&*store).await;
     space_limits_and_live_records(&*store).await;
     audit_log_appends_and_pages(&*store).await;
+    storage_size_names_every_sized_table(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -2237,4 +2238,26 @@ pub async fn audit_log_appends_and_pages<S: SyncStore>(store: &S) {
     let last = store.audit_page(None, third, 10).await.unwrap();
     assert_eq!(last[0].id, fourth);
     assert_eq!((last[0].entry.tenant, last[0].entry.request_id.as_ref()), (None, None));
+}
+
+/// The storage size names each sized table once, in order, with bytes on disk that fit in the database's; the
+/// change log's rows show up once written (at once on SQLite, within the statistics' delay elsewhere).
+pub async fn storage_size_names_every_sized_table<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    fill(store, t, s, 20, 512).await;
+    let mut size = store.storage_size().await.unwrap();
+    // Up to 30 s: Postgres flushes its statistics when a connection goes idle, MySQL recounts in the background.
+    for _ in 0..150 {
+        if size.tables.iter().any(|x| x.table == "changes" && x.rows > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        size = store.storage_size().await.unwrap();
+    }
+    let names: Vec<&str> = size.tables.iter().map(|x| x.table).collect();
+    assert_eq!(names, crate::SIZED_TABLES, "{size:?}");
+    assert!(size.tables.iter().all(|x| x.bytes > 0), "every table takes some room: {size:?}");
+    let sum: u64 = size.tables.iter().map(|x| x.bytes).sum();
+    assert!(size.database_bytes >= sum, "the database holds the tables: {size:?}");
+    assert!(size.tables[0].rows > 0, "the change log's rows are counted: {size:?}");
 }

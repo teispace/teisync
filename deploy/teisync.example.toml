@@ -44,6 +44,9 @@ level = "info"
 # TEISYNC_METRICS_LISTEN overrides it; leave out to turn the listener off. /healthz and /readyz are on the main
 # listener too.
 listen = "0.0.0.0:9464"
+# How often the database's size is sampled for teisync_storage_database_bytes and teisync_storage_table_* (seconds;
+# 0 turns it off). Postgres and MySQL answer from their statistics; SQLite counts the rows.
+# storage_size_secs = 300
 
 # OpenTelemetry traces over OTLP/HTTP (a server built with `--features otel`; without it, setting this is an error).
 # The spans are the ones the JSON logs show (connections, requests, sync operations), with ids and operation names,
