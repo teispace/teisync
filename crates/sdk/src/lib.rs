@@ -303,10 +303,11 @@ impl Config {
 
     /// Encrypts the database file at rest under this raw 32-byte key (design §7.5), applied before any other
     /// statement. The host keeps it in the platform's key store (Keychain, Keystore) and passes it at every open; the
-    /// SDK keeps it in memory only and never prints it. The codec comes from the SQLite the app links (SQLCipher, or
-    /// SQLite3 Multiple Ciphers in SQLCipher v4 mode, with `bundled-sqlite` off): without one, [`Client::open`]
-    /// fails with `unsupported` rather than write in the clear, and a wrong key fails with `invalid`. Ignored for an
-    /// in-memory database.
+    /// SDK keeps it in memory only and never prints it. The codec comes from the SQLite linked into the build:
+    /// SQLCipher (`rusqlite`'s `bundled-sqlcipher` feature in the app's own crate, or a system SQLCipher with
+    /// `bundled-sqlite` off) or SQLite3 Multiple Ciphers, which is switched to SQLCipher v4's scheme. Without one,
+    /// [`Client::open`] fails with `unsupported` rather than write in the clear; a wrong key fails with `invalid`.
+    /// Ignored for an in-memory database.
     #[must_use]
     pub fn store_key(mut self, key: [u8; 32]) -> Self {
         self.store_key = Some(StoreKey::from_bytes(key));

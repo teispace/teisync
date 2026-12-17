@@ -31,8 +31,11 @@ impl std::fmt::Debug for StoreKey {
 /// Keys `conn`, which nothing has used yet. Fails with [`StoreError::NoCipher`] when the linked SQLite has no codec
 /// and with [`StoreError::WrongKey`] when the key doesn't open the file.
 pub(crate) fn apply(conn: &Connection, key: &StoreKey) -> Result<(), StoreError> {
-    if !has_codec(conn)? {
-        return Err(StoreError::NoCipher);
+    match codec(conn)? {
+        None => return Err(StoreError::NoCipher),
+        // SQLite3 Multiple Ciphers defaults to another scheme: pick SQLCipher v4's (design §7.5) before the key.
+        Some(Codec::MultipleCiphers) => conn.execute_batch("PRAGMA cipher = 'sqlcipher'; PRAGMA legacy = 4;")?,
+        Some(Codec::SqlCipher) => {}
     }
     // A raw key, used as is (no passphrase derivation). The statement holds the key, so it lives in a buffer that is
     // zeroed on drop and sized up front so it never reallocates; SQLite's error text is dropped in case it quotes it.
@@ -55,16 +58,28 @@ pub(crate) fn apply(conn: &Connection, key: &StoreKey) -> Result<(), StoreError>
     }
 }
 
-/// Whether the linked SQLite has an encryption codec: SQLCipher answers `cipher_version`, SQLite3 Multiple Ciphers
-/// answers `cipher`. Plain SQLite ignores both pragmas and returns no row.
-fn has_codec(conn: &Connection) -> Result<bool, StoreError> {
-    for pragma in ["PRAGMA cipher_version", "PRAGMA cipher"] {
+/// An encryption codec in the linked SQLite.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Codec {
+    /// SQLCipher (answers `PRAGMA cipher_version`, not `PRAGMA cipher`).
+    SqlCipher,
+    /// SQLite3 Multiple Ciphers (answers `PRAGMA cipher` with its current scheme).
+    MultipleCiphers,
+}
+
+/// The linked SQLite's codec, if any. Plain SQLite ignores both pragmas and returns no row.
+fn codec(conn: &Connection) -> Result<Option<Codec>, StoreError> {
+    let answers = |pragma: &str| -> Result<bool, StoreError> {
         let row = conn.query_row(pragma, [], |r| r.get::<_, Option<String>>(0)).optional()?;
-        if row.flatten().is_some_and(|v| !v.is_empty()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        Ok(row.flatten().is_some_and(|v| !v.is_empty()))
+    };
+    Ok(if answers("PRAGMA cipher")? {
+        Some(Codec::MultipleCiphers)
+    } else if answers("PRAGMA cipher_version")? {
+        Some(Codec::SqlCipher)
+    } else {
+        None
+    })
 }
 
 fn hex(nibble: u8) -> char {
@@ -87,7 +102,7 @@ mod tests {
     fn plain_sqlite_has_no_codec() {
         // The tests link plain bundled SQLite.
         let conn = Connection::open_in_memory().unwrap();
-        assert!(!has_codec(&conn).unwrap());
+        assert_eq!(codec(&conn).unwrap(), None);
         assert!(matches!(apply(&conn, &StoreKey::from_bytes([1; 32])), Err(StoreError::NoCipher)));
     }
 }

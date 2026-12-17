@@ -318,8 +318,9 @@ public final class TeisyncClient: @unchecked Sendable {
     /// spaces on: keep it in the Keychain and pass it at every open; the engine keeps it in memory only.
     /// `storeKey` (32 bytes) encrypts the database file at rest, applied before any other statement; keep it in the
     /// Keychain too. The codec comes from the SQLite the engine links (SQLCipher, or SQLite3 Multiple Ciphers in
-    /// SQLCipher v4 mode): without one, opening throws `.unsupported` rather than write in the clear, and a wrong key
-    /// throws `.invalid`. Ignored when `path` is nil.
+    /// SQLCipher v4 mode); the engine built from this package links plain SQLite for now. Without a codec, opening
+    /// throws `.unsupported` rather than write in the clear; a wrong key throws `.invalid`. Ignored when `path` is
+    /// nil.
     /// `windowTTL` (seconds) is how long a record from a window stays on the device after no window lists it; nil
     /// for the engine's default (7 days).
     public init(

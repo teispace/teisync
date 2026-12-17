@@ -246,9 +246,9 @@ private fun engineCancelled(): CancellationException = CancellationException("te
  * the engine keeps it in memory only. `windowTtlMs` is how long a record from a window stays on the device after no
  * window lists it; null for the engine's default (7 days). `storeKey` (32 bytes) encrypts the database file at rest,
  * applied before any other statement; keep it in the Android Keystore too. The codec comes from the SQLite the engine
- * links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode): without one, opening throws
- * `ERROR_CODE_UNSUPPORTED` rather than write in the clear, and a wrong key throws `ERROR_CODE_INVALID`. Ignored when
- * `path` is null.
+ * links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); the engine built from this package links plain
+ * SQLite for now. Without a codec, opening throws `ERROR_CODE_UNSUPPORTED` rather than write in the clear; a wrong key
+ * throws `ERROR_CODE_INVALID`. Ignored when `path` is null.
  * Close it with [close]: calls and streams in flight then end with a [CancellationException].
  *
  * Cancelling the coroutine of a call cancels the call in the engine. Each collection of a Flow opens its own

@@ -1163,10 +1163,12 @@ export class TeisyncEvents {
   outbox file, if it's split later).
 - **Keyed on open (§7.5):** with a store key (`Config::store_key`, `OpenRequest.store_key`: the raw 32 bytes from
   the host's key store) the store runs `PRAGMA key` before any other statement, so a new file is encrypted from its
-  first page. The codec comes from the SQLite that is linked (the `cipher` feature's sqlite3mc, or SQLCipher an app
-  links itself with `bundled-sqlite` off). Without one the open fails with `unsupported` instead of writing in the
-  clear; a wrong key, or a plaintext file, fails with `invalid`. Moving a plaintext store into an encrypted one is
-  the app's step, before the open.
+  first page. The codec comes from the SQLite that is linked: SQLCipher (an app's own crate turns on `rusqlite`'s
+  `bundled-sqlcipher`, or links a system SQLCipher with `bundled-sqlite` off) or sqlite3mc, which the store switches
+  to SQLCipher v4's scheme. The `cipher` feature that builds sqlite3mc into the engine (§7.5, §10) is still to come,
+  so the prebuilt Swift and Kotlin engines have no codec yet. Without one the open fails with `unsupported` instead
+  of writing in the clear; a wrong key, or a plaintext file, fails with `invalid`. Moving a plaintext store into an
+  encrypted one is the app's step, before the open.
 - **Tables:** each `table` collection gets a real SQLite table with typed columns and the declared indexes. Each row
   has a `_meta` blob holding its stamps, a `_unknown` blob of fields from newer schemas, and the header columns
   (`_space`, `_deleted`, `_created_hlc`). kv collections share one `kv` table keyed by `(space, coll, key)`.
