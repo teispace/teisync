@@ -451,12 +451,18 @@ connected members and are never stored, logged or replayed: a device that is off
   that message only. Fan-out rides the space's bus topic, so it works across nodes.
 - **Leave:** when a connection closes, the server sends an empty message with TTL 0 on every channel it spoke on,
   so presence disappears at once rather than at the TTL.
+- **Order:** each message carries a `seq` the sending device picks, rising per device and channel (its clock in
+  milliseconds, or one more than the last when that is ahead, so it rises across restarts and between the socket
+  and HTTP). A receiver drops a message whose `seq` isn't above the last it kept from that device (account and
+  device), so a batch that overtakes the one before can't put an old position back. `0` means no order (older
+  devices, and the server's "left"). The server passes it through; it isn't sealed, so a server could only make a
+  device's later messages look late, which it could as well drop.
 - **From the background** (`POST /v1/ephemeral`; `Client::send_ephemeral_http(batch)`, C ABI 220): a device the
   system keeps in the background, where it can't hold a socket (live location from a phone in a pocket), posts a
-  batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"}]}`. The token must
+  batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms", "seq"}]}`. The token must
   be bound to a device (server-issued sessions are; others get `403`, a removed device `401`), since the server
-  stamps the sending device. The SDK seals each message as on a socket. Only the newest message per space and
-  channel in a batch that passes the checks goes, and only it counts against the channel's rate, held per account on
+  stamps the sending device. The SDK seals each message as on a socket. Only the newest message (highest `seq`,
+  then latest in the batch) per space and channel in a batch that passes the checks goes, and only it counts against the channel's rate, held per account on
   the node and shared by its devices, whose ids the client picks (`per_second`, bursts of twice that). Devices key
   presence by account and device, so another account naming a device's id can't replace its presence. Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
   (a later one in the batch is on the same channel), `dropped` (over the rate) or `refused` with `kind` and
@@ -1842,4 +1848,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
+| 2026-12-17 | §6.6: `Ephemeral.seq` (field 9): the sending device orders its messages per channel and receivers drop late ones; the HTTP batch takes the highest | Batches posted from the background can arrive out of order (#179) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -780,8 +780,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let op = op_name(&msg);
         let start = Instant::now();
-        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
-            let result = self.server.ephemeral(session, space, &channel, payload, ttl_ms).await;
+        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq } = msg {
+            let result = self.server.ephemeral(session, space, &channel, (payload, ttl_ms, seq)).await;
             metrics().request(op, result.is_ok(), start.elapsed());
             return match result {
                 Ok((out, declared)) => {

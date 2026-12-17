@@ -422,6 +422,7 @@ pub struct Client {
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
     watches: ephemeral::Watches,
+    seqs: ephemeral::Seqs,
     clock: ephemeral::Now,
     #[cfg(feature = "files")]
     files: Option<Arc<files::Files>>,
@@ -524,6 +525,7 @@ impl Client {
             changes,
             ephemeral: eph_tx,
             watches,
+            seqs: ephemeral::Seqs::default(),
             presence,
             clock: ephemeral::Now(config.clock.clone()),
             #[cfg(feature = "files")]
@@ -721,7 +723,8 @@ impl Client {
     /// to go (a slow connection) is replaced by the next one on the same channel.
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
         let payload = ephemeral::encode(value);
-        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms });
+        let seq = self.seqs.next(space, channel, self.clock.0.now_ms());
+        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq });
     }
 
     /// Sends a batch of ephemeral messages over HTTP (`POST /v1/ephemeral`), for an app the system keeps in the
@@ -739,6 +742,7 @@ impl Client {
         let out: Vec<_> = messages
             .into_iter()
             .map(|m| {
+                let seq = self.seqs.next(m.space, &m.channel, self.clock.0.now_ms());
                 let payload = ephemeral::encode(m.value.clone());
                 let payload = match self.ring.as_deref() {
                     Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
@@ -751,10 +755,10 @@ impl Client {
                     },
                     _ => Ok(payload),
                 };
-                (m, payload)
+                (m, seq, payload)
             })
             .collect();
-        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _)| (m.space, m.channel.clone())).collect();
+        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _, _)| (m.space, m.channel.clone())).collect();
         let results = http.post(out).await?;
         // While live the connection says when a count changes; an answer here would only go stale under it.
         if *self.status.borrow() != SyncStatus::Live {
