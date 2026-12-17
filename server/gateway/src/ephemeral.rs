@@ -209,7 +209,7 @@ impl<B: Bus> Ephemerals<B> {
 
 /// The message that clears a device's state on a channel: empty, with no TTL.
 fn gone(space: SpaceId, channel: String, device: DeviceId, account: AccountId) -> Incoming {
-    Incoming::Ephemeral { space, channel, device, account, payload: Vec::new(), ttl_ms: 0 }
+    Incoming::Ephemeral { space, channel, device, account, payload: Vec::new(), ttl_ms: 0, seq: 0 }
 }
 
 /// `msg` as an event on the space's topic, framed for its connections.

@@ -541,7 +541,8 @@ connected members and are never stored, logged or replayed: a device that is off
 
 - **Send:** `Client::send(space, channel, value, ttl_ms)`. Dropped while not live, since it would arrive stale. In a
   private space the engine seals it with the `ephemeral` subkey of the current epoch: `epoch (4, BE) ‖ nonce (24) ‖
-  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`. The server routes
+  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`, then `‖ seq (8, BE)`
+  when the message has a `seq` (below). The server routes
   ciphertext it can't read; a removed member can't open the next epoch's messages.
 - **Server:** the sender must be an active member and the channel declared; the payload must fit (sealed size in
   private spaces). The server stamps the sending device and account, so neither can be forged, and caps the TTL at
@@ -550,12 +551,22 @@ connected members and are never stored, logged or replayed: a device that is off
   that message only. Fan-out rides the space's bus topic, so it works across nodes.
 - **Leave:** when a connection closes, the server sends an empty message with TTL 0 on every channel it spoke on,
   so presence disappears at once rather than at the TTL.
+- **Order:** each message carries a `seq` the sending device picks: its clock in milliseconds, or one more than the
+  last when that is ahead, one sequence for all its channels, shared by the socket and HTTP. A floor kept in the
+  device store, raised a minute ahead at a time, keeps it rising across restarts even with the clock set back. A
+  message the app stamped (`EphemeralOut::at_ms`, over HTTP) keeps that time, so a batch sent again after a
+  failure doesn't overtake what was sent since. A receiver drops a message whose `seq` isn't above the last it kept
+  from that device (account and device), and remembers that last `seq` for 5 minutes past its message, through a
+  "left" and a reconnect, so a batch that overtakes the one before can't put an old position back. `0` means no
+  order (older devices, and the server's "left"). The server passes it through. In private spaces the seal binds
+  it, so a server can't raise a replayed message's order to hide the ones after; a message sealed without it (an
+  older device) is opened as unordered. Devices from before the order can't open private messages that carry one.
 - **From the background** (`POST /v1/ephemeral`; `Client::send_ephemeral_http(batch)`, C ABI 220): a device the
   system keeps in the background, where it can't hold a socket (live location from a phone in a pocket), posts a
-  batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"}]}`. The token must
+  batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms", "seq"}]}`. The token must
   be bound to a device (server-issued sessions are; others get `403`, a removed device `401`), since the server
-  stamps the sending device. The SDK seals each message as on a socket. Only the newest message per space and
-  channel in a batch that passes the checks goes, and only it counts against the channel's rate, held per account on
+  stamps the sending device. The SDK seals each message as on a socket. Only the newest message (highest `seq`,
+  then latest in the batch) per space and channel in a batch that passes the checks goes, and only it counts against the channel's rate, held per account on
   the node and shared by its devices, whose ids the client picks (`per_second`, bursts of twice that). Devices key
   presence by account and device, so another account naming a device's id can't replace its presence. Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
   (a later one in the batch is on the same channel), `dropped` (over the rate) or `refused` with `kind` and
@@ -2065,6 +2076,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
 | 2026-12-17 | §14.2 B6: scheduled notifications (dead-man alerts): `PUT /v1/scheduled/{name}` arms a sealed notification (the notify body plus `fire_at_ms` or `silence_ms`) under a name the account chooses; `POST …/extend` is the heartbeat (a silence timer becomes due `silence_ms` from then), `DELETE` cancels, `GET /v1/scheduled` lists; checked as a notify when armed, and when fired the account must still be an active member (named recipients who left are passed over; the space's status doesn't stop it); stored in `scheduled_notify` (at most 16 per account, gone with the account or the space); a timer loop on every node leases due timers and fires each by deleting it and queueing its notify job in one transaction, guarded by a generation every arm and extend raises | Teiride's check-in timers and "the phone went silent" alerts must reach the family even when the phone dies (#181, part 1) |
+| 2026-12-17 | §6.6: `Ephemeral.seq` (field 9): the sending device orders its messages per channel and receivers drop late ones; the HTTP batch takes the highest | Batches posted from the background can arrive out of order (#179) |
 | 2026-12-17 | §8.1, §8.2: `SyncStore::storage_size` (the database's bytes, and rows and bytes of the tables that grow with use) sampled into `teisync_storage_*` gauges; field classes for logs, metrics and spans | Dashboards must show storage growth, and what may reach a log store or a collector must be written down and tested (#193) |
 | 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
