@@ -21,9 +21,11 @@
 //! Not yet: re-running named mutations on the server, quotas and rates.
 
 mod access;
+mod contacts;
 mod devices;
 mod error;
 pub mod events;
+mod export;
 mod franking;
 mod intents;
 mod invites;
@@ -48,9 +50,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
+pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
+pub use export::{ExportCounts, ExportLines};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
@@ -213,6 +217,9 @@ enum Verdict {
 
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
+    ///
+    /// It doesn't seal `server_encrypt` fields yet (design §5.1): don't serve a schema that has any
+    /// ([`Schema::server_encrypts`]), or their values are stored in clear.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
@@ -526,17 +533,46 @@ impl<S: SyncStore> Server<S> {
             return Ok((missing, Vec::new()));
         };
         let rows = self.store.records(session.tenant, w.space, &w.ids).await?;
+        // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
+        // fields they see; the window grants nothing past that.
+        let restricted =
+            |k: &RecordKey| self.schema.as_deref().and_then(|s| s.by_id(k.coll)).filter(|c| c.restricted());
+        let reader = if w.ids.iter().any(|k| restricted(k).is_some()) {
+            self.store
+                .membership(session.tenant, w.space, session.account)
+                .await?
+                .filter(|m| m.state == MemberState::Active)
+                .map(|m| teisync_schema::Reader { role: m.role, account: session.account })
+        } else {
+            None
+        };
         let mut records = Vec::with_capacity(rows.len());
         let mut listed = Vec::with_capacity(rows.len());
-        for row in rows.into_iter().flatten() {
-            let fp = teisync_foundation::fingerprint(&row.body);
+        let mut ids = Vec::with_capacity(rows.len());
+        for (key, row) in w.ids.iter().zip(rows) {
+            let Some(row) = row else {
+                ids.push((key.coll, key.rec));
+                continue;
+            };
+            let (fp, rec) = match restricted(key) {
+                None => (teisync_foundation::fingerprint(&row.body), None),
+                Some(c) => {
+                    let rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                    let Some(seen) = reader.and_then(|r| c.view(r, rec)) else { continue };
+                    let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
+                    (teisync_foundation::fingerprint(&body), Some(seen))
+                }
+            };
+            ids.push((key.coll, key.rec));
             listed.push(fp);
             // The device holds this exact version already: the window only names it.
             if !have.holds(fp) {
-                records.push(postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?);
+                records.push(match rec {
+                    Some(r) => r,
+                    None => postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?,
+                });
             }
         }
-        let ids = w.ids.iter().map(|k| (k.coll, k.rec)).collect();
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
         Ok((Incoming::Window { id, space: w.space, list_version: w.version, ids, records, checksum }, listed))
     }
@@ -556,7 +592,7 @@ impl<S: SyncStore> Server<S> {
         let changes = page
             .changes
             .iter()
-            .map(|c| Ok((c.seq, decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?)))
+            .map(|c| Ok((c.seq, self.for_devices(decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?))))
             .collect::<Result<Vec<_>, CoreError>>()?;
         let last = changes.last().map_or(after, |(s, _)| *s);
         let mut out = vec![Incoming::Changes { space, after, changes }];
@@ -564,6 +600,19 @@ impl<S: SyncStore> Server<S> {
             out.push(Incoming::Poke { space, seq: page.head });
         }
         Ok(out)
+    }
+
+    /// A change as devices are sent it: without its ops on restricted collections (design §6.3.2), whose records
+    /// reach devices only through their visibility buckets. Every reader gets the same change, so it is cut once.
+    /// The seq stays, so a device's position in the log moves on even when nothing is left.
+    pub(crate) fn for_devices(&self, e: Envelope) -> Envelope {
+        match (e, self.schema.as_deref()) {
+            (Envelope::Plain(mut cs), Some(schema)) => {
+                cs.ops.retain(|op| !schema.restricted(op.collection()));
+                Envelope::Plain(cs)
+            }
+            (e, _) => e,
+        }
     }
 
     /// The space, when the session's account may read its log (a member, and not a space that syncs by rules).
@@ -705,6 +754,7 @@ impl<S: SyncStore> Server<S> {
             results.push((e.change_id(), outcome));
         }
         let rules = self.syncs_by_rules(&info);
+        let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
         Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
     }
 
@@ -770,7 +820,7 @@ impl<S: SyncStore> Server<S> {
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
         let rules = self.syncs_by_rules(&info);
-        Ok(Pushed { reply, space, accepted: vec![(seq, e)], head: out.head, buckets, rules })
+        Ok(Pushed { reply, space, accepted: vec![(seq, self.for_devices(e))], head: out.head, buckets, rules })
     }
 
     /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the
@@ -903,7 +953,7 @@ impl<S: SyncStore> Server<S> {
             accounts,
             class: req.class,
             collapse_key: req.collapse_key,
-            sealed: json::hex(&req.sealed),
+            sealed: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &req.sealed),
             disclosed: req.disclosed,
             created_ms: now_ms,
             done: Vec::new(),

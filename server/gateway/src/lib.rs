@@ -20,6 +20,7 @@
 //! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
 //! live subscriptions. A device that reads too slowly is closed for `slow` instead of growing the queue.
 
+mod contacts;
 mod devices;
 mod ephemeral;
 mod ephemeral_http;
@@ -44,6 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+pub use contacts::contacts_router;
 pub use devices::devices_router;
 pub use ephemeral_http::{MAX_BATCH as MAX_EPHEMERAL_BATCH, ephemeral_router};
 pub use files::{
@@ -137,6 +139,16 @@ impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
 /// The bus topic a window's publishes are announced on.
 fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
+}
+
+/// Whether an account event is a membership signal (joined, left, or a new role in a space it follows).
+fn is_membership(d: &Delivery) -> bool {
+    match d {
+        Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(p) => {
+            matches!(signal::Signal::decode(p), Some(signal::Signal::Joined(_) | signal::Signal::Left(_)))
+        }
+        _ => false,
+    }
 }
 
 /// The bus topic a sync-rule bucket's changes are announced on.
@@ -518,14 +530,27 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
                         None => {
                             let before = session.spaces.clone();
+                            let membership = is_membership(&d);
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
-                            // Joined or left a space: every sync-rule subscription resolves again, so the device
-                            // drops what it held of a space it left.
-                            if ok && before != session.spaces {
+                            // Joined or left a space, or a role changed: every sync-rule subscription resolves
+                            // again, so the device drops what it held of a space it left, and moves to the
+                            // visibility buckets of its new role (design §6.3.2).
+                            if ok && (before != session.spaces || membership) {
                                 let ids: Vec<u64> = rules.0.keys().copied().collect();
                                 let mut ok = true;
                                 for id in ids {
                                     ok = ok && self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, None).await;
+                                }
+                                // Windows cut restricted records by role too: each is sent again for the new one.
+                                if membership {
+                                    for (&id, (stream, params, _, have)) in &mut windows.0 {
+                                        let held = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                                            continue;
+                                        };
+                                        *have = listed.into_iter().collect();
+                                        ok = ok && conn.send(vec![reply]).await;
+                                    }
                                 }
                                 ok
                             } else {
@@ -615,7 +640,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
-                    Some(signal::Signal::DeviceRemoved(_) | signal::Signal::AccountErased(_)) | None => true,
+                    // Another device of the account was removed: reconnecting has this device check the account's
+                    // devices and move its keys on if the removed one still holds them (design §7.3).
+                    Some(signal::Signal::DeviceRemoved(_)) => {
+                        conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await
+                    }
+                    Some(signal::Signal::AccountErased(_)) | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
@@ -874,7 +904,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let Some(live) = rules.0.get(&id) else { return true };
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
         match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
-            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            Ok(Some(mut answer)) => {
+                if only.is_some() {
+                    // A page that says nothing new is noise to the device.
+                    let news = |m: &Incoming| match m {
+                        Incoming::Rows { after, upto, records, removed, reset, .. } => {
+                            *reset || after != upto || !records.is_empty() || !removed.is_empty()
+                        }
+                        _ => true,
+                    };
+                    answer.msgs.retain(news);
+                }
+                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+            }
             // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
             Ok(None) | Err(_) => true,
         }
@@ -917,6 +959,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 };
                 let tx = rule_tx.clone();
                 let h = tokio::spawn(async move {
+                    // The bucket was read before it was followed: a commit in between told nobody here.
+                    if tx.send((id, space, bucket)).await.is_err() {
+                        return;
+                    }
                     while let Some(d) = sub.next().await {
                         if matches!(d, Delivery::Lagged { .. }) {
                             metrics().bus_lagged("bucket");

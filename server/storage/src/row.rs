@@ -11,9 +11,9 @@
 use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, SpaceId, TenantId};
 
 use crate::{
-    DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus,
-    StoreError, StoredKeyEvent,
+    ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos,
+    OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode,
+    SpaceStatus, StoreError, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -187,6 +187,19 @@ pub fn link<B>(r: &impl Columns<B>) -> Result<DeviceLink, StoreError> {
         r.opt_bytes(6)?.as_deref(),
         r.opt_bytes(7)?,
     )
+}
+
+/// The columns [`contact_ask`] reads: a link's, then the owner and the contact.
+pub const ASK_COLUMNS: &str =
+    "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer, account_id, contact_id";
+
+/// A recovery contact's ask from a row of [`ASK_COLUMNS`].
+pub fn contact_ask<B>(r: &impl Columns<B>) -> Result<ContactAsk, StoreError> {
+    Ok(ContactAsk {
+        link: link(r)?,
+        owner: r.id(8, AccountId::from_slice, "account id")?,
+        contact: r.id(9, AccountId::from_slice, "account id")?,
+    })
 }
 
 /// The columns [`push_target`] reads.

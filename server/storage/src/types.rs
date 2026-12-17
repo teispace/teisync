@@ -964,6 +964,18 @@ pub struct DeviceLink {
     pub answer: Option<Vec<u8>>,
 }
 
+/// A recovery contact's ask (design §7.4): a new device of `owner` asks `contact` for its share, through the
+/// steps of a device link (the new device's key and commitment, the contact's nonce, the reveal, the answer).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ContactAsk {
+    /// The account getting its key back.
+    pub owner: AccountId,
+    /// The contact asked.
+    pub contact: AccountId,
+    /// The exchange.
+    pub link: DeviceLink,
+}
+
 /// An invitation to a private space by code (#127), filed under an id derived from the code. The server keeps what
 /// it can't open (the sealed offer, the invite key sealed under an epoch key) and who claimed it, once.
 #[derive(Clone, PartialEq, Eq, Debug)]

@@ -14,12 +14,12 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS,
-    SHARE_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
+    SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord,
@@ -54,7 +54,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0021_identity_changes_by_old.sql"),
     include_str!("0022_records_expired.sql"),
     include_str!("0023_share_links.sql"),
-    include_str!("0024_scheduled_notify.sql"),
+    include_str!("0024_contact_asks.sql"),
+    include_str!("0025_scheduled_notify.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1605,6 +1606,104 @@ impl SyncStore for SqliteStore {
                     "DELETE FROM device_links WHERE tenant_id = ?1 AND account_id = ?2 AND link_id = ?3",
                     params![t.as_bytes(), a.as_bytes(), id],
                 )
+                .db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let owner = params![t.as_bytes(), ask.owner.as_bytes()];
+            tx.execute(
+                "DELETE FROM contact_asks WHERE tenant_id = ?1 AND account_id = ?2 AND expires_ms <= ?3",
+                params![t.as_bytes(), ask.owner.as_bytes(), now_ms],
+            )
+            .db()?;
+            let open: i64 = tx
+                .query_row("SELECT COUNT(*) FROM contact_asks WHERE tenant_id = ?1 AND account_id = ?2", owner, |r| {
+                    r.get(0)
+                })
+                .db()?;
+            if open >= i64::from(max_open) {
+                return Ok(false);
+            }
+            let l = &ask.link;
+            let n = tx
+                .execute(
+                    "INSERT OR IGNORE INTO contact_asks
+                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        t.as_bytes(),
+                        l.id,
+                        ask.owner.as_bytes(),
+                        ask.contact.as_bytes(),
+                        l.public,
+                        l.commitment,
+                        l.created_ms,
+                        l.expires_ms
+                    ],
+                )
+                .db()?;
+            tx.commit().db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks
+                     WHERE tenant_id = ?1 AND (account_id = ?2 OR contact_id = ?2) AND expires_ms > ?3
+                     ORDER BY created_ms, link_id"
+                ))
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), a.as_bytes(), now_ms], |r| row::contact_ask(r))
+        })
+        .await
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks WHERE tenant_id = ?1 AND link_id = ?2 AND expires_ms > ?3"
+                ))
+                .db()?;
+            one(&mut stmt, params![t.as_bytes(), id, now_ms], |r| row::contact_ask(r))
+        })
+        .await
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let sql = format!(
+            "UPDATE contact_asks SET {col} = ?4
+             WHERE tenant_id = ?1 AND link_id = ?2 AND expires_ms > ?3 AND {col} IS NULL{after}"
+        );
+        call(&self.writer, move |conn| {
+            let n = conn.execute(&sql, params![t.as_bytes(), id, now_ms, value]).db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute("DELETE FROM contact_asks WHERE tenant_id = ?1 AND link_id = ?2", params![t.as_bytes(), id])
                 .db()?;
             Ok(n == 1)
         })
