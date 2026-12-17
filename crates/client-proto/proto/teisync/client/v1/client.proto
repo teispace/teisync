@@ -1936,11 +1936,13 @@ enum PrivateState {
   PRIVATE_STATE_WAITING = 2;
   // This device holds a key of the space: writes are sealed and sync.
   PRIVATE_STATE_PRIVATE = 3;
-  // Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. Writes made since it
-  // was opened stay on this device.
+  // Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. The space is plain
+  // on this device again, unless writes made while it was private here wait: those stay here until discarded.
   PRIVATE_STATE_NOT_PRIVATE_ON_SERVER = 4;
   // Failed: the space has no key log yet and this account isn't its admin.
   PRIVATE_STATE_NOT_ADMIN = 5;
+  // Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
+  PRIVATE_STATE_NOT_MEMBER = 6;
 }
 
 // The state.

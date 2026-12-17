@@ -393,6 +393,9 @@ impl teisync_client::Keyring for Ring {
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
     }
+    fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
+        self.inner.granted(store, grants)
+    }
 }
 
 /// A local database that syncs. Cheap to clone; the background task ends when the last clone is dropped.
@@ -832,8 +835,10 @@ impl Client {
     /// the client opens again; calling this again changes nothing. Follow it with [`Client::private_state`].
     ///
     /// A space's mode is fixed: this never migrates a readable space. It fails (invalid) when the last handshake
-    /// listed the space as readable or server mode; to move data into end-to-end encryption, create a private space
-    /// and copy the records across.
+    /// listed the space as readable or server mode. A space opened before the device knew is plain again at the
+    /// handshake that tells ([`PrivateState::NotPrivateOnServer`]), unless writes made while it was private here
+    /// wait: those never go up plain. To move data into end-to-end encryption, create a private space and copy the
+    /// records across.
     #[cfg(feature = "private")]
     pub fn open_private_space(&self, space: SpaceId) -> Result<(), Error> {
         self.keys()?.open_space(space)
@@ -844,8 +849,8 @@ impl Client {
     #[cfg(feature = "private")]
     pub fn private_state(&self, space: SpaceId) -> Result<PrivateState, Error> {
         let ring = self.ring()?;
-        let grants = self.read(Store::grants)?;
-        Ok(PrivateState::of(ring, &grants, space))
+        let (grants, listed) = self.read(|s| Ok((s.grants()?, s.account()?.is_some())))?;
+        Ok(PrivateState::of(ring, &grants, listed, space))
     }
 
     /// The card of an account, from the server (checked: signed by the account's identity).

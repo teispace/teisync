@@ -1066,12 +1066,15 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
   /// This device holds a key of the space: writes are sealed and sync.
   case `private` // = 3
 
-  /// Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. Writes made since it
-  /// was opened stay on this device.
+  /// Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. The space is plain
+  /// on this device again, unless writes made while it was private here wait: those stay here until discarded.
   case notPrivateOnServer // = 4
 
   /// Failed: the space has no key log yet and this account isn't its admin.
   case notAdmin // = 5
+
+  /// Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
+  case notMember // = 6
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -1086,6 +1089,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
     case 3: self = .private
     case 4: self = .notPrivateOnServer
     case 5: self = .notAdmin
+    case 6: self = .notMember
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -1098,6 +1102,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
     case .private: return 3
     case .notPrivateOnServer: return 4
     case .notAdmin: return 5
+    case .notMember: return 6
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -1110,6 +1115,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
     .private,
     .notPrivateOnServer,
     .notAdmin,
+    .notMember,
   ]
 
 }
@@ -5226,7 +5232,7 @@ nonisolated extension Teisync_Client_V1_SpaceStatus: SwiftProtobuf._ProtoNamePro
 }
 
 nonisolated extension Teisync_Client_V1_PrivateState: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PRIVATE_STATE_UNSPECIFIED\0\u{1}PRIVATE_STATE_NOT_OPENED\0\u{1}PRIVATE_STATE_WAITING\0\u{1}PRIVATE_STATE_PRIVATE\0\u{1}PRIVATE_STATE_NOT_PRIVATE_ON_SERVER\0\u{1}PRIVATE_STATE_NOT_ADMIN\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PRIVATE_STATE_UNSPECIFIED\0\u{1}PRIVATE_STATE_NOT_OPENED\0\u{1}PRIVATE_STATE_WAITING\0\u{1}PRIVATE_STATE_PRIVATE\0\u{1}PRIVATE_STATE_NOT_PRIVATE_ON_SERVER\0\u{1}PRIVATE_STATE_NOT_ADMIN\0\u{1}PRIVATE_STATE_NOT_MEMBER\0")
 }
 
 nonisolated extension Teisync_Client_V1_Error: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {

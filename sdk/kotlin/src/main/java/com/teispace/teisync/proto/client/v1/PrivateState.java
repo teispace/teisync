@@ -50,8 +50,8 @@ public enum PrivateState
   PRIVATE_STATE_PRIVATE(3),
   /**
    * <pre>
-   * Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. Writes made since it
-   * was opened stay on this device.
+   * Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. The space is plain
+   * on this device again, unless writes made while it was private here wait: those stay here until discarded.
    * </pre>
    *
    * <code>PRIVATE_STATE_NOT_PRIVATE_ON_SERVER = 4;</code>
@@ -65,6 +65,14 @@ public enum PrivateState
    * <code>PRIVATE_STATE_NOT_ADMIN = 5;</code>
    */
   PRIVATE_STATE_NOT_ADMIN(5),
+  /**
+   * <pre>
+   * Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
+   * </pre>
+   *
+   * <code>PRIVATE_STATE_NOT_MEMBER = 6;</code>
+   */
+  PRIVATE_STATE_NOT_MEMBER(6),
   UNRECOGNIZED(-1),
   ;
 
@@ -103,8 +111,8 @@ public enum PrivateState
   public static final int PRIVATE_STATE_PRIVATE_VALUE = 3;
   /**
    * <pre>
-   * Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. Writes made since it
-   * was opened stay on this device.
+   * Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. The space is plain
+   * on this device again, unless writes made while it was private here wait: those stay here until discarded.
    * </pre>
    *
    * <code>PRIVATE_STATE_NOT_PRIVATE_ON_SERVER = 4;</code>
@@ -118,6 +126,14 @@ public enum PrivateState
    * <code>PRIVATE_STATE_NOT_ADMIN = 5;</code>
    */
   public static final int PRIVATE_STATE_NOT_ADMIN_VALUE = 5;
+  /**
+   * <pre>
+   * Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
+   * </pre>
+   *
+   * <code>PRIVATE_STATE_NOT_MEMBER = 6;</code>
+   */
+  public static final int PRIVATE_STATE_NOT_MEMBER_VALUE = 6;
 
 
   @java.lang.Override
@@ -146,6 +162,7 @@ public enum PrivateState
       case 3: return PRIVATE_STATE_PRIVATE;
       case 4: return PRIVATE_STATE_NOT_PRIVATE_ON_SERVER;
       case 5: return PRIVATE_STATE_NOT_ADMIN;
+      case 6: return PRIVATE_STATE_NOT_MEMBER;
       default: return null;
     }
   }

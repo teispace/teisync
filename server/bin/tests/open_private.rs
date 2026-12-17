@@ -13,6 +13,7 @@ use teisync::keys::{AccountKeys, ROLE_ADMIN};
 use teisync::{Client, Config, ErrorKind, PrivateState, Schema, SpaceId, Value, WsTransport};
 use teisync_foundation::TenantId;
 
+const NOTE: &str = "0193a1b2-0000-7000-8000-0000000000b1";
 const SCHEMA: &str = r#"
 version = 1
 [collections.note]
@@ -53,8 +54,18 @@ async fn a_private_personal_space_takes_sealed_writes_before_the_first_connectio
     let (alice, bob) = (common::subject("alice"), common::subject("bob"));
     let keys = Arc::new(AccountKeys::generate().unwrap());
     let mine = SpaceId::personal(tenant, teisync_auth::account_id(tenant, "https://auth.test", &alice));
-    // The backend's spaces for Alice: a readable one she administers, and a private one where she only writes.
+    // The backend's spaces for Alice: two readable ones she administers (one with a note in it), and a private one
+    // where she only writes.
     let readable = backend_space(&addr, "readable", &format!(r#"{{"subject":"{alice}","role":1}}"#)).await;
+    let held = backend_space(&addr, "readable", &format!(r#"{{"subject":"{alice}","role":1}}"#)).await;
+    let change = format!(
+        r#"{{"tenant":"{}","ops":[{{"op":"create","collection":"note","id":"{NOTE}","fields":{{"body":"from the backend"}}}}]}}"#,
+        common::TENANT
+    );
+    let (status, out) =
+        common::http(&addr, "POST", &format!("/v1/admin/spaces/{readable}/changes"), common::ADMIN, &change).await;
+    assert_eq!(status, 201, "{out}");
+    let nowhere = SpaceId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
     let shared =
         backend_space(&addr, "private", &format!(r#"{{"subject":"{bob}","role":1}},{{"subject":"{alice}","role":2}}"#))
             .await;
@@ -73,13 +84,14 @@ async fn a_private_personal_space_takes_sealed_writes_before_the_first_connectio
     // A new install, never connected: it opens its personal space private and writes into it.
     let a = open("alice-1");
     assert_eq!(a.private_state(mine).unwrap(), PrivateState::NotOpened);
-    for space in [mine, mine, readable, shared] {
+    for space in [mine, mine, readable, held, shared, nowhere] {
         a.open_private_space(space).unwrap();
         assert_eq!(a.private_state(space).unwrap(), PrivateState::Waiting);
     }
     let text = "written before the first connection";
     let (note, _) = a.write(mine, |w| w.create("note", [("body", text.into())])).unwrap();
     assert_eq!(a.read(|s| s.pending(mine, 10)).unwrap().len(), 1);
+    a.write(held, |w| w.create("note", [("body", "meant to be private".into())])).unwrap();
 
     // A restart before the first connection: still private, still waiting, the write still pending.
     drop(a);
@@ -97,12 +109,19 @@ async fn a_private_personal_space_takes_sealed_writes_before_the_first_connectio
     assert_eq!(members.len(), 1);
     assert_eq!((members[0].0, members[0].1.role), (keys.identity_public(), ROLE_ADMIN));
 
-    // The failures: a readable space stays readable, and only an admin starts a log.
-    eventually("the readable space is reported", || {
-        a.private_state(readable).unwrap() == PrivateState::NotPrivateOnServer
+    // The failures. A readable space stays readable: plain again here, so the backend's note reads; and a write made
+    // while it was private here never goes up plain. Only an admin starts a log, and an unknown space is no one's.
+    for space in [readable, held] {
+        assert_eq!(a.private_state(space).unwrap(), PrivateState::NotPrivateOnServer);
+    }
+    let backend = NOTE.parse().unwrap();
+    eventually("the readable space syncs plain", || {
+        body(&a, readable, backend) == Some(Value::from("from the backend"))
     })
     .await;
+    assert_eq!(a.read(|s| s.pending(held, 10)).unwrap().len(), 1, "it stays on the device");
     assert_eq!(a.private_state(shared).unwrap(), PrivateState::NotAdmin);
+    assert_eq!(a.private_state(nowhere).unwrap(), PrivateState::NotMember);
     let refused = a.open_private_space(readable).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Invalid, "{refused}");
 
@@ -118,12 +137,15 @@ async fn a_private_personal_space_takes_sealed_writes_before_the_first_connectio
         .await;
 
     // The server holds ciphertext only (on SQLite, where the test can read its file).
+    assert_eq!(a.read(|s| s.pending(held, 10)).unwrap().len(), 1, "still on the device");
     if std::env::var_os("TEISYNC_DATABASE_URL").is_none() {
         let mut db = Vec::new();
         for suffix in ["", "-wal"] {
             db.extend(std::fs::read(server.dir.join(format!("data.db{suffix}"))).unwrap_or_default());
         }
         assert_ne!(db.len(), 0, "the server's database file");
-        assert!(!db.windows(text.len()).any(|w| w == text.as_bytes()), "the server never sees the plaintext");
+        for plain in [text, "meant to be private"] {
+            assert!(!db.windows(plain.len()).any(|w| w == plain.as_bytes()), "the server never sees {plain:?}");
+        }
     }
 }

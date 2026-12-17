@@ -37,7 +37,7 @@ use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKe
 use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
 use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice, seal_notice};
 use teisync_crypto::wrap::Recipient;
-use teisync_foundation::{DeviceId, Seq, SpaceId};
+use teisync_foundation::{DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode};
 use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
@@ -800,7 +800,8 @@ impl StoreKeyring {
         Ok(())
     }
 
-    /// Whether `space` waits for its key log on this device ([`Self::open_private`]).
+    /// Whether `space` was opened private here ([`Self::open_private`]) and its key log hasn't reached this device.
+    /// Kept after [`Keyring::granted`] found the server keeps it readable, as the record that it was asked for.
     pub fn start_pending(&self, space: SpaceId) -> bool {
         self.read(|s| s.starts.contains(&space)).unwrap_or(false)
     }
@@ -1309,6 +1310,31 @@ impl Keyring for StoreKeyring {
         Some(self.read(|s| s.cursors.get(&space).copied()).flatten().unwrap_or(Seq::ZERO))
     }
 
+    /// A space opened private ahead of time ([`Self::open_private`]) that the server keeps readable (or server mode),
+    /// and of which this device has no key and no log: a space's mode is fixed, so it is plain here again, and the
+    /// changes that arrive for it open. Unless writes wait in it: made while it was private here, they never go up
+    /// plain, so it stays private (and its writes stay on this device) until the app discards them; the next
+    /// handshake looks again. The pending start is kept either way, as the record that it was asked for.
+    fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
+        let opened = self.read(|s| s.starts.clone()).unwrap_or_default();
+        for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened.contains(&g.space)) {
+            let space = g.space;
+            let known = self
+                .read(|s| {
+                    s.logs.contains_key(&space) || s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some()
+                })
+                .unwrap_or(true);
+            if known || !self.is_private(space) || !store.pending(space, 1)?.is_empty() {
+                continue;
+            }
+            store.keyring_unmark_private(space)?;
+            self.write(|s| {
+                s.private.remove(&space);
+            });
+        }
+        Ok(())
+    }
+
     fn receive(&self, store: &mut Store, space: SpaceId, seq: Seq, payload: &[u8]) -> Result<bool, StoreError> {
         // Moved to another root key: what arrives now is sealed again under the new one when the client reopens.
         if self.retired.load(Ordering::Relaxed) {
@@ -1465,9 +1491,27 @@ mod tests {
 
         // Stored: a restart keeps only what is still pending.
         drop(d1);
-        let d1 = StoreKeyring::open(&mut s1, alice).unwrap();
+        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
         assert_eq!(d1.pending_starts(), [(other, false)]);
         assert!(d1.is_private(other) && !d1.start_pending(space));
+
+        // A handshake lists `other` as readable: with no key, no log and nothing waiting, it is plain here again (for
+        // good), and the start stays as the record that it was asked for. A private grant changes nothing.
+        let grant = |space, mode| SpaceGrant {
+            space,
+            kind: "notes".into(),
+            mode,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        };
+        d1.granted(&mut s1, &[grant(other, SpaceMode::Private)]).unwrap();
+        assert!(d1.is_private(other));
+        d1.granted(&mut s1, &[grant(other, SpaceMode::Readable)]).unwrap();
+        assert!(!d1.is_private(other) && d1.start_pending(other));
+        drop(d1);
+        let d1 = StoreKeyring::open(&mut s1, alice).unwrap();
+        assert!(!d1.is_private(other) && d1.start_pending(other));
     }
 
     #[test]

@@ -700,8 +700,10 @@ signed.
   private with this account as admin; a `409` means another device of the account started it first, and its log
   comes on the sync connection. A space's mode stays fixed: the call never migrates a readable space or re-seals
   what was written plain, and refuses one the device already knows is readable (apps copy records into a new
-  private space themselves). `Client::private_state` is the progress, a query: not opened, waiting, private, or
-  failed (the server keeps the space readable; the account isn't its admin and no log exists).
+  private space themselves). A space opened before the device knew is plain again at the handshake that lists it
+  readable, unless writes made while it was private wait: those never go up plain and stay until the app discards
+  them. `Client::private_state` is the progress, a query: not opened, waiting, private, or failed (the server keeps
+  the space readable; the account isn't its admin and no log exists; the handshake didn't list the space).
 - **On the device** the keyring lives in the local database: epoch keys and device seeds sealed under the AVK, the
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
