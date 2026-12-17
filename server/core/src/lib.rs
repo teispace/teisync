@@ -60,7 +60,7 @@ pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, Sco
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
-pub use series::{SeriesPart, SeriesRange, SeriesRead};
+pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;

@@ -1,6 +1,6 @@
 //! The admin API (`/v1/admin`, bearer token): create, list, export and delete spaces, set and list members, write as
-//! the server, publish windows, empty Trash, and read the audit log. Accounts are named by the issuer's subject, so
-//! an admin doesn't need to know derived account ids.
+//! the server, append to and read series, publish windows, empty Trash, and read the audit log. Accounts are named
+//! by the issuer's subject, so an admin doesn't need to know derived account ids.
 //!
 //! Every change made here, and every export, is recorded in the audit log (`GET /v1/admin/audit`) with the HTTP
 //! request's id.
@@ -22,7 +22,7 @@ use teisync_blobs::{BlobId, blob_prefix};
 use teisync_blobstore::BlobStore;
 use teisync_bus::Bus;
 use teisync_foundation::{
-    AccountId, CollectionId, ErrorKind, Hlc, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
+    AccountId, CollectionId, ErrorKind, Hlc, Points, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
 };
 use teisync_gateway::{Gateway, RequestId};
 use teisync_schema::CollectionKind;
@@ -112,6 +112,16 @@ pub(crate) struct SeriesQuery {
     limit: Option<u32>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeriesIn {
+    tenant: String,
+    /// Integers per point (1 to 64).
+    columns: usize,
+    /// The points, row after row; column 0 is the key and must not go down.
+    values: Vec<i64>,
+}
+
 /// The most points a series read returns, and its default.
 const MAX_POINTS: u32 = 100_000;
 const DEFAULT_POINTS: u32 = 10_000;
@@ -182,7 +192,10 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
         .route("/v1/admin/spaces/{space}/notify", post(notify_space::<S, A, B>))
-        .route("/v1/admin/spaces/{space}/series/{collection}/{parent}", get(read_series::<S, A, B>))
+        .route(
+            "/v1/admin/spaces/{space}/series/{collection}/{parent}",
+            get(read_series::<S, A, B>).post(append_series::<S, A, B>),
+        )
         .route("/v1/admin/windows/{stream}", put(put_window::<S, A, B>))
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
         .route("/v1/admin/accounts/{account}", delete(erase_account::<S, A, B>))
@@ -1114,23 +1127,7 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
         a.guard(&headers)?;
         let tenant = parse::<TenantId>("tenant", &q.tenant)?;
         let space = parse::<SpaceId>("space", &space)?;
-        let parent = parse::<RecordId>("parent", &parent)?;
-        let schema = a.gw.server.schema();
-        let coll = match (schema.and_then(|s| s.collection(&collection)), collection.parse::<u32>()) {
-            (Some(c), _) => Some(c),
-            (None, Ok(id)) => schema.and_then(|s| s.by_id(CollectionId(id))),
-            (None, Err(_)) => None,
-        };
-        let coll = match coll {
-            Some(c) if c.kind == CollectionKind::Append && c.parent.is_some() => c.id,
-            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "not an append collection with a parent")),
-            // Without a schema the server can't tell; an id is taken as given.
-            None => match (schema, collection.parse::<u32>()) {
-                (None, Ok(id)) => CollectionId(id),
-                _ => return Err(fail(StatusCode::NOT_FOUND, "no such collection")),
-            },
-        };
-        Ok::<_, Response>((tenant, space, SeriesKey { coll, parent }))
+        Ok::<_, Response>((tenant, space, a.series_key(&collection, &parent)?))
     })();
     let (tenant, space, series) = match parsed {
         Ok(p) => p,
@@ -1140,13 +1137,7 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
     let range = SeriesRange { from: q.from, to: q.to, limit };
     let read = match a.gw.server.read_series(tenant, space, series, range).await {
         Ok(r) => r,
-        Err(e) => {
-            return match e.kind() {
-                ErrorKind::NotFound => fail(StatusCode::NOT_FOUND, e.to_string()),
-                ErrorKind::Forbidden => fail(StatusCode::CONFLICT, e.to_string()),
-                _ => core_fail(&e),
-            };
-        }
+        Err(e) => return series_fail(&e),
     };
     let points: usize = read.parts.iter().map(|p| p.points.len()).sum();
     let detail =
@@ -1170,6 +1161,84 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
         })
         .collect();
     Json(serde_json::json!({ "parts": parts, "more": read.more, "next_from": next_from })).into_response()
+}
+
+/// `POST /v1/admin/spaces/{space}/series/{collection}/{parent}` with `{"tenant", "columns", "values"}`: appends the
+/// points (`values` row after row, `columns` per point, at most 65,536 values; column 0 must not go down) to a series
+/// as one chunk (design §9b), written as the server the way `changes` writes, so connected devices get it live.
+/// `collection` is as for [`read_series`]. Answers 201 with the chunk's number (`seq`), id and log position
+/// (`change`). Readable and server spaces only (409 for a private one: its members write its series). Under a schema
+/// the parent must be a live record (404 otherwise); a deleted series takes no more chunks (404).
+async fn append_series<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path((space, collection, parent)): Path<(String, String, String)>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed = (|| {
+        // The token first: the body is read only for an admin.
+        a.guard(&headers)?;
+        let body: SeriesIn =
+            serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("bad body: {e}")))?;
+        let tenant = parse::<TenantId>("tenant", &body.tenant)?;
+        let space = parse::<SpaceId>("space", &space)?;
+        let series = a.series_key(&collection, &parent)?;
+        let points =
+            Points::new(body.columns, body.values).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
+        Ok::<_, Response>((tenant, space, series, points))
+    })();
+    let (tenant, space, series, points) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let appended = match a.gw.server.append_series(tenant, space, series, &points).await {
+        Ok(w) => w,
+        Err(e) => return series_fail(&e),
+    };
+    a.gw.publish(tenant, appended.pushed).await;
+    // Never the values: the log says how many points went where.
+    let detail = serde_json::json!({
+        "collection": series.coll.0,
+        "parent": series.parent.to_string(),
+        "seq": appended.seq,
+        "points": points.len(),
+    });
+    a.audit(rid, Some(tenant), "series.append", space, detail).await;
+    let out = serde_json::json!({ "seq": appended.seq, "id": appended.id.to_string(), "change": appended.change.0 });
+    (StatusCode::CREATED, Json(out)).into_response()
+}
+
+/// A series refusal: an unknown space or a deleted series is 404, a private space 409 (its chunks are sealed).
+fn series_fail(e: &CoreError) -> Response {
+    match e.kind() {
+        ErrorKind::NotFound => fail(StatusCode::NOT_FOUND, e.to_string()),
+        ErrorKind::Forbidden => fail(StatusCode::CONFLICT, e.to_string()),
+        _ => core_fail(e),
+    }
+}
+
+impl<S: SyncStore, A, B> Admin<S, A, B> {
+    /// The series a route names: `collection` is an append collection with a parent, by name or id (without a
+    /// schema the server can't tell, so an id is taken as given), and `parent` a record id.
+    fn series_key(&self, collection: &str, parent: &str) -> Result<SeriesKey, Response> {
+        let parent = parse::<RecordId>("parent", parent)?;
+        let schema = self.gw.server.schema();
+        let coll = match (schema.and_then(|s| s.collection(collection)), collection.parse::<u32>()) {
+            (Some(c), _) => Some(c),
+            (None, Ok(id)) => schema.and_then(|s| s.by_id(CollectionId(id))),
+            (None, Err(_)) => None,
+        };
+        let coll = match coll {
+            Some(c) if c.kind == CollectionKind::Append && c.parent.is_some() => c.id,
+            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "not an append collection with a parent")),
+            None => match (schema, collection.parse::<u32>()) {
+                (None, Ok(id)) => CollectionId(id),
+                _ => return Err(fail(StatusCode::NOT_FOUND, "no such collection")),
+            },
+        };
+        Ok(SeriesKey { coll, parent })
+    }
 }
 
 /// `GET /v1/admin/spaces/{space}/export?tenant=…`: the space as JSON lines (see [`crate::export`]).
