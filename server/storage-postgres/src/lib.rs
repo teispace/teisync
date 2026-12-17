@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 
 use deadpool_postgres::{GenericClient, ManagerConfig, Object, Pool, RecyclingMethod};
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
+    SpaceId, TenantId,
 };
 use teisync_storage::row::{
     self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
@@ -28,7 +29,7 @@ use teisync_storage::{
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -59,6 +60,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_identity_changes_by_old.sql"),
     include_str!("migrations/0022_records_expired.sql"),
     include_str!("migrations/0023_share_links.sql"),
+    include_str!("migrations/0027_field_keys.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -2321,6 +2323,69 @@ impl SyncStore for PgStore {
                 Ok(AuditRecord { id: get::<i64>(r, 0)? as u64, entry })
             })
             .collect()
+    }
+
+    async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
+        let (kind, scope) = name.scope.to_parts();
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+            )
+            .await
+            .pg()?;
+        let (kind, generation) = (i16::from(kind), i64::from(name.generation));
+        let n = client
+            .execute(&stmt, &[&&name.tenant.as_bytes()[..], &kind, &&scope[..], &generation, &wrapped, &now_ms])
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
+        let (kind, scope) = scope.to_parts();
+        let client = self.client().await?;
+        let sql = format!(
+            "SELECT {} FROM field_keys WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3
+             ORDER BY generation",
+            row::FIELD_KEY_COLUMNS
+        );
+        let stmt = client.prepare_cached(&sql).await.pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &i16::from(kind), &&scope[..]]).await.pg()?;
+        rows.iter().map(row::field_key).collect()
+    }
+
+    async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
+        let (kind, scope) = scope.to_parts();
+        let (tb, kind, scope) = (&t.as_bytes()[..], i16::from(kind), &scope[..]);
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        // Waits for a server making the first key right now, so the update below sees it.
+        tx.execute(
+            "INSERT INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
+             VALUES ($1, $2, $3, 1, ''::bytea, $4, $4) ON CONFLICT DO NOTHING",
+            &[&tb, &kind, &scope, &now_ms],
+        )
+        .await
+        .pg()?;
+        tx.execute(
+            "UPDATE field_keys SET wrapped = ''::bytea, shredded_ms = $4
+             WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3 AND shredded_ms = 0",
+            &[&tb, &kind, &scope, &now_ms],
+        )
+        .await
+        .pg()?;
+        let rows = tx
+            .query(
+                "SELECT generation FROM field_keys
+                 WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3 ORDER BY generation",
+                &[&tb, &kind, &scope],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
     }
 
     async fn members(&self, t: TenantId, s: SpaceId) -> Result<Vec<Member>, StoreError> {

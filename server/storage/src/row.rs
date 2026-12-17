@@ -13,7 +13,7 @@ use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, Space
 use crate::{
     DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError,
-    StoredKeyEvent,
+    StoredFieldKey, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -202,6 +202,19 @@ pub fn push_target<B>(r: &impl Columns<B>) -> Result<PushTarget, StoreError> {
         topic: r.opt_text(4)?,
         kind: r.text(5)?,
         updated_ms: r.int(6)?,
+    })
+}
+
+/// The columns [`field_key`] reads.
+pub const FIELD_KEY_COLUMNS: &str = "generation, wrapped, created_ms, shredded_ms";
+
+/// A field key from a row of [`FIELD_KEY_COLUMNS`].
+pub fn field_key<B>(r: &impl Columns<B>) -> Result<StoredFieldKey, StoreError> {
+    Ok(StoredFieldKey {
+        generation: r.int_as(0, "field key generation")?,
+        wrapped: r.bytes(1)?,
+        created_ms: r.int(2)?,
+        shredded_ms: Some(r.int(3)?).filter(|ms| *ms != 0),
     })
 }
 
