@@ -149,6 +149,19 @@ impl Store {
         self.listeners.push(Box::new(f));
     }
 
+    /// A floor for this device's ephemeral message order (design §6.6): every `seq` it used is below it, so after a
+    /// restart, even with the clock set back, its messages still rise. 0 at first.
+    pub fn ephemeral_floor(&self) -> Result<u64, StoreError> {
+        Ok(meta(&self.conn, "ephemeral_seq")?
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map_or(0, u64::from_le_bytes))
+    }
+
+    /// Raises the floor for this device's ephemeral message order ([`Store::ephemeral_floor`]).
+    pub fn set_ephemeral_floor(&mut self, floor: u64) -> Result<(), StoreError> {
+        set_meta(&self.conn, "ephemeral_seq", &floor.to_le_bytes())
+    }
+
     /// Learns the server's time (sent with every server response) so local stamps stay within the drift bound.
     pub fn set_server_time(&mut self, server_ms: u64) {
         self.clock.set_server_time(server_ms, self.wall.now_ms());

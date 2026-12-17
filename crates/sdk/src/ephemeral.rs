@@ -50,12 +50,23 @@ impl std::fmt::Debug for Now {
 type Key = (SpaceId, String);
 /// Who sent a message: the account the server stamped, and its device.
 type Who = (AccountId, DeviceId);
+/// The last seq kept from each device on each channel, and until when it is remembered.
+type Last = HashMap<(Key, Who), (u64, u64)>;
+
+/// How long the last seq kept from a device is remembered past its message, so a message overtaken on the way
+/// can't bring an old position back after the device left or its message lapsed.
+const LATE_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 /// The latest message of each device, per space and channel. A device is keyed with its account, which the server
 /// stamps: a device id is the client's to pick, so another account naming the same one can't replace its presence.
-/// Also how many other devices watch each channel this device sends on, as last told.
+/// Also how many other devices watch each channel this device sends on, as last told, and the last seq kept from
+/// each device.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Presence(Arc<Mutex<HashMap<Key, HashMap<Who, Ephemeral>>>>, Arc<Mutex<HashMap<Key, u32>>>);
+pub(crate) struct Presence(
+    Arc<Mutex<HashMap<Key, HashMap<Who, Ephemeral>>>>,
+    Arc<Mutex<HashMap<Key, u32>>>,
+    Arc<Mutex<Last>>,
+);
 
 impl Presence {
     /// The server says `n` other devices watch `channel` in `space`.
@@ -70,18 +81,36 @@ impl Presence {
 
     /// Records `e` (a "left" removes the device) and forgets the channel's expired messages, so a channel nobody
     /// reads holds at most one message per device that is still present.
-    pub(crate) fn note(&self, e: &Ephemeral, now_ms: u64) {
+    ///
+    /// `seq` is the sender's order (0: none): a message not above the last one kept from that device is late (a
+    /// batch posted over HTTP can overtake the one before) and is dropped. The last seq outlives the device's
+    /// presence by [`LATE_WINDOW_MS`], so a late message can't bring it back after it left. Returns whether `e` was
+    /// kept.
+    pub(crate) fn note(&self, e: &Ephemeral, seq: u64, now_ms: u64) -> bool {
+        let key = (e.space, e.channel.clone());
+        let who = (e.account, e.device);
+        if seq != 0 {
+            let mut last = self.2.lock().unwrap_or_else(PoisonError::into_inner);
+            last.retain(|_, (_, until)| *until > now_ms);
+            let k = (key.clone(), who);
+            if last.get(&k).is_some_and(|(kept, _)| *kept >= seq) {
+                return false;
+            }
+            last.insert(k, (seq, e.expires_at_ms.max(now_ms).saturating_add(LATE_WINDOW_MS)));
+        }
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let devices = map.entry((e.space, e.channel.clone())).or_default();
+        let devices = map.entry(key).or_default();
         devices.retain(|_, old| old.expires_at_ms > now_ms);
         if e.value.is_some() {
-            devices.insert((e.account, e.device), e.clone());
+            devices.insert(who, e.clone());
         } else {
-            devices.remove(&(e.account, e.device));
+            devices.remove(&who);
         }
+        true
     }
 
-    /// Forgets everyone, and the watcher counts (the connection is gone, so what we knew is stale).
+    /// Forgets everyone, and the watcher counts (the connection is gone, so what we knew is stale). The last seqs
+    /// stay: a late message is as late after a reconnect.
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.1.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -98,6 +127,37 @@ impl Presence {
     }
 }
 
+/// The order of this device's ephemeral messages (one sequence for all its channels): its clock in milliseconds,
+/// or one more than the last when that is ahead (a clock set back). A floor kept in the store, raised a minute ahead
+/// at a time, keeps it rising across restarts; the connection and HTTP share it.
+#[derive(Debug, Clone)]
+pub(crate) struct Seqs(Arc<Mutex<(u64, u64)>>);
+
+/// How far ahead of the seqs used the stored floor is set, so it is written at most about once a minute.
+const FLOOR_AHEAD_MS: u64 = 60_000;
+
+impl Seqs {
+    /// Seqs starting above `floor` (the store's).
+    pub(crate) fn new(floor: u64) -> Self {
+        Self(Arc::new(Mutex::new((floor, floor))))
+    }
+
+    /// The seq for a message the app made at `at_ms` (0: now, `now_ms`): `at_ms` as it is, so a batch sent again
+    /// keeps its place; else the clock, or one more than the last. Also a new floor to store, when the seq reached
+    /// the stored one.
+    pub(crate) fn next(&self, at_ms: u64, now_ms: u64) -> (u64, Option<u64>) {
+        let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (last, floor) = &mut *s;
+        let seq = if at_ms != 0 { at_ms } else { now_ms.max(last.saturating_add(1)) };
+        *last = (*last).max(seq);
+        if *last >= *floor {
+            *floor = last.saturating_add(FLOOR_AHEAD_MS);
+            return (seq, Some(*floor));
+        }
+        (seq, None)
+    }
+}
+
 /// One message of a batch sent over HTTP ([`crate::Client::send_ephemeral_http`]).
 #[derive(Clone, PartialEq, Debug)]
 pub struct EphemeralOut {
@@ -109,6 +169,9 @@ pub struct EphemeralOut {
     pub value: Value,
     /// How long receivers keep it, in milliseconds; 0 for the channel's own.
     pub ttl_ms: u32,
+    /// When the app made it (this device's clock, Unix milliseconds; 0: when sent). It orders the message, so a
+    /// batch sent again after a failure keeps its place rather than overtaking what was sent since.
+    pub at_ms: u64,
 }
 
 /// What the server did with one message of an HTTP batch.
@@ -233,17 +296,18 @@ impl Http {
     /// message.
     pub(crate) async fn post(
         &self,
-        out: Vec<(EphemeralOut, Result<Vec<u8>, Published>)>,
+        out: Vec<(EphemeralOut, u64, Result<Vec<u8>, Published>)>,
     ) -> Result<Vec<Published>, crate::Error> {
         let sent: Vec<serde_json::Value> = out
             .iter()
-            .filter_map(|(m, p)| p.as_ref().ok().map(|p| (m, p)))
-            .map(|(m, payload)| {
+            .filter_map(|(m, seq, p)| p.as_ref().ok().map(|p| (m, seq, p)))
+            .map(|(m, seq, payload)| {
                 serde_json::json!({
                     "space": m.space.to_string(),
                     "channel": m.channel,
                     "payload": crate::http::hex(payload),
                     "ttl_ms": m.ttl_ms,
+                    "seq": seq,
                 })
             })
             .collect();
@@ -270,7 +334,7 @@ impl Http {
         // As many answers as messages sent (checked above), so `Dropped` is never reached.
         Ok(out
             .into_iter()
-            .map(|(_, p)| p.err().or_else(|| answers.next()).unwrap_or(Published::new(Delivery::Dropped)))
+            .map(|(_, _, p)| p.err().or_else(|| answers.next()).unwrap_or(Published::new(Delivery::Dropped)))
             .collect())
     }
 }
@@ -317,28 +381,68 @@ mod tests {
             value,
             expires_at_ms,
         };
-        p.note(&at(a, Some(v.clone()), 100), 0);
-        p.note(&at(b, Some(v.clone()), 200), 0);
+        p.note(&at(a, Some(v.clone()), 100), 0, 0);
+        p.note(&at(b, Some(v.clone()), 200), 0, 0);
         assert_eq!(p.get(space, "location", 50).len(), 2);
         assert_eq!(p.get(space, "location", 150).iter().map(|e| e.device).collect::<Vec<_>>(), vec![b], "a expired");
         // Another account naming b's device id is someone else: it neither replaces b nor makes b leave.
         let other = Ephemeral { account: AccountId::new_random(), ..at(b, None, 150) };
-        p.note(&other, 0);
-        p.note(&Ephemeral { value: Some(v.clone()), ..other }, 0);
+        p.note(&other, 0, 0);
+        p.note(&Ephemeral { value: Some(v.clone()), ..other }, 0, 0);
         assert_eq!(p.get(space, "location", 150).iter().filter(|e| e.account == ana).count(), 1);
-        p.note(&at(b, None, 150), 0);
+        p.note(&at(b, None, 150), 0, 0);
         assert_eq!(p.get(space, "location", 150).iter().filter(|e| e.account == ana).count(), 0, "b left");
         p.clear();
-        p.note(&at(a, Some(v.clone()), 900), 0);
+        p.note(&at(a, Some(v.clone()), 900), 0, 0);
         p.clear();
 
         assert!(p.get(space, "typing", 0).is_empty() && p.get(space, "location", 0).is_empty());
         // A channel nobody reads keeps only messages that haven't expired: devices that came and went are dropped
         // as new messages arrive.
         for i in 0..1000 {
-            p.note(&at(DeviceId::new_random(), Some(v.clone()), 1000 + i), 1000 + i);
+            p.note(&at(DeviceId::new_random(), Some(v.clone()), 1000 + i), 0, 1000 + i);
         }
         let held = p.0.lock().unwrap().values().map(HashMap::len).sum::<usize>();
         assert_eq!(held, 1, "only the last device's message is still current");
+    }
+
+    #[test]
+    fn late_messages_are_dropped_and_seqs_keep_rising() {
+        let p = Presence::default();
+        let space = SpaceId::new_v7(1);
+        let (ana, phone) = (AccountId::new_random(), DeviceId::new_random());
+        let at = |value: &str| Ephemeral {
+            space,
+            channel: "location".into(),
+            device: phone,
+            account: ana,
+            value: Some(Value::from(value)),
+            expires_at_ms: 10_000,
+        };
+        assert!(p.note(&at("27.70"), 5, 0));
+        assert!(!p.note(&at("27.60"), 3, 0), "older than the last kept");
+        assert!(!p.note(&at("27.65"), 5, 0), "not above it");
+        assert_eq!(p.get(space, "location", 0)[0].value, Some(Value::from("27.70")));
+        assert!(p.note(&at("27.80"), 6, 0));
+        assert!(p.note(&at("27.90"), 0, 0), "no order: always kept");
+        assert_eq!(p.get(space, "location", 0)[0].value, Some(Value::from("27.90")));
+
+        let seqs = Seqs::new(0);
+        assert_eq!(seqs.next(0, 1_000), (1_000, Some(61_000)), "the first one stores a floor a minute ahead");
+        assert_eq!(seqs.next(0, 1_000), (1_001, None), "the same millisecond");
+        assert_eq!(seqs.next(0, 500), (1_002, None), "a clock set back");
+        assert_eq!(seqs.next(700, 5_000), (700, None), "a message the app stamped keeps its time");
+        assert_eq!(seqs.next(0, 5_000), (5_000, None));
+        assert_eq!(seqs.next(0, 61_000), (61_000, Some(121_000)));
+        // After a restart with the clock set back, the stored floor keeps it rising.
+        let restarted = Seqs::new(121_000);
+        assert_eq!(restarted.next(0, 2_000).0, 121_001);
+
+        // The last seq outlives a "left" and the message's lapse: a late message stays dropped.
+        assert!(p.note(&at("27.95"), 9, 100));
+        assert!(p.note(&Ephemeral { value: None, ..at("") }, 0, 100), "left");
+        p.clear();
+        assert!(!p.note(&at("27.10"), 8, 20_000), "late, after it left and lapsed");
+        assert!(p.note(&at("27.99"), 10, 20_000));
     }
 }

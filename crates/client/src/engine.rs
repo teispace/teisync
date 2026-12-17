@@ -59,6 +59,8 @@ pub enum Event {
         payload: Vec<u8>,
         /// How long receivers keep it; 0 for the channel's own.
         ttl_ms: u32,
+        /// Rising per channel on this device, so receivers drop late messages.
+        seq: u64,
     },
     /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
     /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
@@ -105,6 +107,8 @@ pub enum Action {
         payload: Vec<u8>,
         /// When to forget it (device clock, Unix milliseconds).
         expires_at_ms: u64,
+        /// The sender's order (0: none): the host drops a message not above the last it kept from that device.
+        seq: u64,
     },
     /// How many other devices watch a channel this device sends on.
     Watchers {
@@ -293,19 +297,20 @@ impl SyncEngine {
                 }
             }
             Event::KeysChanged => self.keys_changed(store, &mut out)?,
-            Event::Ephemeral { space, channel, payload, ttl_ms } => {
+            Event::Ephemeral { space, channel, payload, ttl_ms, seq } => {
                 if self.conn == Conn::Live {
                     let payload = if self.keyring.is_private(space) {
                         // No key yet: nothing to say to members we can't reach.
                         let Some(key) = self.keyring.current(space) else { return Ok(out) };
-                        match teisync_crypto::ephemeral::seal_ephemeral(&key, &channel, store.device_id(), &payload) {
+                        let me = store.device_id();
+                        match teisync_crypto::ephemeral::seal_ephemeral_at(&key, &channel, me, seq, &payload) {
                             Ok(p) => p,
                             Err(_) => return Ok(out),
                         }
                     } else {
                         payload
                     };
-                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms }));
+                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq }));
                 }
             }
             Event::Watch { space, channel } => {
@@ -481,28 +486,36 @@ impl SyncEngine {
     }
 
     /// Another device's ephemeral message: opened (in a private space) and handed to the host. One we can't open
-    /// (no key yet, or forged) is dropped; it's short-lived anyway.
-    #[allow(clippy::too_many_arguments)]
+    /// (no key yet, or forged) is dropped; it's short-lived anyway. In a private space a `seq` counts only when the
+    /// seal binds it: one sealed without (an older device) is opened as unordered, so nobody can raise a replayed
+    /// message's order.
     fn heard(
         &self,
         space: SpaceId,
         channel: String,
-        device: DeviceId,
-        account: AccountId,
+        (device, account): (DeviceId, AccountId),
         payload: Vec<u8>,
-        ttl_ms: u32,
+        (ttl_ms, seq): (u32, u64),
         out: &mut Vec<Action>,
     ) {
+        let mut seq = seq;
         let opened = if payload.is_empty() || !self.keyring.is_private(space) {
             Some(payload)
         } else {
-            teisync_crypto::ephemeral::ephemeral_epoch(&payload)
-                .and_then(|e| self.keyring.epoch(space, e))
-                .and_then(|k| teisync_crypto::ephemeral::open_ephemeral(&k, &channel, device, &payload).ok())
+            teisync_crypto::ephemeral::ephemeral_epoch(&payload).and_then(|e| self.keyring.epoch(space, e)).and_then(
+                |k| {
+                    use teisync_crypto::ephemeral::open_ephemeral_at as open;
+                    open(&k, &channel, device, seq, &payload).ok().or_else(|| {
+                        let unordered = open(&k, &channel, device, 0, &payload).ok();
+                        seq = 0;
+                        unordered
+                    })
+                },
+            )
         };
         if let Some(payload) = opened {
             let expires_at_ms = self.now_ms.saturating_add(u64::from(ttl_ms));
-            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms });
+            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms, seq });
         }
     }
 
@@ -633,9 +646,9 @@ impl SyncEngine {
                 self.welcome(store, server_ms, account, &spaces, out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
-            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
                 if device != store.device_id() {
-                    self.heard(space, channel, device, account, payload, ttl_ms, out);
+                    self.heard(space, channel, (device, account), payload, (ttl_ms, seq), out);
                 }
             }
             Incoming::Watchers { space, channel, device, watchers, .. } => {

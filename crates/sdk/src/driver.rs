@@ -133,8 +133,8 @@ impl Driver {
                     for space in wrote {
                         self.step(Event::LocalWrite(space)).await;
                     }
-                    for Waiting { space, channel, payload, ttl_ms } in ephemeral {
-                        self.step(Event::Ephemeral { space, channel, payload, ttl_ms }).await;
+                    for Waiting { space, channel, payload, ttl_ms, seq } in ephemeral {
+                        self.step(Event::Ephemeral { space, channel, payload, ttl_ms, seq }).await;
                     }
                     None
                 }
@@ -204,10 +204,12 @@ impl Driver {
                         }
                         self.status.send_replace(s);
                     }
-                    Action::Ephemeral { space, channel, device, account, payload, expires_at_ms } => {
+                    Action::Ephemeral { space, channel, device, account, payload, expires_at_ms, seq } => {
                         let e = Ephemeral { space, channel, device, account, value: decode(&payload), expires_at_ms };
-                        self.presence.note(&e, now);
-                        let _ = self.ephemeral.send(e);
+                        // A late one (an older seq than the last kept from that device) is dropped.
+                        if self.presence.note(&e, seq, now) {
+                            let _ = self.ephemeral.send(e);
+                        }
                     }
                     Action::Watchers { space, channel, watchers } => self.presence.told(space, channel, watchers),
                     // `ConnectAfter`: the engine's next deadline carries the reconnect (see `next_wake`).
