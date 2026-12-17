@@ -1472,6 +1472,7 @@ export class TeisyncEvents {
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
   | `_ts_local_space` | spaces that live only on this device |
+  | `_ts_local_field` | merge state of `local = true` fields, kept across rebuilds |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
 
@@ -1490,8 +1491,22 @@ export class TeisyncEvents {
   - A **local space** (`create_local_space(kind)`, listed in `_ts_local_space`) keeps everything written to it,
     mutations included, on the device. It takes no turn in the device sequence. Guest data before sign-in and
     drafts go here.
+  - A field marked `local = true` reads and writes like any field, but its ops (and its values in a create)
+    never upload. Its merge state is also kept in `_ts_local_field`, so a rebuild from the confirmed base (a
+    refused or discarded change, a snapshot) puts it back. Remote edits merge around it. A local field can't be a
+    franking, exposed or blob field. The server refuses an op on one.
   - `copy_to_local(target, filter)` copies records and kv entries into a local space, each field with its stamp.
     The filter picks what is pending, some pending changes, or a whole space ("keep a copy" at sign-out).
+  - `import_local(from, into)` (`space.import@1`) imports a local space into a synced one, guest data at
+    sign-in. It is idempotent, so a crash or a second run writes nothing new:
+    - A record the target lacks is created with the same id.
+    - A record it has takes only what this device wrote later: registers and map keys by stamp, plus missing set
+      elements, and counters the target lacks.
+    - kv entries merge by stamp.
+    - Series chunks the target lacks are appended in order, one change each.
+    The writes are ordinary changes named `space.import` v1, at most 100 records each. The result lists likely
+    duplicates: target records with the same synced values under another id. A batch move is an import followed by
+    `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **Export and import** (`export_space(space, path)`, `import_space(path)`; C ABI 190 and 191), the person's copy of
   their data (GDPR, DPDP, Nepal's privacy act). An export is a zip, format `teisync-export` version 1:

@@ -135,6 +135,8 @@ struct RawField {
     server_encrypt: Option<ServerEncrypt>,
     #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
+    local: bool,
 }
 
 fn default_sync() -> bool {
@@ -606,6 +608,17 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
     if rf.franking && ty != FieldType::Bytes {
         return Err(bad(format!("field `{at}`: a franking field holds the 32-byte commitment: type `bytes`")));
     }
+    if rf.local
+        && (rf.franking
+            || rf.exposed.is_some()
+            || upload.is_some()
+            || rf.server_encrypt.is_some()
+            || rf.visibility.is_some())
+    {
+        return Err(bad(format!(
+            "field `{at}`: a local field is never uploaded: no franking, exposed, blob, server_encrypt or visibility"
+        )));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -620,6 +633,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         class: rf.class,
         server_encrypt: rf.server_encrypt,
         visibility: Visibility::Space,
+        local: rf.local,
     })
 }
 
@@ -997,6 +1011,25 @@ colour="red""#,
         assert_eq!(s.write_roles("team"), DEFAULT_WRITE_ROLES, "declared without them: admins and writers");
         assert_eq!(s.write_roles("undeclared"), [1, 2]);
         assert!(Schema::from_toml("version = 1\n[spaces.closed]\nwrite_roles = []").is_err(), "nobody writes");
+    }
+
+    #[test]
+    fn a_local_field_is_never_uploaded() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.memo]\nid = 1\nfields = { cursor = { tag = 1, type = \"i64\", local = true }, \
+             text = { tag = 2, type = \"text\" } }",
+        )
+        .unwrap();
+        assert!(s.collections["memo"].fields["cursor"].local);
+        assert!(!s.collections["memo"].fields["text"].local);
+        for bad in [
+            "c = { tag = 1, type = \"bytes\", local = true, franking = true }",
+            "c = { tag = 1, type = \"text\", local = true, exposed = \"day_bucket\" }",
+            "c = { tag = 1, type = \"text\", local = true, visibility = \"roles:[1]\" }",
+            "c = { tag = 1, type = \"blob\", local = true }",
+        ] {
+            assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
+        }
     }
 
     #[test]
