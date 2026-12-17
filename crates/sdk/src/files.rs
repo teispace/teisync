@@ -189,6 +189,23 @@ impl Files {
         self.wake.notify_one();
     }
 
+    /// Removes the staged uploads and cached downloads this device holds (a wipe). Other files in the directory
+    /// stay.
+    pub(crate) fn wipe(&self) -> std::io::Result<()> {
+        for sub in ["up", "cache"] {
+            match std::fs::remove_dir_all(self.dir.join(sub)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Wakes the worker to try what is due now.
+    pub(crate) fn nudge(&self) {
+        self.wake.notify_one();
+    }
+
     /// The host's latest network and power state.
     pub(crate) fn set_conditions(&self, c: TransferConditions) {
         self.conditions.lock().unwrap_or_else(PoisonError::into_inner).0 = c;

@@ -1191,6 +1191,14 @@ export class TeisyncEvents {
   - `copy_to_local(target, filter)` copies records and kv entries into a local space, each field with its stamp.
     The filter picks what is pending, some pending changes, or a whole space ("keep a copy" at sign-out).
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
+- **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
+  (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
+  and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
+  request; each keeps its turn in the device sequence as an empty change, so the changes after it still go. A
+  change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
+  table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
+  are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
+  store. "Keep a copy" is `copy_to_local` into a local space.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite
