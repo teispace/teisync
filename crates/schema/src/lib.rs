@@ -4,7 +4,8 @@
 //! checked here: unique ids and tags, merge kinds that fit their types, references and indexes that exist.
 //! From it come the device tables ([`sqlite`]), the wire field maps and the typed SDK code.
 //!
-//! Sync rules ([`rules`]) say which records of a collection a subscribing device holds.
+//! Sync rules ([`rules`]) say which records of a collection a subscribing device holds, and visibility
+//! ([`visibility`]) which records and fields each member may read.
 //!
 //! Field classes and server-side encryption ([`protect`]) say how sensitive a value is and whether the server's
 //! database holds it sealed.
@@ -17,6 +18,7 @@ mod parse;
 pub mod protect;
 pub mod rules;
 pub mod sqlite;
+pub mod visibility;
 
 pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
@@ -24,3 +26,4 @@ pub use model::{
 pub use parse::SchemaError;
 pub use protect::{FieldClass, PrivacyManifest, ServerEncrypt};
 pub use rules::{BucketId, DEFAULT_WRITE_ROLES, RuleId, SpaceKind, Stream, SyncMode, Who};
+pub use visibility::{Reader, Visibility, Visible};

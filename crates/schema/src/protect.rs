@@ -20,6 +20,7 @@ use teisync_merge::MergeKind;
 
 use crate::model::{Collection, CollectionKind, Field, FieldType, Privacy, Schema};
 use crate::parse::SchemaError;
+use crate::visibility::Visibility;
 
 /// How sensitive a field's values are, from public to secret. It decides where they may go besides the space itself.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
@@ -111,6 +112,8 @@ pub struct CollectionPrivacy {
     pub sync: bool,
     /// Whether it is private in every space (`privacy = "private"`).
     pub private: bool,
+    /// Who may read its records: `space`, `roles:[…]` or `subject:<field>` (design §6.3.2).
+    pub visibility: String,
     /// The field that says whose data a record is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
@@ -129,6 +132,8 @@ pub struct FieldPrivacy {
     /// The key the server seals it with, if it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_encrypt: Option<ServerEncrypt>,
+    /// Who may read its values, within those who see the record.
+    pub visibility: String,
     /// What a private space shows the server of it (`exposed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exposed: Option<String>,
@@ -157,6 +162,7 @@ impl CollectionPrivacy {
             },
             sync: c.sync,
             private: c.privacy == Privacy::Private,
+            visibility: readers(c, &c.visibility),
             subject: c.subject.and_then(|t| c.field_by_tag(t)).map(|f| f.name.clone()),
             fields: fields
                 .into_iter()
@@ -164,6 +170,7 @@ impl CollectionPrivacy {
                     name: f.name.clone(),
                     class: f.class,
                     server_encrypt: f.server_encrypt,
+                    visibility: readers(c, &f.visibility),
                     exposed: f.exposed.clone(),
                     log: f.may_log(),
                     events: emits && !f.retired && f.may_emit(),
@@ -172,6 +179,16 @@ impl CollectionPrivacy {
                 })
                 .collect(),
         }
+    }
+}
+
+/// A visibility as the schema writes it, its subject field by name.
+fn readers(c: &Collection, v: &Visibility) -> String {
+    match v {
+        Visibility::Subject(tag) => {
+            c.field_by_tag(*tag).map_or_else(|| v.to_string(), |f| format!("subject:{}", f.name))
+        }
+        _ => v.to_string(),
     }
 }
 
@@ -219,6 +236,12 @@ pub(crate) fn check(c: &Collection) -> Result<(), SchemaError> {
         }
         if key == ServerEncrypt::SubjectKey && c.subject.is_none() {
             return bad(format!("{at} = \"subject_key\" needs the collection's `subject`"));
+        }
+        let decides = |v: &Visibility| matches!(v, Visibility::Subject(t) if *t == f.tag);
+        if decides(&c.visibility) || c.fields.values().any(|o| decides(&o.visibility)) {
+            return bad(format!(
+                "{at} can't be a visibility subject: the server reads it to know who may see a record"
+            ));
         }
         if let Some(index) = c.indexes.iter().find(|(_, cols)| cols.contains(&f.name)).map(|(n, _)| n) {
             return bad(format!("{at} can't be used in index `{index}`"));
@@ -305,6 +328,15 @@ mod tests {
             (profile("sync = false", &x_i64, ""), "the server reads"),
             (profile("privacy = \"private\"", &x_i64, ""), "the server reads"),
             (profile("", &x_i64, "[collections.profile.indexes]\nby_x = [\"person\", \"x\"]"), "index `by_x`"),
+            (profile("visibility = \"subject:x\"", &enc("uuid", ""), ""), "visibility subject"),
+            (
+                profile(
+                    "",
+                    &format!("{}\ny = {{ tag = 3, type = \"text\", visibility = \"subject:x\" }}", enc("uuid", "")),
+                    "",
+                ),
+                "visibility subject",
+            ),
             (profile("", &x_i64, &stream("where = { x = 1 }")), "encrypted"),
             (profile("", &x_i64, &stream("by = { x = \"param:x\" }")), "encrypted"),
             (profile("", &x_i64, &stream("since = { field = \"x\", days = 3 }")), "encrypted"),
@@ -350,7 +382,8 @@ mod tests {
     fn the_manifest_lists_every_field() {
         let s = profile(
             SUBJECT,
-            "birth = { tag = 3, type = \"text\", class = \"c3\", server_encrypt = \"subject_key\" }\n\
+            "birth = { tag = 3, type = \"text\", class = \"c3\", server_encrypt = \"subject_key\", \
+             visibility = \"subject:person\" }\n\
              day = { tag = 2, type = \"i64\", exposed = \"day_bucket\", retired = true }",
             "[collections.prefs]\nid = 1\nkind = \"kv\"\nsync = false",
         )
@@ -358,21 +391,24 @@ mod tests {
         let got = serde_json::to_value(s.privacy_manifest()).unwrap();
         let field = |name: &str, log: bool, events: bool| {
             serde_json::json!({
-                "name": name, "class": null, "log": log, "events": events, "export": true, "retired": false,
+                "name": name, "class": null, "visibility": "space", "log": log, "events": events, "export": true,
+                "retired": false,
             })
         };
         let mut day = field("day", false, false);
         day["exposed"] = "day_bucket".into();
         day["retired"] = true.into();
         let mut birth = field("birth", false, false);
+        birth["visibility"] = "subject:person".into();
         birth["class"] = "c3".into();
         birth["server_encrypt"] = "subject_key".into();
         let want = serde_json::json!({
             "version": 2,
             "collections": [
-                { "name": "prefs", "kind": "kv", "sync": false, "private": false, "fields": [] },
+                { "name": "prefs", "kind": "kv", "sync": false, "private": false, "visibility": "space", "fields": [] },
                 {
-                    "name": "profile", "kind": "table", "sync": true, "private": false, "subject": "person",
+                    "name": "profile", "kind": "table", "sync": true, "private": false, "visibility": "space",
+                    "subject": "person",
                     "fields": [field("person", false, true), day, birth],
                 },
             ],
