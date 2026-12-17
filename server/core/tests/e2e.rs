@@ -757,6 +757,65 @@ async fn the_server_checks_series_ops() {
     assert_eq!(page.records.len(), 0);
 }
 
+/// The app's backend appends a chunk to a ride's track (#122): numbered one past the last chunk, also when the
+/// device wrote several in one change, read back with the device's, refused without a parent, for a private space
+/// and once the series is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_appends_a_chunk_to_a_series() {
+    use teisync_server_core::{CoreError, SeriesRange};
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{SERIES}")).await;
+    let members = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let space = w.space(SpaceMode::Readable, members()).await;
+    w.act(0, Event::Start).await;
+    let (ride, _) = w.devs[0].store.write(space, |x| x.create("ride", [("name", "Hills".into())])).unwrap();
+    w.devs[0].store.write(space, |x| x.append_series("track", ride, &track(0, 60))).unwrap();
+    w.devs[0]
+        .store
+        .write(space, |x| {
+            x.append_series("track", ride, &track(60, 60))?;
+            x.append_series("track", ride, &track(120, 60))
+        })
+        .unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
+
+    let (tenant, series) = (w.tenant, teisync_storage::SeriesKey { coll: TRACK, parent: ride });
+    let appended = w.server.append_series(tenant, space, series, &track(180, 60)).await.unwrap();
+    assert_eq!(appended.seq, 4);
+    assert_eq!(appended.pushed.head, appended.change);
+    let read = w.server.read_series(tenant, space, series, SeriesRange::default()).await.unwrap();
+    assert_eq!(read.parts.iter().map(|p| p.seq).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    let last = &read.parts[3];
+    assert_eq!((last.id, last.change, &last.points), (appended.id, appended.change, &track(180, 60)));
+    // The next append takes the next number.
+    let again = w.server.append_series(tenant, space, series, &track(240, 60)).await.unwrap();
+    assert_eq!(again.seq, 5);
+    // A series with no chunks starts at 1.
+    let (second, _) = w.devs[0].store.write(space, |x| x.create("ride", [("name", "Coast".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    let other = teisync_storage::SeriesKey { coll: TRACK, parent: second };
+    assert_eq!(w.server.append_series(tenant, space, other, &track(0, 1)).await.unwrap().seq, 1);
+
+    let refused = |r: Result<teisync_server_core::SeriesAppended, CoreError>| match r {
+        Err(CoreError::Refused(kind, _)) => kind,
+        other => panic!("not refused: {other:?}"),
+    };
+    // A parent that doesn't exist, a table collection, a private space, an unknown space.
+    let orphan = teisync_storage::SeriesKey { coll: TRACK, parent: teisync_foundation::RecordId::new_v7(1) };
+    assert_eq!(refused(w.server.append_series(tenant, space, orphan, &track(0, 1)).await), ErrorKind::NotFound);
+    let table = teisync_storage::SeriesKey { coll: teisync_foundation::CollectionId(2), parent: ride };
+    assert_eq!(refused(w.server.append_series(tenant, space, table, &track(0, 1)).await), ErrorKind::Invalid);
+    let sealed = w.space(SpaceMode::Private, members()).await;
+    assert_eq!(refused(w.server.append_series(tenant, sealed, series, &track(0, 1)).await), ErrorKind::Forbidden);
+    let nowhere = SpaceId::new_v7(1);
+    assert_eq!(refused(w.server.append_series(tenant, nowhere, series, &track(0, 1)).await), ErrorKind::NotFound);
+    // A deleted series takes no more chunks.
+    w.devs[0].store.write(space, |x| x.delete_series("track", ride)).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(refused(w.server.append_series(tenant, space, series, &track(300, 60)).await), ErrorKind::NotFound);
+}
+
 /// Past the history window the server drops the log (§6.5): a device that was offline below the new floor, and a
 /// brand-new one, bootstrap from the space's records, page by page. The offline device keeps and pushes what it
 /// wrote, deletes stay deleted, and everyone converges.

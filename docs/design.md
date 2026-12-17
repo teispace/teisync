@@ -862,8 +862,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
   table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
   whose deleting change is older than N days and still in the log). It also reads a series by range
-  (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b). Every change, every
-  export and every series read goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
+  (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b) and appends a chunk to one
+  (`POST` on the same path). Every change, every export and every series read or append goes to the audit log
+  (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
   what was done and where, never record values. A member's delete of a private space (§7.3) is recorded too, as
   `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event as the admin API.
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
@@ -1338,6 +1339,15 @@ on_delete = "cascade"       # cascade (default): deleting the ride deletes its t
   collection's name or id. The server unpacks the chunks from the changes its series index points at, so a read
   costs about what a device's first download of the series does. It works for readable and server spaces only:
   a private space's chunks are sealed (409). A deleted or unknown series reads empty.
+  `POST` on the same path with `{"tenant", "columns", "values"}` (row-major, the shape `Points` takes: 1 to 64
+  columns, at most 65,536 values, column 0 not going down) appends the points as one chunk, written as the server
+  like the admin `changes` endpoint, so connected devices get it live; an app's backend seeds a demo or review
+  account's tracks this way. The chunk is numbered one past the series' last on the server (two appends at once, or
+  a device writing offline, may repeat a number, ordered by chunk id as for two devices), and the answer is
+  `{"seq", "id", "change"}` (201). Readable and server spaces only (409 for a private space: its members write
+  its series, so an app seeds a private space from the device). The parent must be a live record (404 otherwise),
+  and a deleted series takes no more chunks (404).
+  Each append is audited as `series.append` (collection, parent, number, point count; no values).
 - **Cost** (Apple M2 Pro, `benches/series.rs`, per 1,000 points of five columns): pack 25 µs, unpack 15 µs, write a
   chunk to the device store on disk 210 µs (one transaction, packing included), read 1,000 points of a two-hour
   ride back 44 µs (unpacking included).
@@ -1655,4 +1665,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §14.2 B6: push targets: a device registers where notifications reach it (`/v1/push/targets/{id}`: APNs, APNs sandbox, FCM or Web Push; app or Live Activity), at most 8 per device, removed with the device or the account; tokens are never logged or returned | The notify worker needs addresses for each recipient device (#180, part 1) |
 | 2026-12-17 | §14.2 B6: notifications: members (and the app's backend) push a sealed notification to a space's members (`POST /v1/spaces/{space}/notify`, class `critical`, `time_sensitive`, `normal` or `background`, a collapse key and optional disclosed fields); the server queues it durably (`notify_jobs`, leased by one worker at a time), sends one push per recipient target, retries with backoff, forgets gone targets, wakes a device in the background at most every 15 minutes; first adapter: a signed relay to the app's backend | Alerts for the apps' members; platform adapters next (#180, part 2) |
 | 2026-12-17 | §7.3: start fresh: `PUT /v1/account/reset` re-pins on the sign-in alone (recorded unsigned), drops every device and recovery wrap, and puts a `ResetNotice` in each private space; members show it and an admin re-adds the card; an earlier identity still maps to its account | Every device and the recovery code lost: the account needs a new root key without the old one (#151) |
+| 2026-12-17 | §8.1, §9b: the admin API appends a chunk to a series (`POST /v1/admin/spaces/{space}/series/{collection}/{parent}`), numbered after the series' last, as the server; readable and server spaces; audited as `series.append` | An app's backend seeds tracks for demo and review accounts; private spaces are seeded on the device (#122) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
