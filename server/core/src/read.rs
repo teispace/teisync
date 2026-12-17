@@ -5,14 +5,15 @@
 //! Two readers: an account (with its own token, or the app's backend acting on its behalf), which must be allowed
 //! to read the space ([`Access::can_read`](crate::Access::can_read)) and sees only the records
 //! [`Access::can_read_record`](crate::Access::can_read_record) lets through; and the app's backend itself, which
-//! reads every record. Private spaces are refused: their records are sealed, and only members' devices can open
+//! reads every record. An account reads a collection with visibility (design §6.3.2) as its devices do: only the
+//! records its role and the records' subjects let it see, without the fields it may not see. Private spaces are refused: their records are sealed, and only members' devices can open
 //! them.
 
 use serde_json::{Map, Value as Json, json};
 use teisync_foundation::{AccountId, CollectionId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
 use teisync_merge::Record;
 use teisync_schema::{Collection, Privacy, Schema};
-use teisync_storage::{SpaceMode, SyncStore};
+use teisync_storage::{MemberState, SpaceMode, SyncStore};
 
 use crate::json::value_json;
 use crate::{CoreError, Server};
@@ -197,6 +198,18 @@ impl<S: SyncStore> Server<S> {
                 {
                     continue;
                 }
+                // An account sees a restricted collection's records and fields as its role and the record's
+                // subjects allow (design §6.3.2); without an active membership, none of them.
+                let record = match (&member, reader) {
+                    (Some(m), Reader::Account(account)) if coll.restricted() => {
+                        let Some(m) = m.as_ref().filter(|m| m.state == MemberState::Active) else { continue };
+                        match coll.view(teisync_schema::Reader { role: m.role, account }, record) {
+                            Some(r) => r,
+                            None => continue,
+                        }
+                    }
+                    _ => record,
+                };
                 records.push(ReadRecord { seq: row.seq, record });
             }
             after = page.next;
