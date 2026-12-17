@@ -626,6 +626,20 @@ fn ephemeral_messages_over_http_need_a_server_and_watching_counts_calls() {
 }
 
 #[test]
+fn contact_recovery_needs_a_url_and_a_known_session() {
+    let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), ..Default::default() }).unwrap().0;
+    let start = pb::ContactRecoveryStartRequest { token: "t".into(), url: String::new() };
+    let err = e.call::<pb::ContactRecoveryStartReply>(Method::ContactRecoveryStart, &start).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "contact recovery needs a url");
+    let finish = pb::ContactRecoveryFinishRequest { session: "nope".into() };
+    let err = e.call::<pb::RecoverReply>(Method::ContactRecoveryFinish, &finish).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    let approve = pb::RecoveryAskApproveRequest { id: "nope".into() };
+    let err = e.call::<pb::RecoveryAskApproveReply>(Method::RecoveryAskApprove, &approve).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+#[test]
 fn ephemeral_grants_and_recovery_codes_locally() {
     let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), window_ttl_ms: Some(1_000), ..Default::default() })
         .unwrap()

@@ -439,6 +439,25 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Recovery contacts: starting needs a url; a session or ask this engine never began isn't found.
+        do {
+            _ = try await client.contactRecoveryStart(token: "t")
+            XCTFail("recovering needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.contactRecoveryFinish(session: "nope")
+            XCTFail("no such recovery")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
+        do {
+            try await client.recoveryAskApprove(id: "nope")
+            XCTFail("no such ask")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
         do {
             _ = try await client.recover(code: code, token: "t")
             XCTFail("recovering needs a url")

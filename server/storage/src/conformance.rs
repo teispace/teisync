@@ -113,6 +113,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     identity_repin_moves_the_account(&*store).await;
     identity_repin_races(store.clone()).await;
     device_links_step_once_and_lapse(&*store).await;
+    contact_asks_step_once_and_lapse(&*store).await;
     space_invites_claim_once_and_lapse(&*store).await;
     share_links_open_count_and_lapse(&*store).await;
     share_links_open_once_under_races(store.clone()).await;
@@ -442,6 +443,58 @@ pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     assert_eq!(p.changes, vec![]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 0);
     assert_eq!(store.spaces_page(t, None, 10).await.unwrap()[0].bytes, 0);
+}
+
+/// A recovery contact's ask: capped per owner, listed for the owner and the contact, each step once and in order,
+/// gone once it lapses or is deleted.
+pub async fn contact_asks_step_once_and_lapse<S: SyncStore>(store: &S) {
+    use crate::ContactAsk;
+    let (t, owner, contact, other) =
+        (TenantId::new_random(), AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let ask = |n: u8, to: AccountId, expires_ms: i64| ContactAsk {
+        owner,
+        contact: to,
+        link: DeviceLink {
+            id: [n; 16],
+            public: [n; 32],
+            commitment: [n.wrapping_add(1); 32],
+            created_ms: now + i64::from(n),
+            expires_ms,
+            challenge: None,
+            reveal: None,
+            answer: None,
+        },
+    };
+    assert!(store.ask_create(t, ask(1, contact, now + 1000), 2, now).await.unwrap());
+    assert!(store.ask_create(t, ask(2, other, now + 10), 2, now).await.unwrap());
+    assert!(!store.ask_create(t, ask(3, contact, now + 1000), 2, now).await.unwrap(), "two open at most");
+    assert!(!store.ask_create(t, ask(1, other, now + 1000), 5, now).await.unwrap(), "an id is used once");
+    let ids = |v: Vec<ContactAsk>| v.into_iter().map(|a| a.link.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.asks(t, owner, now).await.unwrap()), vec![1, 2], "the owner sees its asks");
+    assert_eq!(ids(store.asks(t, contact, now).await.unwrap()), vec![1], "a contact sees the ones to it");
+    assert_eq!(ids(store.asks(TenantId::new_random(), owner, now).await.unwrap()), Vec::<u8>::new());
+    let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!((got.owner, got.contact), (owner, contact));
+
+    // Steps: once each, in order.
+    assert!(!store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap(), "not before the challenge");
+    assert!(store.ask_step(t, [1; 16], LinkStep::Challenge, vec![4; 32], now).await.unwrap());
+    assert!(!store.ask_step(t, [1; 16], LinkStep::Challenge, vec![6; 32], now).await.unwrap(), "once");
+    assert!(store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap());
+    assert!(store.ask_step(t, [1; 16], LinkStep::Answer, vec![7, 7], now).await.unwrap());
+    let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!(
+        (got.link.challenge, got.link.reveal, got.link.answer),
+        (Some([4; 32]), Some([5; 32]), Some(vec![7, 7]))
+    );
+
+    // A lapsed ask is neither listed nor stepped, and makes room for a new one.
+    assert_eq!(store.ask(t, [2; 16], now + 10).await.unwrap(), None);
+    assert!(!store.ask_step(t, [2; 16], LinkStep::Challenge, vec![1; 32], now + 10).await.unwrap());
+    assert!(store.ask_create(t, ask(3, contact, now + 1000), 2, now + 10).await.unwrap());
+    assert!(store.ask_delete(t, [3; 16]).await.unwrap());
+    assert!(!store.ask_delete(t, [3; 16]).await.unwrap());
 }
 
 /// Device links: at most `max_open` per account, each step written once and in order, gone once lapsed.

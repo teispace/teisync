@@ -205,6 +205,9 @@ pub(crate) struct Keys {
     /// Spaces whose first key events the server refused (or found started) on this connection: not posted again
     /// until the next one.
     start_refused: Mutex<HashSet<SpaceId>>,
+    /// Check the account's device list for removed devices that still hold the account box (at start and after
+    /// every reconnect: an admin may have removed one meanwhile).
+    check_devices: AtomicBool,
 }
 
 impl Drop for Keys {
@@ -251,6 +254,7 @@ impl Keys {
             received: p.received,
             retired: AtomicBool::new(false),
             start_refused: Mutex::new(HashSet::new()),
+            check_devices: AtomicBool::new(true),
         })
     }
 
@@ -473,6 +477,11 @@ impl Keys {
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
+        self.rekey_locked(rotate).await
+    }
+
+    /// [`Keys::rekey`], with `rekeying` held by the caller.
+    async fn rekey_locked(&self, rotate: bool) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
@@ -518,6 +527,46 @@ impl Keys {
 
     async fn active_boxes(&self) -> Result<Vec<(DeviceId, Recipient)>, Error> {
         Ok(self.devices().await?.into_iter().filter(|d| d.revoked_ms.is_none()).map(|d| (d.device, d.to)).collect())
+    }
+
+    /// Moves the account's keys on ([`Keys::rekey`]) when a device the server lists as removed (by the app's
+    /// backend, say, or a revoke this device didn't make) can still open the account box: the box is still the one
+    /// the root key derives, or the current random box has a grant for it. Once moved, the new box leaves it out,
+    /// so this runs once per removal; another device doing the same at once is settled by `publish_or_adopt`. A
+    /// device behind on the box (a new one waiting for its grant) leaves it to the others.
+    /// Returns `false` when there was nothing to check yet: the account's box is the root-derived one and this
+    /// device is in no private space, so nothing sealed is at stake (the check waits for one).
+    async fn drop_removed(&self) -> Result<bool, Error> {
+        if self.ring.box_generation() == 0 && !self.ring.in_private_space() {
+            return Ok(false);
+        }
+        // Held throughout: a revoke this device is making settles first, and is seen as done.
+        let _one = self.rekeying.lock().await;
+        let me = self.ring.device_id();
+        let removed: Vec<DeviceId> = self
+            .listed()
+            .await?
+            .into_iter()
+            .filter(|(d, _)| d.revoked_ms.is_some() && d.device != me)
+            .map(|(d, _)| d.device)
+            .collect();
+        if removed.is_empty() {
+            return Ok(true);
+        }
+        let stale = match self.fetch_box().await? {
+            // No random box yet: every device, the removed one too, derives the box key from the root key.
+            None => self.ring.box_generation() == 0,
+            Some(current) if current.generation() == self.ring.box_generation() => {
+                removed.iter().any(|d| current.hybrid_for(*d).is_some())
+            }
+            // Another generation: this device isn't on the newest box yet (`sync_box` catches up first), or it is
+            // ahead of what the server holds (its own publish is pending).
+            Some(_) => false,
+        };
+        if stale {
+            self.rekey_locked(true).await?;
+        }
+        Ok(true)
     }
 
     /// Grants the account box to active devices of the account that have no grant yet (they joined after the box
@@ -577,6 +626,7 @@ impl Keys {
                         failures = 0;
                         if let Some(k) = keys.upgrade() {
                             k.start_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                            k.check_devices.store(true, Ordering::Relaxed);
                         }
                     }
                 }
@@ -617,6 +667,16 @@ impl Keys {
             }
             if !self.ring.wants_box() {
                 *self.box_retry.lock().unwrap_or_else(PoisonError::into_inner) = (std::time::Instant::now(), BOX_RETRY);
+            }
+        }
+        if self.check_devices.swap(false, Ordering::Relaxed) {
+            match self.drop_removed().await {
+                Ok(true) => {}
+                Ok(false) => self.check_devices.store(true, Ordering::Relaxed),
+                Err(e) => {
+                    self.check_devices.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
         }
         if self.ring.take_top_up()

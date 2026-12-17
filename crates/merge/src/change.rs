@@ -115,6 +115,21 @@ impl Op {
         }
     }
 
+    /// The field the op writes to; `None` for ops on a whole record, kv ops and series ops.
+    pub fn tag(&self) -> Option<FieldTag> {
+        match self {
+            Self::Set { tag, .. }
+            | Self::Resolve { tag, .. }
+            | Self::Add { tag, .. }
+            | Self::SetAdd { tag, .. }
+            | Self::SetRemove { tag, .. }
+            | Self::Put { tag, .. }
+            | Self::Del { tag, .. }
+            | Self::Text { tag, .. } => Some(*tag),
+            _ => None,
+        }
+    }
+
     /// The series chunk's key, when the op writes one.
     pub fn series_chunk(&self) -> Option<(SeriesKey, &SeriesChunk)> {
         match self {
