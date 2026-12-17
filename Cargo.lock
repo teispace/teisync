@@ -3713,6 +3713,7 @@ name = "teisync-blobstore"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "futures-util",
  "hmac",
  "object_store",
@@ -3920,6 +3921,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
@@ -3963,6 +3965,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]

@@ -20,7 +20,7 @@ use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use teisync_auth::{Authenticator, account_id};
 use teisync_blobs::{BlobId, blob_prefix};
-use teisync_blobstore::BlobStore;
+use teisync_blobstore::{BlobStore, ObjectStream};
 use teisync_bus::Bus;
 use teisync_foundation::{
     AccountId, CollectionId, ErrorKind, Hlc, Points, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
@@ -53,14 +53,26 @@ pub(crate) struct Issuer {
     pub subject_is_account: bool,
 }
 
-/// Object storage as the admin API needs it: deleting a file's objects.
+/// Object storage as the admin API needs it: deleting a file's objects, and reading them for an export.
 pub(crate) trait Objects: Send + Sync {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>>;
+    /// The object's bytes, a piece at a time (`None`: not stored).
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>>;
 }
 
 impl<T: BlobStore> Objects for T {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>> {
         Box::pin(async move { BlobStore::delete_prefix(self, prefix).await.map_err(|e| e.to_string()) })
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>> {
+        Box::pin(async move { BlobStore::get(self, key).await.map_err(|e| e.to_string()) })
     }
 }
 
@@ -90,6 +102,15 @@ impl PageQuery {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TenantQuery {
     tenant: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportQuery {
+    tenant: String,
+    /// `jsonl` (the default): the lossless backup of [`crate::export`]; `zip`: the person's readable copy, the
+    /// export format of design §8b ([`crate::export_zip`]).
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -668,7 +689,7 @@ pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn mode_name(m: SpaceMode) -> &'static str {
+pub(crate) fn mode_name(m: SpaceMode) -> &'static str {
     match m {
         SpaceMode::Private => "private",
         SpaceMode::Readable => "readable",
@@ -1293,19 +1314,26 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
     }
 }
 
-/// `GET /v1/admin/spaces/{space}/export?tenant=…`: the space as JSON lines (see [`crate::export`]).
+/// `GET /v1/admin/spaces/{space}/export?tenant=…[&format=jsonl|zip]`: the space as JSON lines (see
+/// [`crate::export`]), or with `format=zip` as the export format's zip (see [`crate::export_zip`]; 409 for a
+/// private space).
 async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
-    Query(q): Query<TenantQuery>,
+    Query(q): Query<ExportQuery>,
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
         a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?))
+        let zip = match q.format.as_deref() {
+            None | Some("jsonl") => false,
+            Some("zip") => true,
+            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "format must be jsonl or zip")),
+        };
+        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?, zip))
     })();
-    let (tenant, space) = match parsed {
+    let (tenant, space, zip) = match parsed {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1314,8 +1342,16 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
         Err(e) => return store_fail(&e),
     };
-    let detail = serde_json::json!({ "head": info.seq.0, "mode": mode_name(info.mode) });
+    // A private space is sealed, and without a schema nothing can be named: refused before the audit.
+    if zip && let Err(e) = a.gw.server.export_lines(tenant, info.clone()) {
+        return fail(StatusCode::CONFLICT, e.to_string());
+    }
+    let format = if zip { "zip" } else { "jsonl" };
+    let detail = serde_json::json!({ "head": info.seq.0, "mode": mode_name(info.mode), "format": format });
     a.audit(rid, Some(tenant), "space.export", space, detail).await;
+    if zip {
+        return crate::export_zip::response(a.clone(), tenant, info);
+    }
     let collections = crate::export::collections(a.gw.server.schema().map(|s| &**s));
     let body = crate::export::body(a.store.clone(), tenant, info, collections);
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()

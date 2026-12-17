@@ -24,6 +24,7 @@ mod access;
 mod devices;
 mod error;
 pub mod events;
+mod export;
 mod franking;
 mod intents;
 mod invites;
@@ -50,6 +51,7 @@ pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
+pub use export::{ExportCounts, ExportLines};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
