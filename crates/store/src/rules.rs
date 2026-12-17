@@ -251,17 +251,19 @@ fn held_in(conn: &Connection, id: u64, space: SpaceId) -> Result<Vec<Key>, Store
 }
 
 /// Removes from the device each of `keys` that nothing keeps: no subscription holds it, no window lists it, its
-/// space isn't synced in full, and no local change to it is waiting.
+/// space isn't synced in full (or its collection is restricted, design §6.3.2: the log never carries it, so only
+/// subscriptions keep it), and no local change to it is waiting.
 pub(crate) fn drop_unheld(conn: &Connection, schema: &Schema, keys: Vec<Key>) -> Result<ChangeTags, StoreError> {
     let keys: BTreeSet<Key> = keys.into_iter().collect();
     let mut unheld = Vec::with_capacity(keys.len());
     for (space, coll, id) in keys {
         let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
+        let full_keeps = !schema.restricted(coll);
         let kept: bool = conn.row(
             "SELECT EXISTS (SELECT 1 FROM _ts_held WHERE space = ?1 AND coll = ?2 AND id = ?3) \
              OR EXISTS (SELECT 1 FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3) \
-             OR EXISTS (SELECT 1 FROM _ts_space WHERE space = ?1 AND cursor IS NOT NULL)",
-            params![s, coll.0, i],
+             OR (?4 AND EXISTS (SELECT 1 FROM _ts_space WHERE space = ?1 AND cursor IS NOT NULL))",
+            params![s, coll.0, i, full_keeps],
             |r| r.get(0),
         )?;
         if !kept {

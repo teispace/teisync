@@ -12,6 +12,7 @@ use crate::model::{
     Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
 };
 use crate::rules::{DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
+use crate::visibility::{Declared, MAX_ROLE_LISTS, Visibility, Visible};
 
 /// Why a schema was refused. Every message names the collection and field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -101,6 +102,8 @@ struct RawCollection {
     on_delete: Option<String>,
     #[serde(default = "default_sync")]
     sync: bool,
+    #[serde(default)]
+    visibility: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +126,8 @@ struct RawField {
     retired: bool,
     #[serde(default)]
     franking: bool,
+    #[serde(default)]
+    visibility: Option<String>,
 }
 
 fn default_sync() -> bool {
@@ -246,6 +251,7 @@ impl Schema {
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
             }
             check_franking(name, kind, &fields)?;
+            let visibility = resolve_visibility(name, rc, &mut fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -265,6 +271,7 @@ impl Schema {
                     kind,
                     load,
                     privacy,
+                    visibility,
                     write: rc.write.clone(),
                     retention_days: rc.retention_days,
                     delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
@@ -299,7 +306,8 @@ impl Schema {
         for (name, rs) in &raw.streams {
             streams.insert(name.clone(), validate_stream(name, rs, &collections)?);
         }
-        Ok(Schema { version: raw.version, collections, channels, streams, spaces })
+        let visible = visible_streams(&collections)?;
+        Ok(Schema { version: raw.version, collections, channels, streams, spaces, visible })
     }
 }
 
@@ -460,8 +468,41 @@ fn validate_stream(
         Some("anyone") => Who::Anyone,
         Some(w) => return Err(at(format!("unknown who `{w}` (members, anyone)"))),
     };
+    let used: Vec<FieldTag> =
+        filters.iter().map(|f| f.tag).chain(keys.iter().map(|k| k.tag)).chain(since.map(|s| s.tag)).collect();
+    stream_sees(coll, &used, &keys, who).map_err(at)?;
     let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
     Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
+}
+
+/// A declared stream must not read past a collection's visibility: no `who = "anyone"` over a restricted
+/// collection, and a `subject:` collection's streams key on the subject with `account`.
+fn stream_sees(coll: &Collection, used: &[FieldTag], keys: &[Key], who: Who) -> Result<(), String> {
+    if coll.restricted() && who == Who::Anyone {
+        return Err(format!("collection `{}` has visibility: `who = \"anyone\"` would bypass it", coll.name));
+    }
+    // Which buckets hold a record would tell what a hidden field holds.
+    if let Some(f) = used.iter().filter_map(|t| coll.field_by_tag(*t)).find(|f| f.visibility.is_restricted()) {
+        return Err(format!("field `{}` has visibility: a stream can't filter, key or window on it", f.name));
+    }
+    // A declared stream's bucket is the same for every role, so a role change wouldn't send its rows again: what
+    // a role sees of the fields would go stale. The visibility stream has a bucket per role class.
+    if coll.fields.values().any(|f| matches!(f.visibility, Visibility::Roles(_))) {
+        return Err(format!(
+            "collection `{}` has fields visible by role: subscribe to `@visible/{}` instead",
+            coll.name, coll.name
+        ));
+    }
+    if let Visibility::Subject(tag) = &coll.visibility
+        && !keys.iter().any(|k| k.tag == *tag && k.from == KeyFrom::Account)
+    {
+        let subject = coll.field_by_tag(*tag).map_or("", |f| f.name.as_str());
+        return Err(format!(
+            "collection `{}` is visible to its subjects only: the stream must key on `{subject}` with `account`",
+            coll.name
+        ));
+    }
+    Ok(())
 }
 
 /// A stream's `since`: an i64 field (Unix ms) and a window of 1–36500 days.
@@ -546,7 +587,105 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         variants: rf.variants.clone(),
         retired: rf.retired,
         franking: rf.franking,
+        visibility: Visibility::Space,
     })
+}
+
+/// The element type of a set or list; the type itself otherwise.
+fn element(ty: &FieldType) -> FieldType {
+    match ty {
+        FieldType::Set(t) | FieldType::List(t) => (**t).clone(),
+        t => t.clone(),
+    }
+}
+
+/// The collection's visibility, with each field's set on it.
+fn resolve_visibility(
+    name: &str,
+    rc: &RawCollection,
+    fields: &mut BTreeMap<String, Field>,
+) -> Result<Visibility, SchemaError> {
+    let visibility = visibility_of(name, None, rc.visibility.as_deref(), fields)?;
+    for (fname, rf) in &rc.fields {
+        let v = visibility_of(name, Some(fname), rf.visibility.as_deref(), fields)?;
+        if let Some(f) = fields.get_mut(fname) {
+            f.visibility = v;
+        }
+    }
+    Ok(visibility)
+}
+
+/// A collection's or field's `visibility`, its subject field resolved among the collection's fields: a live `uuid`
+/// or `text` field, or a set or list of them.
+fn visibility_of(
+    coll: &str,
+    field: Option<&str>,
+    raw: Option<&str>,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Visibility, SchemaError> {
+    let at = field.map_or_else(|| format!("collection `{coll}`"), |f| format!("field `{coll}.{f}`"));
+    let Some(raw) = raw else { return Ok(Visibility::Space) };
+    match Visibility::parse(raw) {
+        None => Err(bad(format!("{at}: unknown visibility `{raw}` (space, roles:[1, 2], subject:<field>)"))),
+        Some(Declared::Space) => Ok(Visibility::Space),
+        Some(Declared::Roles(r)) => Ok(Visibility::Roles(r)),
+        Some(Declared::Subject(name)) => {
+            let f = fields
+                .get(name)
+                .filter(|f| !f.retired)
+                .ok_or_else(|| bad(format!("{at}: visibility subject `{name}` is no live field of `{coll}`")))?;
+            if !matches!(element(&f.ty), FieldType::Uuid | FieldType::Text) {
+                return Err(bad(format!(
+                    "{at}: visibility subject `{name}` can't hold an account (uuid, text, or a set of them)"
+                )));
+            }
+            Ok(Visibility::Subject(f.tag))
+        }
+    }
+}
+
+/// The implicit visibility stream of each restricted collection, checked, by name.
+fn visible_streams(collections: &BTreeMap<String, Collection>) -> Result<BTreeMap<String, Visible>, SchemaError> {
+    let mut visible = BTreeMap::new();
+    for c in collections.values() {
+        check_visibility(c)?;
+        let subject_ty = match &c.visibility {
+            Visibility::Subject(tag) => c.field_by_tag(*tag).map(|f| element(&f.ty)),
+            _ => None,
+        };
+        if let Some(v) = Visible::of(c, subject_ty) {
+            visible.insert(v.name.clone(), v);
+        }
+    }
+    Ok(visible)
+}
+
+/// Visibility only where the server can enforce it: table collections it can read, with few enough role lists.
+fn check_visibility(c: &Collection) -> Result<(), SchemaError> {
+    if !c.restricted() {
+        return Ok(());
+    }
+    let name = &c.name;
+    if c.privacy == Privacy::Private {
+        return Err(bad(format!(
+            "collection `{name}`: visibility needs a collection the server reads; a private one is visible only to \
+             members' devices, which hold it whole"
+        )));
+    }
+    if c.kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: only table collections have visibility")));
+    }
+    let lists: BTreeSet<&Vec<u16>> = std::iter::once(&c.visibility)
+        .chain(c.fields.values().map(|f| &f.visibility))
+        .filter_map(|v| match v {
+            Visibility::Roles(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    if lists.len() > MAX_ROLE_LISTS {
+        return Err(bad(format!("collection `{name}`: at most {MAX_ROLE_LISTS} distinct role lists in visibility")));
+    }
+    Ok(())
 }
 
 /// Parses `text`, `set<text>`, `ref<notebook>`, `list<map<i64>>`…
