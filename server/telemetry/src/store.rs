@@ -68,6 +68,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("series_deleted", self.0.series_deleted(series)).await
     }
 
+    async fn expired(&mut self, records: &[RecordKey]) -> Result<Vec<RecordKey>, StoreError> {
+        timed("expired", self.0.expired(records)).await
+    }
+
     async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
         timed("limits", self.0.limits()).await
     }
@@ -702,5 +706,20 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         timed("prune", self.0.prune(t, s, before)).await
+    }
+
+    async fn trash_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<Vec<RecordRow>, StoreError> {
+        timed("trash_page", self.0.trash_page(t, s, coll, after, limit)).await
+    }
+
+    async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
+        timed("trash_expire", self.0.trash_expire(t, s, records)).await
     }
 }

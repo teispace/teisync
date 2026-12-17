@@ -765,7 +765,7 @@
     {
       "id": 18,
       "type": "timeseries",
-      "title": "Retention: changes pruned and pass time",
+      "title": "Retention: changes pruned, Trash expired and pass time",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -787,6 +787,15 @@
           "refId": "A",
           "expr": "sum(increase(teisync_retention_pruned_changes_total[$__range]))",
           "legendFormat": "pruned",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(teisync_retention_expired_records_total[$__range]))",
+          "legendFormat": "expired from Trash",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"

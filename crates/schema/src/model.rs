@@ -186,7 +186,8 @@ pub struct Collection {
     pub privacy: Privacy,
     /// The write rule's name (resolved by the rules engine).
     pub write: String,
-    /// Days to keep records; 0 keeps them for ever.
+    /// Days a deleted record of a table collection stays in Trash before the server expires it for good, in
+    /// readable and server spaces (design §6.5); 0 keeps it until Trash is emptied.
     pub retention_days: u32,
     /// Edit-versus-delete policy.
     pub delete: DeletePolicy,
@@ -236,6 +237,11 @@ impl Collection {
     /// server doesn't fold into records (so it can't bootstrap a device from records without them).
     pub fn log_only(&self) -> bool {
         self.kind == CollectionKind::Kv || (self.kind == CollectionKind::Append && self.parent.is_some())
+    }
+
+    /// Whether the server expires this collection's Trash (design §6.5): a table collection with `retention_days`.
+    pub fn expires_trash(&self) -> bool {
+        self.kind == CollectionKind::Table && self.retention_days > 0
     }
 
     /// The append collections whose series belong to records of this collection and go when one is deleted.

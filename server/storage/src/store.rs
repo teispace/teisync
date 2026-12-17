@@ -883,6 +883,29 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
         before: Seq,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// One page of collection `coll`'s Trash in `space`: its tombstones (deleted records) in record id order after
+    /// `after`, at most `limit`. Trash expiry (design §6.5) reads them to find the ones deleted long enough ago.
+    /// [`StoreError::SpaceNotFound`] when absent.
+    fn trash_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RecordRow>, StoreError>> + Send;
+
+    /// Expires records from Trash (design §6.5): under the space's lock, deletes each of `records` that is still a
+    /// tombstone last written at the seq given with it, and remembers it as expired ([`SpaceWrite::expired`]), so
+    /// later writes to it are refused. One written since (a restore, a late edit) stays. The log is left alone, so
+    /// a device behind still gets the delete. Returns how many went. [`StoreError::SpaceNotFound`] when absent.
+    fn trash_expire(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        records: &[(RecordKey, Seq)],
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 }
 
 /// An open write to one space (design §4.5). Reads see the state under the lock. Dropping it without
@@ -909,6 +932,10 @@ pub trait SpaceWrite {
         &mut self,
         series: &[SeriesKey],
     ) -> impl Future<Output = Result<Vec<SeriesKey>, StoreError>> + Send;
+
+    /// Which of `records` expired from Trash (any order; others are left out, design §6.5). Writes to them are
+    /// refused.
+    fn expired(&mut self, records: &[RecordKey]) -> impl Future<Output = Result<Vec<RecordKey>, StoreError>> + Send;
 
     /// The space's limits, read under the lock (empty when none are set).
     fn limits(&mut self) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;

@@ -22,9 +22,9 @@ use teisync_foundation::{
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
-    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, RecoveryPut,
-    Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreError, SyncStore,
+    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -121,6 +121,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     space_delete_removes_everything(&*store).await;
     account_erase_removes_the_account(&*store).await;
     purge_trash_empties_old_tombstones(&*store).await;
+    trash_expiry_drops_tombstones_still_unchanged(&*store).await;
     space_limits_and_live_records(&*store).await;
     audit_log_appends_and_pages(&*store).await;
 }
@@ -1921,6 +1922,59 @@ pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
     let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![new, live]);
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
+}
+
+/// Trash expiry (design §6.5) pages one collection's tombstones, removes only the ones still deleted at the seq it
+/// read and remembers them as expired; the log stays whole.
+pub async fn trash_expiry_drops_tombstones_still_unchanged<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (coll, other) = (CollectionId(4), CollectionId(5));
+    let (a, b, c, live, elsewhere) =
+        (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3), RecordId::new_v7(4), RecordId::new_v7(5));
+    let d = DeviceId::new_random();
+    let up = |coll, rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1] };
+    let steps = [
+        vec![up(coll, a, true), up(coll, b, true), up(coll, live, false), up(other, elsewhere, true)],
+        vec![up(coll, c, true)],
+    ];
+    for (n, records) in steps.into_iter().enumerate() {
+        let batch = CommitBatch { records, ..accepts(&[change(d, n as u64 + 1, vec![7; 10])]) };
+        commit(store, t, s, batch).await.unwrap();
+    }
+    let keys = |rows: &[RecordRow]| rows.iter().map(|r| (r.key.rec, r.seq, r.deleted)).collect::<Vec<_>>();
+    let page = store.trash_page(t, s, coll, None, 2).await.unwrap();
+    assert_eq!(keys(&page), vec![(a, Seq(1), true), (b, Seq(1), true)], "tombstones only, in id order");
+    let rest = store.trash_page(t, s, coll, Some(b), 10).await.unwrap();
+    assert_eq!(keys(&rest), vec![(c, Seq(2), true)]);
+    assert_eq!(store.trash_page(t, s, other, None, 10).await.unwrap().len(), 1);
+
+    // b is restored after it was read: it stays. a goes; a stale seq for c does nothing.
+    let restore = CommitBatch { records: vec![up(coll, b, false)], ..accepts(&[change(d, 3, vec![7; 10])]) };
+    commit(store, t, s, restore).await.unwrap();
+    let k = |rec| RecordKey { coll, rec };
+    let due = [(k(a), Seq(1)), (k(b), Seq(1)), (k(c), Seq(1)), (k(live), Seq(1))];
+    assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 1);
+    assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 0, "idempotent");
+    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![b, c, live]);
+    assert_eq!(store.trash_expire(t, s, &[(k(c), Seq(2))]).await.unwrap(), 1);
+    assert_eq!(store.trash_page(t, s, coll, None, 10).await.unwrap(), vec![]);
+    assert_eq!(store.snapshot_page(t, s, other, None, 10).await.unwrap().records.len(), 1, "other collections stay");
+
+    let mut w = store.begin_write(t, s).await.unwrap();
+    let mut expired = w.expired(&[k(a), k(b), k(c), k(live), RecordKey { coll: other, rec: a }]).await.unwrap();
+    expired.sort();
+    assert_eq!(expired, vec![k(a), k(c)], "remembered, so later writes are refused");
+    assert_eq!(w.expired(&[]).await.unwrap(), vec![]);
+    drop(w);
+
+    let log = store.changes_after(t, s, Seq::ZERO, Limit::rows(10)).await.unwrap();
+    assert_eq!(log.changes.len(), 3, "the log is left alone");
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().bytes, 30);
+
+    let gone = SpaceId::new_v7(1);
+    assert!(matches!(store.trash_page(t, gone, coll, None, 10).await, Err(StoreError::SpaceNotFound)));
+    assert!(matches!(store.trash_expire(t, gone, &due).await, Err(StoreError::SpaceNotFound)));
 }
 
 /// A space's limits are replaced whole, read the same in and out of a write, cleared by empty limits and deleted

@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_push_targets.sql"),
     include_str!("migrations/0016_notify_jobs.sql"),
     include_str!("migrations/0017_identity_changes_by_old.sql"),
+    include_str!("migrations/0018_records_expired.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -2592,6 +2593,57 @@ impl SyncStore for MyStore {
         tx.commit().await.my()?;
         Ok(n)
     }
+
+    async fn trash_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<Vec<RecordRow>, StoreError> {
+        let mut tx = self.read_tx().await?;
+        read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
+        let rows: Vec<Row> = tx
+            .exec(
+                "SELECT coll, rec, seq, deleted, body FROM records
+                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? AND deleted ORDER BY rec LIMIT ?",
+                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(limit.max(1))),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        rows.iter().map(|r| row::record_at(r, 0)).collect()
+    }
+
+    async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
+        let mut tx = self.write_tx().await?;
+        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let mut n = 0;
+        for (key, seq) in records {
+            let k = (b(t.as_bytes()), b(s.as_bytes()), int(key.coll.0), b(key.rec.as_bytes()));
+            tx.exec_drop(
+                "DELETE FROM records
+                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec = ? AND deleted AND seq = ?",
+                (k.0.clone(), k.1.clone(), k.2.clone(), k.3.clone(), u(seq.0)),
+            )
+            .await
+            .my()?;
+            if tx.affected_rows() > 0 {
+                tx.exec_drop(
+                    "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE coll = records_expired.coll",
+                    k,
+                )
+                .await
+                .my()?;
+                n += 1;
+            }
+        }
+        tx.commit().await.my()?;
+        Ok(n)
+    }
 }
 
 /// An open MySQL write: one transaction that holds the space row's lock. Dropping it without
@@ -2953,6 +3005,30 @@ impl SpaceWrite for MyWrite {
                 out.push(SeriesKey {
                     coll: CollectionId(coll),
                     parent: Columns::id(&r, 1, RecordId::from_slice, "parent id")?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn expired(&mut self, records: &[RecordKey]) -> Result<Vec<RecordKey>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let tx = self.tx()?;
+        let mut out = Vec::new();
+        for chunk in records.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT coll, rec FROM records_expired WHERE tenant_id = ? AND space_id = ? AND (coll, rec) IN ({})",
+                marks(chunk.len(), 2)
+            );
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            for k in chunk {
+                p.extend([int(k.coll.0), b(k.rec.as_bytes())]);
+            }
+            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
+                let coll = u32::try_from(get::<i64>(&r, 0)?).map_err(|_| corrupt("collection id"))?;
+                out.push(RecordKey {
+                    coll: CollectionId(coll),
+                    rec: Columns::id(&r, 1, RecordId::from_slice, "record id")?,
                 });
             }
         }

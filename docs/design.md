@@ -127,7 +127,9 @@ apply changes in, which is what lets a server that can't read the data still ord
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
-instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5).
+instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5),
+unless the collection's `retention_days` expires them sooner on the server; later writes to an expired record are
+refused.
 
 **Money, stock, points and uniqueness** are not merge kinds. They live in `readable` or `server` spaces as named
 mutations that the server re-runs.
@@ -218,7 +220,7 @@ kind = "table"
 load = "instant"            # instant | lazy | on_demand | pinned
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
-retention_days = 0          # 0 = forever
+retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
 [collections.note.fields]
 title    = { tag = 1, type = "text", merge = "lww", max = 200 }
 rating   = { tag = 2, type = "f64",  merge = "lww" }
@@ -419,6 +421,18 @@ who = "members"                    # members (default) | anyone (server spaces o
   `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
   member-built sealed snapshot lands; key-value entries and series chunks (§9b) are not materialised yet, so a schema
   with either turns retention off.
+- **Trash expiry** (`retention_days` on a table collection, §5): in readable and server spaces, the same pass (any
+  schema, and with `history_days = 0` too) expires the collection's records deleted more than that many days ago, by
+  the stamp that deleted them (the deleting device's clock, as Trash counts on devices), at most
+  `max_changes_per_space` per collection, space and pass; it reads the collection's Trash, which the setting keeps
+  short. An expired record leaves the records, so no snapshot names it, and is remembered (`records_expired`): a
+  later change that writes it (a late edit or restore from a device that was offline, or a create of the same id)
+  is refused for good with `not_found`, since folding it into an empty record would bring back a partial one. A
+  delete of it goes through. Every table collection is checked, so a schema that drops `retention_days` doesn't
+  bring expired records back. The log is left alone: the
+  record's history, its delete included, stays until `history_days`, so a device behind still learns of the delete.
+  Private spaces are not expired (the server can't read a delete there); a deleted series' chunks already leave the
+  log at once (§9b). Metric: `teisync_retention_expired_records_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
 
@@ -965,7 +979,9 @@ Series (§9b) add two tables: `series` (tenant, space, collection, parent, chunk
 each change that holds chunks of one series, and `series_deleted` remembers deleted series. A commit's
 `NewChange.series` fills the first; `CommitBatch.series_deleted`, applied after the entries, deletes the indexed
 changes from `changes`, subtracts their bytes from the space and records the series. Prune drops index rows below
-the floor; deleting a space empties both.
+the floor; deleting a space empties both. Trash expiry (§6.5) adds `records_expired` (tenant, space, collection,
+record): `trash_page` reads a collection's tombstones, `trash_expire` deletes the ones nothing wrote since and
+records them, and `SpaceWrite::expired` says which records a push writes have expired.
 
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
@@ -1710,4 +1726,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8b, §10: `teisync-sqlite-sys`'s `cipher` feature builds SQLite3 Multiple Ciphers (SQLCipher v4 scheme) in place of plain SQLite; the Swift and Kotlin engines ship with it | `storeKey` encrypts the store on phones, as §7.5 planned (#217) |
 | 2026-12-17 | §7.3: `Client::open_private_space` starts the key log of a space the server already made private (a private personal space), resumed across restarts; `Client::private_state` reports its progress; no mode migration | Apps write into a private personal space before the first connection (#139) |
 | 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
+| 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

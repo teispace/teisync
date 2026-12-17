@@ -57,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0019_push_targets.sql"),
     include_str!("migrations/0020_notify_jobs.sql"),
     include_str!("migrations/0021_identity_changes_by_old.sql"),
+    include_str!("migrations/0022_records_expired.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -2545,6 +2546,73 @@ impl SyncStore for PgStore {
         tx.commit().await.pg()?;
         Ok(n)
     }
+
+    async fn trash_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<Vec<RecordRow>, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .pg()?;
+        read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
+        let stmt = tx
+            .prepare_cached(
+                "SELECT coll, rec, seq, deleted, body FROM records
+                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 AND deleted ORDER BY rec LIMIT $5",
+            )
+            .await
+            .pg()?;
+        let rows = tx
+            .query(
+                &stmt,
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &i64::from(limit.max(1))],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        rows.iter().map(|r| row::record_at(r, 0)).collect()
+    }
+
+    async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let stmt = tx
+            .prepare_cached(
+                "DELETE FROM records
+                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec = $4 AND deleted AND seq = $5",
+            )
+            .await
+            .pg()?;
+        let mark = tx
+            .prepare_cached(
+                "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT DO NOTHING",
+            )
+            .await
+            .pg()?;
+        let mut n = 0;
+        for (key, seq) in records {
+            let (tb, sb, coll, rec) =
+                (&t.as_bytes()[..], &s.as_bytes()[..], i64::from(key.coll.0), &key.rec.as_bytes()[..]);
+            if tx.execute(&stmt, &[&tb, &sb, &coll, &rec, &sql_u64(seq.0)]).await.pg()? > 0 {
+                tx.execute(&mark, &[&tb, &sb, &coll, &rec]).await.pg()?;
+                n += 1;
+            }
+        }
+        tx.commit().await.pg()?;
+        Ok(n)
+    }
 }
 
 /// A connection inside an open transaction. Dropped without [`Tx::finish`] or [`Tx::rollback`], it detaches the
@@ -2878,6 +2946,27 @@ impl SpaceWrite for PgWrite {
             .map(|r| {
                 let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
                 Ok(SeriesKey { coll: CollectionId(coll), parent: r.id(1, RecordId::from_slice, "parent id")? })
+            })
+            .collect()
+    }
+
+    async fn expired(&mut self, records: &[RecordKey]) -> Result<Vec<RecordKey>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let colls: Vec<i64> = records.iter().map(|k| i64::from(k.coll.0)).collect();
+        let recs: Vec<&[u8]> = records.iter().map(|k| &k.rec.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT x.coll, x.rec FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+                 JOIN records_expired x ON x.tenant_id = $1 AND x.space_id = $2 AND x.coll = k.coll AND x.rec = k.rec",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &recs]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
+                Ok(RecordKey { coll: CollectionId(coll), rec: r.id(1, RecordId::from_slice, "record id")? })
             })
             .collect()
     }

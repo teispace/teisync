@@ -52,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0019_push_targets.sql"),
     include_str!("0020_notify_jobs.sql"),
     include_str!("0021_identity_changes_by_old.sql"),
+    include_str!("0022_records_expired.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -2607,6 +2608,70 @@ impl SyncStore for SqliteStore {
         })
         .await
     }
+
+    async fn trash_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<Vec<RecordRow>, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let after: &[u8] = after.as_ref().map_or(&[], |r| r.as_bytes());
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT rec, seq, deleted, body FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 AND deleted
+                     ORDER BY rec LIMIT ?5",
+                )
+                .db()?;
+            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, limit.max(1)]).db()?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next().db()? {
+                let rec: Vec<u8> = r.get(0).db()?;
+                let key = RecordKey { coll, rec: id(&rec, RecordId::from_slice, "record id")? };
+                out.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
+        let records = records.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let mut n = 0;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM records
+                         WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4 AND deleted AND seq = ?5",
+                    )
+                    .db()?;
+                let mut mark = tx
+                    .prepare_cached(
+                        "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .db()?;
+                for (key, seq) in &records {
+                    let k = (t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes());
+                    if stmt.execute(params![k.0, k.1, k.2, k.3, sql_u64(seq.0)]).db()? > 0 {
+                        mark.execute(params![k.0, k.1, k.2, k.3]).db()?;
+                        n += 1;
+                    }
+                }
+            }
+            tx.commit().db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
 }
 
 /// An open SQLite write: holds the writer connection, which is the lock.
@@ -2930,6 +2995,26 @@ impl SpaceWrite for SqliteWrite {
             let mut out = Vec::new();
             for key in series {
                 let k = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.parent.as_bytes()];
+                if stmt.query_row(k, |_| Ok(())).optional().db()?.is_some() {
+                    out.push(key);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn expired(&mut self, records: &[RecordKey]) -> Result<Vec<RecordKey>, StoreError> {
+        let (t, s, records) = (self.tenant, self.info.id, records.to_vec());
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT 1 FROM records_expired WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
+                )
+                .db()?;
+            let mut out = Vec::new();
+            for key in records {
+                let k = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()];
                 if stmt.query_row(k, |_| Ok(())).optional().db()?.is_some() {
                     out.push(key);
                 }

@@ -15,7 +15,7 @@ fn families() -> BTreeSet<String> {
     let m = teisync_telemetry::metrics();
     let t = Duration::from_millis(3);
     m.snapshot_page(1);
-    m.retention_pass(1, false, t);
+    m.retention_pass(1, 1, false, t);
     m.connection_opened();
     m.connection_closed("test");
     m.frame("in", 1);

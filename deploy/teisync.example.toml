@@ -170,9 +170,14 @@ listen = "0.0.0.0:9464"
 # space's records instead of the log, page by page, keeping and pushing what it wrote offline. Applies to readable
 # and server spaces under a schema without key-value collections; private spaces keep their whole log for now.
 # Run on every node; passes are idempotent. history_days = 0 keeps every log whole.
+# The same pass expires Trash: in readable and server spaces, a deleted record of a table collection with
+# retention_days = N in the schema leaves the records N days after its delete, and later writes to it are refused.
+# Its history stays in the log until history_days, like any other. It runs with history_days = 0 too, and under a
+# schema with key-value or series collections.
 # history_days = 90
 # interval_secs = 3600            # how often a pass runs
-# max_changes_per_space = 10000   # per space and pass, so no pass holds a long transaction
+# max_changes_per_space = 10000   # per space and pass (and records expired per collection), so no pass holds a
+#                                 # long transaction
 
 [admin]
 # Bearer token for /v1/admin (spaces, members, export, delete, Trash, account erasure, audit log); at least 32
