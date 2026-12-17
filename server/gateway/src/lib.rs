@@ -1009,6 +1009,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 };
                 let tx = rule_tx.clone();
                 let h = tokio::spawn(async move {
+                    // The pages were read before this followed the bucket: what was committed in between reached
+                    // neither, so the bucket is read on from there once.
+                    if tx.send((id, space, bucket)).await.is_err() {
+                        return;
+                    }
                     while let Some(d) = sub.next().await {
                         if matches!(d, Delivery::Lagged { .. }) {
                             metrics().bus_lagged("bucket");
