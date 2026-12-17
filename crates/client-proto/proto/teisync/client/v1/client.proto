@@ -202,6 +202,11 @@ enum Method {
   METHOD_OPEN_PRIVATE_SPACE = 160;
   // PrivateStateRequest -> PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
   METHOD_PRIVATE_STATE = 161;
+  // ExportSpaceRequest -> ExportSpaceReply. Writes a space as a zip of JSON lines and its files (design §8b).
+  // Downloads the files this device doesn't have.
+  METHOD_EXPORT_SPACE = 190;
+  // ImportSpaceRequest -> ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
+  METHOD_IMPORT_SPACE = 191;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1949,4 +1954,58 @@ enum PrivateState {
 message PrivateStateReply {
   // Where it is.
   PrivateState state = 1;
+}
+
+// Writes a space this device holds to a zip (design §8b): every record, append chunk, kv entry and series chunk,
+// decrypted, as JSON lines named by the schema, each file's bytes, and a manifest. A file it can't get is listed in
+// the reply, not fatal. The zip appears at the path only once complete.
+message ExportSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Where to write the zip on this device.
+  string path = 2;
+}
+
+// What an export wrote, or an import read.
+message ExportCounts {
+  // Records of table collections (those in Trash too).
+  uint64 records = 1;
+  // Chunks of append collections without a parent.
+  uint64 items = 2;
+  // Kv entries.
+  uint64 kv = 3;
+  // Series chunks.
+  uint64 series = 4;
+  // Import only: lines and fields left out (a type, collection or field this schema doesn't have).
+  uint64 skipped = 5;
+}
+
+// The zip is at the path.
+message ExportSpaceReply {
+  // What it holds.
+  ExportCounts counts = 1;
+  // Files written into it.
+  uint64 files = 2;
+  // Blob ids (hex) of files it couldn't get (offline, or gone from the server).
+  repeated string missing_files = 3;
+}
+
+// Reads a zip made by METHOD_EXPORT_SPACE (here, on another device, or by a server) into a new local space of the
+// manifest's kind. Records keep their ids; files are attached in the new space and stay on this device. On
+// failure nothing is kept.
+message ImportSpaceRequest {
+  // The zip on this device.
+  string path = 1;
+}
+
+// The new local space.
+message ImportSpaceReply {
+  // The local space (16 bytes).
+  bytes space = 1;
+  // What it read.
+  ExportCounts counts = 2;
+  // Files attached.
+  uint64 files = 3;
+  // File fields left empty (the file wasn't in the zip).
+  uint64 missing_files = 4;
 }

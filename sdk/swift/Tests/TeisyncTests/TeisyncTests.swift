@@ -46,6 +46,31 @@ final class TeisyncTests: XCTestCase {
         client.close()
     }
 
+    func testExportAndImportIntoALocalSpace() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let id = try await client.write(space: space, [.create("note", ["body": .text("exported")])]).created[0]
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("space.zip").path
+        let out = try await client.exportSpace(space, to: path)
+        XCTAssertEqual(out.counts.records, 1)
+        XCTAssertTrue(out.missingFiles.isEmpty)
+        let back = try await client.importSpace(from: path)
+        XCTAssertEqual(back.counts.records, 1)
+        XCTAssertNotEqual(back.space, space)
+        let row = try await client.get(space: back.space, collection: "note", id: id)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "exported")
+        do {
+            _ = try await client.importSpace(from: dir.appendingPathComponent("nope.zip").path)
+            XCTFail("no such file")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .io)
+        }
+        client.close()
+    }
+
     func testSeriesAppendReadAndDelete() async throws {
         let client = try TeisyncClient(schema: schema)
         let space = newSpace()

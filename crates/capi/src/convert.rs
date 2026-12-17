@@ -173,6 +173,11 @@ pub(crate) fn window(w: Window) -> pb::Window {
     }
 }
 
+/// What an export wrote or an import read.
+pub(crate) fn export_counts(c: teisync::ExportCounts) -> pb::ExportCounts {
+    pb::ExportCounts { records: c.records, items: c.items, kv: c.kv, series: c.series, skipped: c.skipped }
+}
+
 /// A private space's state for the wire.
 pub(crate) fn private_state(s: teisync::PrivateState) -> pb::PrivateState {
     use teisync::PrivateState as S;

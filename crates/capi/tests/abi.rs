@@ -849,6 +849,37 @@ fn attach_from_and_fetch_to_a_path() {
 }
 
 #[test]
+fn export_a_space_and_import_it_into_a_local_one() {
+    let dir = std::env::temp_dir().join(format!("teisync-capi-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "kept");
+    let path = dir.join("space.zip").display().to_string();
+    let req = pb::ExportSpaceRequest { space: space.as_bytes().to_vec(), path: path.clone() };
+    let out: pb::ExportSpaceReply = e.call(Method::ExportSpace, &req).unwrap();
+    assert_eq!((out.counts.unwrap().records, out.files, out.missing_files.len()), (1, 0, 0));
+
+    let back: pb::ImportSpaceReply = e.call(Method::ImportSpace, &pb::ImportSpaceRequest { path }).unwrap();
+    assert_eq!((back.space.len(), back.counts.unwrap().records), (16, 1));
+    let local = SpaceId::from_slice(&back.space).unwrap();
+    assert_ne!(local, space);
+    assert_eq!(text(&e.get(local, &id).unwrap(), "body"), Value::from("kept"));
+
+    // A path is required; a file that isn't an export is refused.
+    let none = pb::ExportSpaceRequest { space: space.as_bytes().to_vec(), path: String::new() };
+    assert_eq!(e.call::<pb::ExportSpaceReply>(Method::ExportSpace, &none).unwrap_err().code(), ErrorCode::Invalid);
+    let junk = dir.join("junk.zip");
+    std::fs::write(&junk, b"no").unwrap();
+    let req = pb::ImportSpaceRequest { path: junk.display().to_string() };
+    assert_eq!(e.call::<pb::ImportSpaceReply>(Method::ImportSpace, &req).unwrap_err().code(), ErrorCode::Invalid);
+    let req = pb::ImportSpaceRequest { path: dir.join("nope.zip").display().to_string() };
+    assert_eq!(e.call::<pb::ImportSpaceReply>(Method::ImportSpace, &req).unwrap_err().code(), ErrorCode::Io);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn series_append_read_by_range_and_delete() {
     let eng = Engine::local();
     let space = SpaceId::new_v7(1);

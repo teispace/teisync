@@ -10,7 +10,7 @@ keywords = ["sync", "local-first", "offline", "sqlite", "crdt"]
 categories = ["database", "asynchronous"]
 
 [features]
-default = ["bundled-sqlite", "ws", "files", "private"]
+default = ["bundled-sqlite", "ws", "files", "private", "export"]
 ## SQLite compiled in. Turn it off on platforms where the app already links the system SQLite (iOS and macOS apps
 ## using Core Data, GRDB or SQLite.swift): the device store then uses that one.
 bundled-sqlite = ["teisync-store/bundled"]
@@ -22,6 +22,8 @@ http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde
 files = ["http", "dep:teisync-blobs", "tokio/fs", "reqwest/stream", "dep:tokio-util", "dep:sha2"]
 ## Private spaces: register this device, create spaces, add and remove members.
 private = ["http"]
+## Export a space as a zip of JSON and its files, and import one into a local space (design §8b).
+export = ["files", "dep:zip", "dep:flate2"]
 
 [dependencies]
 futures-util = { workspace = true, optional = true, features = ["sink"] }
@@ -44,6 +46,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-util = { workspace = true, optional = true, features = ["io"] }
 sha2 = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+# Only to give zip's deflate a backend (flate2 has none without a feature).
+flate2 = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

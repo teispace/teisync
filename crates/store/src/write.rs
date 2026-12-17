@@ -236,8 +236,17 @@ impl<'a> Writer<'a> {
             return Err(StoreError::Invalid(format!("collection `{coll}` holds series: use append_series")));
         }
         let rec = RecordId::new_v7(self.stamp.hlc.ms());
-        self.push(Op::Append { coll: c.id, rec, items, series: None })?;
+        self.append_with_id(coll, rec, items)?;
         Ok(rec)
+    }
+
+    /// Writes one chunk of an `append` collection with a given id (imported data).
+    pub fn append_with_id(&mut self, coll: &str, rec: RecordId, items: Vec<Value>) -> Result<(), StoreError> {
+        let c = self.coll(coll, CollectionKind::Append)?;
+        if c.parent.is_some() {
+            return Err(StoreError::Invalid(format!("collection `{coll}` holds series: use append_series")));
+        }
+        self.push(Op::Append { coll: c.id, rec, items, series: None })
     }
 
     /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say), numbered

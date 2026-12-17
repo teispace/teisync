@@ -735,6 +735,23 @@ public enum Method
    * <code>METHOD_PRIVATE_STATE = 161;</code>
    */
   METHOD_PRIVATE_STATE(161),
+  /**
+   * <pre>
+   * ExportSpaceRequest -&gt; ExportSpaceReply. Writes a space as a zip of JSON lines and its files (design §8b).
+   * Downloads the files this device doesn't have.
+   * </pre>
+   *
+   * <code>METHOD_EXPORT_SPACE = 190;</code>
+   */
+  METHOD_EXPORT_SPACE(190),
+  /**
+   * <pre>
+   * ImportSpaceRequest -&gt; ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_SPACE = 191;</code>
+   */
+  METHOD_IMPORT_SPACE(191),
   UNRECOGNIZED(-1),
   ;
 
@@ -1457,6 +1474,23 @@ public enum Method
    * <code>METHOD_PRIVATE_STATE = 161;</code>
    */
   public static final int METHOD_PRIVATE_STATE_VALUE = 161;
+  /**
+   * <pre>
+   * ExportSpaceRequest -&gt; ExportSpaceReply. Writes a space as a zip of JSON lines and its files (design §8b).
+   * Downloads the files this device doesn't have.
+   * </pre>
+   *
+   * <code>METHOD_EXPORT_SPACE = 190;</code>
+   */
+  public static final int METHOD_EXPORT_SPACE_VALUE = 190;
+  /**
+   * <pre>
+   * ImportSpaceRequest -&gt; ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_SPACE = 191;</code>
+   */
+  public static final int METHOD_IMPORT_SPACE_VALUE = 191;
 
 
   @java.lang.Override
@@ -1568,6 +1602,8 @@ public enum Method
       case 86: return METHOD_RESET_ACCOUNT;
       case 160: return METHOD_OPEN_PRIVATE_SPACE;
       case 161: return METHOD_PRIVATE_STATE;
+      case 190: return METHOD_EXPORT_SPACE;
+      case 191: return METHOD_IMPORT_SPACE;
       default: return null;
     }
   }

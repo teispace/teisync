@@ -12,6 +12,7 @@
 //! so; releases are a few bytes and go whenever online. Bytes stream from and to disk: a transfer holds one
 //! chunk (4 MiB) at most.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +21,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use teisync_blobs::{Addr, BlobRef, Body, SealOptions};
 use teisync_foundation::{BlobRefBytes, Clock, SpaceId, Value};
-use teisync_store::{FileObject, NewUpload, Store, Upload, staged_name};
+use teisync_store::{FileObject, NewUpload, Store, StoreError, Upload, staged_name};
 use tokio::sync::Notify;
 
 use crate::Error;
@@ -225,12 +226,50 @@ impl Files {
             return Ok(()); // inline and external files have nothing stored by teisync
         }
         let id = *blob.blob_id.as_bytes();
-        let staged = self.store.lock().unwrap_or_else(PoisonError::into_inner).queue_release(id, space)?;
+        let staged = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.is_local_space(space)? {
+                // Never uploaded (see `attach_reader`): only this device's copies go, unless something else
+                // still needs them.
+                return self.forget_local(&store, space, [id]);
+            }
+            store.queue_release(id, space)?
+        };
         if let Some(dir) = staged {
             let _ = std::fs::remove_dir_all(dir);
         }
         let _ = std::fs::remove_file(self.cached(&id));
         self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Drops this device's copies (staged and cached) of files local space `space` no longer holds, except those
+    /// still needed: an upload waiting for them (a synced space's file copied here), or another local space
+    /// holding them.
+    pub(crate) fn forget_local(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        ids: impl IntoIterator<Item = [u8; 16]>,
+    ) -> Result<(), Error> {
+        let mut others: Option<BTreeSet<[u8; 16]>> = None;
+        for id in ids {
+            if store.upload_state(id)?.is_some() {
+                continue;
+            }
+            if others.is_none() {
+                let mut held = BTreeSet::new();
+                for l in store.local_spaces()?.into_iter().filter(|l| l.space != space) {
+                    held.extend(blob_ids(store, l.space)?);
+                }
+                others = Some(held);
+            }
+            if others.as_ref().is_some_and(|o| o.contains(&id)) {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(self.staging(&id));
+            let _ = std::fs::remove_file(self.cached(&id));
+        }
         Ok(())
     }
 
@@ -303,8 +342,8 @@ impl Files {
         self.attach_reader(space, file, mode, media_type, name)
     }
 
-    /// Stages what `reader` yields, object by object, and queues the upload.
-    fn attach_reader<R: Read>(
+    /// Stages what `reader` yields, object by object, and queues the upload (none for a local space).
+    pub(crate) fn attach_reader<R: Read>(
         &self,
         space: SpaceId,
         reader: R,
@@ -375,7 +414,13 @@ impl Files {
             objects,
             staged: dir.to_string_lossy().into_owned(),
         };
-        self.store.lock().unwrap_or_else(PoisonError::into_inner).queue_upload(&up)?;
+        {
+            // A local space's file stays staged on this device: no server knows the space.
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if !store.is_local_space(space)? {
+                store.queue_upload(&up)?;
+            }
+        }
         self.wake.notify_one();
         Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
     }
@@ -776,6 +821,18 @@ impl Files {
         let _ = tokio::fs::write(self.cached(&id), &plain).await;
         Ok(plain)
     }
+}
+
+/// The ids of the files that the records, kv entries and append chunks of `space` hold on this device.
+pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16]>, StoreError> {
+    let mut ids = BTreeSet::new();
+    store.export_lines(space, &mut std::io::sink(), &mut |b| {
+        if let Ok(r) = BlobRef::from_bytes(b) {
+            ids.insert(*r.blob_id.as_bytes());
+        }
+        serde_json::Value::Null
+    })?;
+    Ok(ids)
 }
 
 /// A response's status as a transfer result: 4xx other than 401, 408 and 429 won't get better by retrying.

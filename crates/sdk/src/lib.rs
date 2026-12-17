@@ -40,6 +40,8 @@
 
 mod driver;
 mod ephemeral;
+#[cfg(feature = "export")]
+mod export;
 #[cfg(feature = "files")]
 mod files;
 #[cfg(feature = "http")]
@@ -58,6 +60,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use ephemeral::Ephemeral;
+#[cfg(feature = "export")]
+pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
 pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
 #[cfg(feature = "private")]
@@ -73,8 +77,8 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Franked, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row, SeriesPart,
-    SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, ExportCounts, Franked, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row,
+    SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -617,9 +621,21 @@ impl Client {
         self.read(Store::local_spaces)
     }
 
-    /// Deletes a local space and everything in it. Fails with an `invalid` error for a space that syncs.
+    /// Deletes a local space and everything in it, its files' bytes on this device too. Fails with an `invalid`
+    /// error for a space that syncs.
     pub fn delete_local_space(&self, space: SpaceId) -> Result<(), Error> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner).delete_local_space(space)?;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        // A local space's files live only in this device's staging: they go with it.
+        #[cfg(feature = "files")]
+        let held = match &self.files {
+            Some(_) if store.is_local_space(space)? => files::blob_ids(&store, space)?,
+            _ => std::collections::BTreeSet::new(),
+        };
+        store.delete_local_space(space)?;
+        #[cfg(feature = "files")]
+        if let Some(f) = &self.files {
+            f.forget_local(&store, space, held)?;
+        }
         Ok(())
     }
 
