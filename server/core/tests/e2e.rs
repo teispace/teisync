@@ -12,7 +12,7 @@ use teisync_client::{
 use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
 use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceId, TenantId, Value};
 use teisync_schema::Schema;
-use teisync_server_core::{ROLE_ADMIN, ROLE_READER, Server, Session};
+use teisync_server_core::{ROLE_ADMIN, ROLE_READER, ROLE_WRITER, Server, Session};
 use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
@@ -433,6 +433,45 @@ async fn a_device_without_the_key_quarantines_and_catches_up_when_it_arrives() {
     assert_eq!(w.devs[1].store.pending(space, 10).unwrap(), vec![]);
     for (d, n) in [(1, a), (1, b), (0, c)] {
         assert!(w.devs[d].store.get(space, "note", n).unwrap().is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_space_takes_changes_only_from_the_roles_its_kind_lets_write() {
+    // The `test` kind lets only admins write: members' devices would refuse a writer's change, so the server does.
+    let (admin, writer) = (AccountId::new_random(), AccountId::new_random());
+    let mut w = World::with_schema(&[admin, writer], &format!("{SCHEMA}\n[spaces.test]\nwrite_roles = [1]")).await;
+    let space = w
+        .space(
+            SpaceMode::Private,
+            vec![
+                Member { account: admin, role: ROLE_ADMIN, state: MemberState::Active },
+                Member { account: writer, role: ROLE_WRITER, state: MemberState::Active },
+            ],
+        )
+        .await;
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let schema = Schema::from_toml(SCHEMA).unwrap();
+    let outcome = |p: teisync_server_core::Pushed| {
+        let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+        results[0].1.clone()
+    };
+    for (i, accepted) in [(0, true), (1, false)] {
+        w.devs[i].store.write(space, |x| x.create("note", [("body", "x".into())])).unwrap();
+        let cs = w.devs[i].store.pending(space, 1).unwrap().remove(0);
+        let session = w.devs[i].session.clone().unwrap();
+        let sealed = seal(cs, rings[i].as_ref(), &schema).unwrap();
+        let got = outcome(w.server.push(&session, space, vec![sealed]).await.unwrap());
+        if accepted {
+            assert!(matches!(got, PushOutcome::Accepted(_)), "{got:?}");
+        } else {
+            assert!(
+                matches!(got, PushOutcome::Rejected { kind: ErrorKind::Forbidden, retryable: false, .. }),
+                "{got:?}"
+            );
+        }
     }
 }
 

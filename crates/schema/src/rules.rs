@@ -334,6 +334,9 @@ pub enum SyncMode {
     Rules,
 }
 
+/// The roles that write a space whose kind doesn't say: admin (1) and writer (2).
+pub const DEFAULT_WRITE_ROLES: &[u16] = &[1, 2];
+
 /// A space kind's declaration.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SpaceKind {
@@ -341,6 +344,10 @@ pub struct SpaceKind {
     pub name: String,
     /// How its spaces sync.
     pub sync: SyncMode,
+    /// The member roles that may write its spaces, sorted (default [`DEFAULT_WRITE_ROLES`]). In private spaces
+    /// the server refuses changes from other roles, and members' devices refuse a sealed change whose author's
+    /// account didn't hold one of these roles in the change's key epoch or later (design §7.3).
+    pub write_roles: Vec<u16>,
 }
 
 #[cfg(test)]

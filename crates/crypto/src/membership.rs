@@ -187,6 +187,11 @@ pub struct Log {
     pending: bool,
     /// A `Delete` closed the log.
     deleted: bool,
+    /// The newest epoch in which each account held each role, as a member: what bounds the epochs whose changes
+    /// a member's devices take from it ([`Log::held_since`]).
+    held: BTreeMap<([u8; 32], u16), u32>,
+    /// Where `Repin` moved each identity.
+    moved: BTreeMap<[u8; 32], SignPublic>,
 }
 
 impl Log {
@@ -364,8 +369,32 @@ impl Log {
             }
             Action::Repin { chain, boxk } => self.repin(b.author, chain, *boxk)?,
         }
+        // What each member holds from here on: a new epoch for everyone, or one member's new role or place.
+        match &b.action {
+            Action::Rotate { .. } => {
+                let members: Vec<_> = self.members.iter().map(|(k, m)| (*k, m.role)).collect();
+                for (k, role) in members {
+                    self.note_held(k, role);
+                }
+            }
+            Action::Add { account, .. } | Action::SetRole { account, .. } => self.note_member(account.0),
+            Action::Accept | Action::Repin { .. } => self.note_member(b.author.0),
+            _ => {}
+        }
         self.entries.push(e);
         Ok(())
+    }
+
+    fn note_member(&mut self, account: [u8; 32]) {
+        if let Some(m) = self.members.get(&account) {
+            let role = m.role;
+            self.note_held(account, role);
+        }
+    }
+
+    fn note_held(&mut self, account: [u8; 32], role: u16) {
+        let e = self.held.entry((account, role)).or_insert(self.epoch);
+        *e = (*e).max(self.epoch);
     }
 
     /// Moves the member or invitee the first of `chain` names to `author`, where the chain ends, at `boxk`.
@@ -380,6 +409,7 @@ impl Log {
         if let Some(mut m) = self.members.remove(&from.0) {
             m.boxk = boxk;
             self.members.insert(to.0, m);
+            self.moved.insert(from.0, to);
             // The old root key holds the current epoch's key: the next one leaves it out.
             self.pending = true;
         } else if let Some(mut m) = self.invited.remove(&from.0) {
@@ -426,6 +456,28 @@ impl Log {
     /// Whether an admin deleted the space (the log takes no more entries).
     pub fn deleted(&self) -> bool {
         self.deleted
+    }
+
+    /// Whether `account` held a role `roles` accepts, as a member, at some point of the log from the start of
+    /// `epoch` on (epoch 0 starts at the genesis entry), under that identity or one it moved to (`Repin`).
+    ///
+    /// This is how members' devices bound a sealed change's author (design §7.3): a server that took the change
+    /// while its author could write did so in that epoch or a later one, so this never refuses valid history. An
+    /// account that lost the role (removed, left, or given another role) holds it only in the epochs up to the
+    /// next `Rotate`, which is why a removal or a demotion comes with one.
+    pub fn held_since(&self, account: &SignPublic, epoch: u32, roles: impl Fn(u16) -> bool) -> bool {
+        let mut who = account.0;
+        // Each step follows one recorded move; a chain can't be longer than the moves there are.
+        for _ in 0..=self.moved.len() {
+            if self.held.range((who, 0)..=(who, u16::MAX)).any(|((_, role), held)| *held >= epoch && roles(*role)) {
+                return true;
+            }
+            match self.moved.get(&who) {
+                Some(next) => who = next.0,
+                None => break,
+            }
+        }
+        false
     }
 
     /// Who started `epoch` with a `Rotate` (`None` for epoch 0, or an epoch the log hasn't reached).
@@ -802,6 +854,51 @@ mod tests {
     }
 
     #[test]
+    fn write_rights_hold_from_an_epoch_on_and_end_with_the_next_rotation() {
+        let space = SpaceId::new_v7(1);
+        let [alice, bob, rita, wes] = std::array::from_fn(|_| AccountKeys::generate().unwrap());
+        let (b, r, w) = (bob.identity_public(), rita.identity_public(), wes.identity_public());
+        let writes = |role: u16| matches!(role, ROLE_ADMIN | 2);
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let step = |log: &mut Log, action| {
+            let e = log.sign(&alice, action).unwrap();
+            log.apply(e).unwrap();
+        };
+        step(&mut log, Action::Add { account: b, boxk: bob.box_public(), role: 2 });
+        step(&mut log, Action::Add { account: r, boxk: rita.box_public(), role: 3 });
+        assert!(log.held_since(&alice.identity_public(), 0, writes));
+        assert!(log.held_since(&b, 0, writes));
+        assert!(!log.held_since(&r, 0, writes), "a reader never writes");
+        assert!(log.held_since(&r, 0, |role| role == 3));
+
+        // Epoch 1: Bob is demoted, and the demotion comes with a rotation.
+        step(&mut log, Action::Rotate { epoch: 1 });
+        step(&mut log, Action::SetRole { account: b, role: 3 });
+        step(&mut log, Action::Rotate { epoch: 2 });
+        assert!(log.held_since(&b, 1, writes), "he wrote in epoch 1: its history stays valid");
+        assert!(!log.held_since(&b, 2, writes), "not from the epoch after his demotion on");
+
+        // Wes joins late, in epoch 2: a change he seals under an older epoch's key still counts.
+        step(&mut log, Action::Add { account: w, boxk: wes.box_public(), role: 2 });
+        assert!(log.held_since(&w, 0, writes) && log.held_since(&w, 2, writes));
+
+        // Rita is promoted (no rotation needed), and later removed with one.
+        step(&mut log, Action::SetRole { account: r, role: 2 });
+        assert!(log.held_since(&r, 2, writes));
+        step(&mut log, Action::Remove { account: r });
+        assert!(log.held_since(&r, 2, writes), "removed, but the epoch she wrote in hasn't ended");
+        step(&mut log, Action::Rotate { epoch: 5 });
+        assert!(log.held_since(&r, 2, writes) && !log.held_since(&r, 3, writes) && !log.held_since(&r, 5, writes));
+        assert!(log.held_since(&w, 5, writes) && !log.held_since(&w, 6, writes));
+
+        // Replaying the log gives the same answers.
+        let again = Log::replay(space, log.entries().to_vec()).unwrap();
+        for (who, epoch) in [(b, 1), (b, 2), (r, 2), (r, 5), (w, 0), (w, 5)] {
+            assert_eq!(again.held_since(&who, epoch, writes), log.held_since(&who, epoch, writes));
+        }
+    }
+
+    #[test]
     fn an_account_moves_to_its_new_identity_with_its_role() {
         let space = SpaceId::new_v7(1);
         let (alice, bob, carol) =
@@ -850,6 +947,10 @@ mod tests {
         let e = log.sign(&bob3, Action::Rotate { epoch: 1 }).unwrap();
         log.apply(e).unwrap();
         assert!(!log.pending_rotation());
+        // A device certified under the old identity writes on as the account: its role follows the move.
+        let writes = |r: u16| r == 2;
+        assert!(log.held_since(&b, 1, writes) && log.held_since(&b3, 1, writes));
+        assert!(!log.held_since(&b3, 2, writes), "an epoch the log hasn't reached");
         // The old identity can't act any more, nor move again.
         let e = log.sign(&bob, Action::Leave).unwrap();
         assert!(log.clone().apply(e).is_err());

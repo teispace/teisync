@@ -1,5 +1,5 @@
 //! The device keyring's tables (design §7.3): which spaces are private, each space's key cursor, epoch keys,
-//! membership log entries and member devices' signing keys.
+//! membership log entries and member devices' signing keys with the accounts that certified them.
 //!
 //! The store keeps bytes only. Secrets arrive sealed by the caller (under the account's vault key), so the
 //! database never holds an epoch key or a device seed in the clear, and the account root key is never stored.
@@ -20,9 +20,13 @@ pub struct KeyringRows {
     pub epochs: Vec<(SpaceId, u32, Vec<u8>)>,
     /// Membership log entries by space and index.
     pub members: Vec<(SpaceId, u64, Vec<u8>)>,
-    /// Member devices' signing keys by space.
-    pub devices: Vec<(SpaceId, DeviceId, [u8; 32])>,
+    /// Member devices' signing keys by space, with the account identity that certified each.
+    pub devices: Vec<DeviceRow>,
 }
+
+/// A member device as stored: the space, the device, its signing key, and the account identity that certified it
+/// (`None` for a device stored before the account was kept).
+pub type DeviceRow = (SpaceId, DeviceId, [u8; 32], Option<[u8; 32]>);
 
 /// What one applied key event changes, written in one transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,8 +39,8 @@ pub struct KeyringUpdate {
     pub epoch: Option<(u32, Vec<u8>)>,
     /// A membership log entry at its index.
     pub member: Option<(u64, Vec<u8>)>,
-    /// A member device's signing key.
-    pub device: Option<(DeviceId, [u8; 32])>,
+    /// A member device's signing key, and the account identity that certified it.
+    pub device: Option<(DeviceId, [u8; 32], [u8; 32])>,
 }
 
 /// The meta key prefix of a space's key hold, and the first key after every such key.
@@ -76,13 +80,24 @@ impl Store {
             })
             .collect::<Result<_, StoreError>>()?;
         let devices = c
-            .prepare("SELECT space, device, sign FROM _ts_key_device ORDER BY space, device")?
-            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+            .prepare("SELECT space, device, sign, account FROM _ts_key_device ORDER BY space, device")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            })?
             .map(|r| {
-                let (s, d, k) = r?;
+                let (s, d, k, by) = r?;
                 let device = DeviceId::from_slice(&d).ok_or_else(|| StoreError::Corrupt("device id".into()))?;
                 let key = <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))?;
-                Ok((space_of(&s)?, device, key))
+                let account = by
+                    .map(|a| <[u8; 32]>::try_from(a.as_slice()))
+                    .transpose()
+                    .map_err(|_| StoreError::Corrupt("device account".into()))?;
+                Ok((space_of(&s)?, device, key, account))
             })
             .collect::<Result<_, StoreError>>()?;
         Ok(KeyringRows { spaces, epochs, members, devices })
@@ -111,10 +126,10 @@ impl Store {
                 params![s, *i as i64, e],
             )?;
         }
-        if let Some((d, k)) = &u.device {
+        if let Some((d, k, a)) = &u.device {
             tx.exec(
-                "INSERT OR REPLACE INTO _ts_key_device (space, device, sign) VALUES (?1, ?2, ?3)",
-                params![s, d.as_bytes(), &k[..]],
+                "INSERT OR REPLACE INTO _ts_key_device (space, device, sign, account) VALUES (?1, ?2, ?3, ?4)",
+                params![s, d.as_bytes(), &k[..], &a[..]],
             )?;
         }
         tx.commit()?;
@@ -224,7 +239,7 @@ mod tests {
             cursor: Some(Seq(3)),
             epoch: Some((1, vec![1])),
             member: Some((0, vec![2])),
-            device: Some((d, [3; 32])),
+            device: Some((d, [3; 32], [4; 32])),
         };
         store.keyring_update(s, &u).unwrap();
         store.keyring_update(s, &KeyringUpdate { cursor: Some(Seq(2)), ..KeyringUpdate::default() }).unwrap();
@@ -232,7 +247,10 @@ mod tests {
         assert_eq!(rows.spaces, vec![(s, true, Seq(3))], "private stays, the cursor never goes back");
         assert_eq!(rows.epochs, vec![(s, 1, vec![1])]);
         assert_eq!(rows.members, vec![(s, 0, vec![2])]);
-        assert_eq!(rows.devices, vec![(s, d, [3; 32])]);
+        assert_eq!(rows.devices, vec![(s, d, [3; 32], Some([4; 32]))]);
+        // A device stored before the account was kept reads back without one.
+        store.conn.exec("UPDATE _ts_key_device SET account = NULL", []).unwrap();
+        assert_eq!(store.keyring_rows().unwrap().devices, vec![(s, d, [3; 32], None)]);
         assert_eq!(store.key_cursor(s).unwrap(), Seq(3));
         assert_eq!(store.key_cursor(SpaceId::new_v7(2)).unwrap(), Seq::ZERO);
         store.keyring_unmark_private(s).unwrap();

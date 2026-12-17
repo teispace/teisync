@@ -295,7 +295,7 @@ async fn the_server_takes_leaves_role_changes_and_deletes_only_as_the_log_allows
     assert_eq!(refused(server.post_keys(tenant, alice.account, space, vec![dup]).await), ErrorKind::Conflict);
 
     // Alice hands the admin role to Carol; the server mirrors it.
-    let hand = ra.set_role_events(space, carol.keys.identity_public(), ROLE_ADMIN).unwrap();
+    let hand = ra.set_role_events(space, carol.keys.identity_public(), ROLE_ADMIN, &[1, 2]).unwrap();
     post_and_apply(&server, tenant, &alice, space, &mut all, hand).await;
     let m = server.store().membership(tenant, space, carol.account).await.unwrap().unwrap();
     assert_eq!((m.role, m.state), (ROLE_ADMIN, MemberState::Active));

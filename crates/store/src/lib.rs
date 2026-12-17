@@ -34,7 +34,7 @@ pub use cipher::StoreKey;
 pub use error::StoreError;
 pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
 pub use franking::Franked;
-pub use keys::{KeyringRows, KeyringUpdate};
+pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;

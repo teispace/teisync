@@ -1052,6 +1052,14 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err((ErrorKind::Forbidden, "not a member of this space".into()));
         }
+        // In a private space members' devices refuse a change whose author's role doesn't write the space kind
+        // (design §7.3): take only what they will open.
+        if info.mode == SpaceMode::Private
+            && let (Some(schema), Some(m)) = (&self.schema, member)
+            && !schema.write_roles(&info.kind).contains(&m.role)
+        {
+            return Err((ErrorKind::Forbidden, "this role can't write here".into()));
+        }
         self.access.can_write(info, member, e)?;
         match (info.mode, e) {
             (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s).map(|()| None),

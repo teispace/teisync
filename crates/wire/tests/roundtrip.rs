@@ -255,7 +255,7 @@ fn sealed_changes_survive_the_wire_and_open() {
     let got = to_client(&mut c, &mut s, down.clone());
     assert_eq!(got, down);
     let Incoming::Changes { changes, .. } = got else { panic!() };
-    assert_eq!(open(space, &changes[0].1, &keys).unwrap(), cs);
+    assert_eq!(open(space, &changes[0].1, &keys, &[1, 2]).unwrap(), cs);
 
     // The quarantine's bytes read back too.
     assert_eq!(Envelope::from_bytes(&sealed.to_bytes().unwrap()).unwrap(), sealed);
@@ -263,11 +263,11 @@ fn sealed_changes_survive_the_wire_and_open() {
     // Tampered, wrong space mode, or no key: refused.
     let mut bad = inner.clone();
     bad.ciphertext[3] ^= 1;
-    assert!(matches!(open(space, &Envelope::Sealed(bad), &keys), Err(SealError::Crypto(_))));
-    assert!(matches!(open(space, &sealed, &NoKeys), Err(SealError::Mismatch(_))));
-    assert!(matches!(open(space, &Envelope::Plain(cs.clone()), &keys), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Sealed(bad), &keys, &[1, 2]), Err(SealError::Crypto(_))));
+    assert!(matches!(open(space, &sealed, &NoKeys, &[1, 2]), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Plain(cs.clone()), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
     let stranger = keyring(space, DeviceId::new_random());
-    assert!(matches!(open(space, &sealed, &stranger), Err(SealError::NoKey(_))));
+    assert!(matches!(open(space, &sealed, &stranger, &[1, 2]), Err(SealError::NoKey(_))));
     // Plain spaces stay plain.
     assert_eq!(seal(cs.clone(), &NoKeys, &schema).unwrap(), Envelope::Plain(cs));
 }
@@ -294,7 +294,7 @@ fn sealed_series_changes_show_their_index_and_must_not_lie() {
     // The server sees the series and the chunk number, and nothing else of the body.
     let index = sealed.series_index().unwrap();
     assert_eq!(index.chunk, Some((SeriesKey { coll, parent }, 7)));
-    assert_eq!(open(space, &sealed, &keys).unwrap(), cs);
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
     // A plain change tells the same from its ops.
     assert_eq!(Envelope::Plain(cs.clone()).series_index().unwrap(), index);
     // A change with no series says nothing in its header.
@@ -316,7 +316,7 @@ fn sealed_series_changes_show_their_index_and_must_not_lie() {
         body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
     };
     let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
-    assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Sealed(forged), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
 }
 
 #[test]
@@ -349,7 +349,7 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
     let Envelope::Sealed(inner) = &sealed else { panic!("a private space seals") };
     let slot = Franking { record: rec, commitment }.to_bytes().to_vec();
     assert_eq!(inner.header.ext.get(&teisync_proto::EXT_FRANKING), Some(&slot));
-    assert_eq!(open(space, &sealed, &keys).unwrap(), cs);
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
     assert_eq!(teisync_client::franking_of(&cs, &schema), Some(Franking { record: rec, commitment }));
 
     // The server's stamp travels down beside the signed change, which still verifies and opens.
@@ -361,7 +361,7 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
     assert_eq!(got, down);
     let f = teisync_client::franked(&stamped).unwrap();
     assert_eq!((f.record, f.commitment, f.tag), (rec, commitment, [3; 32]));
-    assert_eq!(open(space, &stamped, &keys).unwrap(), cs);
+    assert_eq!(open(space, &stamped, &keys, &[1, 2]).unwrap(), cs);
     assert_eq!(teisync_client::franked(&sealed), None, "no tag, nothing franked");
 
     // A header whose franking the body doesn't write is caught by every member that opens it.
@@ -378,6 +378,6 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
             body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
         };
         let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
-        assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
+        assert!(matches!(open(space, &Envelope::Sealed(forged), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
     }
 }

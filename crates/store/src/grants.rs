@@ -1,7 +1,8 @@
 //! The spaces the account belongs to, as of the last handshake: readable offline.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{AccountId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
+use teisync_schema::DEFAULT_WRITE_ROLES;
 
 use crate::sql::Cached;
 use crate::store::{meta, set_meta};
@@ -71,5 +72,47 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind
+    /// the last handshake listed; the schema's default until a handshake lists the space.
+    pub fn write_roles(&self, space: SpaceId) -> Result<Vec<u16>, StoreError> {
+        let kind: Option<String> = self
+            .conn
+            .row("SELECT kind FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+            .optional()?;
+        Ok(kind.map_or(DEFAULT_WRITE_ROLES, |k| self.schema.write_roles(&k)).to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::sync::Arc;
+
+    use teisync_foundation::SystemClock;
+    use teisync_schema::Schema;
+
+    use super::*;
+
+    #[test]
+    fn a_space_writes_with_the_roles_its_kind_declares() {
+        let schema = Schema::from_toml("version = 1\n[spaces.workshop]\nwrite_roles = [1, 4]").unwrap();
+        let mut store = Store::open_in_memory(Arc::new(schema), Arc::new(SystemClock)).unwrap();
+        let (workshop, notes, unknown) = (SpaceId::new_v7(1), SpaceId::new_v7(2), SpaceId::new_v7(3));
+        let grant = |space, kind: &str| SpaceGrant {
+            space,
+            kind: kind.into(),
+            mode: SpaceMode::Private,
+            status: SpaceStatus::Active,
+            role: 2,
+            parent: None,
+        };
+        store
+            .set_grants(AccountId::from_bytes([1; 16]), &[grant(workshop, "workshop"), grant(notes, "notes")])
+            .unwrap();
+        assert_eq!(store.write_roles(workshop).unwrap(), [1, 4]);
+        assert_eq!(store.write_roles(notes).unwrap(), [1, 2]);
+        assert_eq!(store.write_roles(unknown).unwrap(), [1, 2], "not listed yet: the default");
     }
 }

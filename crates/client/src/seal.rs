@@ -131,6 +131,11 @@ pub enum SealError {
     /// disagrees with its signed header.
     #[error("{0}")]
     Mismatch(&'static str),
+    /// The writer's account held no role that writes the space in the change's epoch or later, by this device's
+    /// copy of the membership log (a reader, or a member removed or demoted before that epoch). It may open once
+    /// the log catches up.
+    #[error("the writer's account can't write in this epoch")]
+    NotWriter,
 }
 
 /// The keys a device holds, per space. The host fills it from its key store and the membership log
@@ -146,6 +151,10 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn device_keys(&self) -> Option<Arc<DeviceKeys>>;
     /// A member device's signing key in `space` (from its certificate).
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic>;
+    /// Whether the account that certified `device` could write `space` under `epoch`: it held one of
+    /// `write_roles` at some point of the space's membership log from that epoch's start on (design §7.3).
+    /// Keyrings that keep no membership log answer true; a wrapper must pass it on.
+    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool;
     /// The last key seq applied in `space`, for keyrings fed by the server's key events (design §7.3); `None`
     /// (the default) when this keyring takes no key events, and the engine ignores them.
     fn key_cursor(&self, _space: SpaceId) -> Option<Seq> {
@@ -182,6 +191,9 @@ impl Keyring for NoKeys {
     }
     fn device_public(&self, _: SpaceId, _: DeviceId) -> Option<SignPublic> {
         None
+    }
+    fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &[u16]) -> bool {
+        true
     }
 }
 
@@ -254,6 +266,10 @@ impl Keyring for MemoryKeyring {
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic> {
         self.read(|k| k.devices.get(&(space, device)).copied())
     }
+    /// Keeps no membership log: every device it knows writes.
+    fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &[u16]) -> bool {
+        true
+    }
 }
 
 /// The envelope a change set travels in: sealed with the space's current epoch key when the space is private.
@@ -288,8 +304,10 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
 }
 
 /// The change set in an envelope that arrived in `space`. Refuses plain changes in private spaces, sealed ones
-/// elsewhere, and bodies that disagree with their signed header.
-pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring) -> Result<ChangeSet, SealError> {
+/// elsewhere, bodies that disagree with their signed header, and sealed changes whose writer's account held none
+/// of `write_roles` (the space kind's, [`Store::write_roles`]) in the change's epoch or later
+/// ([`Keyring::may_write`]).
+pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring, write_roles: &[u16]) -> Result<ChangeSet, SealError> {
     let s = match env {
         Envelope::Plain(_) if keys.is_private(space) => {
             return Err(SealError::Mismatch("a plain change in a private space"));
@@ -306,8 +324,12 @@ pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring) -> Result<Change
     }
     let key = keys.epoch(space, h.epoch).ok_or(SealError::NoKey("epoch key"))?;
     let author = keys.device_public(space, h.device).ok_or(SealError::NoKey("writer's public key"))?;
-    let cs =
-        ChangeSet::try_from(pb::ChangeSetMsg::decode(s.open(&key, &author)?.as_slice()).map_err(ProtoError::from)?)?;
+    let body = s.open(&key, &author)?;
+    // The header is the device's signed word now: its account must have been able to write in that epoch or later.
+    if !keys.may_write(space, h.device, h.epoch, write_roles) {
+        return Err(SealError::NotWriter);
+    }
+    let cs = ChangeSet::try_from(pb::ChangeSetMsg::decode(body.as_slice()).map_err(ProtoError::from)?)?;
     if (cs.change_id, cs.space_id, cs.device_id, cs.device_seq.0, cs.hlc)
         != (h.change_id, h.space, h.device, h.device_seq, h.hlc)
     {

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
-use crate::rules::{SpaceKind, Stream, SyncMode};
+use crate::rules::{DEFAULT_WRITE_ROLES, SpaceKind, Stream, SyncMode};
 
 /// A whole app schema.
 #[derive(Clone, PartialEq, Debug)]
@@ -49,6 +49,12 @@ impl Schema {
     /// How spaces of `kind` sync.
     pub fn sync_mode(&self, kind: &str) -> SyncMode {
         self.spaces.get(kind).map_or(SyncMode::Full, |k| k.sync)
+    }
+
+    /// The member roles that may write spaces of `kind`, sorted ([`DEFAULT_WRITE_ROLES`] when the kind isn't
+    /// declared or doesn't say).
+    pub fn write_roles(&self, kind: &str) -> &[u16] {
+        self.spaces.get(kind).map_or(DEFAULT_WRITE_ROLES, |k| k.write_roles.as_slice())
     }
 
     /// The streams that read collection `coll`.

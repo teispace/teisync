@@ -628,7 +628,9 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let (opened, held, franked) = self.open_run(space, changes.into_iter().filter(|(s, _)| *s > have));
+                    let writers = store.write_roles(space)?;
+                    let (opened, held, franked) =
+                        self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
                     store.apply_remote_quarantining(space, &opened, &held)?;
                     store.put_franking(space, &franked)?;
                     self.pulling.remove(&space);
@@ -667,6 +669,7 @@ impl SyncEngine {
     fn open_run(
         &self,
         space: SpaceId,
+        write_roles: &[u16],
         changes: impl Iterator<Item = (Seq, Envelope)>,
     ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
         let keys = self.keyring.as_ref();
@@ -675,7 +678,7 @@ impl SyncEngine {
         for (seq, env) in changes {
             let res = match env {
                 Envelope::Plain(cs) if !private => Ok((cs, None)),
-                env => open(space, &env, keys).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
+                env => open(space, &env, keys, write_roles).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
             };
             match res {
                 Ok((cs, f)) => {
@@ -698,9 +701,14 @@ impl SyncEngine {
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
         type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
         let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
+        let mut writers: BTreeMap<SpaceId, Vec<u16>> = BTreeMap::new();
         for q in store.quarantined()? {
+            let roles = match writers.entry(q.space) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(store.write_roles(q.space)?),
+            };
             if let Ok(env) = Envelope::from_bytes(&q.body)
-                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref())
+                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), roles.as_slice())
             {
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));

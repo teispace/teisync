@@ -83,13 +83,27 @@ const ENGINE_DDL: &[&str] = &[
      PRIMARY KEY (space, epoch)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_key_member (space BLOB NOT NULL, idx INTEGER NOT NULL, entry BLOB NOT NULL, \
      PRIMARY KEY (space, idx)) WITHOUT ROWID",
+    // A member device's signing key and the account that certified it (NULL: stored before it was kept).
     "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
-     PRIMARY KEY (space, device)) WITHOUT ROWID",
+     account BLOB, PRIMARY KEY (space, device)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
      tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
 ];
 
-/// Prepares a connection: pragmas, engine tables, collection tables, and columns a newer schema added.
+/// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets
+/// them when it opens; rows it holds read NULL there.
+const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[("_ts_key_device", "account", "BLOB")];
+
+/// The columns `table` has.
+fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
+    Ok(conn
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Prepares a connection: pragmas, engine tables (with the columns added since), collection tables, and columns a
+/// newer schema added.
 pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; \
@@ -99,15 +113,17 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
     for s in ENGINE_DDL {
         tx.execute(s, [])?;
     }
+    for (table, column, ty) in ENGINE_COLUMNS {
+        if !columns(&tx, table)?.iter().any(|c| c == column) {
+            tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+        }
+    }
     for s in sqlite::schema_ddl(schema) {
         tx.execute(&s, [])?;
     }
     for c in schema.collections.values().filter(|c| c.kind == CollectionKind::Table) {
         let table = sqlite::table_name(c);
-        let existing: Vec<String> = tx
-            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
+        let existing = columns(&tx, &table)?;
         for f in c.live_fields() {
             if !existing.iter().any(|e| e == &f.name) {
                 tx.execute(
@@ -123,4 +139,29 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_database_made_before_gets_the_added_columns_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
+             PRIMARY KEY (space, device)) WITHOUT ROWID",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO _ts_key_device (space, device, sign) VALUES (x'01', x'02', x'03')", []).unwrap();
+        let schema = Schema::from_toml("version = 1").unwrap();
+        prepare(&conn, &schema).unwrap();
+        prepare(&conn, &schema).unwrap();
+        assert!(columns(&conn, "_ts_key_device").unwrap().iter().any(|c| c == "account"));
+        let account: Option<Vec<u8>> = conn.query_row("SELECT account FROM _ts_key_device", [], |r| r.get(0)).unwrap();
+        assert_eq!(account, None, "the old row stays, with no account");
+    }
 }
