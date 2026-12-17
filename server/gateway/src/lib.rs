@@ -639,7 +639,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
-                    Some(signal::Signal::DeviceRemoved(_) | signal::Signal::AccountErased(_)) | None => true,
+                    // Another device of the account was removed: reconnecting has this device check the account's
+                    // devices and move its keys on if the removed one still holds them (design §7.3).
+                    Some(signal::Signal::DeviceRemoved(_)) => {
+                        conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await
+                    }
+                    Some(signal::Signal::AccountErased(_)) | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
