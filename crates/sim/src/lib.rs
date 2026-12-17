@@ -29,6 +29,9 @@
 //! - **sync rules:** in the space that syncs by rules, each device holds exactly the tasks its stream selects for its
 //!   account (no more: nothing it may not read, nothing that left; no less), each in the server's state, and its
 //!   position has reached the space's head;
+//! - **visibility** (design §6.3.2): readers with different roles hold exactly the orders they may see there, the
+//!   ones whose buyer is their account as orders are handed between accounts, each cut to the fields their role
+//!   sees (the admin gets the margin, the writer never does);
 //! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine;
 //! - **revocation:** when the run revokes one of the first account's devices, the account moves to a new box key
 //!   and the private space to a new epoch; every other device opens it, and the revoked device, even fed the
@@ -75,6 +78,14 @@ owner  = { tag = 1, type = "uuid" }
 status = { tag = 2, type = "text" }
 title  = { tag = 3, type = "text" }
 
+[collections.order]
+id = 4
+visibility = "subject:buyer"
+[collections.order.fields]
+buyer  = { tag = 1, type = "uuid" }
+total  = { tag = 2, type = "i64" }
+margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
+
 [spaces.board]
 sync = "rules"
 
@@ -88,6 +99,9 @@ by = { owner = "account" }
 /// The stream every device subscribes to in the space that syncs by rules.
 const STREAM: &str = "my_open";
 const TASK: CollectionId = CollectionId(3);
+/// The visibility stream every device subscribes to: the board's orders it may see.
+const VISIBLE: &str = "@visible/order";
+const ORDER: CollectionId = CollectionId(4);
 
 /// Marks plaintext written into the private space; the server must never hold it.
 const SECRET: &str = "SECRET-";
@@ -173,6 +187,8 @@ pub struct Report {
     pub board_writes: u64,
     /// Board tasks the devices held at the end (each held only what its stream selects).
     pub board_held: u64,
+    /// Board orders the devices held at the end (each only those it may see, cut to its role's fields).
+    pub orders_held: u64,
     /// Changes in the server's logs at the end.
     pub logged: u64,
     /// Frames sent either way.
@@ -480,10 +496,16 @@ impl Sim {
                 mode: SpaceMode::Readable,
                 parent: None,
                 created_ms: 1,
+                // Readers with different visibility: the first account administers the board, the other writes.
                 members: self
                     .accounts
                     .iter()
-                    .map(|(a, _)| Member { account: *a, role: ROLE_WRITER, state: MemberState::Active })
+                    .enumerate()
+                    .map(|(n, (a, _))| Member {
+                        account: *a,
+                        role: if n == 0 { ROLE_ADMIN } else { ROLE_WRITER },
+                        state: MemberState::Active,
+                    })
                     .collect(),
             };
             self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create board"))?;
@@ -547,6 +569,7 @@ impl Sim {
         let engine = SyncEngine::new(jitter).with_keyring(ring.clone());
         // Every device reads its account's open tasks (the same subscription again after a restart).
         store.subscribe(STREAM, &BTreeMap::new()).map_err(err("subscribe"))?;
+        store.subscribe(VISIBLE, &BTreeMap::new()).map_err(err("subscribe"))?;
         let id = store.device_id();
         Ok(Device {
             account,
@@ -875,7 +898,7 @@ impl Sim {
                 }
             }
             ClientFrame::Msg(Outgoing::Subscribe { id: sub, stream, params, positions, .. })
-                if self.schema.streams.contains_key(&stream) =>
+                if self.schema.streams.contains_key(&stream) || self.schema.visible(&stream).is_some() =>
             {
                 // A sync-rule subscription, answered and followed as the gateway does.
                 let Some(session) = c.session.clone() else { return Ok(()) };
@@ -1178,6 +1201,9 @@ impl Sim {
     /// One random transaction on the board's tasks: tasks are created, opened and closed, handed between the two
     /// accounts, deleted and restored, so they move in and out of each account's bucket.
     fn write_task(&mut self, i: usize) -> R<()> {
+        if self.rng.chance(0.4) {
+            return self.write_order(i);
+        }
         let board = self.board;
         let n = 1 + self.rng.below(2);
         let ops: Vec<u64> = (0..n).map(|_| self.rng.next_u64()).collect();
@@ -1206,6 +1232,41 @@ impl Sim {
                 Ok(())
             })
             .map_err(err("task write"))?;
+        if let Some(c) = change {
+            d.committed.insert(c);
+            self.report.writes += 1;
+            self.report.board_writes += 1;
+            self.event(i, Event::LocalWrite(board))?;
+        }
+        Ok(())
+    }
+
+    /// One random transaction on the board's orders: created for either account, handed between them, their
+    /// margin (admins only) changed, deleted and restored, so they move between the accounts' visibility buckets.
+    fn write_order(&mut self, i: usize) -> R<()> {
+        let board = self.board;
+        let r = self.rng.next_u64();
+        let buyers: Vec<AccountId> = self.accounts.iter().map(|(a, _)| *a).collect();
+        let d = &mut self.devs[i];
+        let ((), change) = d
+            .store
+            .write(board, |w| {
+                let rec = RecordId::derived(board, ORDER, &[(r % 6) as u8]);
+                let buyer = Value::Uuid(*buyers[((r >> 8) % 2) as usize].as_bytes());
+                let n = ((r >> 12) % 1000) as i64;
+                match (r >> 4) % 5 {
+                    0 => w.create_with_id(
+                        "order",
+                        rec,
+                        [("buyer", buyer), ("total", n.into()), ("margin", (n / 4).into())],
+                    ),
+                    1 => w.set("order", rec, "buyer", buyer),
+                    2 => w.set("order", rec, "margin", n),
+                    3 => w.delete("order", rec),
+                    _ => w.restore("order", rec),
+                }
+            })
+            .map_err(err("order write"))?;
         if let Some(c) = change {
             d.committed.insert(c);
             self.report.writes += 1;
@@ -1394,12 +1455,16 @@ impl Sim {
         // The board: each device holds what its stream selects. (Its position need not reach the head: writes to
         // other buckets never poke it.)
         let tasks = self.server_tasks()?;
+        let orders = self.server_orders()?;
         for i in 0..self.devs.len() {
             // A revoked device stopped syncing.
             if Some(i) == self.revocation.device {
                 continue;
             }
             if held_tasks(&self.devs[i].store, self.board)? != self.board_want(&tasks, i)? {
+                return Ok(false);
+            }
+            if held_rows(&self.devs[i].store, self.board, "c_order")? != self.orders_want(&orders, i)? {
                 return Ok(false);
             }
         }
@@ -1414,6 +1479,18 @@ impl Sim {
             let q = d.store.quarantined().map_or(0, |q| q.len());
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
+            let orders = match self
+                .server_orders()
+                .and_then(|o| Ok((held_rows(&d.store, self.board, "c_order")?, self.orders_want(&o, i)?)))
+            {
+                Ok((have, want)) => format!(
+                    "orders {} extra, {} missing, {} stale",
+                    have.keys().filter(|k| !want.contains_key(*k)).count(),
+                    want.keys().filter(|k| !have.contains_key(*k)).count(),
+                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                ),
+                Err(e) => e,
+            };
             let board = match self
                 .server_tasks()
                 .and_then(|t| Ok((held_tasks(&d.store, self.board)?, self.board_want(&t, i)?)))
@@ -1427,7 +1504,7 @@ impl Sim {
                 Err(e) => e,
             };
             out.push(format!(
-                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}",
+                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}, {orders}",
                 d.engine.status(),
                 d.conn,
                 d.ring.unannounced().len()
@@ -1534,6 +1611,7 @@ impl Sim {
             }
         }
         self.report.board_held = held;
+        self.check_orders()?;
         // The private space: every device that holds its key agrees.
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
@@ -1643,6 +1721,67 @@ impl Sim {
             .collect()
     }
 
+    /// Visibility: each device holds exactly the orders its account buys, cut to its role's fields; nothing
+    /// another reader may see reached it.
+    fn check_orders(&mut self) -> R<()> {
+        let orders = self.server_orders()?;
+        let mut held = 0;
+        for (i, d) in self.devs.iter().enumerate() {
+            if Some(i) == self.revocation.device {
+                continue;
+            }
+            let want = self.orders_want(&orders, i)?;
+            let have = held_rows(&d.store, self.board, "c_order")?;
+            held += have.len() as u64;
+            if have != want {
+                return Err(format!(
+                    "dev{i}: the board's orders differ from what it may see: {} extra, {} missing, {} stale",
+                    have.keys().filter(|k| !want.contains_key(*k)).count(),
+                    want.keys().filter(|k| !have.contains_key(*k)).count(),
+                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                ));
+            }
+        }
+        self.report.orders_held = held;
+        Ok(())
+    }
+
+    /// The orders device `i` may see, as its role and account see them (live ones: a deleted order leaves).
+    fn orders_want(&self, orders: &BTreeMap<Vec<u8>, Record>, i: usize) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let account = self.devs[i].account;
+        let reader = teisync_schema::Reader {
+            role: if account == 0 { ROLE_ADMIN } else { ROLE_WRITER },
+            account: self.accounts[account].0,
+        };
+        let coll = self.schema.by_id(ORDER).ok_or("no order collection")?;
+        let mut out = BTreeMap::new();
+        for (id, r) in orders {
+            if r.is_deleted() || r.created.is_none() {
+                continue;
+            }
+            if let Some(seen) = coll.view(reader, r.clone()) {
+                out.insert(id.clone(), postcard::to_stdvec(&seen).map_err(err("encode"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The board's orders as the server materialised them.
+    fn server_orders(&self) -> R<BTreeMap<Vec<u8>, Record>> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        let page = self
+            .rt
+            .block_on(server.store().snapshot_page(self.tenant, self.board, ORDER, None, 10_000))
+            .map_err(err("snapshot"))?;
+        page.records
+            .into_iter()
+            .map(|r| {
+                let rec: Record = postcard::from_bytes(&r.body).map_err(err("server order"))?;
+                Ok((rec.id.as_bytes().to_vec(), rec))
+            })
+            .collect()
+    }
+
     /// The board's tasks as the server materialised them.
     fn server_tasks(&self) -> R<BTreeMap<Vec<u8>, Record>> {
         let server = self.server.as_ref().ok_or("no server")?;
@@ -1729,8 +1868,13 @@ fn records(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
 
 /// The board's tasks a device holds (as merge state by id), deleted ones included.
 fn held_tasks(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+    held_rows(store, space, "c_task")
+}
+
+/// The records of one table a device holds in a space, by id, each as its merge state.
+fn held_rows(store: &Store, space: SpaceId, table: &str) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
     let sp = Value::Bytes(space.as_bytes().to_vec());
-    let rows = store.query("SELECT id, _meta FROM c_task WHERE _space = ?1", &[sp]).map_err(err("query"))?;
+    let rows = store.query(&format!("SELECT id, _meta FROM {table} WHERE _space = ?1"), &[sp]).map_err(err("query"))?;
     rows.into_iter()
         .map(|r| match (r.first(), r.get(1)) {
             (Some(Value::Bytes(id)), Some(Value::Bytes(meta))) => {
