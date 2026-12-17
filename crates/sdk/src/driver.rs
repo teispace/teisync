@@ -115,6 +115,8 @@ impl Driver {
                     Some(Cmd::Subscribed(id)) => Some(Event::Subscribed(id)),
                     Some(Cmd::Unsubscribed(id)) => Some(Event::Unsubscribed(id)),
                     Some(Cmd::KeysChanged) => Some(Event::KeysChanged),
+                    Some(Cmd::Watch(space, channel)) => Some(Event::Watch { space, channel }),
+                    Some(Cmd::Unwatch(space, channel)) => Some(Event::Unwatch { space, channel }),
                     Some(Cmd::Token(t)) => { self.codec.auth_token = t; None }
                 },
                 frame = recv(&mut self.link) => {
@@ -207,6 +209,7 @@ impl Driver {
                         self.presence.note(&e, now);
                         let _ = self.ephemeral.send(e);
                     }
+                    Action::Watchers { space, channel, watchers } => self.presence.told(space, channel, watchers),
                     // `ConnectAfter`: the engine's next deadline carries the reconnect (see `next_wake`).
                     _ => {}
                 }

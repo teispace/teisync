@@ -151,6 +151,60 @@ public  final class EphemeralPublished extends
     bitField0_ = (bitField0_ & ~0x00000001);
   }
 
+  public static final int WATCHERS_FIELD_NUMBER = 3;
+  private int watchers_;
+  /**
+   * <pre>
+   * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+   * nobody does.
+   * </pre>
+   *
+   * <code>optional uint32 watchers = 3;</code>
+   * @return Whether the watchers field is set.
+   */
+  @java.lang.Override
+  public boolean hasWatchers() {
+    return ((bitField0_ & 0x00000002) != 0);
+  }
+  /**
+   * <pre>
+   * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+   * nobody does.
+   * </pre>
+   *
+   * <code>optional uint32 watchers = 3;</code>
+   * @return The watchers.
+   */
+  @java.lang.Override
+  public int getWatchers() {
+    return watchers_;
+  }
+  /**
+   * <pre>
+   * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+   * nobody does.
+   * </pre>
+   *
+   * <code>optional uint32 watchers = 3;</code>
+   * @param value The watchers to set.
+   */
+  private void setWatchers(int value) {
+    bitField0_ |= 0x00000002;
+    watchers_ = value;
+  }
+  /**
+   * <pre>
+   * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+   * nobody does.
+   * </pre>
+   *
+   * <code>optional uint32 watchers = 3;</code>
+   */
+  private void clearWatchers() {
+    bitField0_ = (bitField0_ & ~0x00000002);
+    watchers_ = 0;
+  }
+
   public static com.teispace.teisync.proto.client.v1.EphemeralPublished parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -390,6 +444,62 @@ public  final class EphemeralPublished extends
       return this;
     }
 
+    /**
+     * <pre>
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * </pre>
+     *
+     * <code>optional uint32 watchers = 3;</code>
+     * @return Whether the watchers field is set.
+     */
+    @java.lang.Override
+    public boolean hasWatchers() {
+      return instance.hasWatchers();
+    }
+    /**
+     * <pre>
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * </pre>
+     *
+     * <code>optional uint32 watchers = 3;</code>
+     * @return The watchers.
+     */
+    @java.lang.Override
+    public int getWatchers() {
+      return instance.getWatchers();
+    }
+    /**
+     * <pre>
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * </pre>
+     *
+     * <code>optional uint32 watchers = 3;</code>
+     * @param value The watchers to set.
+     * @return This builder for chaining.
+     */
+    public Builder setWatchers(int value) {
+      copyOnWrite();
+      instance.setWatchers(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+     * nobody does.
+     * </pre>
+     *
+     * <code>optional uint32 watchers = 3;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearWatchers() {
+      copyOnWrite();
+      instance.clearWatchers();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.EphemeralPublished)
   }
   @java.lang.Override
@@ -409,10 +519,11 @@ public  final class EphemeralPublished extends
             "bitField0_",
             "delivery_",
             "error_",
+            "watchers_",
           };
           java.lang.String info =
-              "\u0000\u0002\u0000\u0001\u0001\u0002\u0002\u0000\u0000\u0000\u0001\f\u0002\u1009" +
-              "\u0000";
+              "\u0000\u0003\u0000\u0001\u0001\u0003\u0003\u0000\u0000\u0000\u0001\f\u0002\u1009" +
+              "\u0000\u0003\u100b\u0001";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

@@ -27,7 +27,8 @@ public typealias AccountCard = Teisync_Client_V1_AccountCardReply
 public typealias Ephemeral = Teisync_Client_V1_Ephemeral
 /// An ephemeral message (`message`), or `lagged`: the reader fell behind and messages were dropped.
 public typealias EphemeralItem = Teisync_Client_V1_EphemeralItem
-/// What the server did with one message of `sendEphemeralHTTP(_:)`: its `delivery`, and `error` when refused.
+/// What the server did with one message of `sendEphemeralHTTP(_:)`: its `delivery`, `error` when refused, and
+/// `watchers` (with `hasWatchers`): how many other devices watch the channel.
 public typealias EphemeralPublished = Teisync_Client_V1_EphemeralPublished
 /// Sent, superseded by a newer message on the same channel, dropped over the channel's rate, or refused.
 public typealias EphemeralDelivery = Teisync_Client_V1_EphemeralDelivery
@@ -809,6 +810,35 @@ public final class TeisyncClient: @unchecked Sendable {
         }
         let reply: Teisync_Client_V1_SendEphemeralHttpReply = try await call(.sendEphemeralHTTP, req)
         return reply.results
+    }
+
+    /// Watches an ephemeral channel while it is on screen (a map that is open): the devices sending on it learn
+    /// someone watches, through `watchers(space:channel:)` on theirs, and can send more often. Told to the server now
+    /// and on every connection. Each call is ended by one `unwatch(space:channel:)`; the last one stops watching.
+    public func watch(space: Data, channel: String) async throws {
+        var req = Teisync_Client_V1_WatchRequest()
+        req.space = space
+        req.channel = channel
+        let _: Teisync_Client_V1_WatchReply = try await call(.watch, req)
+    }
+
+    /// Ends one `watch(space:channel:)` of the channel.
+    public func unwatch(space: Data, channel: String) async throws {
+        var req = Teisync_Client_V1_UnwatchRequest()
+        req.space = space
+        req.channel = channel
+        let _: Teisync_Client_V1_UnwatchReply = try await call(.unwatch, req)
+    }
+
+    /// How many other devices watch `channel` in `space`, as the server last told this device after it sent there (on
+    /// the connection, or in `sendEphemeralHTTP(_:)`'s answers); nil before that. On the connection a change arrives
+    /// within a few seconds. Lets a phone send its location less often while nobody looks.
+    public func watchers(space: Data, channel: String) async throws -> UInt32? {
+        var req = Teisync_Client_V1_WatchersRequest()
+        req.space = space
+        req.channel = channel
+        let reply: Teisync_Client_V1_WatchersReply = try await call(.watchers, req)
+        return reply.hasWatchers ? reply.watchers : nil
     }
 
     /// Who is present in `space` on `channel` now: each device's latest message that hasn't expired, newest first.

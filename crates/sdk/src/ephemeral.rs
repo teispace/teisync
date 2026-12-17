@@ -53,10 +53,21 @@ type Who = (AccountId, DeviceId);
 
 /// The latest message of each device, per space and channel. A device is keyed with its account, which the server
 /// stamps: a device id is the client's to pick, so another account naming the same one can't replace its presence.
+/// Also how many other devices watch each channel this device sends on, as last told.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Presence(Arc<Mutex<HashMap<Key, HashMap<Who, Ephemeral>>>>);
+pub(crate) struct Presence(Arc<Mutex<HashMap<Key, HashMap<Who, Ephemeral>>>>, Arc<Mutex<HashMap<Key, u32>>>);
 
 impl Presence {
+    /// The server says `n` other devices watch `channel` in `space`.
+    pub(crate) fn told(&self, space: SpaceId, channel: String, n: u32) {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).insert((space, channel), n);
+    }
+
+    /// How many other devices watch `channel` in `space`, as last told; `None` before the first answer.
+    pub(crate) fn watchers(&self, space: SpaceId, channel: &str) -> Option<u32> {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).get(&(space, channel.to_owned())).copied()
+    }
+
     /// Records `e` (a "left" removes the device) and forgets the channel's expired messages, so a channel nobody
     /// reads holds at most one message per device that is still present.
     pub(crate) fn note(&self, e: &Ephemeral, now_ms: u64) {
@@ -70,9 +81,10 @@ impl Presence {
         }
     }
 
-    /// Forgets everyone (the connection is gone, so what we knew is stale).
+    /// Forgets everyone, and the watcher counts (the connection is gone, so what we knew is stale).
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// The devices present in `space` on `channel` at `now_ms`, newest first; expired ones are dropped.
@@ -125,12 +137,72 @@ pub enum Delivery {
 pub struct Published {
     /// What happened to it.
     pub delivery: Delivery,
+    /// How many other devices watch the channel now ([`crate::Client::watch`]), when the server could say (sent and
+    /// dropped messages): send less often while nobody does.
+    pub watchers: Option<u32>,
 }
 
 impl Published {
     /// An answer of `delivery`.
     pub const fn new(delivery: Delivery) -> Self {
-        Self { delivery }
+        Self { delivery, watchers: None }
+    }
+}
+
+/// While held, this device watches an ephemeral channel ([`crate::Client::watch`]); dropping the last one for a
+/// channel stops.
+#[derive(Debug)]
+#[must_use = "the device stops watching when this is dropped"]
+pub struct Watching {
+    pub(crate) key: Key,
+    pub(crate) watches: Watches,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.watches.release(&self.key);
+    }
+}
+
+/// How many [`Watching`] guards each channel has; the engine hears of the first and the last. Holds the
+/// background task's commands weakly, so a guard that outlives the client doesn't keep its connection open.
+#[derive(Debug, Clone)]
+pub(crate) struct Watches {
+    held: Arc<Mutex<HashMap<Key, usize>>>,
+    cmds: tokio::sync::mpsc::WeakUnboundedSender<crate::Cmd>,
+}
+
+impl Watches {
+    pub(crate) fn new(cmds: &tokio::sync::mpsc::UnboundedSender<crate::Cmd>) -> Self {
+        Self { held: Arc::default(), cmds: cmds.downgrade() }
+    }
+
+    fn tell(&self, cmd: crate::Cmd) {
+        if let Some(cmds) = self.cmds.upgrade() {
+            let _ = cmds.send(cmd);
+        }
+    }
+
+    pub(crate) fn hold(&self, space: SpaceId, channel: &str) -> Watching {
+        let key = (space, channel.to_owned());
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = held.entry(key.clone()).or_default();
+        *n += 1;
+        if *n == 1 {
+            self.tell(crate::Cmd::Watch(space, channel.to_owned()));
+        }
+        Watching { key, watches: self.clone() }
+    }
+
+    fn release(&self, key: &Key) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = held.get_mut(key) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(key);
+                self.tell(crate::Cmd::Unwatch(key.0, key.1.clone()));
+            }
+        }
     }
 }
 
@@ -186,7 +258,14 @@ impl Http {
             if results.len() != sent.len() {
                 return Err(crate::Error::Network("the server's answer doesn't match the batch".into()));
             }
-            results.into_iter().map(|r| Published::new(delivery(&r))).collect::<Vec<_>>().into_iter()
+            results
+                .into_iter()
+                .map(|r| Published {
+                    delivery: delivery(&r),
+                    watchers: r.get("watchers").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
         };
         // As many answers as messages sent (checked above), so `Dropped` is never reached.
         Ok(out

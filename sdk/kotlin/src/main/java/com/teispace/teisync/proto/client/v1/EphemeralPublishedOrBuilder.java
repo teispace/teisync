@@ -47,4 +47,25 @@ public interface EphemeralPublishedOrBuilder extends
    * @return The error.
    */
   com.teispace.teisync.proto.client.v1.Error getError();
+
+  /**
+   * <pre>
+   * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+   * nobody does.
+   * </pre>
+   *
+   * <code>optional uint32 watchers = 3;</code>
+   * @return Whether the watchers field is set.
+   */
+  boolean hasWatchers();
+  /**
+   * <pre>
+   * How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+   * nobody does.
+   * </pre>
+   *
+   * <code>optional uint32 watchers = 3;</code>
+   * @return The watchers.
+   */
+  int getWatchers();
 }

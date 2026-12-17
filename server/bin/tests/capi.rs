@@ -384,6 +384,19 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let presence = pb::PresenceRequest { space: shared.clone(), channel: "location".into() };
     let present = bob.ok::<pb::PresenceReply>(Method::Presence, &presence).messages;
     assert_eq!(present, vec![message]);
+    // Bob opens the map: Alice, who shares there, hears that one device watches.
+    let (ch, space) = ("location".to_owned(), shared.clone());
+    let _: pb::WatchReply = bob.ok(Method::Watch, &pb::WatchRequest { space: space.clone(), channel: ch.clone() });
+    eventually("alice hears bob watches", || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: ch.clone() };
+        alice.ok::<pb::WatchersReply>(Method::Watchers, &r).watchers == Some(1)
+    });
+    let _: pb::UnwatchReply =
+        bob.ok(Method::Unwatch, &pb::UnwatchRequest { space: space.clone(), channel: ch.clone() });
+    eventually("and that he stopped", || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: ch.clone() };
+        alice.ok::<pb::WatchersReply>(Method::Watchers, &r).watchers == Some(0)
+    });
     // Over HTTP from the background the server stamps the sending device, so it needs a token bound to one.
     let batch = pb::SendEphemeralHttpRequest { messages: vec![send.clone()] };
     let unbound = alice.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();
@@ -541,7 +554,19 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     // A new device, with no keys yet, asks; the trusted one answers from the QR payload; both show the same code.
     let new = open("carol-new", None);
     let req = pb::LinkRequestRequest { token: token("carol"), url: String::new() };
-    let asked = new.ok::<pb::LinkRequestReply>(Method::LinkRequest, &req);
+    // The trusted devices publish the account's card just after they register, so ask again until it's there.
+    let mut asked = None;
+    eventually("the account's card is published", || {
+        match new.call::<pb::LinkRequestReply>(Method::LinkRequest, &req) {
+            Ok(reply) => {
+                asked = Some(reply);
+                true
+            }
+            Err(e) if e.code() == ErrorCode::NotFound => false,
+            Err(e) => panic!("LinkRequest: {e:?}"),
+        }
+    });
+    let asked = asked.unwrap();
     assert!(asked.payload.starts_with("teisync-link:1:") && asked.expires_ms > 0);
     let listed = c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links;
     assert_eq!(listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec![asked.id.as_str()]);

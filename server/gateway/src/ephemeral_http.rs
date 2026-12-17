@@ -3,8 +3,9 @@
 //!
 //! - `POST /v1/ephemeral` `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"?}]}`: sends a batch of
 //!   at most [`MAX_BATCH`] messages to the members connected to each space, as `Ephemeral` frames stamped with the
-//!   token's device and account. Answers `200 {"results": [{"status", "kind"?, "error"?}]}`, one per message in
-//!   the order sent. `status` is:
+//!   token's device and account. Answers `200 {"results": [{"status", "watchers"?, "kind"?, "error"?}]}`, one per
+//!   message in the order sent; `watchers` (on `sent` and `dropped`) is how many other devices watch the channel
+//!   now, so a phone can post less often while nobody does. `status` is:
 //!   - `sent`: handed to the space's connections;
 //!   - `superseded`: a later message in the batch on the same space and channel was sent or dropped, and only the
 //!     newest goes (this one would arrive stale);
@@ -184,16 +185,22 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
         match gw.server.ephemeral_from(sender, space, &m.channel, payload, m.ttl_ms).await {
             Ok((out, declared)) => {
                 done.insert((space, m.channel.clone()));
+                let watching = crate::ephemeral::watch_topic(p.tenant, space, &m.channel);
                 let key = (p.tenant, p.account, space, m.channel);
-                if gw.ephemeral_rates.allow(key, declared.per_second, gw.clock.now_ms()) {
+                let mut result = if gw.ephemeral_rates.allow(key, declared.per_second, gw.clock.now_ms()) {
                     if let Some(ev) = crate::ephemeral::event(p.tenant, space, out, epoch) {
                         // Lossy by design, as on a socket: a lost message is replaced by the next one or expires.
                         let _ = gw.bus.publish(ev).await;
                     }
-                    results.push(json!({ "status": "sent" }));
+                    json!({ "status": "sent" })
                 } else {
-                    results.push(json!({ "status": "dropped" }));
+                    json!({ "status": "dropped" })
+                };
+                // Left out when the bus can't say: the device keeps its pace until the next answer.
+                if let Ok(n) = gw.bus.watchers(&watching, &device.to_string()).await {
+                    result["watchers"] = n.into();
                 }
+                results.push(result);
             }
             Err(CoreError::Refused(kind, why)) => results.push(refused(kind, &why)),
             Err(e) if e.kind() == ErrorKind::NotFound => results.push(refused(ErrorKind::NotFound, "no such space")),

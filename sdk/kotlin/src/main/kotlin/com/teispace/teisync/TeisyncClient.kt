@@ -42,6 +42,7 @@ import com.teispace.teisync.proto.client.v1.OpenReply
 import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.SendEphemeralHttpReply
+import com.teispace.teisync.proto.client.v1.WatchersReply
 import com.teispace.teisync.proto.client.v1.PrivateStateReply
 import com.teispace.teisync.proto.client.v1.ExportSpaceReply
 import com.teispace.teisync.proto.client.v1.ImportSpaceReply
@@ -145,6 +146,9 @@ import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
+import com.teispace.teisync.proto.client.v1.unwatchRequest
+import com.teispace.teisync.proto.client.v1.watchRequest
+import com.teispace.teisync.proto.client.v1.watchersRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
 import com.teispace.teisync.proto.client.v1.setRoleRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
@@ -191,7 +195,10 @@ public typealias Member = com.teispace.teisync.proto.client.v1.Member
 /** A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys. */
 public typealias IdentityChange = com.teispace.teisync.proto.client.v1.IdentityChange
 public typealias Ephemeral = com.teispace.teisync.proto.client.v1.Ephemeral
-/** What the server did with one message of [TeisyncClient.sendEphemeralHttp]: `delivery`, and `error` when refused. */
+/**
+ * What the server did with one message of [TeisyncClient.sendEphemeralHttp]: `delivery`, `error` when refused, and
+ * `watchers` (with `hasWatchers()`): how many other devices watch the channel.
+ */
 public typealias EphemeralPublished = com.teispace.teisync.proto.client.v1.EphemeralPublished
 
 /** Sent, superseded by a newer message on the same channel, dropped over the channel's rate, or refused. */
@@ -560,6 +567,40 @@ public class TeisyncClient(
             }
         }
         return SendEphemeralHttpReply.parseFrom(call(Method.METHOD_SEND_EPHEMERAL_HTTP, request)).resultsList
+    }
+
+    /**
+     * Watches an ephemeral [channel] while it is on screen (a map that is open): the devices sending on it learn
+     * someone watches, through [watchers] on theirs, and can send more often. Told to the server now and on every
+     * connection. Each call is ended by one [unwatch]; the last one stops watching.
+     */
+    public suspend fun watch(space: ByteString, channel: String) {
+        call(Method.METHOD_WATCH, watchRequest {
+            this.space = space
+            this.channel = channel
+        })
+    }
+
+    /** Ends one [watch] of the [channel]. */
+    public suspend fun unwatch(space: ByteString, channel: String) {
+        call(Method.METHOD_UNWATCH, unwatchRequest {
+            this.space = space
+            this.channel = channel
+        })
+    }
+
+    /**
+     * How many other devices watch [channel] in [space], as the server last told this device after it sent there (on
+     * the connection, or in [sendEphemeralHttp]'s answers); null before that. On the connection a change arrives within
+     * a few seconds. Lets a phone send its location less often while nobody looks.
+     */
+    public suspend fun watchers(space: ByteString, channel: String): Int? {
+        val request = watchersRequest {
+            this.space = space
+            this.channel = channel
+        }
+        val reply = WatchersReply.parseFrom(call(Method.METHOD_WATCHERS, request))
+        return if (reply.hasWatchers()) reply.watchers else null
     }
 
     /** Who is present in [space] on [channel] now: each device's latest unexpired message, newest first. */

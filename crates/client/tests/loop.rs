@@ -542,3 +542,54 @@ fn local_data_never_goes_up() {
     assert!(ops.iter().all(|op| op.record() == Some(note) && op.collection().0 == 1), "{ops:?}");
     assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![]);
 }
+
+#[test]
+fn watches_are_told_on_every_connection_and_counts_only_from_the_server_about_us() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut d = device(&clock, 9);
+    let space = SpaceId::new_v7(1);
+    let watch = |space, channel: &str| Event::Watch { space, channel: channel.into() };
+    let watches = |acts: &[Action]| {
+        acts.iter().filter(|a| matches!(a, Action::Send(Outgoing::Watch { .. } | Outgoing::Unwatch { .. }))).count()
+    };
+    // Offline: remembered, not sent.
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_000, watch(space, "location")).unwrap()), 0);
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_000, watch(space, "typing")).unwrap()), 0);
+    // Connected: both are told after the welcome, and again after every reconnect.
+    let welcome = || {
+        Event::Received(Incoming::Welcome {
+            server_ms: 1_000,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            spaces: vec![grant(space)],
+        })
+    };
+    for _ in 0..2 {
+        d.engine.handle(&mut d.store, 1_000, Event::Start).unwrap();
+        d.engine.handle(&mut d.store, 1_000, Event::Connected).unwrap();
+        assert_eq!(watches(&d.engine.handle(&mut d.store, 1_001, welcome()).unwrap()), 2);
+        d.engine.handle(&mut d.store, 1_002, Event::Disconnected).unwrap();
+    }
+    d.engine.handle(&mut d.store, 1_003, Event::Connected).unwrap();
+    d.engine.handle(&mut d.store, 1_003, welcome()).unwrap();
+    // Live: a change goes at once; a second watch of the same channel is no news.
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_004, watch(space, "location")).unwrap()), 0);
+    let unwatch = Event::Unwatch { space, channel: "typing".into() };
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_004, unwatch.clone()).unwrap()), 1);
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_004, unwatch).unwrap()), 0);
+
+    // A count about this device is handed to the host; one about another device is not.
+    let me = d.store.device_id();
+    let count = |device| {
+        Event::Received(Incoming::Watchers {
+            space,
+            channel: "location".into(),
+            device,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            watchers: 3,
+        })
+    };
+    let acts = d.engine.handle(&mut d.store, 1_005, count(me)).unwrap();
+    assert!(acts.contains(&Action::Watchers { space, channel: "location".into(), watchers: 3 }), "{acts:?}");
+    let acts = d.engine.handle(&mut d.store, 1_005, count(teisync_foundation::DeviceId::new_random())).unwrap();
+    assert!(!acts.iter().any(|a| matches!(a, Action::Watchers { .. })), "{acts:?}");
+}

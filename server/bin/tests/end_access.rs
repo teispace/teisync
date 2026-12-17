@@ -1,5 +1,6 @@
 //! Ending access promptly (#45, T1): removing a device ends its server-issued sessions and closes its connection;
-//! a member removed from a space leaves its live topic at once, and the presence it shared there clears.
+//! a member removed from a space leaves its live topic at once, and the presence it shared and the channels it
+//! watched there clear.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -182,15 +183,19 @@ async fn a_removed_members_presence_clears_at_once() {
     live(&a).await;
     live(&b).await;
 
-    // Ana shares where she is; Ben sees it.
+    // Ana shares where she is; Ben sees it. Ana has the map open, and Ben, sharing too, counts her.
     a.send(space, "location", Value::from("48.85,2.35"), 0);
     assert!(eventually(|| b.presence(space, "location").len() == 1).await, "ben sees ana");
+    let watching = a.watch(space, "location");
+    b.send(space, "location", Value::from("48.80,2.30"), 0);
+    assert!(eventually(|| b.watchers(space, "location") == Some(1)).await, "ana watches");
 
     // Ana is removed from the space: Ben stops seeing her at once, long before the minute-long TTL, and her
     // connection stays open for her other spaces.
     let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{ana}","role":2,"removed":true}}]}}"#);
     assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{space}/members"), ADMIN, &removal).await.0, 204);
     assert!(eventually(|| b.presence(space, "location").is_empty()).await, "ana's presence cleared");
+    assert!(eventually(|| b.watchers(space, "location") == Some(0)).await, "and her watch");
     assert_eq!(*a.status().borrow(), SyncStatus::Live);
 
     // What she sends there now reaches no one.
@@ -198,7 +203,7 @@ async fn a_removed_members_presence_clears_at_once() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(b.presence(space, "location").is_empty(), "a removed member can't share");
 
-    drop((a, b));
+    drop((a, b, watching));
     drop(server);
 }
 
