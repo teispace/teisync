@@ -247,8 +247,8 @@ fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
     }
 }
 
-/// Changes to a space that takes no writes wait on the device, and go up when the server, on the same connection,
-/// lists the space as active again. A space that stays active never notices.
+/// Changes to a space that takes no writes are refused for now: they wait on the device, and go up at once when the
+/// server, on the same connection, lists the space as active again.
 #[test]
 fn changes_wait_while_their_space_is_not_active() {
     use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
@@ -267,15 +267,24 @@ fn changes_wait_while_their_space_is_not_active() {
     for s in [frozen, open] {
         store.write(s, |w| w.create("note", [("body", "x".into())])).unwrap();
     }
+    store.subscribe("feed", &BTreeMap::new()).unwrap();
     engine.handle(&mut store, 1_000, Event::Start).unwrap();
     engine.handle(&mut store, 1_000, Event::Connected).unwrap();
     let acts = engine.handle(&mut store, 1_001, welcome(SpaceStatus::Frozen)).unwrap();
-    assert_eq!(pushes(&acts), [open]);
-    let acts = engine.handle(&mut store, 1_002, Event::LocalWrite(frozen)).unwrap();
-    assert_eq!(pushes(&acts), [], "a write there waits too");
-    assert_eq!(store.grants().unwrap().iter().filter(|g| g.status == SpaceStatus::Frozen).count(), 1);
-    let acts = engine.handle(&mut store, 1_003, welcome(SpaceStatus::Active)).unwrap();
-    assert_eq!(pushes(&acts), [frozen], "and goes up once; the other space's push is still in flight");
+    assert_eq!(pushes(&acts), [frozen, open]);
+    let id = store.pending(frozen, 1).unwrap()[0].change_id;
+    let refused = PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "frozen".into(), retryable: true };
+    let answer = Incoming::PushResult { space: frozen, results: vec![(id, refused)] };
+    engine.handle(&mut store, 1_002, Event::Received(answer)).unwrap();
+    assert_eq!(store.pending(frozen, 10).unwrap().len(), 1, "kept, not given up on");
+    let acts = engine.handle(&mut store, 1_003, Event::LocalWrite(frozen)).unwrap();
+    assert_eq!(pushes(&acts), [], "it sits out a pause");
+    let acts = engine.handle(&mut store, 1_004, welcome(SpaceStatus::Active)).unwrap();
+    assert_eq!(pushes(&acts), [frozen], "and goes up once the space is open; the other push is still in flight");
+    assert!(
+        !acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Subscribe { .. }))),
+        "an open connection keeps its subscriptions"
+    );
 }
 
 /// Regression: a change the server refused for now (`clock_ahead`) waited until something else happened (a local

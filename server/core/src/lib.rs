@@ -356,12 +356,8 @@ impl<S: SyncStore> Server<S> {
     /// The account's spaces as they are now, as the `Welcome` that replaces the list a device holds: for an open
     /// connection whose account's spaces, roles or space statuses changed.
     pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
-        let mut spaces = Vec::new();
-        for (space, m) in self.store.account_spaces(session.tenant, session.account).await? {
-            if let Some(info) = self.store.space(session.tenant, space).await? {
-                spaces.push(grant(info, m.role));
-            }
-        }
+        let infos = self.store.account_space_infos(session.tenant, session.account).await?;
+        let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
         Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
     }
 
@@ -717,7 +713,7 @@ impl<S: SyncStore> Server<S> {
         Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
     }
 
-    /// The answer to a push into a space that takes no writes: every change is refused for now.
+    /// The answer to a push into a space that takes no writes: every change it doesn't know is refused for now.
     async fn not_writable(
         &self,
         tenant: TenantId,
@@ -726,8 +722,18 @@ impl<S: SyncStore> Server<S> {
         why: &StoreError,
     ) -> Result<Pushed, CoreError> {
         let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        // A change stored before its answer was lost is done, whatever the space's status is now.
+        let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
+        let known: HashMap<ChangeId, KnownOutcome> = self
+            .store
+            .known_changes(tenant, space, &ids)
+            .await?
+            .into_iter()
+            .map(|k| (k.change_id, k.outcome))
+            .collect();
         let refused = PushOutcome::Rejected { kind: why.kind(), message: why.to_string(), retryable: true };
-        let results = changes.iter().map(|e| (e.change_id(), refused.clone())).collect();
+        let results =
+            ids.into_iter().map(|id| (id, known.get(&id).map_or_else(|| refused.clone(), known_outcome))).collect();
         Ok(Pushed {
             reply: Incoming::PushResult { space, results },
             space,
@@ -949,12 +955,7 @@ impl<S: SyncStore> Server<S> {
             let v = if let Some((kind, why)) = &stopped {
                 Verdict::Later(*kind, format!("waiting for an earlier change: {why}"))
             } else if let Some(k) = known.get(&e.change_id()) {
-                Verdict::Known(match k {
-                    KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
-                    KnownOutcome::Rejected(code) => {
-                        rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
-                    }
-                })
+                Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
                 if device_seq <= prev {
@@ -1351,6 +1352,16 @@ fn grant(info: SpaceInfo, role: u16) -> SpaceGrant {
         status: info.status,
         role: u32::from(role),
         parent: info.parent,
+    }
+}
+
+/// The answer to a change pushed again.
+fn known_outcome(k: &KnownOutcome) -> PushOutcome {
+    match k {
+        KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
+        KnownOutcome::Rejected(code) => {
+            rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
+        }
     }
 }
 

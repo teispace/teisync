@@ -533,6 +533,28 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                     m.account_id, m.role, m.state
+                     FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3 ORDER BY s.space_id",
+                )
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()], |r| {
+                Ok((row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
+            })
+        })
+        .await
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        let ids = ids.to_vec();
+        call(&self.reader, move |conn| known_all(conn, t, s, ids)).await
+    }
+
     async fn account_spaces_in(
         &self,
         t: TenantId,
@@ -2864,6 +2886,15 @@ impl SqliteWrite {
     }
 }
 
+/// The stored outcomes of `ids`, unknown ones left out.
+fn known_all(conn: &Connection, t: TenantId, s: SpaceId, ids: Vec<ChangeId>) -> Result<Vec<KnownChange>, StoreError> {
+    let mut out = Vec::new();
+    for c in ids {
+        out.extend(known(conn, t, s, c)?);
+    }
+    Ok(out)
+}
+
 fn known(conn: &Connection, t: TenantId, s: SpaceId, c: ChangeId) -> Result<Option<KnownChange>, StoreError> {
     let raw: Option<(Vec<u8>, i64, i64, Option<String>)> = conn
         .prepare_cached(
@@ -3127,14 +3158,7 @@ impl SpaceWrite for SqliteWrite {
 
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
         let (t, s, ids) = (self.tenant, self.info.id, ids.to_vec());
-        self.run(move |conn| {
-            let mut out = Vec::new();
-            for c in ids {
-                out.extend(known(conn, t, s, c)?);
-            }
-            Ok(out)
-        })
-        .await
+        self.run(move |conn| known_all(conn, t, s, ids)).await
     }
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {

@@ -267,7 +267,9 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   is. Run it with `"dry_run": true` first.
 - **Close a space**: `PUT /v1/admin/spaces/{space}/status` with `{"tenant", "status"}`: `read_only`, `frozen`,
   `archived` or `deleting` stop writes to it (members still read it, and devices keep what they wrote until it opens);
-  `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`.
+  `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`. A server
+  from before `deleting` existed can't read a space that has it, so first upgrade every node, and take it back
+  (`active`) before rolling one back.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces).
 - **Records**: `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…` reads a readable or server space's
   records a page at a time (`after`, `limit` up to 1000, `deleted=true` for Trash). Add `subject` to read as that

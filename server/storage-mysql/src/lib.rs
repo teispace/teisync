@@ -281,6 +281,38 @@ async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_m
     .my()
 }
 
+/// The stored outcomes of `ids`, unknown ones left out.
+async fn known_changes<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    ids: &[ChangeId],
+) -> Result<Vec<KnownChange>, StoreError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+             WHERE tenant_id = ? AND space_id = ? AND change_id IN ({})",
+            vec!["?"; chunk.len()].join(",")
+        );
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        p.extend(chunk.iter().map(|c| b(c.as_bytes())));
+        for r in q.exec::<Row, _, _>(sql, p).await.my()? {
+            #[allow(clippy::cast_sign_loss)]
+            out.push(KnownChange {
+                change_id: Columns::id(&r, 0, ChangeId::from_slice, "change id")?,
+                device_id: Columns::id(&r, 1, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
+                outcome: match get::<Option<String>>(&r, 4)? {
+                    Some(code) => KnownOutcome::Rejected(code),
+                    None => KnownOutcome::Accepted(Columns::seq(&r, 3)?),
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
 async fn read_space<Q: Queryable>(
     q: &mut Q,
     t: TenantId,
@@ -644,6 +676,29 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         Ok(n.unwrap_or(0) as u64)
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                 m.account_id, m.role, m.state
+                 FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ? ORDER BY s.space_id",
+                (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code())),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| {
+                Ok((row::space_at(r, Columns::id(r, 0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
+            })
+            .collect()
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        known_changes(&mut self.conn().await?, t, s, ids).await
     }
 
     async fn account_spaces_in(
@@ -3126,30 +3181,7 @@ impl SpaceWrite for MyWrite {
 
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
-        let tx = self.tx()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(CHUNK) {
-            let sql = format!(
-                "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
-                 WHERE tenant_id = ? AND space_id = ? AND change_id IN ({})",
-                vec!["?"; chunk.len()].join(",")
-            );
-            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
-            p.extend(chunk.iter().map(|c| b(c.as_bytes())));
-            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
-                #[allow(clippy::cast_sign_loss)]
-                out.push(KnownChange {
-                    change_id: Columns::id(&r, 0, ChangeId::from_slice, "change id")?,
-                    device_id: Columns::id(&r, 1, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
-                    outcome: match get::<Option<String>>(&r, 4)? {
-                        Some(code) => KnownOutcome::Rejected(code),
-                        None => KnownOutcome::Accepted(Columns::seq(&r, 3)?),
-                    },
-                });
-            }
-        }
-        Ok(out)
+        known_changes(self.tx()?, t, s, ids).await
     }
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {

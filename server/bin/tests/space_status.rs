@@ -89,6 +89,14 @@ async fn a_space_that_is_not_active_holds_its_writes() {
     assert!(a.read(teisync::Store::couldnt_sync).unwrap().is_empty(), "held, not refused");
     assert!(b.read(|s| s.get(space, "note", note)).unwrap().is_none());
 
+    // A file is turned away for now (the device tries again), and one can still be released.
+    let blob = "0123456789abcdef0123456789abcdef";
+    let upload = format!(r#"{{"operation":"upload","space":"{space}","blob":"{blob}","objects":[]}}"#);
+    let (code, body) = http(&addr, "POST", "/v1/files/batch", &token(&one), &upload).await;
+    assert_eq!(code, 503, "{body}");
+    let release = format!(r#"{{"space":"{space}","blob":"{blob}"}}"#);
+    assert_eq!(http(&addr, "POST", "/v1/files/release", &token(&one), &release).await.0, 204);
+
     // The space's members still change while it is frozen.
     let members = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{two}","role":3}}]}}"#);
     let at = format!("/v1/admin/spaces/{space}/members");

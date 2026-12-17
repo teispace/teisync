@@ -168,8 +168,8 @@ pub struct SyncEngine {
     resubscribe: BTreeSet<u64>,
     /// The ephemeral channels this device shows, told to the server on every connection.
     watching: BTreeSet<(SpaceId, String)>,
-    /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted): their changes wait
-    /// here until it says otherwise.
+    /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
+    /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
     closed: BTreeSet<SpaceId>,
 }
 
@@ -612,7 +612,8 @@ impl SyncEngine {
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.
         self.reopen_quarantined(store)?;
-        self.conn = Conn::Live;
+        // On an open connection the server has the subscriptions already, and follows the account's spaces itself.
+        let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
         let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
@@ -624,6 +625,9 @@ impl SyncEngine {
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         for s in spaces {
             self.push_next(store, s, out)?;
+        }
+        if !opened {
+            return Ok(());
         }
         for sub in store.subscriptions()? {
             out.push(Action::Send(self.subscribe_msg(sub)));
@@ -809,7 +813,7 @@ impl SyncEngine {
 
     fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.closed.contains(&space) {
+        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting {
             return Ok(());
         }
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).

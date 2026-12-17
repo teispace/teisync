@@ -192,6 +192,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
     }
 
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        timed("account_space_infos", self.0.account_space_infos(t, a)).await
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        timed("known_changes", self.0.known_changes(t, s, ids)).await
+    }
+
     async fn account_space_count(
         &self,
         t: TenantId,

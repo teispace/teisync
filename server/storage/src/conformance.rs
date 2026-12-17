@@ -1663,7 +1663,8 @@ pub async fn status_blocks_writes<S: SyncStore>(store: &S) {
 pub async fn updates_a_space_in_one_step<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let d = DeviceId::new_random();
-    commit(store, t, s, accepts(&[change(d, 1, vec![])])).await.unwrap();
+    let first = change(d, 1, vec![]);
+    commit(store, t, s, accepts(std::slice::from_ref(&first))).await.unwrap();
     let feed = FeedId(format!("update-{s}"));
     store.feed_put(&feed, "{}", NOW_MS).await.unwrap();
     let event = |n: u8| NewOutboxEvent { feed: feed.clone(), entry: None, at_ms: NOW_MS, payload: vec![n] };
@@ -1678,11 +1679,20 @@ pub async fn updates_a_space_in_one_step<S: SyncStore>(store: &S) {
         .unwrap();
     assert_eq!(store.space(t, s).await.unwrap().unwrap().status, SpaceStatus::Archived);
     assert_eq!(store.membership(t, s, member.account).await.unwrap(), Some(member));
+    let listed = store.account_space_infos(t, member.account).await.unwrap();
+    assert_eq!(listed, [(store.space(t, s).await.unwrap().unwrap(), member)]);
+    // What it stored before is still answered.
+    let known = store.known_changes(t, s, &[ChangeId::new_random(), first.change_id]).await.unwrap();
+    assert_eq!(
+        known.iter().map(|k| (k.change_id, &k.outcome)).collect::<Vec<_>>(),
+        [(first.change_id, &KnownOutcome::Accepted(Seq(1)))]
+    );
     // An archived space's members still change, and nothing else does.
     let gone = Member { state: MemberState::Removed, ..member };
     let update = SpaceUpdate { members: vec![gone], events: vec![event(2)], ..SpaceUpdate::default() };
     store.update_space(t, s, update.clone()).await.unwrap();
     assert_eq!(store.membership(t, s, member.account).await.unwrap(), Some(gone));
+    assert_eq!(store.account_space_infos(t, member.account).await.unwrap(), []);
     assert_eq!(store.space(t, s).await.unwrap().unwrap().status, SpaceStatus::Archived);
     let read = store.outbox_lease(&feed, NOW_MS, 1_000, 10).await.unwrap();
     assert_eq!(read.iter().map(|e| (e.payload[0], e.seq)).collect::<Vec<_>>(), [(1, Seq(1)), (2, Seq(1))]);

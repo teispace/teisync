@@ -913,7 +913,7 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
 - **Open devices hear about their spaces.** When an account joins or leaves a space, or its role or a space's
   status changes, its connections get a new `Welcome` with the whole list of spaces (the same message as at the
-  handshake; one message covers changes within 50 ms). So `Client::spaces` is right without reconnecting.
+  handshake; changes close together cost one message, at most one a second). So `Client::spaces` is right without reconnecting.
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
@@ -955,8 +955,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   Only an `active` space takes writes to its data: changes, files, the admin API's own writes, and notifications
   sent by members. Members still read it in every status, and its membership still changes (a member can be removed
   from an archived space, and its key log goes on). The statuses other than `active` are enforced alike; which one
-  it is tells the app what to show. A device keeps the changes it made meanwhile: the server refuses them for now,
-  not for good, the device stops sending once it hears of the status, and they go up when the space is active again.
+  it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
+  server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
+  any status.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own

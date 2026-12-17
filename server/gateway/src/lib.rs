@@ -79,6 +79,9 @@ const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
 /// How long a connection waits before it sends the account's spaces again, so many changes at once (an account that
 /// joins a family with fifty spaces) cost one list.
 const REGRANT_AFTER: Duration = Duration::from_millis(50);
+/// The shortest time between two lists on one connection, when changes keep coming; also the wait after one that
+/// couldn't be read.
+const REGRANT_EVERY: Duration = Duration::from_secs(1);
 
 /// The gateway's parts.
 pub struct Gateway<S, A, B> {
@@ -355,6 +358,19 @@ fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
     }
 }
 
+/// Whether two `Welcome`s list the same spaces, with the same roles and statuses, in any order.
+fn same_grants(a: Option<&Incoming>, b: &Incoming) -> bool {
+    let list = |m: &Incoming| match m {
+        Incoming::Welcome { spaces, .. } => {
+            let mut spaces = spaces.clone();
+            spaces.sort_by_key(|g| g.space);
+            spaces
+        }
+        _ => Vec::new(),
+    };
+    a.is_some_and(|a| list(a) == list(b))
+}
+
 /// How far a handshake's catch-up brought the device: per space, the last change seq and key seq it named.
 #[derive(Default)]
 struct Covered {
@@ -460,6 +476,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         conn.opened = true;
         tracing::debug!("connection open");
         let covered = Covered::of(&welcome);
+        let granted = welcome.first().cloned();
         if !conn.send(welcome).await {
             return;
         }
@@ -480,6 +497,20 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let mut idle_at = Instant::now() + self.timeouts.idle;
         // When to send the account's list of spaces again, after something about them changed.
         let mut regrant_at: Option<Instant> = None;
+        // A change between the handshake's reads and the subscriptions above reached neither.
+        let mut regranted = match self.server.regrant(&session).await {
+            Ok(now) if same_grants(granted.as_ref(), &now) => Instant::now(),
+            Ok(now) => {
+                if !conn.send(vec![now]).await {
+                    return;
+                }
+                Instant::now()
+            }
+            Err(_) => {
+                regrant_at = Some(Instant::now() + REGRANT_EVERY);
+                Instant::now()
+            }
+        };
         // What the connection watches is refreshed, and the watcher counts of channels it speaks on are checked.
         let mut refresh = tokio::time::interval(ephemeral::REFRESH);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -522,7 +553,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
                         None => {
                             if signal::changes_grants(&d) {
-                                regrant_at.get_or_insert_with(|| Instant::now() + REGRANT_AFTER);
+                                let soon = (Instant::now() + REGRANT_AFTER).max(regranted + REGRANT_EVERY);
+                                regrant_at.get_or_insert(soon);
                             }
                             let before = session.spaces.clone();
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
@@ -556,10 +588,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 () = tokio::time::sleep_until(regrant_at.unwrap_or(expires)), if regrant_at.is_some() => {
+                    regranted = Instant::now();
                     regrant_at = None;
-                    // One that can't be read now is made up for at the next handshake.
-                    if let Ok(list) = self.server.regrant(&session).await && !conn.send(vec![list]).await {
-                        return;
+                    match self.server.regrant(&session).await {
+                        Ok(list) => {
+                            if !conn.send(vec![list]).await {
+                                return;
+                            }
+                        }
+                        Err(_) => regrant_at = Some(regranted + REGRANT_EVERY),
                     }
                 }
                 () = tokio::time::sleep_until(expires) => {
@@ -1045,8 +1082,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Sends the open connections of `space`'s active members their list of spaces again: something about the space
     /// itself changed (its status).
     pub async fn publish_space(&self, tenant: TenantId, space: SpaceId) {
-        // Nobody told is nobody misled: the store enforces the change, and a handshake brings the list again.
-        let Ok(members) = self.server.store().members(tenant, space).await else { return };
+        // The store enforces the change whoever hears of it; a connection that misses this learns at its next
+        // handshake.
+        let members = match self.server.store().members(tenant, space).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(%space, error = %e, "open connections weren't told of a space's change");
+                return;
+            }
+        };
         for m in members.iter().filter(|m| m.state == MemberState::Active) {
             self.signal(tenant, m.account, signal::Signal::Regranted(space)).await;
         }

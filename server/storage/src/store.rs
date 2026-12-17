@@ -134,6 +134,30 @@ pub trait SyncStore: Send + Sync + 'static {
         self.account_spaces_in(tenant, account, MemberState::Active)
     }
 
+    /// The spaces an account is an active member of, each with its membership: what a device is told of them.
+    fn account_space_infos(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceInfo, Member)>, StoreError>> + Send {
+        async move {
+            let mut out = Vec::new();
+            for (space, m) in self.account_spaces(tenant, account).await? {
+                out.extend(self.space(tenant, space).await?.map(|i| (i, m)));
+            }
+            Ok(out)
+        }
+    }
+
+    /// The outcomes already stored for `ids` in `space`, whatever its status (unknown ids are left out): what a
+    /// retried push into a space that takes no writes is answered with.
+    fn known_changes(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        ids: &[ChangeId],
+    ) -> impl Future<Output = Result<Vec<KnownChange>, StoreError>> + Send;
+
     /// How many spaces of `mode` an account is an active member of with `role` (for quotas: the private spaces it
     /// administers).
     fn account_space_count(
