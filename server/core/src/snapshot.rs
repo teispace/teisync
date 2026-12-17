@@ -118,7 +118,9 @@ impl<S: SyncStore> Server<S> {
         let Some(schema) = self.schema.as_ref().filter(|_| self.keeps_records(space)) else {
             return Err(CoreError::Refused(ErrorKind::Unsupported, "this space has no server snapshot".into()));
         };
-        let mut colls: Vec<CollectionId> = schema.collections.values().map(|c| c.id).collect();
+        // Restricted collections (design §6.3.2) reach devices through their visibility buckets only.
+        let mut colls: Vec<CollectionId> =
+            schema.collections.values().filter(|c| !c.restricted()).map(|c| c.id).collect();
         colls.sort_unstable();
         let start = pos;
         let mut upto = upto;
