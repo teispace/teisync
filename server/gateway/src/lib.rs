@@ -138,6 +138,16 @@ fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
 }
 
+/// Whether an account event is a membership signal (joined, left, or a new role in a space it follows).
+fn is_membership(d: &Delivery) -> bool {
+    match d {
+        Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(p) => {
+            matches!(signal::Signal::decode(p), Some(signal::Signal::Joined(_) | signal::Signal::Left(_)))
+        }
+        _ => false,
+    }
+}
+
 /// The bus topic a sync-rule bucket's changes are announced on.
 fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
@@ -517,14 +527,27 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
                         None => {
                             let before = session.spaces.clone();
+                            let membership = is_membership(&d);
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
-                            // Joined or left a space: every sync-rule subscription resolves again, so the device
-                            // drops what it held of a space it left.
-                            if ok && before != session.spaces {
+                            // Joined or left a space, or a role changed: every sync-rule subscription resolves
+                            // again, so the device drops what it held of a space it left, and moves to the
+                            // visibility buckets of its new role (design §6.3.2).
+                            if ok && (before != session.spaces || membership) {
                                 let ids: Vec<u64> = rules.0.keys().copied().collect();
                                 let mut ok = true;
                                 for id in ids {
                                     ok = ok && self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, None).await;
+                                }
+                                // Windows cut restricted records by role too: each is sent again for the new one.
+                                if membership {
+                                    for (&id, (stream, params, _, have)) in &mut windows.0 {
+                                        let held = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                                            continue;
+                                        };
+                                        *have = listed.into_iter().collect();
+                                        ok = ok && conn.send(vec![reply]).await;
+                                    }
                                 }
                                 ok
                             } else {

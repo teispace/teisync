@@ -221,6 +221,7 @@ load = "instant"            # instant | lazy | on_demand | pinned
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
 retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
+visibility = "space"        # space | roles:[1, 2] | subject:<field>: who reads its records (§6.3.2)
 [collections.note.fields]
 title    = { tag = 1, type = "text", merge = "lww", max = 200 }
 rating   = { tag = 2, type = "f64",  merge = "lww" }
@@ -228,6 +229,7 @@ opened   = { tag = 3, type = "i64",  merge = "max" }
 tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
+review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
 file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 [collections.note.indexes]
@@ -374,6 +376,54 @@ who = "members"                    # members (default) | anyone (server spaces o
   `since` is evaluated on the device as time passes, and on the server at each read (rows older than the horizon
   are sent as "out"); a record whose field is in the future stays until it ages out. Changing a rule rebuilds its
   buckets at start-up from the materialised records, which costs a scan of that collection.
+
+#### 6.3.2 Visibility (per record and per field)
+
+In readable and server spaces a collection or a field can be visible to fewer than every member:
+
+```toml
+[collections.order]
+visibility = "subject:buyer"         # space (default) | roles:[1, 2] | subject:<field>
+[collections.order.fields]
+buyer  = { tag = 1, type = "uuid" }  # the subject: a uuid or text account id, or a set or list of them
+margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
+```
+
+- **Who sees what.** `roles:[…]` is the members holding one of those roles; `subject:<field>` is the accounts the
+  record's field names (each element of a set). A field's visibility narrows its record's: a reader sees a field
+  only if it sees the record and passes the field's rule, checked on the record as stored. Role ids are numbers
+  (1 admin, 2 writer, 3 reader, others the app's).
+- **Schema errors.** Visibility on a `privacy = "private"` collection or its fields (the server can't read them),
+  on key-value or append collections, a subject field that isn't a live account-holding field, an empty role list,
+  more than 8 distinct role lists in one collection, a stream over a `subject:` collection that doesn't key on the
+  subject with `account`, a `who = "anyone"` stream over a restricted collection, a stream that filters, keys or
+  windows on a field with visibility (its buckets would tell the hidden value), and a declared stream over a
+  collection with fields visible by role (its bucket is the same for every role, so a role change wouldn't resend
+  its rows; the visibility stream has a bucket per role class).
+- **Buckets.** A *restricted* collection (any declaration other than `space`, on it or a field) never travels in its
+  space's log: the change sets the server sends (pulls, live `Changes`, the handshake's catch-up) lose its ops, and
+  bootstrap snapshots leave it out; the seqs stay, so a device's log position still moves on. Its records travel as
+  sync-rule buckets of an implicit stream `@visible/<collection>`, one stream per *role class* (which of the
+  collection's role lists hold the role) that may see the records, keyed by the subject field from `account` when
+  records have subjects. A subscriber's role and account name exactly one bucket per space, so its rows never
+  overlap. Rows of a restricted collection, from any stream, are cut to the reader's fields when read
+  (`Collection::view`), and windows list such records only to members who see them, cut the same way. The record's
+  header stays whole: its `created` and `updated` stamps (time and device) show that a record changed, even when
+  the change was to a field the reader can't see.
+- **Narrowing and widening** use the frames of §6.3.1, with no `Evict` frame: a record whose subject changes gets an
+  "out" row in the old subject's bucket (the device drops it) and is sent whole to the new one; a role that loses
+  the collection resolves to no bucket there, and `StreamStatus` drops what the device held; a role that moves to
+  another class reads that class's bucket from the start with `reset`, so fields it lost go. Open connections
+  re-resolve their subscriptions and resend their windows on every membership signal, a role change included;
+  offline devices do when they subscribe again. On a device, a restricted collection's records stay only while a
+  subscription holds them, also in spaces that sync in full. Changing a declaration gives new buckets (the definition is in the rule id), built at start-up.
+- **Reads.** The read API (§8.1) gives an account the same records and fields; the backend without `subject`, and
+  the admin export, read everything (they are the app's own view). A device export holds what the device was sent.
+- **Private spaces** sync in full and sealed, so the server can't enforce visibility there: a device refuses writes
+  to restricted collections in a private space (part 2).
+- **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
+  subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
+  refuses restricted writes in private spaces.
 
 ### 6.4 Server-owned data, for offline social features
 
@@ -913,7 +963,8 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
 - **What bounds a destroy:** a backup of the key directory holds keys. Back it up apart from the database, and keep
   those copies only as long as a destroyed key may linger. Losing the directory loses every encrypted field.
 - A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
-  directory, or with an old copy of it.
+  directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
+  mount point of a volume that went away.
 
 ## 8. Server
 
@@ -990,7 +1041,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     `privacy = "private"`. A space that syncs by rules is 403 for an account, because its streams decide what each
     member holds; the backend can still read it whole.
 
-  Field visibility per role (§14.1 Rules) is not in the read API yet: whole records are visible or not (#163).
+  Visibility (§6.3.2) applies to an account's read: it gets only the records its role and the records' subjects let
+  it see, without the fields it may not see. The backend without `subject` reads everything.
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
   2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
   so a member added by subject there pointed at an account nobody signs in as. The command reads each such
@@ -1737,7 +1789,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - shared Rust compiled to WASM (wasmtime) and run on both sides;
     - async intents that answer `queued` and are finished by the app's backend.
   - A kill switch per mutation.
-  - An `Evict` frame, plus visibility classes split into buckets for per-reader visibility (G7).
+  - Visibility classes split into buckets for per-reader visibility (G7, §6.3.2); narrowing rides on bucket
+    removals and `StreamStatus`, so no `Evict` frame was needed.
 - **B4 (E2EE):**
   - share links with the key in the URL fragment (#173). In place on the server:
     - `share_links` keeps a sealed body (1 MiB at most), its expiry (a minute to 30 days), max opens and an
@@ -1869,5 +1922,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
+| 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
