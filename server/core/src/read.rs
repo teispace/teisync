@@ -192,7 +192,8 @@ impl<S: SyncStore> Server<S> {
                 if row.deleted && !query.deleted {
                     continue;
                 }
-                let record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
                 if let Some(m) = &member
                     && !self.access.can_read_record(&info, m.as_ref(), &record)
                 {

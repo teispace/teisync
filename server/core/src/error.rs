@@ -1,5 +1,6 @@
 //! Errors for one request.
 
+use teisync_fieldkeys::CipherError;
 use teisync_foundation::{ErrorKind, Seq};
 use teisync_storage::StoreError;
 
@@ -19,6 +20,10 @@ pub enum CoreError {
     /// A stored change can't be read.
     #[error("stored change {0:?} is damaged")]
     Corrupt(Seq),
+    /// The key of an encrypted field couldn't be made, opened or destroyed (design §7.7). The source says why; it goes
+    /// to the server's log, not to clients.
+    #[error("a key for encrypted fields isn't available")]
+    FieldKey(#[from] CipherError),
     /// A change couldn't be encoded.
     #[error("couldn't encode a change")]
     Encode,
@@ -32,6 +37,7 @@ impl CoreError {
             Self::Refused(k, _) => *k,
             Self::Protocol(_) => ErrorKind::Invalid,
             Self::Corrupt(_) => ErrorKind::Corrupt,
+            Self::FieldKey(e) => e.kind(),
             Self::Encode => ErrorKind::Internal,
         }
     }

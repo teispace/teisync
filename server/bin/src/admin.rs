@@ -208,6 +208,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .merge(crate::admin_events::routes(admin.clone()))
         .merge(crate::admin_limits::routes(admin.clone()))
         .merge(crate::admin_shares::routes(admin.clone()))
+        .merge(crate::admin_subjects::routes(admin.clone()))
         .merge(crate::admin_records::routes(admin))
 }
 
@@ -327,10 +328,15 @@ pub(crate) fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, R
     text.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, format!("{what} is not a valid id")))
 }
 
-/// A core refusal: a full event feed (`retry`) is 503 with `Retry-After`; storage errors as [`store_fail`].
-fn core_fail(e: &CoreError) -> Response {
+/// A core refusal: a full event feed (`retry`) is 503 with `Retry-After`, and so is a field key the key service didn't
+/// give; storage errors as [`store_fail`].
+pub(crate) fn core_fail(e: &CoreError) -> Response {
     match e {
         CoreError::Store(e) => store_fail(e),
+        CoreError::FieldKey(cause) => {
+            tracing::warn!(error = %cause, "field key");
+            fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+        }
         e if e.kind() == teisync_foundation::ErrorKind::Retry => {
             let mut r = fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
             r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
@@ -437,6 +443,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         actor: Actor,
     ) -> Result<serde_json::Value, Response> {
         let space = info.id;
+        // First, so that a failure leaves a space to delete again: once it is gone, nobody would ask for its key.
+        self.gw.server.shred_space_key(tenant, info).await.map_err(|e| core_fail(&e))?;
         // Read before the delete: afterwards nobody knows who was in it.
         let members = self.store.members(tenant, space).await.map_err(|e| store_fail(&e))?;
         let events = self.gw.server.events().space_deleted(tenant, info, actor, now_ms()).map_err(|e| core_fail(&e))?;
@@ -487,6 +495,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         account: AccountId,
         subject: &str,
     ) -> Result<Option<serde_json::Value>, Response> {
+        // First, for the same reason: a repeat after a failure must still find the account.
+        self.gw.server.shred_account(tenant, account).await.map_err(|e| core_fail(&e))?;
         let (mut deleted, mut left) = (0u64, 0u64);
         for state in [MemberState::Active, MemberState::Invited] {
             let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;

@@ -24,6 +24,7 @@ mod access;
 mod devices;
 mod error;
 pub mod events;
+pub mod fields;
 mod franking;
 mod intents;
 mod invites;
@@ -50,6 +51,7 @@ pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
+pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
@@ -189,12 +191,25 @@ pub struct Server<S> {
     config: Config,
     limiter: Arc<Limiter>,
     events: Arc<Events>,
+    field_keys: Option<Arc<FieldKeys>>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server").field("config", &self.config).finish_non_exhaustive()
     }
+}
+
+/// How often a push may stop to get keys for encrypted fields: once for what its changes need, and again for what a
+/// handler's ops turn out to.
+const KEY_ROUNDS: usize = 4;
+
+/// What one pass over a push came to.
+enum Pass {
+    /// It was answered.
+    Done(Box<Pushed>),
+    /// Nothing was written: these field keys are needed first.
+    Needs(std::collections::BTreeSet<teisync_foundation::FieldKeyScope>),
 }
 
 /// A change's fate before commit.
@@ -212,8 +227,8 @@ enum Verdict {
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
     ///
-    /// It doesn't seal `server_encrypt` fields yet (design §5.1): don't serve a schema that has any
-    /// ([`Schema::server_encrypts`]), or their values are stored in clear.
+    /// A schema with `server_encrypt` fields (design §5.1) also needs [`Server::with_field_keys`]: without keys, changes
+    /// that write such a field are refused, never stored in clear.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
@@ -224,6 +239,7 @@ impl<S: SyncStore> Server<S> {
             intents: Arc::new(IntentMap::new()),
             config: Config::default(),
             events: Arc::new(Events::default()),
+            field_keys: None,
         }
     }
 
@@ -548,11 +564,15 @@ impl<S: SyncStore> Server<S> {
                 ids.push((key.coll, key.rec));
                 continue;
             };
-            let (fp, rec) = match restricted(key) {
+            let coll = self.schema.as_deref().and_then(|s| s.by_id(key.coll));
+            let (fp, rec) = match coll.filter(|c| c.restricted() || c.server_encrypts()) {
+                // Sent as it is stored.
                 None => (teisync_foundation::fingerprint(&row.body), None),
                 Some(c) => {
-                    let rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
-                    let Some(seen) = reader.and_then(|r| c.view(r, rec)) else { continue };
+                    let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                    self.open_records(session.tenant, w.space, std::slice::from_mut(&mut rec)).await?;
+                    let seen = if c.restricted() { reader.and_then(|r| c.view(r, rec)) } else { Some(rec) };
+                    let Some(seen) = seen else { continue };
                     let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
                     (teisync_foundation::fingerprint(&body), Some(seen))
                 }
@@ -583,11 +603,12 @@ impl<S: SyncStore> Server<S> {
             }
             r => r?,
         };
-        let changes = page
+        let mut changes = page
             .changes
             .iter()
             .map(|c| Ok((c.seq, self.for_devices(decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?))))
             .collect::<Result<Vec<_>, CoreError>>()?;
+        self.open_changes(session.tenant, space, &mut changes).await?;
         let last = changes.last().map_or(after, |(s, _)| *s);
         let mut out = vec![Incoming::Changes { space, after, changes }];
         if page.has_more || page.head > last {
@@ -651,7 +672,7 @@ impl<S: SyncStore> Server<S> {
         &self,
         session: &Session,
         space: SpaceId,
-        changes: Vec<Envelope>,
+        mut changes: Vec<Envelope>,
     ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
         let fresh;
@@ -662,6 +683,28 @@ impl<S: SyncStore> Server<S> {
         } else {
             session
         };
+        // Without encrypted fields, one pass. With them, a pass that lacks a key writes nothing, gets it with the space
+        // unlocked, and starts over.
+        let mut fetched = fields::Fetched::default();
+        for _ in 0..KEY_ROUNDS {
+            let again = self.field_keys.is_some().then(|| changes.clone());
+            match self.push_once(session, space, changes, &fetched).await? {
+                Pass::Done(pushed) => return Ok(*pushed),
+                Pass::Needs(scopes) => self.fetch_keys(session.tenant, scopes, &mut fetched).await?,
+            }
+            changes = again.ok_or(CoreError::Encode)?;
+        }
+        Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
+    }
+
+    /// One pass over a push, its space locked.
+    async fn push_once(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        changes: Vec<Envelope>,
+        fetched: &fields::Fetched,
+    ) -> Result<Pass, CoreError> {
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
         let mut w = self.store.begin_write(t, space).await?;
@@ -674,15 +717,22 @@ impl<S: SyncStore> Server<S> {
 
         let mut verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
-        let series = series_indexes(&changes, &mut verdicts);
+        // `stored` goes into the database; `changes`, in clear, is what devices are told.
+        let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, fetched).await? {
+            fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
+            fields::Sealed::Changes(sealed) => Some(sealed),
+            fields::Sealed::AsTheyAre => None,
+        };
+        let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
+        let series = series_indexes(stored, &mut verdicts);
         let deleted = deleted_series(&mut w, &series, &verdicts).await?;
         let limits = w.limits().await?;
-        let mut gates = self.gates(&mut w, &info, &limits, &changes, &verdicts).await?;
-        let mut batch = self.batch(&info, &limits, &mut gates, &changes, &series, deleted, &mut verdicts)?;
+        let mut gates = self.gates(&mut w, &info, &limits, stored, &verdicts).await?;
+        let mut batch = self.batch(&info, &limits, &mut gates, stored, &series, deleted, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
-            let accepted: Vec<&ChangeSet> = changes
+            let accepted: Vec<&ChangeSet> = stored
                 .iter()
                 .zip(&verdicts)
                 .filter_map(|(e, v)| match (e, v) {
@@ -698,7 +748,7 @@ impl<S: SyncStore> Server<S> {
             // Each accepted change with its batch entry (refusals take entries too).
             let mut entry = 0u32;
             let mut emitted = Vec::new();
-            for (e, v) in changes.iter().zip(&verdicts) {
+            for (e, v) in stored.iter().zip(&verdicts) {
                 match v {
                     Verdict::Accept(_) => {
                         emitted.push((entry, e));
@@ -749,12 +799,38 @@ impl<S: SyncStore> Server<S> {
         }
         let rules = self.syncs_by_rules(&info);
         let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
-        Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
+        let reply = Incoming::PushResult { space, results };
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head, buckets, rules })))
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
     /// handler's follow-up). Publish the result like a device's push.
-    pub async fn write_as_server(&self, tenant: TenantId, space: SpaceId, ops: Vec<Op>) -> Result<Pushed, CoreError> {
+    pub async fn write_as_server(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        mut ops: Vec<Op>,
+    ) -> Result<Pushed, CoreError> {
+        let mut fetched = fields::Fetched::default();
+        for _ in 0..KEY_ROUNDS {
+            let again = self.field_keys.is_some().then(|| ops.clone());
+            match self.write_once(tenant, space, ops, &fetched).await? {
+                Pass::Done(pushed) => return Ok(*pushed),
+                Pass::Needs(scopes) => self.fetch_keys(tenant, scopes, &mut fetched).await?,
+            }
+            ops = again.ok_or(CoreError::Encode)?;
+        }
+        Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
+    }
+
+    /// One pass over a server write, its space locked.
+    async fn write_once(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        ops: Vec<Op>,
+        fetched: &fields::Fetched,
+    ) -> Result<Pass, CoreError> {
         let device = server_device(tenant);
         let mut w = self.store.begin_write(tenant, space).await?;
         let info = w.space().clone();
@@ -782,23 +858,38 @@ impl<S: SyncStore> Server<S> {
         {
             return Err(CoreError::Refused(ErrorKind::NotFound, SERIES_DELETED.into()));
         }
-        let mut batch = CommitBatch { series_deleted: index.deleted, ..CommitBatch::default() };
         if let Some(schema) = &self.schema {
             materialise::validate(schema, &cs).map_err(|(k, why)| CoreError::Refused(k, why))?;
-            if let Some(gate) = TrashGate::load(&mut w, schema, [&cs]).await? {
-                gate.check(&cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
+        }
+        let e = Envelope::Plain(cs);
+        // What goes into the database; `e`, in clear, is what devices are told.
+        let mut verdict = [Verdict::Accept(None)];
+        let one = std::slice::from_ref(&e);
+        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched).await?;
+        if let [Verdict::Refuse(kind, why)] = verdict {
+            return Err(CoreError::Refused(kind, why));
+        }
+        let sealed = match sealed {
+            fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
+            fields::Sealed::Changes(mut sealed) => sealed.pop(),
+            fields::Sealed::AsTheyAre => None,
+        };
+        let stored = sealed.as_ref().unwrap_or(&e);
+        let mut batch = CommitBatch { series_deleted: index.deleted, ..CommitBatch::default() };
+        if let (Some(schema), Envelope::Plain(cs)) = (&self.schema, stored) {
+            if let Some(gate) = TrashGate::load(&mut w, schema, [cs]).await? {
+                gate.check(cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
             }
             let streams = self.streams_for(&info);
-            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &[&cs], &streams).await?;
+            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &[cs], &streams).await?;
         }
         let buckets = rules::touched(&batch.buckets);
-        let e = Envelope::Plain(cs);
         batch.entries.push(BatchEntry::Accept(NewChange {
             change_id: e.change_id(),
             device_id: device,
             device_seq: next,
             hlc: e.hlc(),
-            body: encode_body(&e)?,
+            body: encode_body(stored)?,
             series: index.chunk,
         }));
         batch.outbox = self.events.changes(
@@ -806,7 +897,7 @@ impl<S: SyncStore> Server<S> {
             tenant,
             &events::SpaceRef::from(&info),
             Actor::server(device),
-            &[(0, &e)],
+            &[(0, stored)],
             &batch.records,
             now,
         )?;
@@ -814,7 +905,8 @@ impl<S: SyncStore> Server<S> {
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
         let rules = self.syncs_by_rules(&info);
-        Ok(Pushed { reply, space, accepted: vec![(seq, self.for_devices(e))], head: out.head, buckets, rules })
+        let accepted = vec![(seq, self.for_devices(e))];
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head: out.head, buckets, rules })))
     }
 
     /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the
@@ -1184,7 +1276,8 @@ impl<S: SyncStore> Server<S> {
         }
     }
 
-    /// The changes as the log keeps them. Rewritten calls carry the handler's ops. Accepted sealed changes that ask
+    /// The changes as the log keeps them, before sealing. Rewritten calls carry the handler's ops; a call that writes
+    /// encrypted fields loses its arguments ([`fields::drop_arguments`]). Accepted sealed changes that ask
     /// for franking in a franked space kind carry the server's tag (design §7.6), and a slot that doesn't read
     /// refuses the change. Stamps a device sent are dropped: only the server stamps.
     fn as_logged(
@@ -1195,17 +1288,23 @@ impl<S: SyncStore> Server<S> {
         verdicts: &mut [Verdict],
     ) -> Vec<Envelope> {
         let franking = self.config.franking.as_ref().filter(|f| f.franks(&info.kind));
+        let schema = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private);
         changes
             .into_iter()
             .zip(verdicts.iter_mut())
             .map(|(e, v)| {
-                let mut s = match (e, &mut *v) {
-                    (Envelope::Plain(mut cs), Verdict::Accept(Some(ops))) => {
-                        cs.ops.clone_from(ops);
+                let mut s = match e {
+                    Envelope::Plain(mut cs) => {
+                        let rewritten = if let Verdict::Accept(Some(ops)) = v { Some(ops.as_slice()) } else { None };
+                        if let Some(schema) = schema {
+                            fields::drop_arguments(schema, &mut cs, rewritten);
+                        }
+                        if let Some(ops) = rewritten {
+                            ops.clone_into(&mut cs.ops);
+                        }
                         return Envelope::Plain(cs);
                     }
-                    (Envelope::Sealed(s), _) => s,
-                    (e, _) => return e,
+                    Envelope::Sealed(s) => s,
                 };
                 s.stamps.clear();
                 if let Some(f) = franking

@@ -21,6 +21,7 @@ use crate::{CipherError, CipherFuture, FieldCipher, NewKey};
 ///                                              …-<generation>.destroyed                     empty: it was destroyed
 /// ```
 ///
+/// - One directory per sync database: a destroy for one would reach the other's data.
 /// - The directory must not be inside what backs the database up: a destroyed key has to be gone from the backups
 ///   too. Back it up on its own and keep those copies only as long as a destroyed key may linger.
 /// - Every node needs the same directory: a shared volume with hard links (NFS has them). Without one, use a key

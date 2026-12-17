@@ -291,7 +291,7 @@ destroying one makes every copy unreadable, database backups included:
 - `space_key`: one key per space, destroyed with the space;
 - `subject_key`: one key per subject, across the tenant's spaces. The collection's `subject` field names the subject:
   an account, or any id the app gives a person who has none. It is `immutable`, and the server refuses a change that
-  names another subject for a record it has (an earlier stamp would otherwise win), so a record's values never end up
+  names another subject for a record whose fields use the key (an earlier stamp would otherwise win), so a record's values never end up
   under two people's keys.
 
 The server merges and delivers records without opening sealed values, so these are schema errors:
@@ -301,8 +301,42 @@ The server merges and delivers records without opening sealed values, so these a
 - on a field that an index, a stream (`where`, `by`, `since`), `subject` or a visibility subject (§6.3.2) uses;
 - on a file (seal the file itself), with `exposed` or `franking`, or in a collection the server doesn't read.
 
-The server side lands in later parts of #171; until then a server refuses to start with a schema that has
-`server_encrypt`, rather than store those fields in clear.
+**What happens on the server** (`server/core/src/fields.rs`; key formats and backends in §7.7):
+
+- A change is judged in clear, so access rules and mutation handlers see plain values. Its encrypted fields are then
+  sealed, before it is stored or merged. The log, the materialised records (and so snapshots, windows and sync-rule
+  pages) hold only sealed values. Nulls aren't sealed.
+- Pulls, snapshots, windows, sync rules and the read API open values on the way out. The bus carries small changes in
+  clear between nodes and stores nothing.
+- **A mutation's arguments are dropped** from a change that writes to a collection with encrypted fields: they repeat
+  field values in a shape only the app knows. The handler gets them; the log and other devices get the name and
+  version with null arguments. The ops are the truth (§4.3).
+- Refused with `invalid`: an encrypted `subject_key` field on a record with no subject yet, a subject that isn't an
+  id, another subject for a record that has one, and an op that doesn't fit an encrypted field (merging would skip
+  it, but the log would keep its value).
+- Without `[field_keys]`, a server doesn't start with a schema that has encrypted fields, and one embedding the core
+  refuses changes that write them. At start the server opens a key made for that, so a wrong key directory or master
+  key stops it before it stores anything.
+- A push never waits for the key service while it holds the space: it lets go, gets the key and starts over. When the
+  key service is down, writes that need a key the node doesn't hold are answered `retry`.
+
+**Destroying a key (crypto-shredding).** `DELETE /v1/admin/subjects/{id}/key?tenant=…` destroys a subject's key,
+erasing an account (§8.1) destroys its key as a subject, and deleting a space destroys the space's key. From then on:
+
+- every value it sealed reads as null, with the stamp it was written at: in the log, the records, and any backup of
+  the database, whatever its age. The rest of the record stays;
+- new values for the subject are refused for good (`not_found`), so a device that was offline can't bring them back.
+  A null is accepted. `PUT` on the same path lets the subject have new values under a new key (the person came back);
+  the old ones stay unreadable. A space created again under the same id gets a new key by itself;
+- the node that did it stops at once, other nodes within 60 seconds.
+
+It doesn't reach:
+
+- **devices**: they keep what they have synced. Delete the records as well; a delete syncs;
+- **fields that aren't encrypted**, and values stored before their field was;
+- **what an app puts elsewhere**: key-value, append and series data, files, a notification's `disclosed` fields, and
+  share links (sealed by the device, opened with the key in the link);
+- **copies of the keys**: a backup of the key directory or the key service (§7.7).
 
 Key-value, append and series collections have no fields, so neither key applies to them. `server_encrypt` can be added
 to a field (values already stored stay plain until written again); it can't be removed from one, only retired with it,
@@ -948,7 +982,8 @@ The C ABI, Swift and Kotlin have the same methods.
   quantum computer, and a server without it costs no extra round trip. The server terminates TLS itself when
   `[tls]` is set (certificate files reloaded while running; handshakes off the accept path, 1024 at once, 10 s
   each); otherwise the proxy in front does, and should be configured the same way.
-- **Server:** private spaces are ciphertext. Readable spaces rely on the database's own encryption at rest.
+- **Server:** private spaces are ciphertext. Readable spaces rely on the database's own encryption at rest, except the
+  fields the schema marks `server_encrypt` (§5.1), which the server seals itself.
 
 ### 7.6 Message franking
 
@@ -1106,6 +1141,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
 - **Account erasure** (`DELETE /v1/admin/accounts/{subject}?issuer=…[&tenant=…]`), which the app's backend calls
   once its own deletion is final (after its grace period). The subject maps to the account the same way tokens do
   (`subject_is_account` included); without `tenant`, every tenant that trusts the issuer. In order:
+  - when the schema has `subject_key` fields, the account's key as a subject is destroyed (§5.1), in shared spaces
+    too;
   - every space where no one else is an active or invited member is deleted as above, with its records, log, key
     log and files;
   - in shared spaces the account's membership ends (removed) and what it wrote stays with the space;
@@ -1983,4 +2020,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
+| 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; mutation arguments dropped from changes that write encrypted fields | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

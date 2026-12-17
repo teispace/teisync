@@ -28,6 +28,7 @@ teisync-auth = { path = "server/auth", version = "0.1.0" }
 teisync-blobs = { path = "crates/blobs", version = "0.1.0" }
 teisync-blobstore = { path = "server/blobstore", version = "0.1.0" }
 teisync-bus = { path = "server/bus", version = "0.1.0" }
+teisync-fieldkeys = { path = "server/fieldkeys", version = "0.1.0" }
 teisync-gateway = { path = "server/gateway", version = "0.1.0" }
 teisync-server-core = { path = "server/core", version = "0.1.0" }
 teisync-storage = { path = "server/storage", version = "0.1.0" }

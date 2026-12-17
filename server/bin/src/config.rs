@@ -63,6 +63,8 @@ pub(crate) struct Config {
     pub sessions: Option<SessionsConfig>,
     /// Message franking for private spaces (design §7.6); absent turns it off.
     pub franking: Option<FrankingConfig>,
+    /// Where the keys of `server_encrypt` fields live (design §5.1); needed when the schema has any.
+    pub field_keys: Option<FieldKeysConfig>,
     /// Events for the app's backend: webhooks and pull feeds (design §8.5).
     #[serde(default)]
     pub events: EventsConfig,
@@ -141,16 +143,66 @@ impl SessionsConfig {
             return Err(ConfigError::Invalid("sessions.issuer must differ from every tenant's issuer".into()));
         }
         let key = std::env::var("TEISYNC_SESSION_KEY").unwrap_or_else(|_| self.key.clone());
-        let seed = base64::engine::general_purpose::STANDARD
-            .decode(key.trim())
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key.trim()))
-            .ok()
-            .and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
-            .ok_or_else(|| {
-                ConfigError::Invalid("sessions.key (or TEISYNC_SESSION_KEY) must be 32 bytes of base64".into())
-            })?;
+        let seed = key32(&key).ok_or_else(|| {
+            ConfigError::Invalid("sessions.key (or TEISYNC_SESSION_KEY) must be 32 bytes of base64".into())
+        })?;
         teisync_auth::Sessions::new(&self.issuer, seed, self.access_ttl_secs, self.refresh_ttl_secs)
             .map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+}
+
+/// 32 bytes from base64 (standard, or URL-safe without padding).
+fn key32(text: &str) -> Option<[u8; 32]> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let bytes = engine.decode(text.trim()).or_else(|_| url_safe.decode(text.trim())).ok()?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+}
+
+/// Where the keys of `server_encrypt` fields live: never in the sync database, so that destroying one reaches the
+/// database's backups.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "store", rename_all = "lowercase")]
+pub(crate) enum FieldKeysConfig {
+    /// A directory of key files on this machine or a shared volume, one directory per database.
+    Local {
+        dir: PathBuf,
+        /// 32 bytes of base64 that seal the files. `TEISYNC_FIELD_MASTER_KEY` overrides it; keep it out of files in
+        /// production. With another key, or without it, nothing encrypted can be read.
+        #[serde(default)]
+        master_key: String,
+    },
+}
+
+impl std::fmt::Debug for FieldKeysConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local { dir, .. } => f.debug_struct("Local").field("dir", dir).finish_non_exhaustive(),
+        }
+    }
+}
+
+impl FieldKeysConfig {
+    /// The `store` it names, for the log.
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local",
+        }
+    }
+
+    /// The key service.
+    pub(crate) fn open(&self) -> Result<std::sync::Arc<dyn teisync_fieldkeys::FieldCipher>, ConfigError> {
+        let bad = |why: String| ConfigError::Invalid(format!("field_keys: {why}"));
+        match self {
+            Self::Local { dir, master_key } => {
+                let key = std::env::var("TEISYNC_FIELD_MASTER_KEY").unwrap_or_else(|_| master_key.clone());
+                let key = key32(&key)
+                    .ok_or_else(|| bad("master_key (or TEISYNC_FIELD_MASTER_KEY) must be 32 bytes of base64".into()))?;
+                let key = teisync_crypto::keys::Secret::from_bytes(key);
+                let keys = teisync_fieldkeys::KeyDir::open(dir, key).map_err(|e| bad(e.to_string()))?;
+                Ok(std::sync::Arc::new(keys))
+            }
+        }
     }
 }
 
@@ -1242,6 +1294,7 @@ mod tests {
             ("shutdown", keys::<Shutdown>("")),
             ("sessions", keys::<SessionsConfig>("")),
             ("franking", keys::<FrankingConfig>("")),
+            ("field_keys", keys::<FieldKeysConfig>("store = \"local\"\n")),
             ("events", keys::<EventsConfig>("")),
             ("events.feeds", keys::<FeedConfig>("")),
             ("tls", keys::<Tls>("")),

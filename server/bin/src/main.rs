@@ -7,6 +7,7 @@ mod admin_events;
 mod admin_limits;
 mod admin_records;
 mod admin_shares;
+mod admin_subjects;
 mod config;
 mod events;
 mod export;
@@ -32,7 +33,7 @@ use teisync_gateway::{
     links_router, observe, ops_router, push_router, records_router, request_timeout, sessions_router, shares_router,
 };
 use teisync_schema::Schema;
-use teisync_server_core::Server;
+use teisync_server_core::{DEFAULT_KEY_AGE, FieldKeys, Server};
 use teisync_storage::SyncStore;
 use teisync_storage_mysql::MyStore;
 use teisync_storage_postgres::PgStore;
@@ -162,10 +163,6 @@ async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
             } else {
                 Schema::from_toml(&text)?
             };
-            // Never store in clear what the schema says is encrypted (design §5.1).
-            if s.server_encrypts() {
-                return Err("the schema has server_encrypt fields, which this server can't encrypt yet".into());
-            }
             Some(Arc::new(s))
         }
         None => None,
@@ -287,7 +284,17 @@ async fn serve<S: SyncStore, B: Bus>(
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
     let feeds = events::start(&store, &config.events, &clock).await?;
-    let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds));
+    let mut server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    if let Some(keys) = &config.field_keys {
+        server = server.with_field_keys(Arc::new(FieldKeys::new(keys.open()?, DEFAULT_KEY_AGE)));
+        info!(store = keys.name(), "field keys on");
+    }
+    // Before anything is read or sealed with the wrong keys, or stored in clear without any.
+    server.check_field_keys().await.map_err(|e| match std::error::Error::source(&e) {
+        Some(cause) => format!("[field_keys]: {cause}"),
+        None => e.to_string(),
+    })?;
+    let server = Arc::new(server);
     if let Some(n) = &config.notify {
         notify::start(store.clone(), clock.clone(), n)?;
         info!("notifications on");

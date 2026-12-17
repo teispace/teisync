@@ -14,6 +14,7 @@ operator.
 |---|---|---|
 | **Content of private spaces**: records, files, series, notices | Devices (plaintext, in the device database); server and blob store (ciphertext) | Epoch keys (§4); the device database key |
 | **Content of readable and server spaces** | Devices and server, in the clear | The server's access rules and the database's encryption at rest. Not end-to-end encrypted, by design |
+| **Encrypted fields of readable and server spaces** (`server_encrypt`) | Devices, and the server while it runs, in the clear; the server's database and its backups, sealed | A key per space or person, kept outside the database (`server/fieldkeys`, `server/core/src/fields.rs`) and destroyed to erase |
 | **Account root key (ARK)** and everything derived from it | Devices only, sealed by the platform key store | `crates/crypto/src/keys.rs`; never sent except sealed (§4.3) |
 | **Device keys** (DSK signing, DBK box) | The one device | The platform key store (Secure Enclave, Android Keystore) through the host's `KeyStore` port |
 | **Epoch keys** of private spaces | Devices, sealed at rest under the AVK (`seal_at_rest` in `crates/client/src/keys.rs`) | Wrapped to member accounts only (hybrid HPKE) |
@@ -271,6 +272,11 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
 - **R4. Metadata.** §5 is what the server learns. Sealed sender and traffic padding are out of scope because the
   server must check write rights.
 - **R5. Readable spaces are not end-to-end encrypted.** That is their definition. Apps choose the mode per space.
+  `server_encrypt` (design §5.1) protects chosen fields in the database and its backups, not from the server: a running
+  or compromised server has the keys, and the bus carries small changes in clear between nodes.
+- **R5a. What a destroyed field key doesn't reach.** Devices' copies, values stored before the field was encrypted, and
+  backups of the key directory or key service made before. Their retention bounds crypto-shredding. Other nodes may
+  use a destroyed key for up to 60 seconds.
 - **R6. Admin token length.** The comparison is constant time but returns early on a length mismatch, which shows
   the token's length. Use a fixed-length random token.
 - **R7. Forward secrecy is per epoch, not per message.** History stays readable to members on purpose (research

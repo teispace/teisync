@@ -139,6 +139,7 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `TEISYNC_FILES_SECRET` | `[files] secret` (`store = "fs"`) | Secret; 64 hex characters |
 | `TEISYNC_SESSION_KEY` | `[sessions] key` | Secret; 32 bytes as base64 |
 | `TEISYNC_FRANKING_SECRET` | `[franking]` secret when neither `secret` nor `secret_env` is given | Secret; 32 to 256 bytes |
+| `TEISYNC_FIELD_MASTER_KEY` | `[field_keys] master_key` (`store = "local"`) | Secret; 32 bytes as base64. Keep a copy apart from the server: without it nothing encrypted can be read |
 | Any name a `secret_env` gives | `[[events.feeds]] secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET` and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
 | `TEISYNC_ALLOW_DEV_SECRETS` | `1` allows a tenant's `hs256_dev_secret` | Development and CI only; never in production |
 | `RUST_LOG` | `[log] level` | A `tracing` filter (`info`, `info,teisync_gateway=debug`) |
@@ -240,7 +241,19 @@ SQLite online backup (`sqlite3 data.db ".backup backup.db"`) for a single node. 
 secret manager: without the session key and webhook secrets a restored server can't serve the same clients.
 
 What a backup holds: in private spaces only ciphertext, sealed keys and signed key logs, never plaintext or device
-keys; in readable spaces the app's data in the clear, so protect backups like the live database.
+keys; in readable spaces the app's data in the clear, so protect backups like the live database. Fields the schema
+marks `server_encrypt` are sealed there too, and their keys are not in it.
+
+**Field keys** (`[field_keys]`, when the schema has `server_encrypt` fields) live apart from the database so that
+destroying one reaches every database backup. Keep it that way:
+
+- Back up the key directory on its own, and delete those copies after the time a destroyed key may linger (say 7
+  days). A copy from before a key was destroyed can still open what it sealed.
+- Keep the master key in your secret manager, not with either backup.
+- Losing the directory or the master key loses every encrypted field. A server that can't open this database's keys
+  doesn't start (`[field_keys]: …`).
+- After restoring the key directory from a copy, destroy again every subject key destroyed since it was made (the audit
+  log has them as `subject.shred` and `account.erase`). Restoring only the database needs nothing.
 
 **Restoring.** Restore the database, then the file store from the same point or later, then start the nodes.
 Devices that synced after the backup was taken hold changes the restored server lacks. Detecting a restore and
@@ -257,7 +270,12 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 - **Erase an account** (right to erasure): `DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`. Spaces nobody
   else is in are deleted with everything in them; in shared spaces its membership ends and what it wrote stays. Its
   identity, devices, card, recovery envelopes, sessions and quota go, its connections close, and an `account.erased`
-  event is written. Safe to repeat: 404 means already done.
+  event is written. Its key for `server_encrypt = "subject_key"` fields is destroyed. Safe to repeat: 404 means
+  already done.
+- **Destroy one person's encrypted data** (someone without an account, or before the account goes):
+  `DELETE /v1/admin/subjects/{id}/key?tenant=…`, with the id in the collection's `subject` field. 204 when done; on 503
+  ask again. Devices keep their copies until the records are deleted, so delete those too. `PUT` on the same path lets
+  that id have new values.
 - **Remove one device** (sign-out from your backend):
   `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…` ends its connections and refuses its
   tokens.

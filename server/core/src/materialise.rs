@@ -10,7 +10,7 @@ use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
 use crate::CoreError;
 
 /// The field an op touches, if it names one.
-fn tag(op: &Op) -> Option<FieldTag> {
+pub(crate) fn tag(op: &Op) -> Option<FieldTag> {
     match op {
         Op::Set { tag, .. }
         | Op::Resolve { tag, .. }
