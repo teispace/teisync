@@ -13,6 +13,10 @@
 //!   device. A bucket keyed by `account` holds only records whose key field holds that account, so a subscriber
 //!   reads only those. A bucket keyed by parameters alone holds what any subscriber of the space passing those
 //!   values reads: parameters select, they never protect.
+//! - Visibility (design §6.3.2): a restricted collection's implicit stream (`@visible/<collection>`) resolves, per
+//!   space, to the bucket of the subscriber's role class (and its account, when records have subjects); a role that
+//!   can't see the collection reads nothing there. Every row of a restricted collection, from any stream, is cut to
+//!   what the subscriber sees ([`teisync_schema::Collection::view`]) when it is read.
 //!
 //! [`Access::can_subscribe`]: crate::Access::can_subscribe
 
@@ -21,8 +25,8 @@ use std::collections::{BTreeMap, HashMap};
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, RecordId, Seq, SpaceId, TenantId, Value};
 use teisync_merge::Record;
-use teisync_schema::{Stream, SyncMode};
-use teisync_storage::{BucketRead, BucketUpsert, Limit, SpaceInfo, SpaceMode, StoreError, SyncStore};
+use teisync_schema::{Reader, Stream, SyncMode, Visibility};
+use teisync_storage::{BucketRead, BucketUpsert, Limit, Member, SpaceInfo, SpaceMode, StoreError, SyncStore};
 
 use crate::{CoreError, Server, Session, materialise};
 
@@ -50,9 +54,10 @@ pub fn applies(stream: &Stream, space: &SpaceInfo) -> bool {
 }
 
 impl<S: SyncStore> Server<S> {
-    /// The streams that read `space`.
+    /// The streams whose buckets a commit to `space` indexes: declared streams and every role class of the
+    /// visibility streams.
     pub(crate) fn streams_for(&self, space: &SpaceInfo) -> Vec<&Stream> {
-        self.schema.as_ref().map_or_else(Vec::new, |s| s.streams.values().filter(|st| applies(st, space)).collect())
+        self.schema.as_ref().map_or_else(Vec::new, |s| s.rule_streams().filter(|st| applies(st, space)).collect())
     }
 
     /// Whether devices hold only what their streams select in `space`: its kind syncs by rules (private spaces
@@ -74,37 +79,70 @@ impl<S: SyncStore> Server<S> {
         positions: &[(SpaceId, BucketId, BucketPos)],
         only: Option<(SpaceId, BucketId)>,
     ) -> Result<Option<RuleAnswer>, CoreError> {
-        let Some(stream) = self.schema.as_ref().and_then(|s| s.streams.get(name)) else { return Ok(None) };
+        let Some(schema) = self.schema.clone() else { return Ok(None) };
+        // A declared stream reads the same bucket everywhere; a visibility stream the bucket of the subscriber's
+        // role class in each space.
+        let (declared, visible) = match (schema.stream(name), schema.visible(name)) {
+            (Some(s), _) => (Some(s), None),
+            (None, Some(v)) => (None, Some(v)),
+            (None, None) => return Ok(None),
+        };
         let refuse = |kind, message: String| {
             Ok(Some(RuleAnswer { msgs: vec![Incoming::StreamError { id, kind, message }], positions: Vec::new() }))
         };
-        let bucket = match stream.bucket_for(session.account, params) {
+        // The stream that stands for the subscription (its collection and its `since` window).
+        let any = match (declared, visible) {
+            (Some(s), _) => s,
+            (None, Some(v)) => match v.streams().next() {
+                Some(s) => s,
+                None => return refuse(teisync_foundation::ErrorKind::NotFound, format!("no stream {name}")),
+            },
+            (None, None) => return Ok(None),
+        };
+        let coll = schema.by_id(any.collection);
+        let bucket = match declared.map(|s| s.bucket_for(session.account, params)).transpose() {
             Ok(b) => b,
             Err(why) => return refuse(teisync_foundation::ErrorKind::Invalid, why),
         };
-        let spaces = match self.rule_spaces(session, stream, params).await? {
+        let spaces = match self.rule_spaces(session, any, params).await? {
             Ok(s) => s,
             Err((kind, why)) => return refuse(kind, why),
         };
         let mut msgs = Vec::new();
         let mut out = Vec::with_capacity(spaces.len());
-        for info in &spaces {
+        for (info, member) in &spaces {
+            let reader = member.as_ref().map(|m| Reader { role: m.role, account: session.account });
+            // The stream and bucket this subscriber reads in this space, if it may read the collection here.
+            let (stream, bucket) = match (declared, visible, reader) {
+                (Some(s), _, _) if !coll.is_some_and(|c| c.restricted()) => (s, bucket),
+                (Some(s), _, Some(r)) if roles_allow(coll.map(|c| &c.visibility), r.role) => (s, bucket),
+                (None, Some(v), Some(r)) => match v.stream_for(r.role) {
+                    Some(s) => (s, s.bucket_for(session.account, params).ok()),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let Some(bucket) = bucket else { continue };
             if only.is_some_and(|(s, b)| s != info.id || b != bucket) {
                 continue;
             }
-            let from = positions
-                .iter()
-                .find(|(s, b, _)| *s == info.id && *b == bucket)
-                .map_or(BucketPos::START, |(_, _, p)| *p);
+            let held = positions.iter().filter(|(s, _, _)| *s == info.id);
+            let (from, reset) = match held.clone().find(|(_, b, _)| *b == bucket) {
+                Some((_, _, p)) => (*p, false),
+                // The device read another bucket of this subscription here (its role class or the rule changed):
+                // it reads this one from the start and drops what that one gave it.
+                None => (BucketPos::START, held.count() > 0),
+            };
             let pages = if only.is_some() { usize::MAX } else { PAGES_PER_BUCKET };
-            let at = self.read_bucket(session.tenant, info.id, stream, bucket, from, id, pages, &mut msgs).await?;
+            let read = Read { stream, bucket, reader: reader.unwrap_or(Reader { role: 0, account: session.account }) };
+            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, pages, &mut msgs).await?;
             out.push((info.id, bucket, at));
         }
         if only.is_none() {
             msgs.push(Incoming::StreamStatus {
                 id,
                 buckets: out.iter().map(|(s, b, _)| (*s, *b)).collect(),
-                since: stream.since.map(|s| (s.tag, u64::from(s.days) * 86_400_000)),
+                since: any.since.map(|s| (s.tag, u64::from(s.days) * 86_400_000)),
             });
         }
         Ok(Some(RuleAnswer { msgs, positions: out }))
@@ -117,7 +155,7 @@ impl<S: SyncStore> Server<S> {
         session: &Session,
         stream: &Stream,
         params: &BTreeMap<String, Value>,
-    ) -> Result<Result<Vec<SpaceInfo>, (teisync_foundation::ErrorKind, String)>, CoreError> {
+    ) -> Result<Result<Vec<(SpaceInfo, Option<Member>)>, (teisync_foundation::ErrorKind, String)>, CoreError> {
         use teisync_foundation::ErrorKind;
         let t = session.tenant;
         if let Some(v) = params.get(SPACE_PARAM) {
@@ -134,13 +172,13 @@ impl<S: SyncStore> Server<S> {
             if !applies(stream, &info) {
                 return Ok(Err((ErrorKind::Invalid, format!("stream {} doesn't read this space", stream.name))));
             }
-            return Ok(Ok(vec![info]));
+            return Ok(Ok(vec![(info, member)]));
         }
         let mut out = Vec::new();
         for (space, member) in self.store.account_spaces(t, session.account).await? {
             let Some(info) = self.store.space(t, space).await? else { continue };
             if applies(stream, &info) && self.access.can_subscribe(&info, Some(&member), stream.who) {
-                out.push(info);
+                out.push((info, Some(member)));
                 if out.len() == MAX_RULE_SPACES {
                     break;
                 }
@@ -149,22 +187,26 @@ impl<S: SyncStore> Server<S> {
         Ok(Ok(out))
     }
 
-    /// Sends up to `pages` pages of one bucket after `from`; returns the device's position after them.
+    /// Sends up to `pages` pages of one bucket after `from` (from the start, dropping what the device held there,
+    /// when `reset`); returns the device's position after them.
     #[allow(clippy::too_many_arguments)]
     async fn read_bucket(
         &self,
         t: TenantId,
         space: SpaceId,
-        stream: &Stream,
-        bucket: BucketId,
+        read: &Read<'_>,
         from: BucketPos,
+        reset: bool,
         id: u64,
         pages: usize,
         out: &mut Vec<Incoming>,
     ) -> Result<BucketPos, CoreError> {
+        let Read { stream, bucket, reader } = *read;
         let horizon = stream.since.map(|s| s.horizon(self.clock.now_ms()));
         let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
-        let (mut pos, mut reset) = (from, false);
+        // A restricted collection's rows are cut to what the reader sees.
+        let coll = self.schema.as_ref().and_then(|s| s.by_id(stream.collection)).filter(|c| c.restricted());
+        let (mut pos, mut reset) = (from, reset);
         let mut sent = 0;
         while sent < pages {
             // From the start there is nothing to drop: only what is in, and in the time window.
@@ -184,11 +226,19 @@ impl<S: SyncStore> Server<S> {
             let last = page.rows.last().map(|r| BucketPos::inside(r.seq, r.key.coll, r.key.rec));
             for row in page.rows {
                 let aged = horizon.is_some_and(|h| row.sort.is_none_or(|s| s < h));
-                match row.body {
+                let rec = match row.body {
                     Some(body) if row.present && !aged => {
-                        records.push(postcard::from_bytes::<Record>(&body).map_err(|_| CoreError::Corrupt(row.seq))?);
+                        let rec = postcard::from_bytes::<Record>(&body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                        match coll {
+                            Some(c) => c.view(reader, rec),
+                            None => Some(rec),
+                        }
                     }
-                    _ => removed.push((row.key.coll, row.key.rec)),
+                    _ => None,
+                };
+                match rec {
+                    Some(rec) => records.push(rec),
+                    None => removed.push((row.key.coll, row.key.rec)),
                 }
             }
             let upto = match last {
@@ -225,7 +275,7 @@ impl<S: SyncStore> Server<S> {
         let Some(schema) = self.schema.clone() else { return Ok(out) };
         let built: Vec<[u8; 16]> = self.store.rules_built().await?;
         let mut spaces: HashMap<(TenantId, SpaceId), Option<SpaceInfo>> = HashMap::new();
-        for stream in schema.streams.values().filter(|s| !built.contains(&s.id.0)) {
+        for stream in schema.rule_streams().filter(|s| !built.contains(&s.id.0)) {
             let mut after: Option<(TenantId, SpaceId, RecordId)> = None;
             loop {
                 let page = self.store.records_scan(stream.collection, after, BUILD_PAGE).await?;
@@ -269,7 +319,7 @@ impl<S: SyncStore> Server<S> {
     /// once every node runs the new schema: a node on the old one still reads and writes the old rules.
     pub async fn retire_rules(&self) -> Result<u64, CoreError> {
         let keep: Vec<[u8; 16]> =
-            self.schema.as_ref().map_or_else(Vec::new, |s| s.streams.values().map(|st| st.id.0).collect());
+            self.schema.as_ref().map_or_else(Vec::new, |s| s.rule_streams().map(|st| st.id.0).collect());
         Ok(self.store.rules_retire(&keep).await?)
     }
 }
@@ -283,6 +333,24 @@ pub struct RulesBuilt {
     pub rows: u64,
     /// Stored records left out because they didn't decode.
     pub skipped: u64,
+}
+
+/// One bucket as one subscriber reads it.
+#[derive(Clone, Copy)]
+struct Read<'a> {
+    stream: &'a Stream,
+    bucket: BucketId,
+    reader: Reader,
+}
+
+/// Whether a member with `role` may read a collection whose records are visible as `v` through a declared stream:
+/// a role list must hold it. A `subject:` collection's declared streams key on the subject (the schema makes
+/// sure), so their buckets hold only the subscriber's records.
+fn roles_allow(v: Option<&Visibility>, role: u16) -> bool {
+    match v {
+        Some(Visibility::Roles(r)) => r.contains(&role),
+        _ => true,
+    }
 }
 
 /// A space id passed as a parameter: 16 bytes, a uuid value, or its text form.
