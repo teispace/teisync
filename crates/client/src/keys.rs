@@ -2754,12 +2754,12 @@ mod tests {
         assert!(shop.key(bike).is_none(), "it waits rather than seal with a key Carol holds");
         carol.sync(&logs, &both);
         assert!(carol.key(bike).is_none() && carol.ring.epoch(bike, 1).is_none());
-        assert!(carol.ring.pending_rotations().is_empty());
+        assert_eq!(carol.ring.pending_rotations(), []);
         // Alice's device, the bike's admin, hands it on, once.
         alice.sync(&logs, &both);
         assert_eq!((alice.ring.pending_rotations(), alice.ring.pending_hand_outs()), (vec![], vec![bike]));
         alice.work(&mut logs, &both);
-        assert!(alice.ring.pending_hand_outs().is_empty());
+        assert_eq!(alice.ring.pending_hand_outs(), []);
         shop.sync(&logs, &[bike]);
         bob.sync(&logs, &both);
         assert!(shop.key(bike).is_some() && shop.key(bike) == bob.key(bike) && shop.key(bike) == alice.key(bike));
