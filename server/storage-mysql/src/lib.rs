@@ -30,9 +30,9 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareLink, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange,
-    StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -1333,48 +1333,69 @@ impl SyncStore for MyStore {
         &self,
         t: TenantId,
         id: [u8; 16],
+        pin: Option<[u8; 32]>,
         max_pin_failures: u32,
         now_ms: i64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<ShareOpen, StoreError> {
         let mut tx = self.write_tx().await?;
         let (tb, ib) = (b(t.as_bytes()), b(&id));
-        // The update locks the row, so the count and the read below are this open's.
-        tx.exec_drop(
-            "UPDATE share_links SET opens = opens + 1
-             WHERE tenant_id = ? AND link_id = ? AND expires_ms > ? AND pin_failures < ?
-               AND (max_opens = 0 OR opens < max_opens)",
-            (tb.clone(), ib.clone(), int(now_ms), int(max_pin_failures)),
-        )
-        .await
-        .my()?;
-        if tx.affected_rows() != 1 {
-            tx.rollback().await.my()?;
-            return Ok(None);
-        }
-        let body: Option<Vec<u8>> = tx
-            .exec_first("SELECT body FROM share_links WHERE tenant_id = ? AND link_id = ?", (tb.clone(), ib.clone()))
+        // The row stays locked until commit, so concurrent opens decide one after another.
+        let row: Option<Row> = tx
+            .exec_first(
+                format!("SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = ? AND link_id = ? FOR UPDATE"),
+                (tb.clone(), ib.clone()),
+            )
             .await
             .my()?;
-        tx.exec_drop(
-            "UPDATE share_links SET body = ? WHERE tenant_id = ? AND link_id = ? AND max_opens > 0
-               AND opens >= max_opens",
-            (Value::Bytes(Vec::new()), tb, ib),
-        )
-        .await
-        .my()?;
+        let Some(link) = row.as_ref().map(row::share_link).transpose()? else {
+            tx.rollback().await.my()?;
+            return Ok(ShareOpen::Gone);
+        };
+        let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
+            gate @ (ShareGate::Gone | ShareGate::NeedsPin) => {
+                tx.rollback().await.my()?;
+                return Ok(if gate == ShareGate::Gone { ShareOpen::Gone } else { ShareOpen::NeedsPin });
+            }
+            ShareGate::WrongPin => {
+                tx.exec_drop(
+                    "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ? AND link_id = ?",
+                    (tb, ib),
+                )
+                .await
+                .my()?;
+                ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
+            }
+            ShareGate::Open => {
+                let body: Option<Vec<u8>> = tx
+                    .exec_first(
+                        "SELECT body FROM share_links WHERE tenant_id = ? AND link_id = ?",
+                        (tb.clone(), ib.clone()),
+                    )
+                    .await
+                    .my()?;
+                let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
+                tx.exec_drop(
+                    "UPDATE share_links SET opens = opens + 1, body = IF(?, ?, body) WHERE tenant_id = ? AND link_id = ?",
+                    (spent, Value::Bytes(Vec::new()), tb, ib),
+                )
+                .await
+                .my()?;
+                ShareOpen::Opened(body.unwrap_or_default())
+            }
+        };
         tx.commit().await.my()?;
-        Ok(body)
+        Ok(out)
     }
 
-    async fn share_pin_failed(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+    async fn share_purge(&self, t: TenantId, now_ms: i64, limit: u32) -> Result<u64, StoreError> {
         let mut c = self.conn().await?;
         c.exec_drop(
-            "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ? AND link_id = ?",
-            (b(t.as_bytes()), b(&id)),
+            "DELETE FROM share_links WHERE tenant_id = ? AND expires_ms <= ? LIMIT ?",
+            (b(t.as_bytes()), int(now_ms), int(limit)),
         )
         .await
         .my()?;
-        Ok(c.affected_rows() == 1)
+        Ok(c.affected_rows())
     }
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {

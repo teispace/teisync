@@ -22,7 +22,7 @@
 //! Both public routes answer 404 alike when a link lapsed, ran out of opens, was revoked, is locked by wrong PINs,
 //! its maker is no longer an admin, or it never existed. Their answers are `Cache-Control: no-store`, so a revoke
 //! takes effect on the next request. They allow any origin (no credentials), so an app's own reader page can call
-//! them. They have their own rate limit (`[limits.share]`), per link and per tenant.
+//! them. They have their own rate limit (`[limits.share]`): per link, and per tenant for links that exist.
 
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, ErrorKind, SpaceId, TenantId};
-use teisync_server_core::{CoreError, Limited, NewShare};
+use teisync_server_core::{CoreError, Limited, NewShare, ShareStatus};
 use teisync_storage::{StoreError, SyncStore};
 
 use crate::Gateway;
@@ -104,7 +104,7 @@ async fn preflight() -> Response {
     res
 }
 
-/// The tenant and link id of a public route, within the link's and tenant's rate.
+/// The tenant and link id of a public route, within the link's rate.
 fn public_link<S: SyncStore, A, B>(
     gw: &Gateway<S, A, B>,
     tenant: &str,
@@ -114,11 +114,20 @@ fn public_link<S: SyncStore, A, B>(
         return Err(fail(StatusCode::NOT_FOUND, "no such share link"));
     };
     // The account scope holds one bucket per link: nobody is signed in here.
-    gw.server
-        .limiter()
-        .check(Limited::Share, None, tenant, Some(AccountId::from_bytes(id)))
-        .map_err(|r| limited(&r))?;
+    gw.server.limiter().check_account(Limited::Share, tenant, AccountId::from_bytes(id)).map_err(|r| limited(&r))?;
     Ok((tenant, id))
+}
+
+/// The link's status, if it can be opened, within the tenant's rate. The tenant's bucket is charged only for links
+/// that exist, so requests for made-up ids can't use up a tenant's reads.
+async fn live_link<S: SyncStore, A, B>(
+    gw: &Gateway<S, A, B>,
+    tenant: TenantId,
+    id: [u8; 16],
+) -> Result<ShareStatus, Response> {
+    let status = gw.server.share_status(tenant, id).await.map_err(|e| share_refusal(&e))?;
+    gw.server.limiter().check_tenant(Limited::Share, tenant).map_err(|r| limited(&r))?;
+    Ok(status)
 }
 
 async fn create<S: SyncStore, A: Authenticator, B: Bus>(
@@ -208,10 +217,10 @@ async fn status<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(v) => v,
         Err(r) => return public(r),
     };
-    public(match gw.server.share_status(tenant, id).await {
+    public(match live_link(&gw, tenant, id).await {
         Ok(s) => Json(serde_json::json!({ "pin": s.pin, "expires_ms": s.expires_ms, "opens_left": s.opens_left }))
             .into_response(),
-        Err(e) => share_refusal(&e),
+        Err(r) => r,
     })
 }
 
@@ -238,6 +247,9 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
         Some(Some(c)) => Some(c),
         None => None,
     };
+    if let Err(r) = live_link(&gw, tenant, id).await {
+        return public(r);
+    }
     public(match gw.server.open_share(tenant, id, pin_check).await {
         Ok(sealed) => {
             ([(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))], sealed).into_response()

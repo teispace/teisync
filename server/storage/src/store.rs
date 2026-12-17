@@ -15,9 +15,9 @@ use crate::types::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredWindow,
+    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredDevice,
+    StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -714,20 +714,26 @@ pub trait SyncStore: Send + Sync + 'static {
         now_ms: i64,
     ) -> impl Future<Output = Result<Vec<ShareLink>, StoreError>> + Send;
 
-    /// Opens a share link: in one step, counts one open and returns the sealed body, only while it hasn't lapsed,
-    /// has opens left and has fewer than `max_pin_failures` wrong PINs. `None` when it couldn't. The open that
-    /// spends the last one also drops the body, which nothing can read any more.
+    /// Opens a share link with the reader's PIN check, in one transaction: decides with [`ShareLink::gate`] on the
+    /// row as locked, then counts an open and returns the sealed body, or counts a wrong PIN. Concurrent opens
+    /// can't overspend the opens or the PIN tries. The open that spends the last one also drops the body, which
+    /// nothing can read any more.
     fn share_open(
         &self,
         tenant: TenantId,
         id: [u8; 16],
+        pin_check: Option<[u8; 32]>,
         max_pin_failures: u32,
         now_ms: i64,
-    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+    ) -> impl Future<Output = Result<ShareOpen, StoreError>> + Send;
 
-    /// Counts a wrong PIN against a share link; `false` when there is no such link.
-    fn share_pin_failed(&self, tenant: TenantId, id: [u8; 16])
-    -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Deletes up to `limit` of a tenant's lapsed share links with their bodies; how many went.
+    fn share_purge(
+        &self,
+        tenant: TenantId,
+        now_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Deletes one of a space's share links and its body; `false` when there was none.
     fn share_delete(

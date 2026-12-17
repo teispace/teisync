@@ -28,8 +28,10 @@ async fn space(addr: &str, admin: &str, writer: &str) -> SpaceId {
     serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap()
 }
 
-fn id(n: u8) -> String {
-    format!("{n:02x}").repeat(16)
+/// Link ids for one test run: random, since the suites share one database and tenant on MySQL and Postgres.
+fn ids() -> impl Fn(u8) -> String + Clone {
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    move |n| format!("{}{n:02x}", &run[..30])
 }
 
 /// A public request: no `Authorization` header. Returns (status, headers, body).
@@ -41,6 +43,7 @@ async fn public(addr: &str, method: &str, path: &str, body: &str) -> (u16, Strin
 async fn share_links_open_count_lock_and_revoke() {
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
+    let id = ids();
     let (alice, bob) = (subject("share-admin"), subject("share-writer"));
     let s = space(&addr, &alice, &bob).await;
     let (at, bt) = (token(&alice), token(&bob));
@@ -50,11 +53,11 @@ async fn share_links_open_count_lock_and_revoke() {
         async move { http(&addr, "POST", &path, &tok, &body.to_string()).await }
     };
     let status = |n: u8| {
-        let addr = addr.clone();
+        let (addr, id) = (addr.clone(), id.clone());
         async move { public(&addr, "GET", &format!("/v1/shares/{TENANT}/{}", id(n)), "").await }
     };
     let open = |n: u8, body: &'static str| {
-        let addr = addr.clone();
+        let (addr, id) = (addr.clone(), id.clone());
         async move { public(&addr, "POST", &format!("/v1/shares/{TENANT}/{}/open", id(n)), body).await }
     };
 
@@ -150,11 +153,14 @@ async fn share_links_open_count_lock_and_revoke() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn share_link_reads_are_rate_limited_per_link() {
-    let opts =
-        common::Options { extra: "[limits.share]\naccount = { per_sec = 1, burst = 3 }\n", ..Default::default() };
+async fn share_link_reads_are_rate_limited_per_link_and_tenant() {
+    let opts = common::Options {
+        extra: "[limits.share]\naccount = { per_sec = 1, burst = 3 }\ntenant = { per_sec = 1, burst = 5 }\n",
+        ..Default::default()
+    };
     let server = common::start_with(SCHEMA, &opts).await;
     let addr = server.addr.clone();
+    let id = ids();
     let (alice, bob) = (subject("share-rate"), subject("share-rate-w"));
     let s = space(&addr, &alice, &bob).await;
     for n in [1u8, 2] {
@@ -172,5 +178,10 @@ async fn share_link_reads_are_rate_limited_per_link() {
     assert_eq!(code, 429);
     assert!(head.to_ascii_lowercase().contains("retry-after"), "{head}");
     assert_eq!(public(&addr, "GET", &path(2), "").await.0, 200, "each link has its own bucket");
+    // Made-up ids don't use up the tenant's reads: only reads of links that exist count there.
+    for n in 10..40 {
+        assert_eq!(public(&addr, "GET", &path(n), "").await.0, 404);
+    }
+    assert_eq!(public(&addr, "GET", &path(2), "").await.0, 200);
     drop(server);
 }

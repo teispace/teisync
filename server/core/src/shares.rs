@@ -12,9 +12,10 @@
 //! - **PIN** (optional): the device stores a 32-byte check that only someone with the link key and the PIN can
 //!   compute. The reader sends it, and the server compares it in constant time. The server never learns the PIN,
 //!   and without the key it can't guess it either.
+//! - **Lapsed links are purged** with their bodies ([`Server::purge_shares`], run by the server's share sweep).
 
 use teisync_foundation::{AccountId, ErrorKind, SpaceId, TenantId};
-use teisync_storage::{MemberState, ShareLink, StoreError, SyncStore};
+use teisync_storage::{MemberState, ShareLink, ShareOpen, StoreError, SyncStore};
 
 use crate::{CoreError, ROLE_ADMIN, Server};
 
@@ -61,11 +62,6 @@ fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
 
 fn gone() -> CoreError {
     refused(ErrorKind::NotFound, "no such share link, or it can't be opened any more")
-}
-
-/// Equal, in time that doesn't depend on where they differ.
-fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl<S: SyncStore> Server<S> {
@@ -185,24 +181,26 @@ impl<S: SyncStore> Server<S> {
 
     /// Opens `id`: counts one open and returns the sealed body. `NotFound` when it can't be opened;
     /// `Unauthorized` when it needs the PIN check and none was given; `Forbidden` for a wrong one, which is
-    /// counted (the link stops opening after [`MAX_PIN_FAILURES`]).
+    /// counted (the link stops opening after [`MAX_PIN_FAILURES`]). The store decides and counts in one
+    /// transaction, so concurrent guesses get no more tries than that.
     pub async fn open_share(
         &self,
         tenant: TenantId,
         id: [u8; 16],
         pin_check: Option<[u8; 32]>,
     ) -> Result<Vec<u8>, CoreError> {
-        let link = self.openable(tenant, id).await?;
-        if let Some(want) = link.pin_check {
-            let Some(given) = pin_check else {
-                return Err(refused(ErrorKind::Unauthorized, "this share link needs its PIN"));
-            };
-            if !same(&want, &given) {
-                self.store.share_pin_failed(tenant, id).await?;
-                let left = MAX_PIN_FAILURES.saturating_sub(link.pin_failures.saturating_add(1));
-                return Err(refused(ErrorKind::Forbidden, format!("wrong PIN; {left} tries left")));
-            }
+        self.openable(tenant, id).await?;
+        match self.store.share_open(tenant, id, pin_check, MAX_PIN_FAILURES, self.share_now()).await? {
+            ShareOpen::Opened(body) => Ok(body),
+            ShareOpen::NeedsPin => Err(refused(ErrorKind::Unauthorized, "this share link needs its PIN")),
+            ShareOpen::WrongPin { left } => Err(refused(ErrorKind::Forbidden, format!("wrong PIN; {left} tries left"))),
+            _ => Err(gone()),
         }
-        self.store.share_open(tenant, id, MAX_PIN_FAILURES, self.share_now()).await?.ok_or_else(gone)
+    }
+
+    /// Deletes up to `limit` of the tenant's lapsed share links with their sealed bodies, so nothing that should
+    /// have gone stays in the database or its backups. How many went.
+    pub async fn purge_shares(&self, tenant: TenantId, limit: u32) -> Result<u64, CoreError> {
+        Ok(self.store.share_purge(tenant, self.share_now(), limit).await?)
     }
 }

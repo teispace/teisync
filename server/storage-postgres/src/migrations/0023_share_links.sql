@@ -16,3 +16,4 @@ CREATE TABLE IF NOT EXISTS share_links (
 );
 CREATE INDEX IF NOT EXISTS share_links_space ON share_links (tenant_id, space_id, created_ms);
 CREATE INDEX IF NOT EXISTS share_links_account ON share_links (tenant_id, account_id);
+CREATE INDEX IF NOT EXISTS share_links_expiry ON share_links (tenant_id, expires_ms);

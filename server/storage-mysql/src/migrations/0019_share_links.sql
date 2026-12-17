@@ -14,5 +14,6 @@ CREATE TABLE IF NOT EXISTS share_links (
     body         MEDIUMBLOB    NOT NULL,
     PRIMARY KEY (tenant_id, link_id),
     KEY share_links_space (tenant_id, space_id, created_ms),
-    KEY share_links_account (tenant_id, account_id)
+    KEY share_links_account (tenant_id, account_id),
+    KEY share_links_expiry (tenant_id, expires_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin

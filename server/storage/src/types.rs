@@ -1054,6 +1054,58 @@ impl ShareLink {
     pub fn max_opens_column(&self) -> i64 {
         self.max_opens.map_or(0, i64::from)
     }
+
+    /// What an open with `pin_check` does to this link at `now_ms` (for backends, which apply it in the same
+    /// transaction that read the row, so concurrent opens can't get past the caps).
+    pub fn gate(&self, pin_check: Option<&[u8; 32]>, max_pin_failures: u32, now_ms: i64) -> ShareGate {
+        if self.expires_ms <= now_ms
+            || self.max_opens.is_some_and(|max| self.opens >= max)
+            || self.pin_failures >= max_pin_failures
+        {
+            return ShareGate::Gone;
+        }
+        match (&self.pin_check, pin_check) {
+            (None, _) => ShareGate::Open,
+            (Some(_), None) => ShareGate::NeedsPin,
+            (Some(want), Some(given)) if same_32(want, given) => ShareGate::Open,
+            (Some(_), Some(_)) => ShareGate::WrongPin,
+        }
+    }
+}
+
+/// Equal, in time that doesn't depend on where they differ.
+fn same_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// What [`ShareLink::gate`] decided.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShareGate {
+    /// Count an open and return the body.
+    Open,
+    /// The link needs its PIN check; nothing counted.
+    NeedsPin,
+    /// A wrong PIN check: count a failure.
+    WrongPin,
+    /// Lapsed, spent or locked.
+    Gone,
+}
+
+/// What [`SyncStore::share_open`](crate::SyncStore::share_open) did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ShareOpen {
+    /// One open counted: the sealed body.
+    Opened(Vec<u8>),
+    /// The link needs its PIN check and none came; nothing counted.
+    NeedsPin,
+    /// The PIN check was wrong; counted. `left` tries remain.
+    WrongPin {
+        /// Wrong PINs still allowed before the link stops opening.
+        left: u32,
+    },
+    /// No such link, or it lapsed, ran out of opens or is locked.
+    Gone,
 }
 
 impl DeviceLink {

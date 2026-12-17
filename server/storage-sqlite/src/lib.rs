@@ -23,9 +23,9 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareLink, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange,
-    StoredWindow, SyncStore, outbox_error, plan_commit,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -1621,50 +1621,65 @@ impl SyncStore for SqliteStore {
         &self,
         t: TenantId,
         id: [u8; 16],
+        pin: Option<[u8; 32]>,
         max_pin_failures: u32,
         now_ms: i64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<ShareOpen, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            let n = tx
-                .execute(
-                    "UPDATE share_links SET opens = opens + 1
-                     WHERE tenant_id = ?1 AND link_id = ?2 AND expires_ms > ?3 AND pin_failures < ?4
-                       AND (max_opens = 0 OR opens < max_opens)",
-                    params![t.as_bytes(), id, now_ms, i64::from(max_pin_failures)],
-                )
-                .db()?;
-            if n != 1 {
-                return Ok(None);
-            }
-            let body: Vec<u8> = tx
-                .query_row(
-                    "SELECT body FROM share_links WHERE tenant_id = ?1 AND link_id = ?2",
-                    params![t.as_bytes(), id],
-                    |r| r.get(0),
-                )
-                .db()?;
-            tx.execute(
-                "UPDATE share_links SET body = X'' WHERE tenant_id = ?1 AND link_id = ?2 AND max_opens > 0
-                   AND opens >= max_opens",
-                params![t.as_bytes(), id],
-            )
-            .db()?;
+            let key = params![t.as_bytes(), id];
+            let link = {
+                let mut stmt = tx
+                    .prepare_cached(&format!(
+                        "SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = ?1 AND link_id = ?2"
+                    ))
+                    .db()?;
+                one(&mut stmt, key, |r| row::share_link(r))?
+            };
+            let Some(link) = link else { return Ok(ShareOpen::Gone) };
+            let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
+                ShareGate::Gone => return Ok(ShareOpen::Gone),
+                ShareGate::NeedsPin => return Ok(ShareOpen::NeedsPin),
+                ShareGate::WrongPin => {
+                    tx.execute(
+                        "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ?1 AND link_id = ?2",
+                        key,
+                    )
+                    .db()?;
+                    ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
+                }
+                ShareGate::Open => {
+                    let body: Vec<u8> = tx
+                        .query_row("SELECT body FROM share_links WHERE tenant_id = ?1 AND link_id = ?2", key, |r| {
+                            r.get(0)
+                        })
+                        .db()?;
+                    let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
+                    tx.execute(
+                        "UPDATE share_links SET opens = opens + 1, body = CASE WHEN ?3 THEN X'' ELSE body END
+                         WHERE tenant_id = ?1 AND link_id = ?2",
+                        params![t.as_bytes(), id, spent],
+                    )
+                    .db()?;
+                    ShareOpen::Opened(body)
+                }
+            };
             tx.commit().db()?;
-            Ok(Some(body))
+            Ok(out)
         })
         .await
     }
 
-    async fn share_pin_failed(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+    async fn share_purge(&self, t: TenantId, now_ms: i64, limit: u32) -> Result<u64, StoreError> {
         call(&self.writer, move |conn| {
             let n = conn
                 .execute(
-                    "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ?1 AND link_id = ?2",
-                    params![t.as_bytes(), id],
+                    "DELETE FROM share_links WHERE tenant_id = ?1 AND link_id IN
+                       (SELECT link_id FROM share_links WHERE tenant_id = ?1 AND expires_ms <= ?2 LIMIT ?3)",
+                    params![t.as_bytes(), now_ms, i64::from(limit)],
                 )
                 .db()?;
-            Ok(n == 1)
+            Ok(n as u64)
         })
         .await
     }

@@ -1665,8 +1665,10 @@ Frozen items are settled now. Additive ones land in the phase shown.
       `POST …/open` counts an open and returns the body.
     - A link stops opening past its expiry or its last open, once revoked, after 5 wrong PINs, or when its
       maker is no longer an admin.
-    - Reads are `no-store` and allow any origin, and they are rate-limited per link and tenant
-      (`[limits.share]`).
+    - Reads are `no-store` and allow any origin. They are rate-limited per link, and per tenant only for links
+      that exist (`[limits.share]`).
+    - The store decides and counts each open in one transaction. A sweep deletes lapsed links with their
+      bodies every 10 minutes.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.
 - **B5 (files):** append chunks that compact into one sealed file (GPS tracks).

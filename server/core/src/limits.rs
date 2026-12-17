@@ -70,7 +70,7 @@ pub enum Op {
     /// A notification sent to a space's members (on top of `Http`), kept low so nobody floods their phones.
     Notify,
     /// A public read of a share link, by anyone holding it (no account): the account scope holds one bucket per
-    /// link instead.
+    /// link instead, and the tenant's bucket counts only reads of links that exist.
     Share,
 }
 
@@ -347,6 +347,31 @@ impl Limiter {
             return Err(refuse("tenant", ms));
         }
         Ok(())
+    }
+
+    /// Takes one `op` token from the account scope's bucket of `account` only, not the tenant's: for public reads,
+    /// whose account scope holds one bucket per resource and whose tenant bucket is charged only once the resource
+    /// is known to exist ([`Limiter::check_tenant`]), so unknown ids can't drain the tenant's.
+    pub fn check_account(&self, op: Op, tenant: TenantId, account: AccountId) -> Result<(), Refusal> {
+        let rates = self.limits.rates(op);
+        if !rates.account.on() {
+            return Ok(());
+        }
+        self.take(Key::Account(tenant, account, op), rates.account, self.clock.now_ms())
+            .map_err(|retry_after_ms| Refusal { op, scope: "account", retry_after_ms })
+    }
+
+    /// Takes one `op` token from the tenant's bucket only (see [`Limiter::check_account`]).
+    pub fn check_tenant(&self, op: Op, tenant: TenantId) -> Result<(), Refusal> {
+        let rates = self.limits.rates(op);
+        if !rates.tenant.on() {
+            return Ok(());
+        }
+        self.take(Key::Tenant(tenant, op), rates.tenant, self.clock.now_ms()).map_err(|retry_after_ms| Refusal {
+            op,
+            scope: "tenant",
+            retry_after_ms,
+        })
     }
 
     fn shard(&self, key: &Key) -> &Mutex<Shard> {

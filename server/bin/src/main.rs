@@ -14,6 +14,7 @@ mod notify;
 mod otel;
 mod repair;
 mod retention;
+mod share_sweep;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -289,6 +290,7 @@ async fn serve<S: SyncStore, B: Bus>(
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);
+    share_sweep::start(server.clone(), config.tenant_ids()?);
     let timeouts = config.timeouts.core();
     let gw = Arc::new(
         Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),

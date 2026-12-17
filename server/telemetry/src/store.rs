@@ -11,9 +11,9 @@ use teisync_storage::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -291,12 +291,19 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("shares", self.0.shares(t, s, now)).await
     }
 
-    async fn share_open(&self, t: TenantId, id: [u8; 16], max: u32, now: i64) -> Result<Option<Vec<u8>>, StoreError> {
-        timed("share_open", self.0.share_open(t, id, max, now)).await
+    async fn share_open(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        pin: Option<[u8; 32]>,
+        max: u32,
+        now: i64,
+    ) -> Result<ShareOpen, StoreError> {
+        timed("share_open", self.0.share_open(t, id, pin, max, now)).await
     }
 
-    async fn share_pin_failed(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
-        timed("share_pin_failed", self.0.share_pin_failed(t, id)).await
+    async fn share_purge(&self, t: TenantId, now: i64, limit: u32) -> Result<u64, StoreError> {
+        timed("share_purge", self.0.share_purge(t, now, limit)).await
     }
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
