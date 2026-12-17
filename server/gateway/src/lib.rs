@@ -896,7 +896,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let Some(live) = rules.0.get(&id) else { return true };
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
         match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
-            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            Ok(Some(mut answer)) => {
+                if only.is_some() {
+                    // A page that says nothing new is noise to the device.
+                    let news = |m: &Incoming| match m {
+                        Incoming::Rows { after, upto, records, removed, reset, .. } => {
+                            *reset || after != upto || !records.is_empty() || !removed.is_empty()
+                        }
+                        _ => true,
+                    };
+                    answer.msgs.retain(news);
+                }
+                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+            }
             // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
             Ok(None) | Err(_) => true,
         }
@@ -939,6 +951,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 };
                 let tx = rule_tx.clone();
                 let h = tokio::spawn(async move {
+                    // The bucket was read before it was followed: a commit in between told nobody here.
+                    if tx.send((id, space, bucket)).await.is_err() {
+                        return;
+                    }
                     while let Some(d) = sub.next().await {
                         if matches!(d, Delivery::Lagged { .. }) {
                             metrics().bus_lagged("bucket");
