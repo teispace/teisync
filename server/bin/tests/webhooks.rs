@@ -123,6 +123,23 @@ fn verify(post: &Post) {
     assert!(now.abs_diff(t.parse().unwrap()) < 300, "t={t}");
     let json = if post.path == "/ce" { "application/cloudevents-batch+json" } else { "application/json" };
     assert_eq!(post.headers.get("content-type").map(String::as_str), Some(json));
+    verify_standard(post);
+}
+
+/// Checks the Standard Webhooks headers with the reference library, as a backend would with any off-the-shelf one:
+/// a plain secret is given to it as `whsec_` and the secret in base64.
+fn verify_standard(post: &Post) {
+    use base64::Engine;
+    let secret = format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode(SECRET));
+    let mut headers = axum::http::HeaderMap::new();
+    for name in ["webhook-id", "webhook-timestamp", "webhook-signature"] {
+        let value = post.headers.get(name).unwrap_or_else(|| panic!("no {name}"));
+        headers.insert(name, value.parse().unwrap());
+    }
+    standardwebhooks::Webhook::new(&secret).unwrap().verify(post.body.as_bytes(), &headers).unwrap();
+    // Tampering with the body is caught.
+    let tampered = format!("{} ", post.body);
+    assert!(standardwebhooks::Webhook::new(&secret).unwrap().verify(tampered.as_bytes(), &headers).is_err());
 }
 
 fn events(post: &Post) -> Vec<Value> {

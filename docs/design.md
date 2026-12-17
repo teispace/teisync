@@ -1084,7 +1084,12 @@ from **events**, so it can notify, index, moderate, count and audit.
 - **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
   them as `{"events": [...]}` (each with its `seq`) and acknowledges them on a 2xx. The post carries
   `teisync-feed: <name>` and `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` keyed
-  with the feed's secret; the receiver checks it in constant time and refuses an old `t` (replay). Anything but a
+  with the feed's secret; the receiver checks it in constant time and refuses an old `t` (replay). It also carries
+  the [Standard Webhooks](https://www.standardwebhooks.com) headers, so any of that standard's libraries verifies a
+  post: `webhook-id` (a digest of the feed and the events' positions, the same on every retry of the same events),
+  `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256 of "<id>.<timestamp>.<raw body>">`. Its key is
+  the decoded base64 of a `whsec_…` secret, or else the secret's bytes (give the library `whsec_` and the secret in
+  base64). Anything but a
   2xx (or no answer within `timeout_secs`) fails the whole post: each event is retried after 1 s, doubling, with
   jitter, up to `max_backoff_secs` (a `Retry-After` is honoured), and after `max_attempts` it becomes a dead letter.
   After a failure the feed sends one event at a time until one goes through, so a broken receiver costs one request

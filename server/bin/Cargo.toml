@@ -53,6 +53,7 @@ tracing-subscriber.workspace = true
 jsonwebtoken.workspace = true
 postcard.workspace = true
 prost.workspace = true
+standardwebhooks.workspace = true
 teisync-capi.workspace = true
 teisync-client.workspace = true
 teisync-client-proto.workspace = true
