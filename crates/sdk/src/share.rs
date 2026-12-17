@@ -13,13 +13,13 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::json;
 use teisync_crypto::share::ShareSecret;
-use teisync_foundation::SpaceId;
+use teisync_foundation::{SpaceId, TenantId};
 
 use crate::Error;
 use crate::http::{hex, json, unhex};
 
-/// What a link shows: the app's bytes with their media type and a title.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// What a link shows: the app's bytes with their media type and a title. Printed without the title or bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShareContent {
     /// The media type of `body` (`application/json`, `text/plain`, `image/jpeg`, …).
     pub content_type: String,
@@ -29,8 +29,8 @@ pub struct ShareContent {
     pub body: Vec<u8>,
 }
 
-/// How long a link lasts, how often it opens, and its PIN.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// How long a link lasts, how often it opens, and its PIN. Printed without the PIN.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShareOptions {
     /// How long the link lasts: a minute to 30 days.
     pub ttl: Duration,
@@ -49,6 +49,25 @@ pub struct CreatedShare {
     pub id: [u8; 16],
     /// When it lapses (Unix milliseconds).
     pub expires_ms: i64,
+}
+
+impl std::fmt::Debug for ShareContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareContent")
+            .field("content_type", &self.content_type)
+            .field("bytes", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ShareOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareOptions")
+            .field("ttl", &self.ttl)
+            .field("max_opens", &self.max_opens)
+            .field("pin", &self.pin.is_some())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for CreatedShare {
@@ -148,12 +167,18 @@ pub(crate) async fn create(
     }
     let out =
         json(http.post(format!("{url}/v1/spaces/{space}/shares")).bearer_auth(token).json(&body).send().await).await?;
-    let tenant = out.get("tenant").and_then(|t| t.as_str()).ok_or_else(|| Error::Server {
-        status: 502,
-        message: "the server didn't name the link's tenant".into(),
-        kind: None,
-    })?;
-    let expires_ms = out.get("expires_ms").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    // A server that stored the link but doesn't name its tenant (older than this SDK) leaves a link nobody can
+    // open: take it back rather than leave it holding one of the space's places.
+    let tenant = out.get("tenant").and_then(|t| t.as_str()).and_then(|t| t.parse::<TenantId>().ok());
+    let expires_ms = out.get("expires_ms").and_then(serde_json::Value::as_i64);
+    let (Some(tenant), Some(expires_ms)) = (tenant, expires_ms) else {
+        let _ = revoke(http, url, token, space, id).await;
+        return Err(Error::Server {
+            status: 502,
+            message: "the server doesn't name a share link's tenant; update it".into(),
+            kind: Some(crate::ErrorKind::Unsupported),
+        });
+    };
     let link = format!("{url}/s/{tenant}/{}#{}", hex(&id), URL_SAFE_NO_PAD.encode(secret.expose()));
     Ok(CreatedShare { url: link, id, expires_ms })
 }

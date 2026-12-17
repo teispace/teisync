@@ -20,6 +20,11 @@
 //!   401 when the link needs its PIN check and none came; 403 for a wrong one (counted: 5 and the link stops
 //!   opening).
 //!
+//! The reader, for browsers: `GET /s/{tenant}/{id}` serves one static page (with `/s/reader.js` and
+//! `/s/reader.css`) whatever the link. The page reads the secret from the fragment, checks the id against it, asks
+//! for the PIN when the link has one, opens the body with WebCrypto, and shows it. The page runs only its own
+//! script, under a strict content security policy.
+//!
 //! Both public routes answer 404 alike when a link lapsed, ran out of opens, was revoked, is locked by wrong PINs,
 //! its maker is no longer an admin, or it never existed. Their answers are `Cache-Control: no-store`, so a revoke
 //! takes effect on the next request. They allow any origin (no credentials), so an app's own reader page can call
@@ -71,7 +76,32 @@ pub fn shares_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, 
         .route("/v1/spaces/{space}/shares/{id}", delete(revoke::<S, A, B>))
         .route("/v1/shares/{tenant}/{id}", get(status::<S, A, B>).options(preflight))
         .route("/v1/shares/{tenant}/{id}/open", post(open::<S, A, B>).options(preflight))
+        .route("/s/reader.js", get(|| async { asset("text/javascript; charset=utf-8", READER_JS) }))
+        .route("/s/reader.css", get(|| async { asset("text/css; charset=utf-8", READER_CSS) }))
+        .route("/s/{tenant}/{id}", get(|| async { asset("text/html; charset=utf-8", READER_HTML) }))
         .with_state(gw)
+}
+
+/// The reader page: the same for every link, so serving it reads nothing and learns nothing.
+const READER_HTML: &str = include_str!("reader/index.html");
+/// The reader's script: WebCrypto only, no third-party code.
+const READER_JS: &str = include_str!("reader/reader.js");
+const READER_CSS: &str = include_str!("reader/reader.css");
+/// The reader runs only its own script and style, talks only to this server, and shows images from blob URLs.
+const READER_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+    img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// A reader file, with headers that keep the page to itself: no framing, no referrer, its own script only.
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(READER_CSP));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 fn share_refusal(e: &CoreError) -> Response {
