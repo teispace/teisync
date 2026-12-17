@@ -493,7 +493,8 @@ impl EpochKey {
         &self.key
     }
 
-    /// A purpose subkey: `change`, `snapshot`, `ephemeral`, `wrap`, `prev`, `push`, `link`, `cdc`, `blind`.
+    /// A purpose subkey: `change`, `snapshot`, `ephemeral`, `wrap`, `prev`, `push`, `link`, `cdc`, `blind`,
+    /// `child` (wrapping the epoch keys of spaces that have this one as their parent).
     pub fn subkey(&self, purpose: &str) -> Secret32 {
         let mut ctx = Vec::with_capacity(20);
         ctx.extend_from_slice(self.space.as_bytes());

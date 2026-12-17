@@ -20,6 +20,13 @@
 //! [`StoreKeyring::add_events`], [`StoreKeyring::remove_events`] and [`StoreKeyring::device_event`]. Nothing it
 //! builds changes local state: the events take effect when the server relays them back.
 //!
+//! **Parents.** The members of a space's parent are members of it too, and its epoch keys come once for all of them,
+//! sealed under the parent's epoch key ([`ChildWrap`]); one that arrives before the parent's key waits for it. A space
+//! under a parent is sealed only with the key of its log's newest epoch, and only while that epoch is under the
+//! parent's newest: when the parent moves on (someone left the family), [`StoreKeyring::pending_rotations`] names the
+//! space and any member of the parent starts its next epoch. [`StoreKeyring::attach_events`] and
+//! [`StoreKeyring::detach_events`] put a space under a parent and take it out.
+//!
 //! **Leaving.** [`StoreKeyring::leave_events`] signs this account's own `Leave`. The leaver can't start the next
 //! epoch, so until a remaining member does ([`StoreKeyring::pending_rotations`], [`StoreKeyring::rotate_events`],
 //! which the SDK posts on its own) no device seals anything new in the space: the leaver still holds the current
@@ -30,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use teisync_crypto::CryptoError;
+use teisync_crypto::child::ChildWrap;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
 use teisync_crypto::identity::{IdentityLink, ResetNotice, chain_from_bytes, chain_to_bytes};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
@@ -95,6 +103,8 @@ struct State {
     boxes: Vec<BoxKeys>,
     /// Checked wraps to a box key of this account that this device doesn't hold yet.
     parked: Vec<(SpaceId, Vec<u8>)>,
+    /// Epoch keys of spaces with a parent, wrapped under a key of the parent this device doesn't hold yet.
+    children: Vec<(SpaceId, Vec<u8>)>,
     /// Another device of this account announced itself: it may need a grant of the account box.
     top_up: bool,
     /// A box key made here that the server doesn't have yet.
@@ -189,8 +199,11 @@ const IDENTITY_CHAIN: &str = "identity-chain";
 const PENDING_ROOT: &str = "pending-root";
 const RESETS: &str = "resets";
 const STARTS: &str = "starts";
+const CHILDREN: &str = "parked-children";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
+/// The most wraps of spaces with a parent kept waiting for the parent's key; the oldest go first.
+const MAX_CHILDREN: usize = 1024;
 /// The most invite claims kept waiting for this device to act on them.
 const MAX_CLAIMS: usize = 256;
 /// The most fresh-start notices kept.
@@ -297,6 +310,9 @@ impl StoreKeyring {
         }
         if let Some(b) = store.keyring_secret(PARKED)? {
             st.parked = parked_from(&b)?;
+        }
+        if let Some(b) = store.keyring_secret(CHILDREN)? {
+            st.children = parked_from(&b)?;
         }
         if let Some(b) = store.keyring_secret(CLAIMS)? {
             st.claims = parked_from(&b)?;
@@ -670,7 +686,7 @@ impl StoreKeyring {
                 s.epochs.insert((k.space, k.epoch), k);
             }
         });
-        Ok(changed)
+        Ok(self.open_children(store)? || changed)
     }
 
     /// The events that move this account to its current box keys in `space`, or `None` when the space's log has
@@ -708,11 +724,170 @@ impl StoreKeyring {
         if member.is_none() {
             return Ok(Some(out));
         }
+        // Under a parent this device isn't in, the moved box leaves the log waiting for an epoch another member starts.
+        out.extend(self.start_epoch(space, &mut log)?.unwrap_or_default());
+        Ok(Some(out))
+    }
+
+    /// The events that start the next epoch of `space` after `log` (which takes them): the entry and the new key,
+    /// wrapped to every member and invitee. Under a parent the key is also sealed once for all its members, and the
+    /// wraps are left to an admin when this account is only in the parent. `None` when that needs the parent's
+    /// current key and this device doesn't have it.
+    fn start_epoch(&self, space: SpaceId, log: &mut Log) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
         let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
-        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
-        log.apply(rotate.clone())?;
-        out.push(KeyPayload::Member(rotate).to_bytes()?);
-        out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
+        let under = match log.parent() {
+            None => None,
+            Some(p) => {
+                let Some(key) = self.newest_key(p) else { return Ok(None) };
+                Some(key)
+            }
+        };
+        let action = under
+            .as_ref()
+            .map_or(Action::Rotate { epoch }, |parent| Action::Follow { epoch, parent_epoch: parent.epoch });
+        let entry = log.sign(&self.account, action)?;
+        log.apply(entry.clone())?;
+        let key = EpochKey::generate(space, epoch)?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
+        if let Some(parent) = &under {
+            out.push(KeyPayload::Child(ChildWrap::new(&self.account, &key, parent)?).to_bytes()?);
+        }
+        if log.member(&self.account.identity_public()).is_some() {
+            out.extend(self.wrap_to_all(log, &key)?);
+        }
+        Ok(Some(out))
+    }
+
+    /// The key of `space`'s newest epoch by its log, when this account is a member of its own there and may seal with
+    /// it now.
+    fn newest_key(&self, space: SpaceId) -> Option<EpochKey> {
+        let key = self.current(space)?;
+        let me = self.account.identity_public();
+        self.read(|s| s.logs.get(&space).is_some_and(|l| l.epoch() == key.epoch && l.member(&me).is_some()))
+            .unwrap_or(false)
+            .then_some(key)
+    }
+
+    /// The log of `space`'s parent, when it has one and this device has its log.
+    fn parent_log<'a>(s: &'a State, log: &Log) -> Option<&'a Log> {
+        s.logs.get(&log.parent()?)
+    }
+
+    /// Whether `who` is a member of `space` now: its own, or its parent's.
+    fn in_space(s: &State, space: SpaceId, who: &SignPublic) -> bool {
+        s.logs
+            .get(&space)
+            .is_some_and(|l| l.member(who).is_some() || Self::parent_log(s, l).is_some_and(|p| p.member(who).is_some()))
+    }
+
+    /// Whether the epoch was started by someone who may: an epoch that isn't under a parent or that a member of the
+    /// space's own started, or one whose starter was in the parent, by the parent's log here.
+    fn rightly_started(s: &State, log: &Log, epoch: u32) -> bool {
+        match log.starter(epoch) {
+            None => true,
+            Some(st) if st.own => true,
+            Some(st) => st.parent.is_some_and(|(p, at)| {
+                s.logs.get(&p).is_some_and(|l| l.epoch() >= at && l.held_since(&st.author, at, |_| true))
+            }),
+        }
+    }
+
+    /// The space's own members and invitees that aren't in its parent, by the logs here: they can't open what is
+    /// sealed for the parent's members, or check who those are.
+    fn outsiders(s: &State, log: &Log) -> Vec<SignPublic> {
+        let parent = Self::parent_log(s, log);
+        log.members()
+            .chain(log.invited())
+            .map(|(who, _)| who)
+            .filter(|who| parent.is_none_or(|p| p.member(who).is_none()))
+            .collect()
+    }
+
+    /// The events that put `space` under `parent`, whose members become members of it: the entry, and every epoch key
+    /// this device holds for the space sealed once under the parent's current epoch key. Needs an admin of the space
+    /// who is in the parent.
+    pub fn attach_events(&self, space: SpaceId, parent: SpaceId) -> Result<Vec<Vec<u8>>, KeysError> {
+        let mut log = self.admin_log(space)?;
+        if log.parent().is_some() {
+            return Err(KeysError::Membership("the space has a parent already: detach it first"));
+        }
+        if self.log(parent).is_some_and(|l| l.parent().is_some()) {
+            return Err(KeysError::Membership("the parent has a parent itself: parents are one level deep"));
+        }
+        let under = self
+            .newest_key(parent)
+            .ok_or(KeysError::Membership("this device isn't in the parent space, or waits for its newest key"))?;
+        if self.current(space).is_none() {
+            return Err(KeysError::Membership("this device waits for the space's newest key"));
+        }
+        let entry = log.sign(&self.account, Action::Attach { parent, parent_epoch: under.epoch })?;
+        log.apply(entry.clone())?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
+        let keys: Vec<EpochKey> = self
+            .read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
+            .unwrap_or_default();
+        for k in &keys {
+            out.push(KeyPayload::Child(ChildWrap::new(&self.account, k, &under)?).to_bytes()?);
+        }
+        Ok(out)
+    }
+
+    /// The events that take `space` out of its parent: the entry, and a new epoch whose key only the space's own
+    /// members get. The parent's members keep what they could read, and read nothing written after. Admins only.
+    pub fn detach_events(&self, space: SpaceId) -> Result<Vec<Vec<u8>>, KeysError> {
+        let mut log = self.admin_log(space)?;
+        if log.parent().is_none() {
+            return Err(KeysError::Membership("the space has no parent"));
+        }
+        // Its own members still lack the keys of epochs the parent's members started: nobody can hand them out later.
+        let mut out = self.hand_out(space, &mut log)?.unwrap_or_default();
+        let entry = log.sign(&self.account, Action::Detach)?;
+        log.apply(entry.clone())?;
+        out.push(KeyPayload::Member(entry).to_bytes()?);
+        out.extend(self.start_epoch(space, &mut log)?.unwrap_or_default());
+        Ok(out)
+    }
+
+    /// The spaces where a member of the parent started an epoch and this account, an admin, can hand its key to the
+    /// space's own members that aren't in the parent: post [`Self::hand_out_events`] to each.
+    pub fn pending_hand_outs(&self) -> Vec<SpaceId> {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            s.logs
+                .iter()
+                .filter(|(space, log)| {
+                    log.member(&me).is_some_and(|m| m.role == ROLE_ADMIN)
+                        && Self::parent_log(s, log).is_some()
+                        && !Self::outsiders(s, log).is_empty()
+                        && log.owed().last().is_some_and(|e| s.epochs.contains_key(&(**space, e)))
+                })
+                .map(|(space, _)| *space)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The events of [`Self::pending_hand_outs`] for `space`: the entry, and the keys wrapped to each of the space's
+    /// own members and invitees. `None` when nothing is due.
+    pub fn hand_out_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        if !self.pending_hand_outs().contains(&space) {
+            return Ok(None);
+        }
+        let mut log = self.admin_log(space)?;
+        self.hand_out(space, &mut log)
+    }
+
+    fn hand_out(&self, space: SpaceId, log: &mut Log) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        // Only keys this device holds, which it took only from epochs rightly started.
+        let keys: Vec<EpochKey> =
+            self.read(|s| log.owed().filter_map(|e| s.epochs.get(&(space, e)).cloned()).collect()).unwrap_or_default();
+        let Some(epoch) = keys.last().map(|k| k.epoch) else { return Ok(None) };
+        let entry = log.sign(&self.account, Action::HandOut { epoch })?;
+        log.apply(entry.clone())?;
+        let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
+        for k in &keys {
+            out.extend(self.wrap_to_all(log, k)?);
+        }
         Ok(Some(out))
     }
 
@@ -818,13 +993,20 @@ impl StoreKeyring {
     }
 
     /// Spaces this account is a member of where this device's certificate hasn't come back yet: send
-    /// [`StoreKeyring::device_event`] to each, so members can check what it seals.
+    /// [`StoreKeyring::device_event`] to each, so members can check what it seals. A space it is in only through the
+    /// parent counts when the space has members of its own who aren't in the parent.
     pub fn unannounced(&self) -> Vec<SpaceId> {
         let me = self.account.identity_public();
         self.read(|s| {
             s.logs
                 .iter()
-                .filter(|(space, log)| log.member(&me).is_some() && !s.devices.contains_key(&(**space, self.device_id)))
+                .filter(|(space, log)| {
+                    let here = log.member(&me).is_some()
+                        // In it through the parent: the parent's members know this device from there.
+                        || Self::parent_log(s, log).is_some_and(|p| p.member(&me).is_some())
+                            && !Self::outsiders(s, log).is_empty();
+                    here && !s.devices.contains_key(&(**space, self.device_id))
+                })
                 .map(|(space, _)| *space)
                 .collect()
         })
@@ -909,11 +1091,9 @@ impl StoreKeyring {
         // the invitee gets no earlier one, so it opens nothing written before.
         let mut log = log;
         let mut out = self.entries_for(&mut log, entry, card)?;
-        let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
-        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
-        log.apply(rotate.clone())?;
-        out.push(KeyPayload::Member(rotate).to_bytes()?);
-        out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
+        out.extend(self.start_epoch(space, &mut log)?.ok_or(KeysError::Membership(
+            "an invitation without history starts an epoch, which needs a device that is in the parent space",
+        ))?);
         Ok(out)
     }
 
@@ -984,12 +1164,10 @@ impl StoreKeyring {
         }
         let remove = log.sign(&self.account, Action::Remove { account: member })?;
         log.apply(remove.clone())?;
-        let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
-        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
-        log.apply(rotate.clone())?;
-        let mut out = vec![KeyPayload::Member(remove).to_bytes()?, KeyPayload::Member(rotate).to_bytes()?];
-        // Open invitations get the new key too, so they read the space when they accept.
-        out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
+        let mut out = vec![KeyPayload::Member(remove).to_bytes()?];
+        // Open invitations get the new key too, so they read the space when they accept. Under a parent this device
+        // isn't in, a member who is starts the epoch.
+        out.extend(self.start_epoch(space, &mut log)?.unwrap_or_default());
         Ok(out)
     }
 
@@ -1001,6 +1179,9 @@ impl StoreKeyring {
         let log = self.log(space).ok_or(KeysError::Membership("this device has no membership log for the space"))?;
         let me = self.account.identity_public();
         let Some(mine) = log.member(&me) else {
+            if self.read(|s| Self::in_space(s, space, &me)).unwrap_or(false) {
+                return Err(KeysError::Membership("in the space through its parent: leave the parent instead"));
+            }
             return Err(KeysError::Membership("not a member: decline an invitation instead"));
         };
         if log.members().count() == 1 {
@@ -1031,12 +1212,9 @@ impl StoreKeyring {
         let entry = log.sign(&self.account, Action::SetRole { account: member, role })?;
         log.apply(entry.clone()).map_err(|_| KeysError::Membership("the space must keep an admin"))?;
         let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
-        if write_roles.contains(&before.role) && !write_roles.contains(&role) {
-            let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
-            let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
-            log.apply(rotate.clone())?;
-            out.push(KeyPayload::Member(rotate).to_bytes()?);
-            out.extend(self.wrap_to_all(&log, &EpochKey::generate(space, epoch)?)?);
+        // Under a parent every new role waits for an epoch: this device may be unable to start one.
+        if log.pending_rotation() || write_roles.contains(&before.role) && !write_roles.contains(&role) {
+            out.extend(self.start_epoch(space, &mut log)?.unwrap_or_default());
         }
         Ok(out)
     }
@@ -1099,35 +1277,35 @@ impl StoreKeyring {
         Ok(())
     }
 
-    /// The spaces where a member left (or was removed) and no new epoch started yet, and this account is a member:
-    /// post [`Self::rotate_events`] to each. Until one lands, nothing new is sealed there.
+    /// The spaces where a new epoch is due that this device can start: post [`Self::rotate_events`] to each. Until one
+    /// lands, nothing new is sealed there. Due: a member left (or was removed), or the space is under an earlier epoch
+    /// of its parent than the parent's newest.
     pub fn pending_rotations(&self) -> Vec<SpaceId> {
-        let me = self.account.identity_public();
-        self.read(|s| {
-            s.logs
-                .iter()
-                .filter(|(_, log)| log.pending_rotation() && log.member(&me).is_some())
-                .map(|(space, _)| *space)
-                .collect()
-        })
-        .unwrap_or_default()
+        let logs = self.read(|s| s.logs.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        logs.into_iter().filter(|space| self.rotation_due(*space)).collect()
     }
 
-    /// The events that start the epoch a leave (or a removal) waits for: the rotation and its key wrapped to every
-    /// member and open invitation, so the account that left gets nothing new. `None` when no rotation is due. Two
-    /// members may post it at once: the server takes the first, and the other gets a conflict and drops it.
+    fn rotation_due(&self, space: SpaceId) -> bool {
+        let me = self.account.identity_public();
+        let Some(log) = self.log(space) else { return false };
+        let Some(parent) = log.parent() else { return log.pending_rotation() && log.member(&me).is_some() };
+        // Its epochs go under the parent's newest, so only a device that holds that key can start one.
+        let Some(key) = self.newest_key(parent) else { return false };
+        log.pending_rotation()
+            || log.parent_epoch().is_none_or(|e| e < key.epoch)
+            || !self.read(|s| Self::rightly_started(s, &log, log.epoch())).unwrap_or(true)
+    }
+
+    /// The events that start the epoch [`Self::pending_rotations`] waits for: the entry and its key wrapped to every
+    /// member and open invitation (and, under a parent, sealed for the parent's members), so an account that left gets
+    /// nothing new. `None` when none is due. Two members may post it at once: the server takes the first, and the
+    /// other gets a conflict and drops it.
     pub fn rotate_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
-        let Some(mut log) = self.log(space) else { return Ok(None) };
-        if !log.pending_rotation() || log.member(&self.account.identity_public()).is_none() {
+        if !self.rotation_due(space) {
             return Ok(None);
         }
-        let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
-        let rotate = log.sign(&self.account, Action::Rotate { epoch })?;
-        log.apply(rotate.clone())?;
-        let key = EpochKey::generate(space, epoch)?;
-        let mut out = vec![KeyPayload::Member(rotate).to_bytes()?];
-        out.extend(self.wrap_to_all(&log, &key)?);
-        Ok(Some(out))
+        let Some(mut log) = self.log(space) else { return Ok(None) };
+        self.start_epoch(space, &mut log)
     }
 
     /// Seals nothing in `space` until this device has applied its key events up to `upto`. A device that posts a
@@ -1154,9 +1332,19 @@ impl StoreKeyring {
         .unwrap_or(false)
     }
 
-    /// The members of a space, by identity.
+    /// The members of a space, by identity: its own, and its parent's (when this device is in the parent). One that is
+    /// both counts once, with its own role.
     pub fn members(&self, space: SpaceId) -> Vec<(SignPublic, Member)> {
-        self.log(space).map(|l| l.members().collect()).unwrap_or_default()
+        self.read(|s| {
+            let log = s.logs.get(&space)?;
+            let mut all: BTreeMap<[u8; 32], (SignPublic, Member)> = BTreeMap::new();
+            for (who, m) in Self::parent_log(s, log).into_iter().flat_map(Log::members).chain(log.members()) {
+                all.insert(who.0, (who, m));
+            }
+            Some(all.into_values().collect())
+        })
+        .flatten()
+        .unwrap_or_default()
     }
 
     /// Seals `plaintext` for the current members of `space` under its current epoch, signed by this account
@@ -1175,7 +1363,7 @@ impl StoreKeyring {
     ) -> Result<Vec<u8>, KeysError> {
         let key = self.current(space).ok_or(KeysError::NoKey)?;
         let me = self.account.identity_public();
-        if !self.read(|s| s.logs.get(&space).is_some_and(|l| l.member(&me).is_some())).unwrap_or(false) {
+        if !self.read(|s| Self::in_space(s, space, &me)).unwrap_or(false) {
             return Err(KeysError::NotMember);
         }
         Ok(seal_notice(&key, &self.account, purpose, context, plaintext)?)
@@ -1198,8 +1386,10 @@ impl StoreKeyring {
         let header = notice_header(sealed)?;
         let key = self.epoch(space, header.epoch).ok_or(KeysError::NoKey)?;
         let sender = self
-            .read(|s| s.logs.get(&space).and_then(|l| l.members().map(|(m, _)| m).find(|m| m.kid() == header.sender)))
-            .flatten()
+            .members(space)
+            .into_iter()
+            .map(|(m, _)| m)
+            .find(|m| m.kid() == header.sender)
             .ok_or(KeysError::NotMember)?;
         let plaintext = open_notice(&key, &sender, purpose, context, sealed)?;
         Ok(Unsealed { plaintext, sender, epoch: header.epoch })
@@ -1228,9 +1418,17 @@ impl StoreKeyring {
             }
             KeyPayload::Device(cert) => {
                 let (device, public) = cert.verify().ok()?;
-                st.logs.get(&space)?.member(&cert.account)?;
+                let log = st.logs.get(&space)?;
+                if log.member(&cert.account).is_none() && !self.may_be_parents(st, log, 0, &cert.account, |_| true) {
+                    return None;
+                }
                 Some(Applied::Device(device, public.sign, cert.account))
             }
+            KeyPayload::Child(w) => match Self::open_child(st, space, &w) {
+                Child::Opens(key) => Some(Applied::Epoch(self.seal_epoch(&key)?, key)),
+                Child::Waits => Some(Applied::Child(KeyPayload::Child(w))),
+                Child::Refused => None,
+            },
             KeyPayload::Epoch(w) => {
                 let log = st.logs.get(&space)?;
                 // An invitee takes its keys before it accepts; the server sends it the space only once it does.
@@ -1261,25 +1459,114 @@ impl StoreKeyring {
                     // Wrapped to a newer box key of this account: it waits for the account box.
                     return (st.parked.len() < MAX_PARKED).then(|| Applied::Parked(KeyPayload::Epoch(w)));
                 };
-                let sealed = seal_at_rest(
-                    self.account.vault(),
-                    "epoch-key",
-                    &epoch_ctx(space, key.epoch),
-                    key.secret().expose(),
-                )
-                .ok()?;
-                Some(Applied::Epoch(key, sealed))
+                Some(Applied::Epoch(self.seal_epoch(&key)?, key))
             }
             _ => None,
         }
     }
+
+    /// `key` sealed under the vault key, for the store.
+    fn seal_epoch(&self, key: &EpochKey) -> Option<Vec<u8>> {
+        seal_at_rest(self.account.vault(), "epoch-key", &epoch_ctx(key.space, key.epoch), key.secret().expose()).ok()
+    }
+
+    /// Whether `account` held a role that `roles` takes in a parent the space had in `epoch` or later, by the parent's
+    /// log. A member of the space's own who isn't in the parent has no such log: it takes the server's word that the
+    /// account is there (design §7.3 says what that costs).
+    fn may_be_parents(
+        &self,
+        s: &State,
+        log: &Log,
+        epoch: u32,
+        account: &SignPublic,
+        roles: impl Fn(u16) -> bool,
+    ) -> bool {
+        let own = log.member(&self.account.identity_public()).is_some();
+        log.parents_since(epoch).any(|(p, at)| s.logs.get(&p).map_or(own, |l| l.held_since(account, at, &roles)))
+    }
+
+    /// Checks a key sealed under the parent's and opens it.
+    fn open_child(s: &State, space: SpaceId, w: &ChildWrap) -> Child {
+        let Some(log) = s.logs.get(&space) else { return Child::Refused };
+        let ((parent, at), epoch) = (w.parent(), w.epoch());
+        if w.space() != space
+            || w.verify().is_err()
+            || !log.was_under(epoch, parent, at)
+            || s.epochs.contains_key(&(space, epoch))
+        {
+            return Child::Refused;
+        }
+        // From an admin of the space, or whoever started the epoch. One who isn't in the space's own log has to have
+        // been in the parent, which takes the parent's log to say.
+        let admin = log.member(&w.author()).is_some_and(|m| m.role == ROLE_ADMIN);
+        if !admin {
+            if log.starter(epoch).is_none_or(|st| st.author != w.author()) {
+                return Child::Refused;
+            }
+            if s.logs.get(&parent).is_none_or(|l| l.epoch() < at) {
+                return Child::Waits;
+            }
+            if !Self::rightly_started(s, log, epoch) {
+                return Child::Refused;
+            }
+        }
+        match s.epochs.get(&(parent, at)) {
+            None => Child::Waits,
+            Some(key) => w.open(key).map_or(Child::Refused, Child::Opens),
+        }
+    }
+
+    /// Opens the waiting keys of spaces with a parent whose parent's key is here now. Returns whether any did.
+    fn open_children(&self, store: &mut Store) -> Result<bool, StoreError> {
+        let waiting = self.read(|s| s.children.clone()).unwrap_or_default();
+        let (mut left, mut opened) = (Vec::new(), Vec::new());
+        for (space, payload) in waiting.iter().cloned() {
+            let Ok(KeyPayload::Child(w)) = KeyPayload::from_bytes(&payload) else { continue };
+            match self.read(|s| Self::open_child(s, space, &w)) {
+                Some(Child::Opens(key)) => opened.push(key),
+                Some(Child::Waits) | None => left.push((space, payload)),
+                Some(Child::Refused) => {}
+            }
+        }
+        if left.len() == waiting.len() {
+            return Ok(false);
+        }
+        for key in &opened {
+            let sealed = self.seal_epoch(key).ok_or_else(|| StoreError::Corrupt("epoch key".into()))?;
+            let update = KeyringUpdate { private: true, epoch: Some((key.epoch, sealed)), ..KeyringUpdate::default() };
+            store.keyring_update(key.space, &update)?;
+        }
+        store.set_keyring_secret(CHILDREN, &parked_bytes(&left))?;
+        let changed = !opened.is_empty();
+        self.write(|s| {
+            s.children = left;
+            for key in opened {
+                s.private.insert(key.space);
+                s.epochs.insert((key.space, key.epoch), key);
+            }
+        });
+        Ok(changed)
+    }
+}
+
+/// What a key sealed under a parent's comes to on this device.
+enum Child {
+    /// It opened.
+    Opens(EpochKey),
+    /// The parent's key, or its log up to that epoch, isn't here yet.
+    Waits,
+    /// Nothing to take: it doesn't check out, or the key is here already.
+    Refused,
 }
 
 enum Applied {
     Member(u64, Vec<u8>, Log),
     Device(DeviceId, SignPublic, SignPublic),
-    Epoch(EpochKey, Vec<u8>),
+    /// The key sealed for the store, and the key.
+    Epoch(Vec<u8>, EpochKey),
     Parked(KeyPayload),
+    /// A key under a parent's key that isn't here yet.
+    Child(KeyPayload),
     Claim(Vec<u8>),
     Reset(Vec<u8>),
 }
@@ -1307,6 +1594,19 @@ impl Keyring for StoreKeyring {
             if s.logs.get(&space).is_some_and(|l| self.repin_chain(s, l).is_some()) {
                 return None;
             }
+            if let Some(log) = s.logs.get(&space).filter(|l| l.parent().is_some()) {
+                // The parent moved on, or is about to: someone who left it holds the space's current key.
+                if let Some(p) = Self::parent_log(s, log)
+                    && (p.pending_rotation()
+                        || p.deleted()
+                        || self.repin_chain(s, p).is_some()
+                        || log.parent_epoch().is_none_or(|e| e < p.epoch()))
+                {
+                    return None;
+                }
+                // The newest key this device holds may be of an earlier epoch: the log says which one counts.
+                return s.epochs.get(&(space, log.epoch())).cloned();
+            }
             s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())
         })
         .flatten()
@@ -1324,22 +1624,35 @@ impl Keyring for StoreKeyring {
         if device == self.device_id {
             return Some(self.device.sign_public());
         }
-        self.read(|s| s.devices.get(&(space, device)).copied()).flatten()
+        self.read(|s| {
+            s.devices.get(&(space, device)).copied().or_else(|| {
+                // A member of the parent announces its device there, not in each of its children.
+                s.logs.get(&space)?.parents_since(0).find_map(|(p, _)| s.devices.get(&(p, device)).copied())
+            })
+        })
+        .flatten()
     }
 
     /// This device's own changes always count: [`Keyring::device_public`] answers this device's own key for its
     /// id whatever certificates name it, so nothing else signs as it. Another device's count when the
     /// account that certified it held a writing role from `epoch` on, by the log here; a device certified before
-    /// this store kept accounts counts as before, on its certificate alone.
+    /// this store kept accounts counts as before, on its certificate alone. Under a parent, a writing role there since
+    /// the parent's epoch the key was under counts as well.
     fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool {
         if device == self.device_id {
             return true;
         }
-        self.read(|s| match s.certified_by.get(&(space, device)) {
-            Some(account) => {
-                s.logs.get(&space).is_some_and(|l| l.held_since(account, epoch, |r| write_roles.contains(&r)))
+        self.read(|s| {
+            let Some(log) = s.logs.get(&space) else { return s.devices.contains_key(&(space, device)) };
+            let parents = || log.parents_since(0).map(|(p, _)| p);
+            let by = std::iter::once(space).chain(parents()).find_map(|at| s.certified_by.get(&(at, device)));
+            match by {
+                Some(account) => {
+                    log.held_since(account, epoch, |r| write_roles.contains(&r))
+                        || self.may_be_parents(s, log, epoch, account, |r| write_roles.contains(&r))
+                }
+                None => s.devices.contains_key(&(space, device)),
             }
-            None => s.devices.contains_key(&(space, device)),
         })
         .unwrap_or(false)
     }
@@ -1402,7 +1715,7 @@ impl Keyring for StoreKeyring {
                 u.member = Some((*i, bytes.clone()));
             }
             Some(Applied::Device(d, k, a)) => u.device = Some((*d, k.0, a.0)),
-            Some(Applied::Epoch(k, sealed)) => {
+            Some(Applied::Epoch(sealed, k)) => {
                 u.private = true;
                 u.epoch = Some((k.epoch, sealed.clone()));
             }
@@ -1421,12 +1734,20 @@ impl Keyring for StoreKeyring {
                 parked.push((space, p.to_bytes().map_err(|_| StoreError::Corrupt("key event".into()))?));
                 store.set_keyring_secret(PARKED, &parked_bytes(&parked))?;
             }
+            Some(Applied::Child(p)) => {
+                let mut children = self.read(|s| s.children.clone()).unwrap_or_default();
+                children.push((space, p.to_bytes().map_err(|_| StoreError::Corrupt("key event".into()))?));
+                children.drain(..children.len().saturating_sub(MAX_CHILDREN));
+                store.set_keyring_secret(CHILDREN, &parked_bytes(&children))?;
+                self.write(|s| s.children = children);
+            }
             None => {}
         }
         store.keyring_update(space, &u)?;
         let own = matches!(KeyPayload::from_bytes(payload), Ok(KeyPayload::Device(c))
             if c.account == self.account.identity_public());
         let mut changed = applied.is_some();
+        let opens = matches!(applied, Some(Applied::Epoch(..) | Applied::Member(..)));
         let mut lifted = false;
         self.write(|s| {
             let c = s.cursors.entry(space).or_default();
@@ -1448,7 +1769,7 @@ impl Keyring for StoreKeyring {
                     s.devices.insert((space, d), k);
                     s.certified_by.insert((space, d), by);
                 }
-                Some(Applied::Epoch(k, _)) => {
+                Some(Applied::Epoch(_, k)) => {
                     s.private.insert(space);
                     s.epochs.insert((space, k.epoch), k);
                 }
@@ -1459,9 +1780,14 @@ impl Keyring for StoreKeyring {
                 }
                 Some(Applied::Claim(b)) => s.claims.push((space, b)),
                 Some(Applied::Reset(b)) => s.resets.push((space, b)),
-                None => {}
+                // Kept above.
+                Some(Applied::Child(_)) | None => {}
             }
         });
+        // The key or the log of a parent: what waited for it may open now.
+        if opens && self.read(|s| !s.children.is_empty()).unwrap_or(false) {
+            changed |= self.open_children(store)?;
+        }
         if lifted {
             store.clear_key_hold(space)?;
             changed = true;

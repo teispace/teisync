@@ -5,6 +5,7 @@
 //!   and an Ed25519 signature the server can check without any key.
 //! - [`wrap`]: epoch keys wrapped to member accounts: HPKE (RFC 9180), or the hybrid X25519 + ML-KEM-768 KEM of
 //!   [`pq`] once the recipient published an ML-KEM key.
+//! - [`child`]: the epoch keys of a space with a parent, wrapped once under the parent's epoch key.
 //! - [`membership`]: the signed, ordered membership log of a space.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
@@ -17,6 +18,7 @@
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
 
+pub mod child;
 mod code;
 pub mod delivery;
 pub mod ephemeral;
