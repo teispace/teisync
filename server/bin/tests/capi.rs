@@ -541,7 +541,19 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     // A new device, with no keys yet, asks; the trusted one answers from the QR payload; both show the same code.
     let new = open("carol-new", None);
     let req = pb::LinkRequestRequest { token: token("carol"), url: String::new() };
-    let asked = new.ok::<pb::LinkRequestReply>(Method::LinkRequest, &req);
+    // The trusted devices publish the account's card just after they register, so ask again until it's there.
+    let mut asked = None;
+    eventually("the account's card is published", || {
+        match new.call::<pb::LinkRequestReply>(Method::LinkRequest, &req) {
+            Ok(reply) => {
+                asked = Some(reply);
+                true
+            }
+            Err(e) if e.code() == ErrorCode::NotFound => false,
+            Err(e) => panic!("LinkRequest: {e:?}"),
+        }
+    });
+    let asked = asked.unwrap();
     assert!(asked.payload.starts_with("teisync-link:1:") && asked.expires_ms > 0);
     let listed = c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links;
     assert_eq!(listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec![asked.id.as_str()]);
