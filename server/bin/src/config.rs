@@ -517,6 +517,7 @@ pub(crate) struct Limits {
     pub http: Option<ScopeRates>,
     pub invite: Option<ScopeRates>,
     pub notify: Option<ScopeRates>,
+    pub share: Option<ScopeRates>,
     pub max_frame_bytes: Option<usize>,
     pub max_change_bytes: Option<usize>,
     pub max_spaces_per_account: Option<usize>,
@@ -574,6 +575,7 @@ impl Limits {
             ("http", &self.http, &mut l.http),
             ("invite", &self.invite, &mut l.invite),
             ("notify", &self.notify, &mut l.notify),
+            ("share", &self.share, &mut l.share),
         ] {
             let Some(r) = rates else { continue };
             for (scope, rate, into) in [

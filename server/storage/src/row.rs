@@ -12,7 +12,8 @@ use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, Space
 
 use crate::{
     DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredKeyEvent,
+    PushTarget, RecordKey, RecordRow, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError,
+    StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -149,6 +150,25 @@ pub fn invite<B>(r: &impl Columns<B>) -> Result<SpaceInvite, StoreError> {
         r.bytes(6)?,
         r.bytes(7)?,
         r.opt_bytes(8)?.as_deref(),
+    )
+}
+
+/// The columns [`share_link`] reads, in its order.
+pub const SHARE_COLUMNS: &str =
+    "link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check, pin_failures";
+
+/// A share link from a row of [`SHARE_COLUMNS`].
+pub fn share_link<B>(r: &impl Columns<B>) -> Result<ShareLink, StoreError> {
+    ShareLink::from_columns(
+        &r.bytes(0)?,
+        &r.bytes(1)?,
+        &r.bytes(2)?,
+        r.int(3)?,
+        r.int(4)?,
+        r.int(5)?,
+        r.int(6)?,
+        r.opt_bytes(7)?.as_deref(),
+        r.int(8)?,
     )
 }
 

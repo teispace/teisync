@@ -994,6 +994,120 @@ impl SpaceInvite {
     }
 }
 
+/// A share link (#173): a sealed snapshot anyone holding the link opens without an account. The server keeps the
+/// sealed body (stored apart, [`SyncStore::share_open`](crate::SyncStore::share_open)) and these limits; the
+/// link's key stays in the URL's fragment, which never reaches it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ShareLink {
+    /// Its id (random, chosen by the device).
+    pub id: [u8; 16],
+    /// The space it was made from.
+    pub space: SpaceId,
+    /// The account that made it.
+    pub created_by: AccountId,
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    pub expires_ms: i64,
+    /// The most opens it allows (`None`: no cap).
+    pub max_opens: Option<u32>,
+    /// How many times it was opened.
+    pub opens: u32,
+    /// What a reader sends to show it knows the PIN, when the link has one (the server only compares it).
+    pub pin_check: Option<[u8; 32]>,
+    /// Wrong PINs so far.
+    pub pin_failures: u32,
+}
+
+impl ShareLink {
+    /// A share link from its stored columns, in table order (for backends). `max_opens` 0 is no cap.
+    #[allow(clippy::too_many_arguments)] // one per column
+    pub fn from_columns(
+        id: &[u8],
+        space: &[u8],
+        created_by: &[u8],
+        created_ms: i64,
+        expires_ms: i64,
+        max_opens: i64,
+        opens: i64,
+        pin_check: Option<&[u8]>,
+        pin_failures: i64,
+    ) -> Result<Self, crate::StoreError> {
+        let bad = |what: &str| crate::StoreError::Corrupt(format!("bad share link {what}"));
+        let fixed =
+            |b: &[u8], what: &str| -> Result<[u8; 16], crate::StoreError> { b.try_into().map_err(|_| bad(what)) };
+        let count = |n: i64, what: &str| u32::try_from(n).map_err(|_| bad(what));
+        Ok(Self {
+            id: fixed(id, "id")?,
+            space: SpaceId::from_bytes(fixed(space, "space")?),
+            created_by: AccountId::from_bytes(fixed(created_by, "account")?),
+            created_ms,
+            expires_ms,
+            max_opens: Some(count(max_opens, "max opens")?).filter(|&n| n > 0),
+            opens: count(opens, "opens")?,
+            pin_check: pin_check.map(|p| p.try_into().map_err(|_| bad("pin check"))).transpose()?,
+            pin_failures: count(pin_failures, "pin failures")?,
+        })
+    }
+
+    /// `max_opens` as stored: 0 for no cap.
+    pub fn max_opens_column(&self) -> i64 {
+        self.max_opens.map_or(0, i64::from)
+    }
+
+    /// What an open with `pin_check` does to this link at `now_ms` (for backends, which apply it in the same
+    /// transaction that read the row, so concurrent opens can't get past the caps).
+    pub fn gate(&self, pin_check: Option<&[u8; 32]>, max_pin_failures: u32, now_ms: i64) -> ShareGate {
+        if self.expires_ms <= now_ms
+            || self.max_opens.is_some_and(|max| self.opens >= max)
+            || self.pin_failures >= max_pin_failures
+        {
+            return ShareGate::Gone;
+        }
+        match (&self.pin_check, pin_check) {
+            (None, _) => ShareGate::Open,
+            (Some(_), None) => ShareGate::NeedsPin,
+            (Some(want), Some(given)) if same_32(want, given) => ShareGate::Open,
+            (Some(_), Some(_)) => ShareGate::WrongPin,
+        }
+    }
+}
+
+/// Equal, in time that doesn't depend on where they differ.
+fn same_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// What [`ShareLink::gate`] decided.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShareGate {
+    /// Count an open and return the body.
+    Open,
+    /// The link needs its PIN check; nothing counted.
+    NeedsPin,
+    /// A wrong PIN check: count a failure.
+    WrongPin,
+    /// Lapsed, spent or locked.
+    Gone,
+}
+
+/// What [`SyncStore::share_open`](crate::SyncStore::share_open) did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ShareOpen {
+    /// One open counted: the sealed body.
+    Opened(Vec<u8>),
+    /// The link needs its PIN check and none came; nothing counted.
+    NeedsPin,
+    /// The PIN check was wrong; counted. `left` tries remain.
+    WrongPin {
+        /// Wrong PINs still allowed before the link stops opening.
+        left: u32,
+    },
+    /// No such link, or it lapsed, ran out of opens or is locked.
+    Gone,
+}
+
 impl DeviceLink {
     /// A link from its stored columns, in table order (for backends).
     #[allow(clippy::too_many_arguments)] // one per column

@@ -3832,6 +3832,7 @@ name = "teisync-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "getrandom 0.4.3",

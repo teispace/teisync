@@ -74,6 +74,7 @@ listen = "0.0.0.0:9464"
 # [limits.subscribe]  # 10/50, 20/100, 1000/2000
 # [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
 # [limits.invite]     # invite-code claims, on top of http, per account and tenant: 1/10, 50/200
+# [limits.share]      # public share-link reads (no account), per link (the account scope) and tenant: 2/20, 200/1000
 
 [timeouts]
 # hello_secs = 10              # from the WebSocket upgrade to Hello

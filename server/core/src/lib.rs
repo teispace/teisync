@@ -37,6 +37,7 @@ mod record_limits;
 use record_limits::RecordLimits;
 pub mod rules;
 mod series;
+mod shares;
 mod snapshot;
 mod trash;
 use trash::TrashGate;
@@ -63,6 +64,9 @@ pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
+pub use shares::{
+    MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
+};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;

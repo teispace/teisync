@@ -17,8 +17,8 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, corrupt, session_owner,
-    sql_u64,
+    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
+    session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
@@ -26,9 +26,9 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
-    SyncStore, feed_stats, outbox_error, plan_commit,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -58,6 +58,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0020_notify_jobs.sql"),
     include_str!("migrations/0021_identity_changes_by_old.sql"),
     include_str!("migrations/0022_records_expired.sql"),
+    include_str!("migrations/0023_share_links.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1262,6 +1263,172 @@ impl SyncStore for PgStore {
         let n = client
             .execute(
                 "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND invite_id = $3",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn share_create(
+        &self,
+        t: TenantId,
+        l: ShareLink,
+        body: Vec<u8>,
+        max_live: u32,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &l.space.as_bytes()[..]);
+        // One creator at a time per space, so the count holds.
+        tx.execute("SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE", &[&tb, &sb]).await.pg()?;
+        tx.execute(
+            "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND expires_ms <= $3",
+            &[&tb, &sb, &now_ms],
+        )
+        .await
+        .pg()?;
+        let live: i64 = tx
+            .query_one("SELECT COUNT(*) FROM share_links WHERE tenant_id = $1 AND space_id = $2", &[&tb, &sb])
+            .await
+            .pg()?
+            .get(0);
+        if live >= i64::from(max_live) {
+            return Ok(false);
+        }
+        let pin = l.pin_check.as_ref().map(|p| &p[..]);
+        let n = tx
+            .execute(
+                "INSERT INTO share_links
+                   (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
+                    pin_failures, body)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
+                &[
+                    &tb,
+                    &&l.id[..],
+                    &sb,
+                    &&l.created_by.as_bytes()[..],
+                    &l.created_ms,
+                    &l.expires_ms,
+                    &l.max_opens_column(),
+                    &i64::from(l.opens),
+                    &pin,
+                    &i64::from(l.pin_failures),
+                    &body,
+                ],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        Ok(n == 1)
+    }
+
+    async fn share(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ShareLink>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3"
+                ),
+                &[&&t.as_bytes()[..], &&id[..], &now_ms],
+            )
+            .await
+            .pg()?
+            .as_ref()
+            .map(row::share_link)
+            .transpose()
+    }
+
+    async fn shares(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<ShareLink>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND expires_ms > $3
+                     ORDER BY created_ms, link_id"
+                ),
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::share_link).collect()
+    }
+
+    async fn share_open(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        pin: Option<[u8; 32]>,
+        max_pin_failures: u32,
+        now_ms: i64,
+    ) -> Result<ShareOpen, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ib) = (&t.as_bytes()[..], &id[..]);
+        // The row stays locked until commit, so concurrent opens decide one after another.
+        let link = tx
+            .query_opt(
+                &format!("SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = $1 AND link_id = $2 FOR UPDATE"),
+                &[&tb, &ib],
+            )
+            .await
+            .pg()?
+            .as_ref()
+            .map(row::share_link)
+            .transpose()?;
+        let Some(link) = link else { return Ok(ShareOpen::Gone) };
+        let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
+            ShareGate::Gone => return Ok(ShareOpen::Gone),
+            ShareGate::NeedsPin => return Ok(ShareOpen::NeedsPin),
+            ShareGate::WrongPin => {
+                tx.execute(
+                    "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = $1 AND link_id = $2",
+                    &[&tb, &ib],
+                )
+                .await
+                .pg()?;
+                ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
+            }
+            ShareGate::Open => {
+                let body: Vec<u8> = tx
+                    .query_one("SELECT body FROM share_links WHERE tenant_id = $1 AND link_id = $2", &[&tb, &ib])
+                    .await
+                    .pg()?
+                    .get(0);
+                let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
+                let empty: &[u8] = &[];
+                tx.execute(
+                    "UPDATE share_links SET opens = opens + 1, body = CASE WHEN $3 THEN $4 ELSE body END
+                     WHERE tenant_id = $1 AND link_id = $2",
+                    &[&tb, &ib, &spent, &empty],
+                )
+                .await
+                .pg()?;
+                ShareOpen::Opened(body)
+            }
+        };
+        tx.commit().await.pg()?;
+        Ok(out)
+    }
+
+    async fn share_purge(&self, t: TenantId, now_ms: i64, limit: u32) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "DELETE FROM share_links WHERE tenant_id = $1 AND link_id IN
+                   (SELECT link_id FROM share_links WHERE tenant_id = $1 AND expires_ms <= $2 LIMIT $3)",
+                &[&&t.as_bytes()[..], &now_ms, &i64::from(limit)],
+            )
+            .await
+            .pg()
+    }
+
+    async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND link_id = $3",
                 &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
             )
             .await

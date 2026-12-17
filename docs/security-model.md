@@ -136,6 +136,8 @@ The server and anyone with its database learn:
   - that an account has a recovery code, passkey wrap or contacts;
   - which accounts are its contacts;
   - when a recovery is asked for, and from whom.
+- **Share links (#173):** which space a link was made from and by whom, its expiry, opens, PIN failures and sealed
+  size, and when it is opened. The body is sealed under a key that lives only in the URL's fragment.
 - **Traffic:** IP addresses and timing, as any server does.
 
 It does not learn record ids, values, mutation names, file contents or names, collection names, or any key.
@@ -182,6 +184,18 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Server redirects a claimed code to its own account | S | The claim carries a MAC under the invite key, which the server never sees (derived from the code, one-way) | `invite.rs` |
 | Code guessed | S | 80 bits; claims rate-limited per account (`[limits.invite]`); single use; expiry | `server/core/src/invites.rs` |
 | Offer changed (space, role) | T | Sealed under the invite key; the admin device checks it before writing the signed `Invite` | `invite.rs` |
+
+### 6.3a Share links (#173)
+
+| Threat | | Mitigation | Code |
+|---|---|---|---|
+| Server reads a shared snapshot | I | Sealed on the device under a random link key; the key is in the URL fragment, which browsers never send | `server/core/src/shares.rs` |
+| Link id guessed | I | 128 random bits; reads rate-limited per link, and per tenant only for links that exist (`[limits.share]`), so made-up ids can't use up a tenant's reads; the body is sealed anyway | `server/gateway/src/shares.rs` |
+| A found link opened by the wrong person | S | Optional PIN: the server compares a check that needs the link key and the PIN, and locks the link after 5 misses, so it can't guess the PIN offline; opens capped; expiry; revoke deletes the body at once | `server/core/src/shares.rs` |
+| Concurrent guesses get past the PIN or open caps | S | The store reads the link, compares and counts in one transaction (row locked), so 5 wrong PINs lock it however many arrive at once | `server/storage/src/types.rs` (`ShareLink::gate`) |
+| An expired body stays in the database and its backups | I | A sweep deletes lapsed links with their bodies every 10 minutes; the last open empties the body | `server/bin/src/share_sweep.rs` |
+| Link preview in a chat app spends an open | D | Opening is a POST from the reader page; the status `GET` counts nothing | `server/gateway/src/shares.rs` |
+| A demoted or removed admin's links stay open | E | Each read checks the link's maker is still an active admin of the space; otherwise the link is deleted | `server/core/src/shares.rs` |
 
 ### 6.4 Device linking and recovery
 

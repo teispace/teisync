@@ -205,7 +205,8 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin.clone()))
-        .merge(crate::admin_limits::routes(admin))
+        .merge(crate::admin_limits::routes(admin.clone()))
+        .merge(crate::admin_shares::routes(admin))
 }
 
 #[derive(Deserialize)]

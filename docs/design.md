@@ -1656,7 +1656,19 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - A kill switch per mutation.
   - An `Evict` frame, plus visibility classes split into buckets for per-reader visibility (G7).
 - **B4 (E2EE):**
-  - share links with the key in the URL fragment;
+  - share links with the key in the URL fragment (#173). In place on the server:
+    - `share_links` keeps a sealed body (1 MiB at most), its expiry (a minute to 30 days), max opens and an
+      optional PIN check.
+    - Space admins make, list and revoke links (`/v1/spaces/{space}/shares`), and so does the app's backend
+      (`/v1/admin/spaces/{space}/shares`, audited).
+    - Anyone with a link reads it without an account: `GET /v1/shares/{tenant}/{id}` for its status, and
+      `POST …/open` counts an open and returns the body.
+    - A link stops opening past its expiry or its last open, once revoked, after 5 wrong PINs, or when its
+      maker is no longer an admin.
+    - Reads are `no-store` and allow any origin. They are rate-limited per link, and per tenant only for links
+      that exist (`[limits.share]`).
+    - The store decides and counts each open in one transaction. A sweep deletes lapsed links with their
+      bodies every 10 minutes.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.
 - **B5 (files):** append chunks that compact into one sealed file (GPS tracks).
@@ -1753,4 +1765,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
 | 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
 | 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
+| 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
