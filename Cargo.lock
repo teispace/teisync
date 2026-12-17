@@ -3729,6 +3729,7 @@ dependencies = [
  "teisync-storage-sqlite",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4029,6 +4030,7 @@ dependencies = [
  "teisync-merge",
  "teisync-schema",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

@@ -1161,6 +1161,14 @@ export class TeisyncEvents {
 
 - **Store:** `rusqlite` on one writer thread plus a reader pool. WAL mode; `synchronous=NORMAL` in WAL (FULL for the
   outbox file, if it's split later).
+- **Keyed on open (§7.5):** with a store key (`Config::store_key`, `OpenRequest.store_key`: the raw 32 bytes from
+  the host's key store) the store runs `PRAGMA key` before any other statement, so a new file is encrypted from its
+  first page. The codec comes from the SQLite that is linked: SQLCipher (an app's own crate turns on `rusqlite`'s
+  `bundled-sqlcipher`, or links a system SQLCipher with `bundled-sqlite` off) or sqlite3mc, which the store switches
+  to SQLCipher v4's scheme. The `cipher` feature that builds sqlite3mc into the engine (§7.5, §10) is still to come,
+  so the prebuilt Swift and Kotlin engines have no codec yet. Without one the open fails with `unsupported` instead
+  of writing in the clear; a wrong key, or a plaintext file, fails with `invalid`. Moving a plaintext store into an
+  encrypted one is the app's step, before the open.
 - **Tables:** each `table` collection gets a real SQLite table with typed columns and the declared indexes. Each row
   has a `_meta` blob holding its stamps, a `_unknown` blob of fields from newer schemas, and the header columns
   (`_space`, `_deleted`, `_created_hlc`). kv collections share one `kv` table keyed by `(space, coll, key)`.
@@ -1666,4 +1674,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §14.2 B6: notifications: members (and the app's backend) push a sealed notification to a space's members (`POST /v1/spaces/{space}/notify`, class `critical`, `time_sensitive`, `normal` or `background`, a collapse key and optional disclosed fields); the server queues it durably (`notify_jobs`, leased by one worker at a time), sends one push per recipient target, retries with backoff, forgets gone targets, wakes a device in the background at most every 15 minutes; first adapter: a signed relay to the app's backend | Alerts for the apps' members; platform adapters next (#180, part 2) |
 | 2026-12-17 | §7.3: start fresh: `PUT /v1/account/reset` re-pins on the sign-in alone (recorded unsigned), drops every device and recovery wrap, and puts a `ResetNotice` in each private space; members show it and an admin re-adds the card; an earlier identity still maps to its account | Every device and the recovery code lost: the account needs a new root key without the old one (#151) |
 | 2026-12-17 | §8.1, §9b: the admin API appends a chunk to a series (`POST /v1/admin/spaces/{space}/series/{collection}/{parent}`), numbered after the series' last, as the server; readable and server spaces; audited as `series.append` | An app's backend seeds tracks for demo and review accounts; private spaces are seeded on the device (#122) |
+| 2026-12-17 | §8b: the store is keyed on open: `Store::open_keyed`, `Config::store_key`, `OpenRequest.store_key` (11), Swift and Kotlin `storeKey`; fails closed without a codec | Apps keep the store encrypted at rest without a SQLite auto extension (#217) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

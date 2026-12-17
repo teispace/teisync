@@ -21,6 +21,7 @@ teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-proto.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

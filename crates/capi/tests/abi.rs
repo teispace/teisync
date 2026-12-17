@@ -519,6 +519,29 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
 }
 
 #[test]
+fn a_store_key_needs_a_codec_and_32_bytes() {
+    let path = std::env::temp_dir().join(format!("teisync-capi-key-{}.db", uuid::Uuid::new_v4()));
+    let open = |key: Vec<u8>| {
+        let req = pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: path.to_string_lossy().into_owned(),
+            store_key: key,
+            ..Default::default()
+        };
+        Engine::open(&req).err().unwrap()
+    };
+    let short = open(vec![0x6d; 16]);
+    assert_eq!(short.code(), ErrorCode::Invalid);
+    // The bundled SQLite has no codec: the open fails closed instead of writing in the clear.
+    let no_codec = open(vec![0x6d; 32]);
+    assert_eq!(no_codec.code(), ErrorCode::Unsupported, "{}", no_codec.message);
+    for e in [&short, &no_codec] {
+        assert!(!e.message.to_lowercase().contains("6d6d"), "{}", e.message);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn streams_open_at_close_always_end_cancelled() {
     // Closing drops the stream's source too; the stream must still end CANCELLED, never END.
     for _ in 0..50 {

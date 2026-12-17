@@ -10,6 +10,7 @@
 //!
 //! The store is synchronous and owns one connection; the client runs it on its own thread.
 
+mod cipher;
 mod codec;
 mod engine;
 mod error;
@@ -29,6 +30,7 @@ mod tags;
 mod windows;
 mod write;
 
+pub use cipher::StoreKey;
 pub use error::StoreError;
 pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
 pub use franking::Franked;

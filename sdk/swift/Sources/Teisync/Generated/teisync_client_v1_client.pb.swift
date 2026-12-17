@@ -1105,6 +1105,13 @@ public nonisolated struct Teisync_Client_V1_OpenRequest: Sendable {
   /// Clears the value of `windowTtlMs`. Subsequent reads from it will return its default value.
   public mutating func clearWindowTtlMs() {self._windowTtlMs = nil}
 
+  /// Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+  /// a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+  /// memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+  /// v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+  /// INVALID. Ignored for an in-memory database.
+  public var storeKey: Data = Data()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -5118,7 +5125,7 @@ nonisolated extension Teisync_Client_V1_Error: SwiftProtobuf.Message, SwiftProto
 
 nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".OpenRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}schema\0\u{3}schema_format\0\u{1}path\0\u{1}token\0\u{1}build\0\u{3}server_url\0\u{3}api_url\0\u{1}files\0\u{3}account_root\0\u{3}window_ttl_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}schema\0\u{3}schema_format\0\u{1}path\0\u{1}token\0\u{1}build\0\u{3}server_url\0\u{3}api_url\0\u{1}files\0\u{3}account_root\0\u{3}window_ttl_ms\0\u{3}store_key\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5136,6 +5143,7 @@ nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, Swif
       case 8: try { try decoder.decodeSingularMessageField(value: &self._files) }()
       case 9: try { try decoder.decodeSingularBytesField(value: &self.accountRoot) }()
       case 10: try { try decoder.decodeSingularUInt64Field(value: &self._windowTtlMs) }()
+      case 11: try { try decoder.decodeSingularBytesField(value: &self.storeKey) }()
       default: break
       }
     }
@@ -5176,6 +5184,9 @@ nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, Swif
     try { if let v = self._windowTtlMs {
       try visitor.visitSingularUInt64Field(value: v, fieldNumber: 10)
     } }()
+    if !self.storeKey.isEmpty {
+      try visitor.visitSingularBytesField(value: self.storeKey, fieldNumber: 11)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5190,6 +5201,7 @@ nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, Swif
     if lhs._files != rhs._files {return false}
     if lhs.accountRoot != rhs.accountRoot {return false}
     if lhs._windowTtlMs != rhs._windowTtlMs {return false}
+    if lhs.storeKey != rhs.storeKey {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

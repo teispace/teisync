@@ -13,7 +13,7 @@ use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
-use crate::{StoreError, engine, local, series};
+use crate::{StoreError, StoreKey, cipher, engine, local, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -58,6 +58,22 @@ impl Store {
     /// Opens (or creates) the database at `path` for `schema`.
     pub fn open(path: impl AsRef<Path>, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         Self::with_connection(Connection::open(path)?, schema, wall)
+    }
+
+    /// Opens (or creates) the database at `path`, encrypted at rest under `key` (design §7.5). The key is applied
+    /// before anything reads or writes the file, so a new file is encrypted from its first page. The codec comes from the SQLite
+    /// the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); without one the open fails with
+    /// [`StoreError::NoCipher`] rather than write in the clear. A wrong key, or a plaintext file, fails with
+    /// [`StoreError::WrongKey`]: moving a plaintext store into an encrypted one is the app's step, before this.
+    pub fn open_keyed(
+        path: impl AsRef<Path>,
+        key: &StoreKey,
+        schema: Arc<Schema>,
+        wall: Arc<dyn Clock>,
+    ) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        cipher::apply(&conn, key)?;
+        Self::with_connection(conn, schema, wall)
     }
 
     /// An in-memory database (tests, the simulator).

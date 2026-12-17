@@ -71,6 +71,7 @@ pub use teisync_foundation::{
     SpaceId, SpaceMode, SpaceStatus, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
+pub use teisync_store::StoreKey;
 pub use teisync_store::{
     ChangeTags, CopyFilter, Franked, LocalSpace, PendingChange, PendingTarget, PendingTouch, Row, SeriesPart,
     SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
@@ -227,6 +228,7 @@ impl Error {
 pub struct Config {
     schema: Arc<Schema>,
     path: Option<PathBuf>,
+    store_key: Option<StoreKey>,
     token: String,
     build: String,
     clock: Arc<dyn Clock>,
@@ -249,6 +251,7 @@ impl Config {
         Self {
             schema,
             path: None,
+            store_key: None,
             token: String::new(),
             build: concat!("teisync-rust/", env!("CARGO_PKG_VERSION")).into(),
             clock: Arc::new(SystemClock),
@@ -295,6 +298,19 @@ impl Config {
     #[must_use]
     pub fn path(mut self, path: impl Into<PathBuf>) -> Self {
         self.path = Some(path.into());
+        self
+    }
+
+    /// Encrypts the database file at rest under this raw 32-byte key (design §7.5), applied before any other
+    /// statement. The host keeps it in the platform's key store (Keychain, Keystore) and passes it at every open; the
+    /// SDK keeps it in memory only and never prints it. The codec comes from the SQLite linked into the build:
+    /// SQLCipher (`rusqlite`'s `bundled-sqlcipher` feature in the app's own crate, or a system SQLCipher with
+    /// `bundled-sqlite` off) or SQLite3 Multiple Ciphers, which is switched to SQLCipher v4's scheme. Without one,
+    /// [`Client::open`] fails with `unsupported` rather than write in the clear; a wrong key fails with `invalid`.
+    /// Ignored for an in-memory database.
+    #[must_use]
+    pub fn store_key(mut self, key: [u8; 32]) -> Self {
+        self.store_key = Some(StoreKey::from_bytes(key));
         self
     }
 
@@ -404,7 +420,10 @@ impl Client {
     pub fn open(config: Config, transport: impl Transport) -> Result<Self, Error> {
         let rt = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
         let mut store = match &config.path {
-            Some(p) => Store::open(p, config.schema.clone(), config.clock.clone())?,
+            Some(p) => match &config.store_key {
+                Some(key) => Store::open_keyed(p, key, config.schema.clone(), config.clock.clone())?,
+                None => Store::open(p, config.schema.clone(), config.clock.clone())?,
+            },
             None => Store::open_in_memory(config.schema.clone(), config.clock.clone())?,
         };
         store.set_window_ttl(u64::try_from(config.window_ttl.as_millis()).unwrap_or(u64::MAX));

@@ -244,7 +244,11 @@ private fun engineCancelled(): CancellationException = CancellationException("te
  * (`https://sync.example.com`), needed by private spaces and, unless `files.url` is set, files. `files` turns files
  * on. `accountRoot` (32 bytes) turns private spaces on: keep it in the Android Keystore and pass it at every open;
  * the engine keeps it in memory only. `windowTtlMs` is how long a record from a window stays on the device after no
- * window lists it; null for the engine's default (7 days).
+ * window lists it; null for the engine's default (7 days). `storeKey` (32 bytes) encrypts the database file at rest,
+ * applied before any other statement; keep it in the Android Keystore too. The codec comes from the SQLite the engine
+ * links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); the engine built from this package links plain
+ * SQLite for now. Without a codec, opening throws `ERROR_CODE_UNSUPPORTED` rather than write in the clear; a wrong key
+ * throws `ERROR_CODE_INVALID`. Ignored when `path` is null.
  * Close it with [close]: calls and streams in flight then end with a [CancellationException].
  *
  * Cancelling the coroutine of a call cancels the call in the engine. Each collection of a Flow opens its own
@@ -262,6 +266,7 @@ public class TeisyncClient(
     files: FilesConfig? = null,
     accountRoot: ByteString? = null,
     windowTtlMs: Long? = null,
+    storeKey: ByteString? = null,
 ) : AutoCloseable {
     /** Readers are native calls on the handle; [close] takes the write side so it never frees it under them. */
     private val lock = ReentrantReadWriteLock()
@@ -294,6 +299,7 @@ public class TeisyncClient(
             }
             this.accountRoot = accountRoot ?: ByteString.EMPTY
             if (windowTtlMs != null) this.windowTtlMs = windowTtlMs
+            this.storeKey = storeKey ?: ByteString.EMPTY
         }
         val out = LongArray(1)
         val reply = NativeBridge.open(request.toByteArray(), out)

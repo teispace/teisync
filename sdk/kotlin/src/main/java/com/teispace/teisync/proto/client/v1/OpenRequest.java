@@ -26,6 +26,7 @@ public  final class OpenRequest extends
     serverUrl_ = "";
     apiUrl_ = "";
     accountRoot_ = com.google.protobuf.ByteString.EMPTY;
+    storeKey_ = com.google.protobuf.ByteString.EMPTY;
   }
   private int bitField0_;
   public static final int SCHEMA_FIELD_NUMBER = 1;
@@ -659,6 +660,57 @@ public  final class OpenRequest extends
   private void clearWindowTtlMs() {
     bitField0_ = (bitField0_ & ~0x00000002);
     windowTtlMs_ = 0L;
+  }
+
+  public static final int STORE_KEY_FIELD_NUMBER = 11;
+  private com.google.protobuf.ByteString storeKey_;
+  /**
+   * <pre>
+   * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+   * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+   * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+   * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+   * INVALID. Ignored for an in-memory database.
+   * </pre>
+   *
+   * <code>bytes store_key = 11;</code>
+   * @return The storeKey.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getStoreKey() {
+    return storeKey_;
+  }
+  /**
+   * <pre>
+   * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+   * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+   * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+   * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+   * INVALID. Ignored for an in-memory database.
+   * </pre>
+   *
+   * <code>bytes store_key = 11;</code>
+   * @param value The storeKey to set.
+   */
+  private void setStoreKey(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    storeKey_ = value;
+  }
+  /**
+   * <pre>
+   * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+   * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+   * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+   * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+   * INVALID. Ignored for an in-memory database.
+   * </pre>
+   *
+   * <code>bytes store_key = 11;</code>
+   */
+  private void clearStoreKey() {
+
+    storeKey_ = getDefaultInstance().getStoreKey();
   }
 
   public static com.teispace.teisync.proto.client.v1.OpenRequest parseFrom(
@@ -1418,6 +1470,58 @@ public  final class OpenRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+     * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+     * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+     * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+     * INVALID. Ignored for an in-memory database.
+     * </pre>
+     *
+     * <code>bytes store_key = 11;</code>
+     * @return The storeKey.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getStoreKey() {
+      return instance.getStoreKey();
+    }
+    /**
+     * <pre>
+     * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+     * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+     * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+     * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+     * INVALID. Ignored for an in-memory database.
+     * </pre>
+     *
+     * <code>bytes store_key = 11;</code>
+     * @param value The storeKey to set.
+     * @return This builder for chaining.
+     */
+    public Builder setStoreKey(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setStoreKey(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+     * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+     * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+     * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+     * INVALID. Ignored for an in-memory database.
+     * </pre>
+     *
+     * <code>bytes store_key = 11;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearStoreKey() {
+      copyOnWrite();
+      instance.clearStoreKey();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.OpenRequest)
   }
   @java.lang.Override
@@ -1445,11 +1549,12 @@ public  final class OpenRequest extends
             "files_",
             "accountRoot_",
             "windowTtlMs_",
+            "storeKey_",
           };
           java.lang.String info =
-              "\u0000\n\u0000\u0001\u0001\n\n\u0000\u0000\u0000\u0001\u0208\u0002\f\u0003\u0208" +
-              "\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n\n\u1003\u0001" +
-              "";
+              "\u0000\u000b\u0000\u0001\u0001\u000b\u000b\u0000\u0000\u0000\u0001\u0208\u0002\f" +
+              "\u0003\u0208\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n\n" +
+              "\u1003\u0001\u000b\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {
