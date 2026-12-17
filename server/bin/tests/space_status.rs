@@ -91,7 +91,10 @@ async fn a_space_that_is_not_active_holds_its_writes() {
 
     // A file is turned away for now (the device tries again), and one can still be released.
     let blob = "0123456789abcdef0123456789abcdef";
-    let upload = format!(r#"{{"operation":"upload","space":"{space}","blob":"{blob}","objects":[]}}"#);
+    let upload = format!(
+        r#"{{"operation":"upload","space":"{space}","blob":"{blob}",
+            "objects":[{{"kind":"d","name":"","size":4}}]}}"#
+    );
     let (code, body) = http(&addr, "POST", "/v1/files/batch", &token(&one), &upload).await;
     assert_eq!(code, 503, "{body}");
     let release = format!(r#"{{"space":"{space}","blob":"{blob}"}}"#);
