@@ -147,6 +147,33 @@ public object SendRequestKt {
     public fun clearTtlMs() {
       _builder.clearTtlMs()
     }
+
+    /**
+     * ```
+     * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+     * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+     * ```
+     *
+     * `uint64 at_ms = 5;`
+     */
+    public var atMs: kotlin.Long
+      @kotlin.jvm.JvmName("getAtMs")
+        get() = _builder.atMs
+      @kotlin.jvm.JvmName("setAtMs")
+        set(value) {
+        _builder.atMs = value
+      }
+    /**
+     * ```
+     * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+     * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+     * ```
+     *
+     * `uint64 at_ms = 5;`
+     */
+    public fun clearAtMs() {
+      _builder.clearAtMs()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.SendRequest.copy(block: `com.teispace.teisync.proto.client.v1`.SendRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.SendRequest =

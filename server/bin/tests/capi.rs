@@ -370,6 +370,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         channel: "location".into(),
         value: Some(Value::from("27.70,85.32").into()),
         ttl_ms: 0,
+        at_ms: 0,
     };
     let _: pb::SendReply = alice.ok(Method::Send, &send);
     let (status, bytes) = heard.recv_timeout(Duration::from_secs(10)).unwrap();

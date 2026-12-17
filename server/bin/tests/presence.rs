@@ -106,13 +106,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn out(space: SpaceId, channel: &str, value: &str) -> EphemeralOut {
-    EphemeralOut { space, channel: channel.into(), value: Value::from(value), ttl_ms: 0 }
+    EphemeralOut { space, channel: channel.into(), value: Value::from(value), ttl_ms: 0, at_ms: 0 }
 }
 
 /// A phone in the background posts its location over HTTP (#179): batched, only the newest per channel goes and
-/// counts against the rate (per account), stamped with the token's device; members on a socket hear it. A token not bound to a
-/// device, a removed member and a removed device are refused.
+/// counts against the rate (per account), stamped with the token's device; members on a socket hear it, in the
+/// sender's order. A token not bound to a device, a removed member and a removed device are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: a phone in a pocket, from sign-in to removal
 async fn a_device_in_the_background_sends_over_http() {
     let server = common::start_with(SCHEMA, &Options { extra: SESSIONS, ..Options::default() }).await;
     let addr = server.addr.clone();
@@ -218,6 +219,41 @@ async fn a_device_in_the_background_sends_over_http() {
         (&"refused".into(), &"invalid".into())
     );
     assert!(eventually(|| b.presence(group, "location").is_empty()).await, "ana left");
+
+    // Order is the sender's `seq`, not the batch's or the network's: in a batch the highest goes, and a later
+    // request with a lower seq (one that was overtaken) reaches Ben but he drops it.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    while heard.try_recv().is_ok() {}
+    let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+    let said = |text: &str| hex(&prost::Message::encode_to_vec(&teisync_proto::pb::ValueMsg::from(Value::from(text))));
+    let message = |text: &str, seq: u64| serde_json::json!({ "space": group.to_string(), "channel": "location", "payload": said(text), "seq": seq });
+    let batch = serde_json::json!({ "messages": [message("newest", base + 20), message("older", base + 10)] });
+    let (status, answer) = http(&addr, "POST", "/v1/ephemeral", &access, &batch.to_string()).await;
+    assert_eq!(status, 200, "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        (&answer["results"][0]["status"], &answer["results"][1]["status"]),
+        (&"sent".into(), &"superseded".into())
+    );
+    let newest = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let e = heard.recv().await.unwrap();
+            if e.value.is_some() {
+                return e;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(newest.value, Some(Value::from("newest")));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let late = serde_json::json!({ "messages": [message("late", base + 15)] });
+    let (status, answer) = http(&addr, "POST", "/v1/ephemeral", &access, &late.to_string()).await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer.contains("\"sent\""), "the server can't tell it is late: {answer}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(heard.try_recv().is_err(), "ben drops it");
+    assert_eq!(b.presence(group, "location")[0].value, Some(Value::from("newest")));
 
     // Removed from the space, she is refused there at once.
     let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{ana}","role":2,"removed":true}}]}}"#);
