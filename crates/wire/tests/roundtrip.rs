@@ -381,3 +381,22 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
         assert!(matches!(open(space, &Envelope::Sealed(forged), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
     }
 }
+
+#[test]
+fn watches_and_watcher_counts_survive_the_wire() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let space = SpaceId::new_v7(3);
+    for m in
+        [Outgoing::Watch { space, channel: "location".into() }, Outgoing::Unwatch { space, channel: "location".into() }]
+    {
+        assert_eq!(to_server(&mut c, &mut s, m.clone()), ClientFrame::Msg(m));
+    }
+    let (device, account) = (DeviceId::new_random(), AccountId::new_random());
+    let count = Incoming::Watchers { space, channel: "location".into(), device, account, watchers: 0 };
+    assert_eq!(to_client(&mut c, &mut s, count.clone()), count, "zero is a count, not an ordinary message");
+    // A device that doesn't know the count reads an empty message from itself, which it drops.
+    let frame =
+        s.encode(Incoming::Watchers { space, channel: "location".into(), device, account, watchers: 2 }, [0; 16]);
+    let Some(teisync_proto::pb::frame::Body::Ephemeral(e)) = frame.unwrap().body else { panic!() };
+    assert_eq!((e.device_id, e.payload.len(), e.watchers), (device.as_bytes().to_vec(), 0, Some(2)));
+}

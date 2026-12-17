@@ -193,6 +193,27 @@ fn unenvelope(e: Option<pb::ChangeEnvelope>) -> Result<Envelope, ProtoError> {
     e.ok_or(ProtoError::Missing("change"))?.try_into()
 }
 
+/// An ephemeral message from the server, stamped with who sent it (`watchers`: a count for its own sender).
+fn ephemeral_to_pb(
+    space: SpaceId,
+    channel: String,
+    (device, account): (DeviceId, AccountId),
+    payload: Vec<u8>,
+    ttl_ms: u32,
+    watchers: Option<u32>,
+) -> pb::Ephemeral {
+    pb::Ephemeral {
+        space_id: space.as_bytes().to_vec(),
+        channel,
+        device_id: device.as_bytes().to_vec(),
+        payload,
+        ttl_ms,
+        account_id: account.as_bytes().to_vec(),
+        request_id: 0,
+        watchers,
+    }
+}
+
 fn frame(body: Body) -> pb::Frame {
     pb::Frame { body: Some(body) }
 }
@@ -402,7 +423,14 @@ impl ClientCodec {
                 payload,
                 ttl_ms,
                 account_id: Vec::new(),
+                watchers: None,
             }),
+            Outgoing::Watch { space, channel } => {
+                Body::Watch(pb::Watch { space_id: space.as_bytes().to_vec(), channel })
+            }
+            Outgoing::Unwatch { space, channel } => {
+                Body::Unwatch(pb::Unwatch { space_id: space.as_bytes().to_vec(), channel })
+            }
             Outgoing::Subscribe { id, stream, params, have, have_filter, positions } => {
                 Body::Subscribe(pb::Subscribe {
                     subscription_id: id,
@@ -468,6 +496,13 @@ impl ClientCodec {
                 payload: k.payload,
             },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
+            Body::Ephemeral(e) if e.watchers.is_some() => Incoming::Watchers {
+                space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
+                channel: e.channel,
+                device: DeviceId::from_bytes(id16(&e.device_id, "ephemeral.device_id")?),
+                account: AccountId::from_bytes(id16(&e.account_id, "ephemeral.account_id")?),
+                watchers: e.watchers.unwrap_or_default(),
+            },
             Body::Ephemeral(e) => Incoming::Ephemeral {
                 space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
                 channel: e.channel,
@@ -608,6 +643,14 @@ impl ServerCodec {
                     ttl_ms: e.ttl_ms,
                 })
             }
+            Body::Watch(w) => ClientFrame::Msg(Outgoing::Watch {
+                space: SpaceId::from_bytes(id16(&w.space_id, "watch.space_id")?),
+                channel: w.channel,
+            }),
+            Body::Unwatch(w) => ClientFrame::Msg(Outgoing::Unwatch {
+                space: SpaceId::from_bytes(id16(&w.space_id, "unwatch.space_id")?),
+                channel: w.channel,
+            }),
             Body::Subscribe(sub) => ClientFrame::Msg(Outgoing::Subscribe {
                 id: sub.subscription_id,
                 stream: sub.stream,
@@ -668,15 +711,11 @@ impl ServerCodec {
                 prev_seq: prev.0,
             }),
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
-                Body::Ephemeral(pb::Ephemeral {
-                    space_id: space.as_bytes().to_vec(),
-                    channel,
-                    device_id: device.as_bytes().to_vec(),
-                    payload,
-                    ttl_ms,
-                    account_id: account.as_bytes().to_vec(),
-                    request_id: 0,
-                })
+                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), payload, ttl_ms, None))
+            }
+            // The receiving device's own id and no payload: a device that doesn't know `watchers` drops it as its own.
+            Incoming::Watchers { space, channel, device, account, watchers } => {
+                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), Vec::new(), 0, Some(watchers)))
             }
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })

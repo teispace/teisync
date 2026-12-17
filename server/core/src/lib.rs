@@ -447,6 +447,27 @@ impl<S: SyncStore> Server<S> {
         Ok((msg, declared))
     }
 
+    /// Checks that the session may watch `channel` in `space` (design §6.6): the channel is declared and the
+    /// account an active member. Returns the channel.
+    pub async fn may_watch(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        channel: &str,
+    ) -> Result<teisync_schema::Channel, CoreError> {
+        let declared = self
+            .schema
+            .as_ref()
+            .and_then(|s| s.channels.get(channel))
+            .cloned()
+            .ok_or_else(|| CoreError::Refused(ErrorKind::NotFound, format!("no channel {channel}")))?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        if !member.is_some_and(|m| m.state == MemberState::Active) {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        Ok(declared)
+    }
+
     /// Publishes a window (design §6.4): the ordered records stream `stream` shows under `key` (`""` for
     /// everyone, [`account_key`] for one account, or any key the app passes as the `key` parameter, such as a
     /// post id for its comments). The window itself grants read access to its records. Returns its version.
