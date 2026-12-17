@@ -276,7 +276,7 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   or compromised server has the keys, and the bus carries small changes in clear between nodes.
 - **R5a. What a destroyed field key doesn't reach.** Devices' copies, values stored before the field was encrypted, and
   backups of the key directory or key service made before. Their retention bounds crypto-shredding. Other nodes may
-  use a destroyed key for up to 60 seconds.
+  open values with a destroyed key for up to 60 seconds.
 - **R6. Admin token length.** The comparison is constant time but returns early on a length mismatch, which shows
   the token's length. Use a fixed-length random token.
 - **R7. Forward secrecy is per epoch, not per message.** History stays readable to members on purpose (research

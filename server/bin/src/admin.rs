@@ -328,15 +328,11 @@ pub(crate) fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, R
     text.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, format!("{what} is not a valid id")))
 }
 
-/// A core refusal: a full event feed (`retry`) is 503 with `Retry-After`, and so is a field key the key service didn't
-/// give; storage errors as [`store_fail`].
+/// A core refusal: a full event feed or a field key that isn't available (`retry`) is 503 with `Retry-After`; storage
+/// errors as [`store_fail`].
 pub(crate) fn core_fail(e: &CoreError) -> Response {
     match e {
         CoreError::Store(e) => store_fail(e),
-        CoreError::FieldKey(cause) => {
-            tracing::warn!(error = %cause, "field key");
-            fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
-        }
         e if e.kind() == teisync_foundation::ErrorKind::Retry => {
             let mut r = fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
             r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
@@ -451,6 +447,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         let orphans = self.store.space_delete(tenant, space, events).await.map_err(|e| store_fail(&e))?;
         let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
         self.gw.publish_members(tenant, space, &gone).await;
+        // Again, for a push that made the space a new key after the first time.
+        let key_left = self.gw.server.shred_gone_space(tenant, space).await.is_err();
+        if key_left {
+            tracing::error!(%tenant, %space, "a deleted space's field key is left: delete the space again");
+        }
         // The rows are gone; files that fail to go now are only unreachable bytes, reported for a retry by hand.
         let (mut objects, mut failed) = (0u64, Vec::new());
         if let Some(store) = &self.objects {
@@ -468,7 +469,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             }
         }
         Ok(serde_json::json!({
-            "members": members.len(), "files": orphans.len(), "objects": objects, "files_failed": failed
+            "members": members.len(), "files": orphans.len(), "objects": objects, "files_failed": failed,
+            "key_left": key_left,
         }))
     }
 
@@ -746,7 +748,13 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let info = match a.store.space(tenant, space).await {
         Ok(Some(i)) => i,
-        Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
+        Ok(None) => {
+            // A delete that stopped after the space was gone may have left its key.
+            return match a.gw.server.shred_gone_space(tenant, space).await {
+                Ok(()) => fail(StatusCode::NOT_FOUND, "no such space"),
+                Err(e) => core_fail(&e),
+            };
+        }
         Err(e) => return store_fail(&e),
     };
     let detail = match a.remove_space(tenant, &info, Actor::admin()).await {

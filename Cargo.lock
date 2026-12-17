@@ -3999,6 +3999,7 @@ dependencies = [
  "teisync-wire",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
  "zeroize",
 ]

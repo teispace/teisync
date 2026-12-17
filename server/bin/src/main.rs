@@ -1,6 +1,8 @@
 //! `teisync-server [config.toml]` (or `TEISYNC_CONFIG`): the sync server.
 //! `teisync-server repair-members [--dry-run] [config.toml]`: re-maps memberships added by subject before the
 //! admin API named `subject_is_account` accounts the way tokens do (see `repair.rs`), then exits.
+//! `teisync-server destroy-field-keys [config.toml]`: destroys again every field key the database marks destroyed, for
+//! when the key service (`[field_keys]`) was restored from a copy, then exits.
 
 mod admin;
 mod admin_events;
@@ -57,6 +59,9 @@ async fn main() -> ExitCode {
         let dry_run = args.iter().any(|a| a == "--dry-run");
         args.retain(|a| a != "--dry-run");
         Mode::RepairMembers { dry_run }
+    } else if args.first().is_some_and(|a| a == "destroy-field-keys") {
+        args.remove(0);
+        Mode::DestroyFieldKeys
     } else {
         Mode::Serve
     };
@@ -152,6 +157,7 @@ impl Telemetry {
 enum Mode {
     Serve,
     RepairMembers { dry_run: bool },
+    DestroyFieldKeys,
 }
 
 async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
@@ -209,7 +215,35 @@ async fn run<S: SyncStore, B: Bus>(
     match mode {
         Mode::Serve => serve(config, schema, store, bus).await,
         Mode::RepairMembers { dry_run } => repair_members(config, schema, store, bus, dry_run).await,
+        Mode::DestroyFieldKeys => destroy_field_keys(&config, schema, store).await,
     }
+}
+
+/// The server with the keys of `[field_keys]`, checked before anything is read or sealed with the wrong ones, or stored
+/// in clear without any.
+async fn with_field_keys<S: SyncStore>(mut server: Server<S>, config: &Config) -> Result<Server<S>, BoxError> {
+    if let Some(keys) = &config.field_keys {
+        server = server.with_field_keys(Arc::new(FieldKeys::new(keys.open()?, DEFAULT_KEY_AGE)));
+        info!(store = keys.name(), "field keys on");
+    }
+    server.check_field_keys().await.map_err(|e| match std::error::Error::source(&e) {
+        Some(cause) => format!("[field_keys]: {cause}"),
+        None => e.to_string(),
+    })?;
+    Ok(server)
+}
+
+/// `destroy-field-keys`: prints `{"destroyed": n}`. Doing it again is fine.
+async fn destroy_field_keys<S: SyncStore>(
+    config: &Config,
+    schema: Option<Arc<Schema>>,
+    store: S,
+) -> Result<(), BoxError> {
+    use std::io::Write;
+    let server = with_field_keys(Server::new(Arc::new(store), schema, Arc::new(SystemClock)), config).await?;
+    let destroyed = server.destroy_keys_again().await?;
+    writeln!(std::io::stdout(), "{}", serde_json::json!({ "destroyed": destroyed }))?;
+    Ok(())
 }
 
 /// Each tenant's issuers, as the admin API names accounts by them.
@@ -284,16 +318,8 @@ async fn serve<S: SyncStore, B: Bus>(
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
     let feeds = events::start(&store, &config.events, &clock).await?;
-    let mut server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
-    if let Some(keys) = &config.field_keys {
-        server = server.with_field_keys(Arc::new(FieldKeys::new(keys.open()?, DEFAULT_KEY_AGE)));
-        info!(store = keys.name(), "field keys on");
-    }
-    // Before anything is read or sealed with the wrong keys, or stored in clear without any.
-    server.check_field_keys().await.map_err(|e| match std::error::Error::source(&e) {
-        Some(cause) => format!("[field_keys]: {cause}"),
-        None => e.to_string(),
-    })?;
+    let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
     if let Some(n) = &config.notify {
         notify::start(store.clone(), clock.clone(), n)?;

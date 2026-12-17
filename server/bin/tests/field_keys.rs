@@ -35,6 +35,42 @@ async fn server(dir: &Temp, db: &str) -> Running {
     start_with(SCHEMA, &Options { extra: &keys, rust_log: "trace", logs: true, env: &env, ..Options::default() }).await
 }
 
+/// The configuration of a server run by hand in `dir`, over `data.db`.
+fn configure(dir: &Temp, field_keys: &str) -> std::path::PathBuf {
+    std::fs::write(dir.0.join("schema.toml"), SCHEMA).unwrap();
+    let config = format!(
+        "listen = \"127.0.0.1:0\"\nschema = \"{0}/schema.toml\"\n[storage]\nurl = \"sqlite:{0}/data.db\"\n{field_keys}\n\
+         [[tenants]]\nid = \"{TENANT}\"\nissuer = \"https://auth.test\"\naudiences = [\"teisync\"]\n\
+         hs256_dev_secret = \"{1}\"\n",
+        dir.0.display(),
+        common::SECRET
+    );
+    let path = dir.0.join("teisync.toml");
+    std::fs::write(&path, config).unwrap();
+    path
+}
+
+fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"));
+    command.args(args).env("TEISYNC_ALLOW_DEV_SECRETS", "1").env_remove("TEISYNC_DATABASE_URL").output().unwrap()
+}
+
+fn local(dir: &Temp, at: &str, key: &str) -> String {
+    format!("[field_keys]\nstore = \"local\"\ndir = \"{}/{at}\"\nmaster_key = \"{key}\"", dir.0.display())
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
 fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
 }
@@ -95,10 +131,13 @@ async fn destroying_a_persons_key_reaches_a_restored_backup() {
     for suffix in ["", "-wal"] {
         let bytes = std::fs::read(dir.0.join(format!("data.db{suffix}"))).unwrap_or_default();
         std::fs::write(dir.0.join(format!("backup.db{suffix}")), &bytes).unwrap();
+        std::fs::write(dir.0.join(format!("again.db{suffix}")), &bytes).unwrap();
         disk.extend(bytes);
     }
     let holds = |needle: &str| disk.windows(needle.len()).any(|w| w == needle.as_bytes());
     assert!(holds("Aama") && !holds("BORN-") && !holds("SPACE-NOTE"), "only the plain field is in the backup");
+
+    copy_dir(&dir.0.join("keys"), &dir.0.join("keys-copy"));
 
     // A relative with no account, by the id the app gave her; then an account, erased by its backend.
     let key = format!("/v1/admin/subjects/{aama_id}/key?tenant={TENANT}");
@@ -135,6 +174,16 @@ async fn destroying_a_persons_key_reaches_a_restored_backup() {
             assert!(!logs.contains(secret), "{secret} is in the logs");
         }
     }
+
+    // The key directory is lost and comes back from its own, older copy.
+    std::fs::remove_dir_all(dir.0.join("keys")).unwrap();
+    std::fs::rename(dir.0.join("keys-copy"), dir.0.join("keys")).unwrap();
+    let config = configure(&dir, &local(&dir, "keys", MASTER));
+    let out = run(&["destroy-field-keys".as_ref(), config.as_ref()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"{"destroyed":2}"#);
+    let again = server(&dir, "again.db").await;
+    assert_eq!(profiles(&again.addr, &space, &sita).await[0]["birth"], Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -144,30 +193,13 @@ async fn a_server_without_the_keys_does_not_start() {
     let dir = Temp(dir);
     drop(server(&dir, "data.db").await);
 
-    std::fs::write(dir.0.join("schema.toml"), SCHEMA).unwrap();
-    let run = |field_keys: &str| {
-        let config = format!(
-            "listen = \"127.0.0.1:0\"\nschema = \"{0}/schema.toml\"\n[storage]\nurl = \"sqlite:{0}/data.db\"\n{field_keys}\n\
-             [[tenants]]\nid = \"{TENANT}\"\nissuer = \"https://auth.test\"\naudiences = [\"teisync\"]\n\
-             hs256_dev_secret = \"{1}\"\n",
-            dir.0.display(),
-            common::SECRET
-        );
-        std::fs::write(dir.0.join("teisync.toml"), config).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-            .arg(dir.0.join("teisync.toml"))
-            .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-            .env_remove("TEISYNC_DATABASE_URL")
-            .output()
-            .unwrap();
+    let refused = |field_keys: &str| {
+        let out = run(&[configure(&dir, field_keys).as_ref()]);
         assert!(!out.status.success());
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    let local = |at: &str, key: &str| {
-        run(&format!("[field_keys]\nstore = \"local\"\ndir = \"{}/{at}\"\nmaster_key = \"{key}\"", dir.0.display()))
-    };
-    assert!(run("").contains("no keys for encrypted fields"));
-    assert!(local("keys", "c2hvcnQ=").contains("32 bytes of base64"));
-    assert!(local("keys", &MASTER.replace('B', "C")).contains("doesn't open with this master key"));
-    assert!(local("elsewhere", MASTER).contains("no such key"), "another directory");
+    assert!(refused("").contains("no keys for encrypted fields"));
+    assert!(refused(&local(&dir, "keys", "c2hvcnQ=")).contains("32 bytes of base64"));
+    assert!(refused(&local(&dir, "keys", &MASTER.replace('B', "C"))).contains("doesn't open with this master key"));
+    assert!(refused(&local(&dir, "elsewhere", MASTER)).contains("no such key"), "another directory");
 }

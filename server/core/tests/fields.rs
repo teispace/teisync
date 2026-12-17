@@ -12,8 +12,8 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::Secret;
 use teisync_fieldkeys::{CipherError, CipherFuture, FieldCipher, KeyDir, NewKey};
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldTag, Hlc, RecordId,
-    Seq, SpaceId, TenantId, Value,
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, FieldTag,
+    Hlc, RecordId, Seq, SpaceId, TenantId, Value,
 };
 use teisync_merge::{ChangeSet, MutationCall, Op, Record};
 use teisync_schema::Schema;
@@ -61,6 +61,9 @@ impl Clock for Wall {
 struct Service {
     keys: KeyDir,
     down: AtomicBool,
+    /// Keeps a key that was opened from being handed over.
+    hold: AtomicBool,
+    held: AtomicU64,
     calls: AtomicU64,
 }
 
@@ -81,7 +84,12 @@ impl FieldCipher for Service {
     fn open<'a>(&'a self, name: &'a FieldKeyName, wrapped: &'a [u8]) -> CipherFuture<'a, Secret> {
         Box::pin(async move {
             self.check()?;
-            self.keys.open(name, wrapped).await
+            let key = self.keys.open(name, wrapped).await;
+            while self.hold.load(Ordering::Relaxed) {
+                self.held.store(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+            key
         })
     }
     fn destroy<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, ()> {
@@ -109,14 +117,17 @@ struct World {
     alice: AccountId,
 }
 
-async fn open(db: &Path, service: &Arc<Service>, clock: &Arc<AtomicU64>, config: Config) -> Server<SqliteStore> {
+async fn open(db: &Path, service: &Arc<Service>, clock: &Arc<AtomicU64>) -> Server<SqliteStore> {
+    open_as(SCHEMA, db, service, clock).await
+}
+
+async fn open_as(schema: &str, db: &Path, service: &Arc<Service>, clock: &Arc<AtomicU64>) -> Server<SqliteStore> {
     let store = SqliteStore::open(db).await.unwrap();
     store.migrate().await.unwrap();
-    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
     let keys = FieldKeys::new(service.clone(), Duration::from_secs(60));
-    let server = Server::new(Arc::new(store), Some(schema), Arc::new(Wall(clock.clone())))
-        .with_config(config)
-        .with_field_keys(Arc::new(keys));
+    let server = Server::new(Arc::new(store), Some(schema), Arc::new(Wall(clock.clone())));
+    let server = server.with_field_keys(Arc::new(keys));
     server.check_field_keys().await.unwrap();
     server
 }
@@ -130,9 +141,10 @@ impl World {
         let dir = Temp(std::env::temp_dir().join(format!("teisync-fields-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
         let keys = KeyDir::open(dir.0.join("keys"), Secret::from_bytes([5; 32])).unwrap();
-        let service = Arc::new(Service { keys, down: AtomicBool::new(false), calls: AtomicU64::new(0) });
+        let (down, hold) = (AtomicBool::new(false), AtomicBool::new(false));
+        let service = Arc::new(Service { keys, down, hold, held: AtomicU64::new(0), calls: AtomicU64::new(0) });
         let clock = Arc::new(AtomicU64::new(1_765_000_000_000));
-        let server = set(open(&dir.0.join("data.db"), &service, &clock, Config::default()).await);
+        let server = set(open(&dir.0.join("data.db"), &service, &clock).await);
         let (tenant, space, alice) = (TenantId::new_random(), SpaceId::new_v7(1), AccountId::new_random());
         let member = Member { account: alice, role: ROLE_ADMIN, state: MemberState::Active };
         let ns = NewSpace {
@@ -145,6 +157,11 @@ impl World {
         };
         server.store().create_space(tenant, ns).await.unwrap();
         Self { dir, service, server, clock, tenant, space, alice }
+    }
+
+    /// Another node over the same database and keys.
+    async fn node(&self) -> Server<SqliteStore> {
+        open(&self.dir.0.join("data.db"), &self.service, &self.clock).await
     }
 
     async fn device(&self) -> Dev {
@@ -183,9 +200,34 @@ impl World {
         };
         let pushed =
             self.server.push(&dev.session, self.space, vec![Envelope::Plain(cs)]).await.map_err(|e| e.kind())?;
-        dev.seq += 1;
         let Incoming::PushResult { mut results, .. } = pushed.reply else { panic!() };
-        Ok(results.remove(0).1)
+        let out = results.remove(0).1;
+        if !later(&out) {
+            dev.seq += 1;
+        }
+        Ok(out)
+    }
+
+    /// Pushes a change per item of `all` together, all stamped now.
+    async fn push_all(&self, dev: &mut Dev, all: Vec<Vec<Op>>) -> Vec<PushOutcome> {
+        let changes = all.into_iter().zip(1..).map(|(ops, n)| {
+            Envelope::Plain(ChangeSet {
+                change_id: ChangeId::new_random(),
+                space_id: self.space,
+                device_id: dev.id,
+                device_seq: DeviceSeq(dev.seq + n),
+                base_seq: Seq::ZERO,
+                hlc: Hlc::new(self.now(), 0),
+                schema: 1,
+                mutation: None,
+                ops,
+            })
+        });
+        let pushed = self.server.push(&dev.session, self.space, changes.collect()).await.unwrap();
+        let Incoming::PushResult { results, .. } = pushed.reply else { panic!() };
+        let out: Vec<PushOutcome> = results.into_iter().map(|(_, o)| o).collect();
+        dev.seq += out.iter().filter(|o| !later(o)).count() as u64;
+        out
     }
 
     /// The log as a device pulls it.
@@ -228,6 +270,11 @@ async fn read(server: &Server<SqliteStore>, tenant: TenantId, space: SpaceId, re
     let query = RecordsQuery { collection: "profile", after: None, limit: 100, deleted: true };
     let page = server.read_records(tenant, space, Reader::Backend, query).await.unwrap();
     page.records.into_iter().find(|r| r.record.id == rec).unwrap().record
+}
+
+/// Whether the device keeps the change and sends it again.
+fn later(o: &PushOutcome) -> bool {
+    matches!(o, PushOutcome::Rejected { kind: ErrorKind::Retry, retryable: true, .. })
 }
 
 struct Dev {
@@ -378,7 +425,7 @@ async fn a_shredded_subject_is_gone_everywhere_backups_included() {
     assert!(matches!(fine, PushOutcome::Accepted(_)), "{fine:?}");
 
     // The database from before, restored: it says the key is in use, and the value is still in it.
-    let restored = open(&backup, &w.service, &w.clock, Config::default()).await;
+    let restored = open(&backup, &w.service, &w.clock).await;
     let old = read(&restored, w.tenant, w.space, sita).await;
     assert_eq!((old.get(BIRTH), old.get(NOTE)), (Some(Value::Null), Some("kept".into())));
     assert_eq!(read(&restored, w.tenant, w.space, ram).await.get(BIRTH), Some("1961".into()));
@@ -404,7 +451,7 @@ async fn a_subject_shredded_before_the_backup_knew_its_key_stays_shredded() {
     // One never seen: whoever is erased first can't be written later either.
     w.server.shred_account(w.tenant, AccountId::from_bytes([9; 16])).await.unwrap();
 
-    let restored = open(&backup, &w.service, &w.clock, Config::default()).await;
+    let restored = open(&backup, &w.service, &w.clock).await;
     for who in [[7; 16], [9; 16]] {
         let write = restored.write_as_server(w.tenant, w.space, vec![person(RecordId::new_v7(2), who, "1991")]).await;
         assert_eq!(write.unwrap_err().kind(), ErrorKind::NotFound);
@@ -422,7 +469,7 @@ async fn a_deleted_space_takes_its_key_and_a_new_one_gets_another() {
     w.server.shred_space_key(w.tenant, &info).await.unwrap();
     w.server.store().space_delete(w.tenant, w.space, vec![]).await.unwrap();
 
-    let restored = open(&backup, &w.service, &w.clock, Config::default()).await;
+    let restored = open(&backup, &w.service, &w.clock).await;
     let old = read(&restored, w.tenant, w.space, rec).await;
     assert_eq!((old.get(NOTE), old.get(BIRTH)), (Some(Value::Null), Some("1990".into())));
 
@@ -480,7 +527,8 @@ async fn a_key_service_that_is_down_delays_writes_and_loses_nothing() {
     // A key this node holds works; one it would have to make doesn't, and the push can be sent again.
     assert!(matches!(w.push(&mut dev, vec![set(rec, BIRTH, "1991")]).await, PushOutcome::Accepted(_)));
     let new = || vec![person(RecordId::from_bytes([3; 16]), [8; 16], "1961")];
-    assert_eq!(w.push_at(&mut dev, w.now(), None, new()).await, Err(ErrorKind::Retry));
+    let waits = w.push_all(&mut dev, vec![vec![set(rec, NICK, "S.")], new(), vec![set(rec, NICK, "T.")]]).await;
+    assert!(matches!(waits[0], PushOutcome::Accepted(_)) && later(&waits[1]) && later(&waits[2]), "{waits:?}");
     assert_eq!(w.server.shred_subject(w.tenant, [7; 16]).await.unwrap_err().kind(), ErrorKind::Retry);
     // The database is marked already: nothing reads or seals with the key while the shred is tried again.
     assert_eq!(w.read(rec).await.get(BIRTH), Some(Value::Null));
@@ -489,7 +537,7 @@ async fn a_key_service_that_is_down_delays_writes_and_loses_nothing() {
     w.server.shred_subject(w.tenant, [7; 16]).await.unwrap();
 
     // Another node learns of a shred within the keys' age.
-    let other = open(&w.dir.0.join("data.db"), &w.service, &w.clock, Config::default()).await;
+    let other = open(&w.dir.0.join("data.db"), &w.service, &w.clock).await;
     let ram = RecordId::from_bytes([3; 16]);
     assert_eq!(read(&other, w.tenant, w.space, ram).await.get(BIRTH), Some("1961".into()));
     w.server.shred_subject(w.tenant, [8; 16]).await.unwrap();
@@ -540,4 +588,239 @@ async fn without_keys_encrypted_fields_are_refused_and_the_wrong_keys_stop_the_s
     assert!(with("keys", 6).check_field_keys().await.is_err(), "another master key");
     assert!(with("empty", 5).check_field_keys().await.is_err(), "another directory");
     with("keys", 5).check_field_keys().await.unwrap();
+}
+
+/// A change's fields sealed by one node open on another whatever each remembers, and no write is lost to a key that was
+/// destroyed or made again elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_agree_on_a_key_made_again() {
+    let w = World::new().await;
+    let other = w.node().await;
+    let rec = RecordId::new_v7(1);
+    let write = async |server: &Server<SqliteStore>, birth: &str| {
+        server.write_as_server(w.tenant, w.space, vec![person(rec, [7; 16], birth)]).await.map(|_| ())
+    };
+    write(&other, "1990").await.unwrap();
+    write(&w.server, "1991").await.unwrap();
+    // The other node remembers the first key; here it is destroyed, and the person comes back.
+    w.server.shred_subject(w.tenant, [7; 16]).await.unwrap();
+    assert!(w.server.renew_subject(w.tenant, [7; 16]).await.unwrap());
+    w.clock.fetch_add(1, Ordering::Relaxed);
+    write(&other, "1992").await.unwrap();
+    assert_eq!(w.read(rec).await.get(BIRTH), Some("1992".into()), "sealed with the new key");
+
+    // The other way round: it remembers that the key was destroyed, and reads a value sealed with the next one.
+    w.server.shred_subject(w.tenant, [7; 16]).await.unwrap();
+    w.clock.fetch_add(60_000, Ordering::Relaxed);
+    assert_eq!(read(&other, w.tenant, w.space, rec).await.get(BIRTH), Some(Value::Null));
+    assert_eq!(write(&other, "1993").await.unwrap_err().kind(), ErrorKind::NotFound);
+    w.server.renew_subject(w.tenant, [7; 16]).await.unwrap();
+    w.clock.fetch_add(1, Ordering::Relaxed);
+    write(&w.server, "1994").await.unwrap();
+    assert_eq!(read(&other, w.tenant, w.space, rec).await.get(BIRTH), Some("1994".into()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_destroyed_while_it_is_being_read_is_not_remembered() {
+    let w = World::new().await;
+    let rec = RecordId::new_v7(1);
+    w.server.write_as_server(w.tenant, w.space, vec![person(rec, [7; 16], "1990")]).await.unwrap();
+    let node = Arc::new(w.node().await);
+    w.service.hold.store(true, Ordering::Relaxed);
+    let (reader, t, space) = (node.clone(), w.tenant, w.space);
+    let reading = tokio::spawn(async move { read(&reader, t, space, rec).await });
+    while w.service.held.load(Ordering::Relaxed) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // The read holds the opened key by now.
+    let (shredder, t) = (node.clone(), w.tenant);
+    let shredding = tokio::spawn(async move { shredder.shred_subject(t, [7; 16]).await });
+    while w.server.store().field_keys(w.tenant, subject(7)).await.unwrap()[0].shredded_ms.is_none() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    w.service.hold.store(false, Ordering::Relaxed);
+    reading.await.unwrap();
+    shredding.await.unwrap().unwrap();
+    assert_eq!(read(&node, w.tenant, w.space, rec).await.get(BIRTH), Some(Value::Null));
+}
+
+fn subject(id: u8) -> FieldKeyScope {
+    FieldKeyScope::Subject([id; 16])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shred_reaches_every_key_the_service_still_has() {
+    let w = World::new().await;
+    let key = |generation| FieldKeyName { tenant: w.tenant, scope: subject(7), generation };
+    let gone = async |generation| w.service.keys.open(&key(generation), &[]).await == Err(CipherError::Destroyed);
+    let first = person(RecordId::new_v7(1), [7; 16], "1990");
+    w.server.write_as_server(w.tenant, w.space, vec![first]).await.unwrap();
+    let backup = w.back_up("backup.db");
+
+    // A shred that stopped halfway is finished before the person gets a new key.
+    w.service.down.store(true, Ordering::Relaxed);
+    assert!(w.server.shred_subject(w.tenant, [7; 16]).await.is_err());
+    assert!(w.server.renew_subject(w.tenant, [7; 16]).await.is_err(), "not while the old key may be there");
+    w.service.down.store(false, Ordering::Relaxed);
+    assert!(!gone(1).await);
+    w.server.renew_subject(w.tenant, [7; 16]).await.unwrap();
+    assert!(gone(1).await && !gone(2).await);
+
+    // A database from before the second key was made doesn't know of it.
+    let restored = open(&backup, &w.service, &w.clock).await;
+    restored.shred_subject(w.tenant, [7; 16]).await.unwrap();
+    assert!(gone(2).await);
+    assert_eq!(w.service.keys.open(&key(3), &[]).await, Err(CipherError::Missing), "and nothing past it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_a_restored_directory_brings_back_are_destroyed_again() {
+    let w = World::new().await;
+    let rec = RecordId::new_v7(1);
+    let ops = vec![person(rec, [7; 16], "1990"), set(rec, NOTE, "private")];
+    w.server.write_as_server(w.tenant, w.space, ops).await.unwrap();
+    let (keys, copy) = (w.dir.0.join("keys"), w.dir.0.join("copy"));
+    copy_dir(&keys, &copy);
+    let info = w.server.store().space(w.tenant, w.space).await.unwrap().unwrap();
+    w.server.shred_subject(w.tenant, [7; 16]).await.unwrap();
+    w.server.shred_space_key(w.tenant, &info).await.unwrap();
+
+    std::fs::remove_dir_all(&keys).unwrap();
+    std::fs::rename(&copy, &keys).unwrap();
+    let names = [subject(7), FieldKeyScope::Space(w.space)].map(|scope| FieldKeyName {
+        tenant: w.tenant,
+        scope,
+        generation: 1,
+    });
+    for name in &names {
+        assert!(w.service.keys.open(name, &[]).await.is_ok(), "the copy has it");
+    }
+    assert_eq!(w.server.destroy_keys_again().await.unwrap(), 2);
+    for name in &names {
+        assert_eq!(w.service.keys.open(name, &[]).await, Err(CipherError::Destroyed));
+    }
+    w.server.check_field_keys().await.unwrap();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let (path, name) = (e.as_ref().unwrap().path(), e.unwrap().file_name());
+        if path.is_dir() {
+            copy_dir(&path, &to.join(name));
+        } else {
+            std::fs::copy(&path, to.join(name)).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_during_a_spaces_deletion_leaves_no_key() {
+    let w = World::new().await;
+    let rec = RecordId::new_v7(1);
+    let info = w.server.store().space(w.tenant, w.space).await.unwrap().unwrap();
+    w.server.shred_space_key(w.tenant, &info).await.unwrap();
+    w.server.write_as_server(w.tenant, w.space, vec![set(rec, NOTE, "in between")]).await.unwrap();
+    let backup = w.back_up("backup.db");
+    w.server.shred_gone_space(w.tenant, w.space).await.unwrap();
+    assert_eq!(w.read(rec).await.get(NOTE), Some("in between".into()), "not while the space is there");
+    w.server.store().space_delete(w.tenant, w.space, vec![]).await.unwrap();
+    w.server.shred_gone_space(w.tenant, w.space).await.unwrap();
+    let restored = open(&backup, &w.service, &w.clock).await;
+    assert_eq!(read(&restored, w.tenant, w.space, rec).await.get(NOTE), Some(Value::Null));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_count_what_the_device_sent_and_a_refused_change_names_no_subject() {
+    let mut config = Config::default();
+    config.limits.max_change_bytes = 2048;
+    let w = World::with(|s| s.with_config(config)).await;
+    let mut dev = w.device().await;
+    // Thirty short values: well under the limit as sent, well over it sealed.
+    let many: Vec<Op> = (1..=30).map(|i| set(RecordId::new_v7(100 + i), NOTE, "short")).collect();
+    let out = w.push(&mut dev, many).await;
+    assert!(matches!(out, PushOutcome::Accepted(_)), "{out:?}");
+
+    let rec = RecordId::new_v7(1);
+    let large = vec![person(rec, [7; 16], "1990"), set(rec, NICK, "x".repeat(4096).as_str())];
+    let out = w.push_all(&mut dev, vec![large, vec![set(rec, BIRTH, "1991")], vec![set(rec, NICK, "y")]]).await;
+    refused(&out[0], ErrorKind::TooLarge, "the limit is 2048");
+    refused(&out[1], ErrorKind::Invalid, "needs the record's subject");
+    assert!(matches!(out[2], PushOutcome::Accepted(_)), "{out:?}");
+    let right = w.push(&mut dev, vec![person(rec, [8; 16], "1961")]).await;
+    assert!(matches!(right, PushOutcome::Accepted(_)), "{right:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_on_the_schema_from_before_opens_values_and_lookalikes_block_nobody() {
+    let w = World::new().await;
+    let plain =
+        SCHEMA.replace(", server_encrypt = \"subject_key\"", "").replace(", server_encrypt = \"space_key\"", "");
+    let db = w.dir.0.join("data.db");
+    let before = open_as(&plain, &db, &w.service, &w.clock).await;
+    let (rec, fake) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    // Written before the field was encrypted, to look like a sealed value.
+    let mimic = |generation: u8| {
+        Value::Bytes([b"tsf\x01\x02".as_slice(), &[7; 16], &[0, 0, 0, generation], &[9; 100]].concat())
+    };
+    let ops =
+        vec![create(fake, vec![(PERSON, Value::Uuid([7; 16])), (BIRTH, mimic(1)), (NOTE, mimic(9)), (NICK, mimic(1))])];
+    before.write_as_server(w.tenant, w.space, ops).await.unwrap();
+    w.server.write_as_server(w.tenant, w.space, vec![person(rec, [7; 16], "1990")]).await.unwrap();
+
+    assert_eq!(read(&before, w.tenant, w.space, rec).await.get(BIRTH), Some("1990".into()));
+    let seen = w.read(fake).await;
+    assert_eq!((seen.get(BIRTH), seen.get(NOTE)), (Some(Value::Null), Some(Value::Null)), "they can't be opened");
+    assert_eq!(seen.get(NICK), Some(mimic(1)), "a field in clear keeps its bytes");
+    let dev = w.device().await;
+    assert_eq!(w.log(&dev).await.len(), 2, "and the log goes on past them");
+
+    // Without the keys it would hand the sealed values out.
+    let store = Arc::new(SqliteStore::open(&db).await.unwrap());
+    let schema = Arc::new(Schema::from_toml(&plain).unwrap());
+    let keyless = Server::new(store, Some(schema), Arc::new(Wall(w.clock.clone())));
+    assert_eq!(keyless.check_field_keys().await.unwrap_err().kind(), ErrorKind::Unsupported);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_key_holds_back_only_what_needs_it_and_is_never_read_as_null() {
+    let w = World::new().await;
+    let mut dev = w.device().await;
+    let rec = RecordId::new_v7(1);
+    w.push(&mut dev, vec![person(rec, [7; 16], "1990")]).await;
+    let mut files = vec![w.dir.0.join("keys")];
+    while let Some(f) = files.pop() {
+        if f.is_dir() {
+            files.extend(std::fs::read_dir(f).unwrap().map(|e| e.unwrap().path()));
+        } else if f.to_str().unwrap().contains(&"07".repeat(16)) {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    let node = w.node().await;
+    let query = RecordsQuery { collection: "profile", after: None, limit: 10, deleted: false };
+    let reading = node.read_records(w.tenant, w.space, Reader::Backend, query).await;
+    assert_eq!(reading.unwrap_err().kind(), ErrorKind::Retry, "an operator can still bring the key back");
+    let write = node.write_as_server(w.tenant, w.space, vec![set(rec, BIRTH, "1991")]).await;
+    assert_eq!(write.unwrap_err().kind(), ErrorKind::Retry);
+    node.write_as_server(w.tenant, w.space, vec![person(RecordId::new_v7(2), [8; 16], "1961")]).await.unwrap();
+    // Or give the data up.
+    node.shred_subject(w.tenant, [7; 16]).await.unwrap();
+    assert_eq!(read(&node, w.tenant, w.space, rec).await.get(BIRTH), Some(Value::Null));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arguments_of_a_call_on_a_restricted_collection_reach_nobody_else() {
+    const PAY: &str = "version = 1\n[collections.pay]\nid = 1\nvisibility = \"roles:[1]\"\n\
+                       fields = { amount = { tag = 1, type = \"text\" } }";
+    let mut w = World::new().await;
+    w.server = open_as(PAY, &w.dir.0.join("data.db"), &w.service, &w.clock).await;
+    let mut dev = w.device().await;
+    let call = MutationCall { name: "pay.set".into(), version: 1, args: "SALARY-90000".into() };
+    let ops =
+        vec![Op::Create { coll: PROFILE, rec: RecordId::new_v7(1), fields: vec![(PERSON, "SALARY-90000".into())] }];
+    let out = w.push_at(&mut dev, w.now(), Some(call), ops).await.unwrap();
+    assert!(matches!(out, PushOutcome::Accepted(_)), "{out:?}");
+    let log = w.log(&dev).await;
+    assert_eq!((log[0].ops.len(), &log[0].mutation.as_ref().unwrap().args), (0, &Value::Null));
 }

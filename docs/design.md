@@ -306,10 +306,11 @@ The server merges and delivers records without opening sealed values, so these a
 - A change is judged in clear, so access rules and mutation handlers see plain values. Its encrypted fields are then
   sealed, before it is stored or merged. The log, the materialised records (and so snapshots, windows and sync-rule
   pages) hold only sealed values. Nulls aren't sealed.
-- Pulls, snapshots, windows, sync rules and the read API open values on the way out. The bus carries small changes in
-  clear between nodes and stores nothing.
-- **A mutation's arguments are dropped** from a change that writes to a collection with encrypted fields: they repeat
-  field values in a shape only the app knows. The handler gets them; the log and other devices get the name and
+- Pulls, snapshots, windows, sync rules and the read API open values on the way out, by their format: a node still on
+  the schema from before a field was encrypted opens what newer nodes seal. The bus carries small changes in clear
+  between nodes and stores nothing.
+- **A mutation's arguments are dropped** from a change that writes to a collection with encrypted fields, or with
+  visibility (§6.3.2): they repeat field values in a shape only the app knows. The handler gets them; the log and other devices get the name and
   version with null arguments. The ops are the truth (§4.3).
 - Refused with `invalid`: an encrypted `subject_key` field on a record with no subject yet, a subject that isn't an
   id, another subject for a record that has one, and an op that doesn't fit an encrypted field (merging would skip
@@ -317,8 +318,15 @@ The server merges and delivers records without opening sealed values, so these a
 - Without `[field_keys]`, a server doesn't start with a schema that has encrypted fields, and one embedding the core
   refuses changes that write them. At start the server opens a key made for that, so a wrong key directory or master
   key stops it before it stores anything.
-- A push never waits for the key service while it holds the space: it lets go, gets the key and starts over. When the
-  key service is down, writes that need a key the node doesn't hold are answered `retry`.
+- Every push reads from the database which key is in use, so a key destroyed or made again on another node is never
+  sealed with. It never waits for the key service while it holds the space: it lets go, gets the key and starts over.
+- When a key isn't available (the key service is down, or a key file is lost), the change that needs it and the
+  device's later ones are answered `retry`, and so are reads of values sealed with it. They are never read as null:
+  a device would take that for the value.
+- A sealed value that can't be opened by anyone (damaged, or bytes a device wrote to look like one before the field was
+  encrypted) reads as null and is logged, so it can't hold up the rest of the space.
+- `[limits] max_change_bytes` counts a change as the device sent it; a space's stored bytes count what sealing adds
+  (about 70 bytes a value, and padding to 32).
 
 **Destroying a key (crypto-shredding).** `DELETE /v1/admin/subjects/{id}/key?tenant=…` destroys a subject's key,
 erasing an account (§8.1) destroys its key as a subject, and deleting a space destroys the space's key. From then on:
@@ -328,7 +336,8 @@ erasing an account (§8.1) destroys its key as a subject, and deleting a space d
 - new values for the subject are refused for good (`not_found`), so a device that was offline can't bring them back.
   A null is accepted. `PUT` on the same path lets the subject have new values under a new key (the person came back);
   the old ones stay unreadable. A space created again under the same id gets a new key by itself;
-- the node that did it stops at once, other nodes within 60 seconds.
+- nothing is sealed with it, on any node. The node that destroyed it stops opening values at once, other nodes within
+  60 seconds.
 
 It doesn't reach:
 
@@ -2021,5 +2030,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
-| 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; mutation arguments dropped from changes that write encrypted fields | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
+| 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

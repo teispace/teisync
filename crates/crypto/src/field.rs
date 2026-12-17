@@ -109,6 +109,11 @@ pub fn sealed_by(tenant: TenantId, bytes: &[u8]) -> Option<FieldKeyName> {
     Some(FieldKeyName { tenant, scope: FieldKeyScope::from_parts(*code, *id)?, generation })
 }
 
+/// Whether encoded data may hold a sealed value somewhere: it holds the mark one starts with.
+pub fn may_hold_sealed(bytes: &[u8]) -> bool {
+    bytes.windows(MAGIC.len()).any(|w| w == MAGIC)
+}
+
 /// Seals `key`, the secret of the field key `name`, under a wrapping key.
 pub fn wrap_key(wrapping: &Secret32, name: &FieldKeyName, key: &Secret32) -> Result<Vec<u8>, CryptoError> {
     let nonce = random::<NONCE>()?;
@@ -192,6 +197,7 @@ mod tests {
         assert_eq!(sealed_by(p.tenant, &sealed), Some(n), "the key is named in clear");
         assert_ne!(sealed, key.seal(&p, b"1990-04-01").unwrap(), "a fresh nonce each time");
         assert!(!sealed.windows(4).any(|w| w == b"1990"));
+        assert!(may_hold_sealed(&[b"before", &sealed[..]].concat()) && !may_hold_sealed(b"before ts"));
 
         let elsewhere = [
             FieldPlace { tenant: TenantId::from_bytes([0; 16]), ..p },

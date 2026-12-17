@@ -252,8 +252,14 @@ destroying one reaches every database backup. Keep it that way:
 - Keep the master key in your secret manager, not with either backup.
 - Losing the directory or the master key loses every encrypted field. A server that can't open this database's keys
   doesn't start (`[field_keys]: …`).
-- After restoring the key directory from a copy, destroy again every subject key destroyed since it was made (the audit
-  log has them as `subject.shred` and `account.erase`). Restoring only the database needs nothing.
+- **After restoring the key directory** from a copy, run `teisync-server destroy-field-keys teisync.toml` before
+  starting the nodes: the copy brings back keys destroyed since it was made, and this destroys every key the database
+  marks destroyed (it prints how many; running it again is fine). Restoring only the database needs nothing. When both
+  are restored, use the newest database you have for this: an older one doesn't know of later erasures.
+- **Turning `server_encrypt` on** takes two rollouts: first `[field_keys]` on every node, then the schema. A node
+  without `[field_keys]` can't open what the others seal, and would send devices the sealed bytes. Rolling the schema
+  back keeps working as long as `[field_keys]` stays; a server without it refuses to start on a database that has
+  field keys.
 
 **Restoring.** Restore the database, then the file store from the same point or later, then start the nodes.
 Devices that synced after the backup was taken hold changes the restored server lacks. Detecting a restore and

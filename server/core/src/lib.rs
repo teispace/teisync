@@ -564,18 +564,20 @@ impl<S: SyncStore> Server<S> {
                 ids.push((key.coll, key.rec));
                 continue;
             };
-            let coll = self.schema.as_deref().and_then(|s| s.by_id(key.coll));
-            let (fp, rec) = match coll.filter(|c| c.restricted() || c.server_encrypts()) {
+            let cut = restricted(key);
+            let (fp, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
                 // Sent as it is stored.
-                None => (teisync_foundation::fingerprint(&row.body), None),
-                Some(c) => {
-                    let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
-                    self.open_records(session.tenant, w.space, std::slice::from_mut(&mut rec)).await?;
-                    let seen = if c.restricted() { reader.and_then(|r| c.view(r, rec)) } else { Some(rec) };
-                    let Some(seen) = seen else { continue };
-                    let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
-                    (teisync_foundation::fingerprint(&body), Some(seen))
-                }
+                (teisync_foundation::fingerprint(&row.body), None)
+            } else {
+                let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                self.open_records(session.tenant, w.space, std::slice::from_mut(&mut rec)).await?;
+                let seen = match cut {
+                    Some(c) => reader.and_then(|r| c.view(r, rec)),
+                    None => Some(rec),
+                };
+                let Some(seen) = seen else { continue };
+                let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
+                (teisync_foundation::fingerprint(&body), Some(seen))
             };
             ids.push((key.coll, key.rec));
             listed.push(fp);
@@ -683,9 +685,16 @@ impl<S: SyncStore> Server<S> {
         } else {
             session
         };
-        // Without encrypted fields, one pass. With them, a pass that lacks a key writes nothing, gets it with the space
-        // unlocked, and starts over.
-        let mut fetched = fields::Fetched::default();
+        // One pass, unless it turns out to need a key for encrypted fields that wasn't looked up here: then it writes
+        // nothing, gets the key with the space unlocked, and starts over.
+        let mut fetched = {
+            let ops = changes.iter().filter_map(|e| match e {
+                Envelope::Plain(cs) => Some(cs.ops.as_slice()),
+                Envelope::Sealed(_) => None,
+            });
+            let ops: Vec<&[Op]> = ops.collect();
+            self.find_keys(session.tenant, space, &ops).await?
+        };
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| changes.clone());
             match self.push_once(session, space, changes, &fetched).await? {
@@ -718,17 +727,27 @@ impl<S: SyncStore> Server<S> {
         let mut verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
-        let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, fetched).await? {
-            fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
-            fields::Sealed::Changes(sealed) => Some(sealed),
-            fields::Sealed::AsTheyAre => None,
+        let limits = w.limits().await?;
+        let (sealed, mut batch) = loop {
+            let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, fetched).await? {
+                fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
+                fields::Sealed::Changes(sealed) => Some(sealed),
+                fields::Sealed::AsTheyAre => None,
+            };
+            let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
+            let series = series_indexes(stored, &mut verdicts);
+            let deleted = deleted_series(&mut w, &series, &verdicts).await?;
+            let mut gates = self.gates(&mut w, &info, &limits, stored, &verdicts).await?;
+            let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
+            let batch = self.batch(&info, &limits, &mut gates, &changes, stored, &series, deleted, &mut verdicts)?;
+            let refused = accepted.iter().zip(&verdicts).any(|(was, v)| *was && matches!(v, Verdict::Refuse(..)));
+            // What is refused here gives its records no subject, so the changes after it are sealed again without it.
+            // That refuses no more for these limits, so it ends.
+            if sealed.is_none() || !refused {
+                break (sealed, batch);
+            }
         };
         let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
-        let series = series_indexes(stored, &mut verdicts);
-        let deleted = deleted_series(&mut w, &series, &verdicts).await?;
-        let limits = w.limits().await?;
-        let mut gates = self.gates(&mut w, &info, &limits, stored, &verdicts).await?;
-        let mut batch = self.batch(&info, &limits, &mut gates, stored, &series, deleted, &mut verdicts)?;
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
@@ -811,7 +830,7 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         mut ops: Vec<Op>,
     ) -> Result<Pushed, CoreError> {
-        let mut fetched = fields::Fetched::default();
+        let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| ops.clone());
             match self.write_once(tenant, space, ops, &fetched).await? {
@@ -866,7 +885,7 @@ impl<S: SyncStore> Server<S> {
         let mut verdict = [Verdict::Accept(None)];
         let one = std::slice::from_ref(&e);
         let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched).await?;
-        if let [Verdict::Refuse(kind, why)] = verdict {
+        if let [Verdict::Refuse(kind, why) | Verdict::Later(kind, why)] = verdict {
             return Err(CoreError::Refused(kind, why));
         }
         let sealed = match sealed {
@@ -1114,7 +1133,7 @@ impl<S: SyncStore> Server<S> {
         Ok(Gates { records, trash })
     }
 
-    /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
+    /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
     /// becomes a refusal (`too_large`), and so does a chunk of a series in `deleted` or deleted by an earlier
     /// change of the batch (`not_found`, design §9b). In a space with a size quota (`[limits]` for private spaces,
     /// or the space's own `limits.bytes`), the first change that doesn't fit and everything after it wait (`quota`,
@@ -1128,13 +1147,12 @@ impl<S: SyncStore> Server<S> {
         limits: &SpaceLimits,
         gates: &mut Gates<'_>,
         changes: &[Envelope],
+        stored: &[Envelope],
         series: &[SeriesIndex],
         mut deleted: HashSet<SeriesKey>,
         verdicts: &mut [Verdict],
     ) -> Result<CommitBatch, CoreError> {
         let mut batch = CommitBatch::default();
-        // The store's own cap is the ceiling: past it the whole commit would fail.
-        let max = self.config.limits.max_change_bytes.min(self.store.caps().max_value_bytes);
         let server = self.config.limits.max_private_space_bytes.filter(|_| info.mode == SpaceMode::Private);
         let room = match (server, limits.bytes) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1142,7 +1160,7 @@ impl<S: SyncStore> Server<S> {
         };
         let mut used = info.bytes;
         let mut full: Option<String> = None;
-        for ((e, v), index) in changes.iter().zip(verdicts.iter_mut()).zip(series) {
+        for (((sent, e), v), index) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series) {
             if let Some(why) = &full {
                 if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
@@ -1158,9 +1176,14 @@ impl<S: SyncStore> Server<S> {
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
-                if body.len() > max {
+                // The limit is on what the device sent: it can't know what sealing adds.
+                let sent = if std::ptr::eq(sent, e) { body.len() } else { encode_body(sent)?.len() };
+                let max = self.config.limits.max_change_bytes;
+                // The store's own cap is the ceiling: past it the whole commit would fail.
+                if sent > max || body.len() > self.store.caps().max_value_bytes {
                     // Refused for good, like any other rule: the device keeps its other changes going.
-                    let why = format!("a {}-byte change; the limit is {max} (put large values in files)", body.len());
+                    let max = max.min(self.store.caps().max_value_bytes);
+                    let why = format!("a {sent}-byte change; the limit is {max} (put large values in files)");
                     *v = Verdict::Refuse(ErrorKind::TooLarge, why);
                 } else if let Some(room) = room
                     && index.deleted.is_empty()

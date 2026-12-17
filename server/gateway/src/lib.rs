@@ -358,8 +358,7 @@ fn count_push(reply: &Incoming) {
 fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
     let kind = e.kind();
     if matches!(kind, ErrorKind::Internal | ErrorKind::Io | ErrorKind::Corrupt | ErrorKind::Retry) {
-        let cause = std::error::Error::source(e).map(tracing::field::display);
-        tracing::warn!(op, kind = kind.code(), error = %e, cause, "request failed");
+        tracing::warn!(op, kind = kind.code(), error = %e, "request failed");
     }
 }
 
