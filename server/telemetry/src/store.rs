@@ -4,7 +4,8 @@ use std::future::Future;
 use std::time::Instant;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId,
+    TenantId,
 };
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
@@ -13,8 +14,8 @@ use teisync_storage::{
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
-    SyncStore,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -745,6 +746,26 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
         timed("purge_trash", self.0.purge_trash(t, before)).await
+    }
+
+    async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
+        timed("field_key_put", self.0.field_key_put(name, wrapped, now_ms)).await
+    }
+
+    async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
+        timed("field_keys", self.0.field_keys(t, scope)).await
+    }
+
+    async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
+        timed("field_keys_shred", self.0.field_keys_shred(t, scope, now_ms)).await
+    }
+
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        timed("field_keys_shredded", self.0.field_keys_shredded(after, limit)).await
     }
 
     async fn audit_append(&self, entry: AuditEntry) -> Result<u64, StoreError> {

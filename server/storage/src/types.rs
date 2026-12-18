@@ -1003,6 +1003,20 @@ pub struct AuditRecord {
     pub entry: AuditEntry,
 }
 
+/// A key for server-side field encryption (design §5.1), as the sync database remembers it. The key itself is with the
+/// key service.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredFieldKey {
+    /// Its generation: a scope's keys count from 1.
+    pub generation: u32,
+    /// What the key service needs to open it again; empty once destroyed, and for services that keep it all.
+    pub wrapped: Vec<u8>,
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it was destroyed, if it was.
+    pub shredded_ms: Option<i64>,
+}
+
 /// A request to link a new device from a trusted one (design §7.4). The server relays it and checks each step;
 /// it never sees a key. Each step is written once.
 #[derive(Clone, PartialEq, Eq, Debug)]

@@ -11,7 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
+    SpaceId, TenantId,
 };
 use teisync_storage::row::{
     self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
@@ -25,8 +26,8 @@ use teisync_storage::{
     OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
     ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
     SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
-    SyncStore, outbox_error, plan_commit, storage_size,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredWindow, SyncStore, outbox_error, plan_commit, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -58,6 +59,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0024_contact_asks.sql"),
     include_str!("0025_scheduled_notify.sql"),
     include_str!("0026_space_parents.sql"),
+    include_str!("0027_field_keys.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -2729,6 +2731,90 @@ impl SyncStore for SqliteStore {
                     Ok(AuditRecord { id: id_ as u64, entry })
                 })
                 .collect()
+        })
+        .await
+    }
+
+    async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
+        let (kind, scope) = name.scope.to_parts();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "INSERT OR IGNORE INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![name.tenant.as_bytes(), kind, scope, name.generation, wrapped, now_ms],
+                )
+                .db()?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
+        let (kind, scope) = scope.to_parts();
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT {} FROM field_keys WHERE tenant_id = ?1 AND scope_kind = ?2 AND scope_id = ?3
+                 ORDER BY generation",
+                row::FIELD_KEY_COLUMNS
+            );
+            let mut stmt = conn.prepare_cached(&sql).db()?;
+            all(&mut stmt, params![t.as_bytes(), kind, scope], |r| row::field_key(r))
+        })
+        .await
+    }
+
+    async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
+        let (kind, scope) = scope.to_parts();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO field_keys
+                     (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
+                 VALUES (?1, ?2, ?3, 1, x'', ?4, ?4)",
+                params![t.as_bytes(), kind, scope, now_ms],
+            )
+            .db()?;
+            tx.execute(
+                "UPDATE field_keys SET wrapped = x'', shredded_ms = ?4
+                 WHERE tenant_id = ?1 AND scope_kind = ?2 AND scope_id = ?3 AND shredded_ms = 0",
+                params![t.as_bytes(), kind, scope, now_ms],
+            )
+            .db()?;
+            let generations = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT generation FROM field_keys
+                         WHERE tenant_id = ?1 AND scope_kind = ?2 AND scope_id = ?3 ORDER BY generation",
+                    )
+                    .db()?;
+                all(&mut stmt, params![t.as_bytes(), kind, scope], |r| r.get(0).db())?
+            };
+            tx.commit().db()?;
+            Ok(generations)
+        })
+        .await
+    }
+
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        // Before every key: no tenant, the first scope code, generation 0.
+        let after =
+            after.unwrap_or(FieldKeyName { tenant: TenantId::nil(), scope: FieldKeyScope::Check, generation: 0 });
+        let (kind, scope) = after.scope.to_parts();
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT {} FROM field_keys
+                 WHERE shredded_ms <> 0 AND (tenant_id, scope_kind, scope_id, generation) > (?1, ?2, ?3, ?4)
+                 ORDER BY tenant_id, scope_kind, scope_id, generation LIMIT ?5",
+                row::FIELD_KEY_NAME_COLUMNS
+            );
+            let mut stmt = conn.prepare_cached(&sql).db()?;
+            let from = params![after.tenant.as_bytes(), kind, scope, after.generation, limit];
+            all(&mut stmt, from, |r| row::field_key_name(r))
         })
         .await
     }
