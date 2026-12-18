@@ -6,7 +6,7 @@ use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
 use crate::protect::{FieldClass, ServerEncrypt};
-use crate::rules::{DEFAULT_WRITE_ROLES, SpaceKind, Stream, SyncMode};
+use crate::rules::{DEFAULT_WRITE_ROLES, MembershipSource, SpaceKind, Stream, SyncMode};
 use crate::visibility::{Visibility, Visible};
 
 /// A whole app schema.
@@ -59,6 +59,11 @@ impl Schema {
     /// declared or doesn't say).
     pub fn write_roles(&self, kind: &str) -> &[u16] {
         self.spaces.get(kind).map_or(DEFAULT_WRITE_ROLES, |k| k.write_roles.as_slice())
+    }
+
+    /// Where the members of spaces of `kind` come from ([`MembershipSource::Members`] when the kind isn't declared).
+    pub fn membership(&self, kind: &str) -> MembershipSource {
+        self.spaces.get(kind).map_or(MembershipSource::Members, |k| k.members)
     }
 
     /// The streams that read collection `coll`.

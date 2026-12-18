@@ -261,6 +261,9 @@ enum Method {
   // DetachSpaceRequest -> DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
   // the network and OpenRequest.api_url.
   METHOD_DETACH_SPACE = 231;
+  // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+  // network and OpenRequest.api_url.
+  METHOD_ASK_TO_JOIN = 232;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1657,6 +1660,20 @@ message LeaveRequest {
 
 // The account left.
 message LeaveReply {}
+
+// Asks to join a readable or server space (a club, a team): the app's backend decides through the admin API, and the
+// space syncs once the membership is active. Fails with FORBIDDEN for an account the space banned, and INVALID for a
+// private space (those take invitations).
+message AskToJoinRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// What asking did.
+message AskToJoinReply {
+  // True when the request is stored; false when this account is in the space already.
+  bool requested = 1;
+}
 
 // Puts a private space under another one: the parent's members become members of it, with their role there, and read
 // all of it. Whoever joins the parent later opens every space under it too, and when someone leaves the parent its

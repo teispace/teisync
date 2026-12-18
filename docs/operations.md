@@ -314,6 +314,13 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`. A server
   from before `deleting` existed can't read a space that has it, so first upgrade every node, and take it back
   (`active`) before rolling one back.
+- **Requests, bans and expiry**: `PUT /v1/admin/spaces/{space}/members` takes `"state"` (`active`, `removed`,
+  `requested`, `banned`) and, for an active member of a readable or server space, `"expires_ms"` (`null` takes it off).
+  Expired memberships are removed within a few seconds, with a `member.changed` event (`cause: "expired"`). Accounts ask
+  to join with `POST /v1/spaces/{space}/requests`; the requests show as `requested` members.
+- **Membership from an identity service**: for space kinds with `members = "external"`, post CloudEvents
+  (`teisync.member.set`, `sequence` 1, 2, 3… per source and space) to `POST /v1/admin/membership/events`. Each answer
+  says `applied`, `duplicate`, `out_of_order` (send again from `expected`) or `refused`.
 - **Give a space a parent**: `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}` (`null` takes it out).
   The parent's active members are then members of the space too, at once. Readable and server spaces only. Parents
   stored by a server from before this opened nothing to anyone; the migration clears them, so set them again.
