@@ -1466,8 +1466,11 @@ the change kept, its stamp, bytes and when it lapses). `NewChange.kv` names the 
 collection (4, BE) ‖ key)`, first 16 bytes) and the lapse time; a commit keeps the change with the highest stamp
 per key (`plan_kv`, the same on every backend) and deletes the others from `changes`, subtracting their bytes,
 except the head, which `kv_stale` (tenant, space, change, bytes) remembers until a change follows it. `kv_expire`
-drops lapsed keys' changes and stale ones below the head under the space's lock, the soonest first; prune drops index rows below the
-floor, and deleting a space empties it.
+drops lapsed keys' changes and stale ones below the head under the space's lock, the soonest first. Prune leaves
+each key's kept change and its index row, below the floor too, with its bytes (a bootstrap snapshot sends them,
+§6.5; a newer write of the key or its lapse still drops them), finding them by an index on the change;
+`kv_page` reads a collection's kept changes by key
+digest, a page at a time. Deleting a space empties it.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
@@ -2344,5 +2347,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
 | 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
 | 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
+| 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
 | 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

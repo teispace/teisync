@@ -14,7 +14,7 @@ use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
-    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
@@ -1114,8 +1114,10 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Drops changes (and their dedupe rows) below `before`, once a snapshot covers them, and raises the floor.
     /// Bucket rows of records that left their bucket below it go too (a device behind the floor starts its
-    /// buckets over). Device sequences stay, so an old retry is still refused. Returns how many changes were
-    /// dropped.
+    /// buckets over). Device sequences stay, so an old retry is still refused. The change each key of a kv
+    /// collection that keeps only its latest entries keeps (`kv_latest`) stays, below the floor too, with its index
+    /// row and bytes: a snapshot sends it ([`SyncStore::kv_page`]), and a later write of the key or its lapse drops
+    /// it as before. Returns how many changes were dropped.
     fn prune(
         &self,
         tenant: TenantId,
@@ -1159,6 +1161,19 @@ pub trait SyncStore: Send + Sync + 'static {
         now_ms: u64,
         limit: u32,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// One page of the changes kv collection `coll` (one that keeps only its latest entries, design §5) keeps for
+    /// its keys, in key digest order after `after`, at most `limit.rows` and, past the first change, `limit.bytes` of
+    /// bodies: what a bootstrap snapshot sends for it (design §6.5). Below the floor too, since a prune leaves them.
+    /// [`StoreError::SpaceNotFound`] when absent.
+    fn kv_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        after: Option<[u8; 16]>,
+        limit: Limit,
+    ) -> impl Future<Output = Result<KvPage, StoreError>> + Send;
 
     /// Remembers a field key just made (design §5.1), unless its scope already has that generation (then `false`, and
     /// the one there stands: another server made it, or it was destroyed).
