@@ -62,6 +62,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_scheduled_notify.sql"),
     include_str!("migrations/0022_space_parents.sql"),
     include_str!("migrations/0023_field_keys.sql"),
+    include_str!("migrations/0024_member_expiry.sql"),
+    include_str!("migrations/0025_membership_feeds.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -398,7 +400,8 @@ async fn upsert_members<Q: Queryable>(
     for chunk in last.chunks(CHUNK) {
         let sql = format!(
             "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES {} AS new
-             ON DUPLICATE KEY UPDATE role = new.role, state = new.state",
+             ON DUPLICATE KEY UPDATE expires_ms = IF(members.state = new.state, members.expires_ms, NULL),
+               role = new.role, state = new.state",
             marks(chunk.len(), 5)
         );
         let mut p = Vec::with_capacity(chunk.len() * 5);
@@ -605,6 +608,43 @@ impl SyncStore for MyStore {
         let mut tx = self.write_tx().await?;
         // From here on, an error drops `tx`, which rolls back.
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(f) = &u.feed {
+            let last: Option<i64> = tx
+                .exec_first(
+                    "SELECT seq FROM membership_feeds WHERE tenant_id = ? AND space_id = ? AND source = ? FOR UPDATE",
+                    (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str()),
+                )
+                .await
+                .my()?;
+            let expected = last.map_or(1, |n| n as u64 + 1);
+            if f.seq != expected {
+                return Err(StoreError::FeedOrder { expected });
+            }
+            tx.exec_drop(
+                "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE seq = new.seq",
+                (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str(), row::sql_u64(f.seq)),
+            )
+            .await
+            .my()?;
+        }
+        for e in &u.expect {
+            let found: Option<Row> = tx
+                .exec_first(
+                    "SELECT account_id, role, state, expires_ms FROM members
+                     WHERE tenant_id = ? AND space_id = ? AND account_id = ? FOR UPDATE",
+                    (b(t.as_bytes()), b(s.as_bytes()), b(e.account.as_bytes())),
+                )
+                .await
+                .my()?;
+            let (member, at) = match &found {
+                Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
+                None => (None, None),
+            };
+            if !e.holds(member, at) {
+                return Err(StoreError::MemberChanged);
+            }
+        }
         if let Some(status) = u.status {
             tx.exec_drop(
                 "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
@@ -615,6 +655,11 @@ impl SyncStore for MyStore {
         }
         set_parent(&mut tx, t, s, u.parent).await?;
         upsert_members(&mut tx, t, s, &u.members).await?;
+        for (a, at) in &u.expiries {
+            let sql = "UPDATE members SET expires_ms = ? WHERE tenant_id = ? AND space_id = ? AND account_id = ?";
+            let at = at.map_or(Value::NULL, int);
+            tx.exec_drop(sql, (at, b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes()))).await.my()?;
+        }
         insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
         tx.commit().await.my()?;
         Ok(info)
@@ -706,6 +751,42 @@ impl SyncStore for MyStore {
         Ok(SnapshotPage { as_of: info.seq, records, next })
     }
 
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT tenant_id, space_id, account_id, role, state FROM members
+                 WHERE state = ? AND expires_ms IS NOT NULL AND expires_ms <= ? ORDER BY expires_ms LIMIT ?",
+                (int(MemberState::Active.code()), int(now_ms), u64::from(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    Columns::id(r, 0, TenantId::from_slice, "tenant id")?,
+                    Columns::id(r, 1, SpaceId::from_slice, "space id")?,
+                    row::member_at(r, 2)?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT account_id, expires_ms FROM members
+                 WHERE tenant_id = ? AND space_id = ? AND expires_ms IS NOT NULL ORDER BY account_id",
+                (b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| Ok((Columns::id(r, 0, AccountId::from_slice, "account id")?, Columns::int(r, 1)?)))
+            .collect()
+    }
+
     async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let mut c = self.conn().await?;
         c.exec_first::<Row, _, _>(
@@ -721,7 +802,7 @@ impl SyncStore for MyStore {
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let own = self.own_membership(t, s, a).await?;
-        if own.is_some_and(|m| m.state == MemberState::Active) {
+        if own.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Banned)) {
             return Ok(own);
         }
         Ok(parent_members(&mut self.conn().await?, t, s, Some(a)).await?.pop().or(own))
@@ -755,7 +836,9 @@ impl SyncStore for MyStore {
             "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
              m.account_id, m.role, m.state
              FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
-             WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ?";
+             WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ?
+               AND NOT EXISTS (SELECT 1 FROM members b WHERE b.tenant_id = c.tenant_id AND b.space_id = c.space_id
+                 AND b.account_id = m.account_id AND b.state = 5)";
         let mut c = self.conn().await?;
         let mut read = Vec::with_capacity(2);
         for sql in [OWN, CHILDREN] {
