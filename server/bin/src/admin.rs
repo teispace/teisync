@@ -30,7 +30,8 @@ use teisync_schema::CollectionKind;
 use teisync_server_core::events::status_name;
 use teisync_server_core::{Actor, CoreError, SeriesRange, account_key, ops_from_json};
 use teisync_storage::{
-    AuditEntry, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceUpdate, StoreError, SyncStore,
+    AuditEntry, Member, MemberState, NewSpace, ParentUpdate, RecordKey, SpaceInfo, SpaceMode, SpaceUpdate, StoreError,
+    SyncStore,
 };
 
 pub(crate) struct Admin<S, A, B> {
@@ -211,6 +212,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/spaces", post(create_space::<S, A, B>).get(list_spaces::<S, A, B>))
         .route("/v1/admin/spaces/{space}", delete(delete_space::<S, A, B>))
         .route("/v1/admin/spaces/{space}/status", put(set_status::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/parent", put(set_parent::<S, A, B>))
         .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>).get(list_members::<S, A, B>))
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
@@ -504,6 +506,43 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         Ok(())
     }
 
+    /// Gives `space` the parent `parent` (`None`: none) and tells open connections. Returns the parent it had before, or
+    /// `None` when that is the same.
+    async fn move_space(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        parent: Option<SpaceId>,
+    ) -> Result<Option<Option<SpaceId>>, Response> {
+        let info = self
+            .store
+            .space(tenant, space)
+            .await
+            .and_then(|i| i.ok_or(StoreError::SpaceNotFound))
+            .map_err(|e| store_fail(&e))?;
+        if info.mode == SpaceMode::Private {
+            return Err(fail(StatusCode::BAD_REQUEST, PRIVATE_PARENT));
+        }
+        if info.parent == parent {
+            return Ok(None);
+        }
+        let events = self
+            .gw
+            .server
+            .events()
+            .space_parent(tenant, &info, parent, Actor::admin(), now_ms())
+            .map_err(|e| core_fail(&e))?;
+        let update = SpaceUpdate {
+            parent: parent.map_or(ParentUpdate::Detach, ParentUpdate::Attach),
+            events,
+            ..SpaceUpdate::default()
+        };
+        // The parent it replaced, not the one read above: another call may have moved the space in between.
+        let before = self.store.update_space(tenant, space, update).await.map_err(|e| store_fail(&e))?.parent;
+        self.gw.publish_parent(tenant, space, before).await;
+        Ok(Some(before))
+    }
+
     /// Erases one tenant's account (see [`erase_account`]). `None` when there was nothing to erase.
     async fn erase(
         &self,
@@ -516,13 +555,22 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;
             for (space, member) in spaces {
                 let Some(info) = self.store.space(tenant, space).await.map_err(|e| store_fail(&e))? else { continue };
-                if self.shared_with_others(tenant, space, account).await? {
+                if self.shared_with_others(tenant, &info, account).await? {
                     let gone = Member { state: MemberState::Removed, ..member };
                     self.write_members(tenant, space, &[gone], Actor::erasing(account))
                         .await
                         .map_err(|e| core_fail(&e))?;
                     left += 1;
                 } else {
+                    // Its children are shared through it only with this account: those nobody else is in go too.
+                    for child in self.store.space_children(tenant, space).await.map_err(|e| store_fail(&e))? {
+                        if !self.has_others(tenant, child, account, true).await?
+                            && let Some(info) = self.store.space(tenant, child).await.map_err(|e| store_fail(&e))?
+                        {
+                            self.remove_space(tenant, &info, Actor::erasing(account)).await?;
+                            deleted += 1;
+                        }
+                    }
                     self.remove_space(tenant, &info, Actor::erasing(account)).await?;
                     deleted += 1;
                 }
@@ -543,15 +591,34 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         Ok(Some(serde_json::json!({ "spaces_deleted": deleted, "spaces_left": left })))
     }
 
-    /// Whether anyone but `account` is an active or invited member of `space`.
-    async fn shared_with_others(&self, tenant: TenantId, space: SpaceId, account: AccountId) -> Result<bool, Response> {
+    /// Whether anyone but `account` is an active or invited member of `space`, or is in it through its parent.
+    async fn shared_with_others(
+        &self,
+        tenant: TenantId,
+        info: &SpaceInfo,
+        account: AccountId,
+    ) -> Result<bool, Response> {
+        for space in std::iter::once(info.id).chain(info.parent) {
+            if self.has_others(tenant, space, account, space == info.id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `space` has a member of its own other than `account`: active, or invited when `invited` counts.
+    async fn has_others(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+        invited: bool,
+    ) -> Result<bool, Response> {
         let mut after = None;
         loop {
             let page = self.store.members_page(tenant, space, after, MAX_PAGE).await.map_err(|e| store_fail(&e))?;
-            if page
-                .iter()
-                .any(|m| m.account != account && matches!(m.state, MemberState::Active | MemberState::Invited))
-            {
+            let counts = |s| s == MemberState::Active || invited && s == MemberState::Invited;
+            if page.iter().any(|m| m.account != account && counts(m.state)) {
                 return Ok(true);
             }
             match page.last() {
@@ -587,6 +654,9 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
+    if parent.is_some() && mode == SpaceMode::Private {
+        return fail(StatusCode::BAD_REQUEST, PRIVATE_PARENT);
+    }
     let detail = serde_json::json!({ "kind": body.kind, "mode": body.mode, "members": members.len() });
     let ns = NewSpace { id, kind: body.kind, mode, parent, created_ms: now_ms() as i64, members: members.clone() };
     let events = match a.gw.server.events().space_created(tenant, &ns, Actor::admin(), now_ms()) {
@@ -596,6 +666,9 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     match a.store.create_space_with(tenant, ns, events).await {
         Ok(()) => {
             a.gw.publish_members(tenant, id, &members).await;
+            if parent.is_some() {
+                a.gw.publish_parent(tenant, id, None).await;
+            }
             a.audit(rid, Some(tenant), "space.create", id, detail).await;
             (StatusCode::CREATED, Json(serde_json::json!({ "id": id.to_string() }))).into_response()
         }
@@ -653,6 +726,55 @@ async fn set_status<S: SyncStore, A: Authenticator, B: Bus>(
     let detail = serde_json::json!({ "status": status_name(status), "before": status_name(info.status) });
     a.audit(rid, Some(tenant), "space.status", space, detail).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Why the admin API gives no private space a parent: the server has no key to wrap the space's under the parent's.
+const PRIVATE_PARENT: &str = "a private space gets its parent from an admin's device, which wraps its key for it";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ParentIn {
+    tenant: String,
+    /// The new parent; `null` for none. Left out is an error: it would take everyone in through the parent out.
+    #[serde(deserialize_with = "nullable")]
+    parent: Option<String>,
+}
+
+/// A field that may be `null` but not left out.
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(d)
+}
+
+/// `PUT /v1/admin/spaces/{space}/parent`: the parent's active members become members of the space, and those of the
+/// parent it had before leave it, unless they are in it themselves.
+async fn set_parent<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(space): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(body): Json<ParentIn>,
+) -> Response {
+    if !a.allowed(&headers) {
+        return fail(StatusCode::UNAUTHORIZED, "admin token required");
+    }
+    let parsed = (|| {
+        let parent = body.parent.as_deref().map(|p| parse("parent", p)).transpose()?;
+        Ok::<_, Response>((parse("tenant", &body.tenant)?, parse("space", &space)?, parent))
+    })();
+    let (tenant, space, parent): (TenantId, SpaceId, Option<SpaceId>) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match a.move_space(tenant, space, parent).await {
+        Ok(Some(before)) => {
+            let name = |p: Option<SpaceId>| p.map(|p| p.to_string());
+            let detail = serde_json::json!({ "parent": name(parent), "before": name(before) });
+            a.audit(rid, Some(tenant), "space.parent", space, detail).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(r) => r,
+    }
 }
 
 async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(

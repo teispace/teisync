@@ -1163,6 +1163,27 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
   server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
   any status.
+- **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
+  `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
+  a `space.parent` event carrying the new `parent`).
+  - **Members.** The parent's active members are active members of the space, with the role number they have in the
+    parent. A member's own active row in the space wins, which is how one gets another role there. Any other row of
+    its own (left, removed) doesn't keep a member of the parent out. Invitations aren't inherited, and a space's own
+    members aren't members of its parent.
+  - **Nothing is copied.** Storage works it out on each read (`membership`, `members`, `account_spaces`), so joining a
+    family with fifty bikes is one row, and it can't go stale. `GET …/members` and the export list a space's own
+    members.
+  - **Live.** A membership change in a parent, and a new or cleared parent, make the connections of those concerned
+    join or leave the children at once. Events report the change that was made (`member.changed` in the parent,
+    `space.parent`), not one per child.
+  - **One level.** A parent has no parent itself, so a membership check stays at most two lookups. Storage refuses
+    anything else, and a parent that doesn't exist.
+  - **Deleting** a parent leaves its children without one, with their own members only. Erasing an account deletes
+    the children nobody else is in with the parent.
+  - **Quotas.** Spaces an account is in only through a parent don't count towards how many it may make.
+  - **Upgrade.** A `parent` stored before this only named another space, unchecked. The migration clears it, so no
+    space opens to anyone by upgrading; set it again.
+  - **Private spaces** can't get a parent through the admin API: the server has no key to wrap theirs with.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -1388,7 +1409,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
   absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
-  (`status`, and the one `before`), `space.deleted`
+  (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
@@ -2114,6 +2135,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §8.1, §14.1 G9: space status: `PUT /v1/admin/spaces/{space}/status`, a `deleting` status, a `space.status` event; a space that isn't active refuses writes for now, not for good, and its members can still change; open connections get `Welcome` again when the account's spaces, roles or a space's status change (one added enum value, no new frame) | Space lifecycle (#165) |
+| 2026-12-17 | §8.1, §14.1 G9/G22: parent spaces on the server: a space's members include its parent's active members, worked out on each read; one level; set, moved and cleared through the admin API, live on open connections; an index on `spaces.parent` | Family bikes inherit family members (#165) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
 | 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |

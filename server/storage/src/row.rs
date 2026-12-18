@@ -8,6 +8,8 @@
 //! The row types belong to the drivers, so a backend implements `Columns<B>` with a marker type `B` of its own (the
 //! orphan rule allows that); the decoders are generic over it and infer it from the row.
 
+use std::collections::BTreeMap;
+
 use teisync_foundation::{AccountId, CollectionId, DeviceId, RecordId, Seq, SpaceId, TenantId};
 
 use crate::{
@@ -100,6 +102,41 @@ pub fn member_at<B>(r: &impl Columns<B>, at: usize) -> Result<Member, StoreError
         role: r.int_as(at + 1, "role")?,
         state: MemberState::from_code(r.code(at + 2, "member state")?).ok_or_else(|| corrupt("member state"))?,
     })
+}
+
+/// A space's members with the ones it inherits: `own` rows, and the `parent`'s active members. An account's own active
+/// row wins (it may give another role); a row that isn't active doesn't keep out a member of the parent.
+pub fn with_inherited(own: Vec<Member>, parent: Vec<Member>) -> Vec<Member> {
+    let mut all: BTreeMap<AccountId, Member> = own.into_iter().map(|m| (m.account, m)).collect();
+    for p in parent {
+        let m = all.entry(p.account).or_insert(p);
+        if m.state != MemberState::Active {
+            *m = p;
+        }
+    }
+    all.into_values().collect()
+}
+
+/// An account's spaces with the ones it inherits: those it has an `own` active row in, and the `children` of those.
+/// Its own row in a child wins, as in [`with_inherited`]. In space id order.
+pub fn with_children(own: Vec<(SpaceInfo, Member)>, children: Vec<(SpaceInfo, Member)>) -> Vec<(SpaceInfo, Member)> {
+    let mut all: BTreeMap<SpaceId, (SpaceInfo, Member)> = own.into_iter().map(|(i, m)| (i.id, (i, m))).collect();
+    for (i, m) in children {
+        all.entry(i.id).or_insert((i, m));
+    }
+    all.into_values().collect()
+}
+
+/// Why a space can't have this parent, if it can't: `parent` as stored, whether the space `is_parent` itself.
+pub fn check_parent(space: SpaceId, parent: Option<&SpaceInfo>, is_parent: bool) -> Result<(), StoreError> {
+    let refuse = |why: &str| Err(StoreError::Invalid(why.into()));
+    match parent {
+        None => refuse("no such parent space"),
+        Some(p) if p.id == space => refuse("a space can't be its own parent"),
+        Some(p) if p.parent.is_some() => refuse("the parent has a parent itself: parents are one level deep"),
+        Some(_) if is_parent => refuse("the space has children: it can't have a parent too"),
+        Some(_) => Ok(()),
+    }
 }
 
 /// A record from columns `at..at + 5`: collection id, record id, seq, deleted, body.

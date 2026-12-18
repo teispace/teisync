@@ -22,9 +22,9 @@ use teisync_foundation::{
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
-    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
+    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
+    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -100,6 +100,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     outbox_leases_are_exclusive(store.clone()).await;
     status_blocks_writes(&*store).await;
     updates_a_space_in_one_step(&*store).await;
+    children_inherit_their_parents_members(&*store).await;
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
@@ -138,7 +139,9 @@ pub async fn spaces_are_created_once<S: SyncStore>(store: &S) {
     let t = TenantId::new_random();
     let owner = Member { account: AccountId::new_random(), role: 1, state: MemberState::Active };
     let mut ns = new_space(SpaceMode::Private, vec![owner]);
-    ns.parent = Some(SpaceId::new_v7(NOW_MS as u64));
+    let parent = new_space(SpaceMode::Private, vec![]);
+    store.create_space(t, parent.clone()).await.unwrap();
+    ns.parent = Some(parent.id);
     let id = ns.id;
     store.create_space(t, ns.clone()).await.unwrap();
 
@@ -1860,7 +1863,12 @@ pub async fn updates_a_space_in_one_step<S: SyncStore>(store: &S) {
         .update_space(
             t,
             s,
-            SpaceUpdate { status: Some(SpaceStatus::Archived), members: vec![member], events: vec![event(1)] },
+            SpaceUpdate {
+                status: Some(SpaceStatus::Archived),
+                members: vec![member],
+                events: vec![event(1)],
+                ..SpaceUpdate::default()
+            },
         )
         .await
         .unwrap();
@@ -1887,6 +1895,84 @@ pub async fn updates_a_space_in_one_step<S: SyncStore>(store: &S) {
     let e = store.update_space(t, SpaceId::new_v7(NOW_MS as u64), update).await.unwrap_err();
     assert!(matches!(e, StoreError::SpaceNotFound), "{e:?}");
     assert!(store.feed_delete(&feed).await.unwrap());
+}
+
+/// A parent's active members are members of its children, with their role there; a child's own active row wins.
+pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let [ana, ben, cy, dee] = [(); 4].map(|()| AccountId::new_random());
+    let m = |account, role, state| Member { account, role, state };
+    let active = MemberState::Active;
+    let make =
+        |parent: Option<SpaceId>, members: Vec<Member>| NewSpace { parent, ..new_space(SpaceMode::Readable, members) };
+    let family = make(None, vec![m(ana, 1, active), m(ben, 2, active), m(cy, 3, MemberState::Invited)]);
+    store.create_space(t, family.clone()).await.unwrap();
+    let (family, other) = (family.id, make(None, vec![m(cy, 2, active)]));
+    store.create_space(t, other.clone()).await.unwrap();
+    // Ben has his own role in the bike; Ana once left it, and is back through the family.
+    let bike = make(Some(family), vec![m(ben, 1, active), m(ana, 2, MemberState::Left), m(dee, 2, active)]);
+    store.create_space(t, bike.clone()).await.unwrap();
+    let bike = bike.id;
+
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, Some(family));
+    assert_eq!(store.space_children(t, family).await.unwrap(), [bike]);
+    assert_eq!(store.space_children(t, bike).await.unwrap(), []);
+    assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 1, active)));
+    assert_eq!(store.membership(t, bike, ben).await.unwrap(), Some(m(ben, 1, active)));
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None, "an invitation isn't inherited");
+    assert_eq!(store.membership(t, family, dee).await.unwrap(), None, "a child's members aren't the parent's");
+    let mut all = vec![m(ana, 1, active), m(ben, 1, active), m(dee, 2, active)];
+    all.sort_by_key(|m| m.account);
+    assert_eq!(store.members(t, bike).await.unwrap(), all);
+    assert_eq!(store.own_membership(t, bike, ana).await.unwrap(), Some(m(ana, 2, MemberState::Left)));
+    let own = store.members_page(t, bike, None, 10).await.unwrap();
+    assert!(own.contains(&m(ana, 2, MemberState::Left)), "a page lists the space's own rows");
+
+    let mut spaces = vec![(family, m(ana, 1, active)), (bike, m(ana, 1, active))];
+    spaces.sort_by_key(|(s, _)| *s);
+    assert_eq!(store.account_spaces(t, ana).await.unwrap(), spaces);
+    let infos = store.account_space_infos(t, ana).await.unwrap();
+    assert_eq!(infos.iter().map(|(i, m)| (i.id, *m)).collect::<Vec<_>>(), spaces);
+    let parents: Vec<_> = infos.iter().filter(|(i, _)| i.id == bike).map(|(i, _)| i.parent).collect();
+    assert_eq!(parents, [Some(family)]);
+    let own = store.account_spaces_in(t, ana, active).await.unwrap();
+    assert_eq!(own.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [family], "not the ones she inherits");
+    let bens = store.account_spaces(t, ben).await.unwrap();
+    assert_eq!(bens.len(), 2, "each space once: {bens:?}");
+    assert!(bens.contains(&(bike, m(ben, 1, active))), "his own role wins");
+
+    // Joining and leaving the parent is one row.
+    let join = |state| SpaceUpdate { members: vec![m(cy, 2, state)], ..SpaceUpdate::default() };
+    store.update_space(t, family, join(active)).await.unwrap();
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), Some(m(cy, 2, active)));
+    store.update_space(t, family, join(MemberState::Removed)).await.unwrap();
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+
+    // One level only, an existing parent, and not itself.
+    let attach = |p| SpaceUpdate { parent: ParentUpdate::Attach(p), ..SpaceUpdate::default() };
+    let nowhere = SpaceId::new_v7(NOW_MS as u64);
+    for (child, parent) in [(other.id, bike), (family, other.id), (bike, bike), (bike, nowhere)] {
+        let e = store.update_space(t, child, attach(parent)).await.unwrap_err();
+        assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+    }
+    let e = store.create_space(t, make(Some(bike), vec![])).await.unwrap_err();
+    assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+
+    // To another parent, out of it, and back.
+    assert_eq!(store.update_space(t, bike, attach(other.id)).await.unwrap().parent, Some(family), "as it was before");
+    assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 2, MemberState::Left)));
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), Some(m(cy, 2, active)));
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    store.update_space(t, bike, detach).await.unwrap();
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+    store.update_space(t, bike, attach(other.id)).await.unwrap();
+
+    // A deleted parent leaves its children, with their own members only.
+    store.space_delete(t, other.id, vec![]).await.unwrap();
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+    assert_eq!(store.membership(t, bike, dee).await.unwrap(), Some(m(dee, 2, active)));
 }
 
 /// The same space id in two tenants is two spaces.

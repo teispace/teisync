@@ -123,7 +123,7 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("space", self.0.space(t, s)).await
     }
 
-    async fn update_space(&self, t: TenantId, s: SpaceId, update: SpaceUpdate) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, update: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
         timed("update_space", self.0.update_space(t, s, update)).await
     }
 
@@ -191,6 +191,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        timed("own_membership", self.0.own_membership(t, s, a)).await
+    }
+
+    async fn space_children(&self, t: TenantId, s: SpaceId) -> Result<Vec<SpaceId>, StoreError> {
+        timed("space_children", self.0.space_children(t, s)).await
     }
 
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {

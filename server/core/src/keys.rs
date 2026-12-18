@@ -555,7 +555,8 @@ impl<S: SyncStore> Server<S> {
             return Err(invalid("a space kind is 1 to 64 bytes"));
         }
         let max = self.config.limits.max_spaces_per_account;
-        let mine = self.store.account_spaces(tenant, account).await?;
+        // Its own: joining a family with many spaces must not use up what it may make.
+        let mine = self.store.account_spaces_in(tenant, account, MemberState::Active).await?;
         // A retry of a create that went through is not a new space.
         if mine.len() >= max && !mine.iter().any(|(s, _)| *s == space) {
             return Err(refused(ErrorKind::Quota, format!("an account is in at most {max} spaces")));
@@ -846,6 +847,10 @@ impl<S: SyncStore> Server<S> {
         }
         if !self.store.membership(tenant, space, account).await?.is_some_and(|m| m.state == MemberState::Active) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        // Its children's members read them through it: that ends on each child's own log.
+        if !self.store.space_children(tenant, space).await?.is_empty() {
+            return Err(refused(ErrorKind::Conflict, "the space has children: detach or delete them first"));
         }
         let card = self.store.account_card(tenant, account).await?.ok_or_else(|| {
             refused(ErrorKind::Forbidden, "this account has no card yet: register the device with its card")

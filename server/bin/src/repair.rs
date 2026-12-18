@@ -137,11 +137,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                     continue;
                 };
                 // Read again: an earlier fix in this run, or a write since the scan, may have changed it.
-                let Some(now) = self.store.membership(tenant, space, m.account).await? else { continue };
+                let Some(now) = self.store.own_membership(tenant, space, m.account).await? else { continue };
                 if now.state == MemberState::Removed {
                     continue;
                 }
-                let kept = self.store.membership(tenant, space, right).await?;
+                let kept = self.store.own_membership(tenant, space, right).await?;
                 let mut changes = vec![Member { state: MemberState::Removed, ..now }];
                 if kept.is_none() {
                     changes.push(Member { account: right, ..now });

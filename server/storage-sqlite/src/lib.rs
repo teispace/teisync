@@ -22,11 +22,11 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
-    ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize,
-    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
-    outbox_error, plan_commit, storage_size,
+    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
+    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore, outbox_error, plan_commit, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -57,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0023_share_links.sql"),
     include_str!("0024_contact_asks.sql"),
     include_str!("0025_scheduled_notify.sql"),
+    include_str!("0026_space_parents.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -307,6 +308,54 @@ fn read_space(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Option<Space
     one(&mut *conn.prepare_cached(&sql).db()?, params![t.as_bytes(), s.as_bytes()], |r| row::space_at(r, s, 0))
 }
 
+/// Whether `s` may have `parent` ([`row::check_parent`]).
+fn check_parent(conn: &Connection, t: TenantId, s: SpaceId, parent: SpaceId) -> Result<(), StoreError> {
+    row::check_parent(s, read_space(conn, t, parent)?.as_ref(), !children(conn, t, s)?.is_empty())
+}
+
+fn children(conn: &Connection, t: TenantId, s: SpaceId) -> Result<Vec<SpaceId>, StoreError> {
+    let sql = "SELECT space_id FROM spaces WHERE tenant_id = ?1 AND parent = ?2 ORDER BY space_id";
+    all(&mut *conn.prepare_cached(sql).db()?, params![t.as_bytes(), s.as_bytes()], |r| {
+        r.id(0, SpaceId::from_slice, "space id")
+    })
+}
+
+fn set_parent(conn: &Connection, t: TenantId, s: SpaceId, update: ParentUpdate) -> Result<(), StoreError> {
+    let parent = match update {
+        ParentUpdate::Keep => return Ok(()),
+        ParentUpdate::Attach(p) => {
+            check_parent(conn, t, s, p)?;
+            Some(p)
+        }
+        ParentUpdate::Detach => None,
+    };
+    conn.execute(
+        "UPDATE spaces SET parent = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+        params![t.as_bytes(), s.as_bytes(), parent.as_ref().map(SpaceId::as_bytes)],
+    )
+    .db()?;
+    Ok(())
+}
+
+/// The active members of `s`'s parent (none without one): all of them, or only `account`.
+fn parent_members(
+    conn: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    account: Option<AccountId>,
+) -> Result<Vec<Member>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT p.account_id, p.role, p.state FROM spaces c
+             JOIN members p ON p.tenant_id = c.tenant_id AND p.space_id = c.parent
+             WHERE c.tenant_id = ?1 AND c.space_id = ?2 AND p.state = ?3
+               AND (?4 IS NULL OR p.account_id = ?4)",
+        )
+        .db()?;
+    let account = account.as_ref().map(AccountId::as_bytes);
+    all(&mut stmt, params![t.as_bytes(), s.as_bytes(), MemberState::Active.code(), account], |r| row::member_at(r, 0))
+}
+
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
     conn.prepare_cached(
         "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -398,6 +447,9 @@ impl SyncStore for SqliteStore {
                 ],
             )
             .db()?;
+            if let Some(p) = space.parent {
+                check_parent(&tx, t, space.id, p)?;
+            }
             for m in &space.members {
                 upsert_member(&tx, t, space.id, m)?;
             }
@@ -411,7 +463,7 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| read_space(conn, t, s)).await
     }
 
-    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
@@ -422,11 +474,13 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             }
+            set_parent(&tx, t, s, u.parent)?;
             for m in &u.members {
                 upsert_member(&tx, t, s, m)?;
             }
             insert_events(&tx, t, s, &u.events, |_| info.seq)?;
-            tx.commit().db()
+            tx.commit().db()?;
+            Ok(info)
         })
         .await
     }
@@ -523,7 +577,7 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+    async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -533,6 +587,14 @@ impl SyncStore for SqliteStore {
             one(&mut stmt, params![t.as_bytes(), s.as_bytes(), a.as_bytes()], |r| row::member_at(r, 0))
         })
         .await
+    }
+
+    async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        let own = self.own_membership(t, s, a).await?;
+        if own.is_some_and(|m| m.state == MemberState::Active) {
+            return Ok(own);
+        }
+        Ok(call(&self.reader, move |conn| parent_members(conn, t, s, Some(a))).await?.pop().or(own))
     }
 
     async fn account_space_count(
@@ -561,19 +623,32 @@ impl SyncStore for SqliteStore {
 
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
         call(&self.reader, move |conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+            let read = |sql: &str| {
+                all(
+                    &mut *conn.prepare_cached(sql).db()?,
+                    params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()],
+                    |r| Ok((row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?)),
+                )
+            };
+            let own = read(
+                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
                      m.account_id, m.role, m.state
                      FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
-                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3 ORDER BY s.space_id",
-                )
-                .db()?;
-            all(&mut stmt, params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()], |r| {
-                Ok((row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
-            })
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3",
+            )?;
+            let children = read(
+                "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
+                 m.account_id, m.role, m.state
+                 FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+                 WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3",
+            )?;
+            Ok(row::with_children(own, children))
         })
         .await
+    }
+
+    async fn space_children(&self, t: TenantId, s: SpaceId) -> Result<Vec<SpaceId>, StoreError> {
+        call(&self.reader, move |conn| children(conn, t, s)).await
     }
 
     async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
@@ -2596,6 +2671,7 @@ impl SyncStore for SqliteStore {
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
+            tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = ?1 AND parent = ?2", key).db()?;
             insert_events(&tx, t, s, &events, |_| head)?;
             tx.commit().db()?;
             orphans.iter().map(|b| <[u8; 16]>::try_from(b.as_slice()).map_err(|_| corrupt("blob id"))).collect()
@@ -2665,7 +2741,8 @@ impl SyncStore for SqliteStore {
                      ORDER BY account_id",
                 )
                 .db()?;
-            all(&mut stmt, params![t.as_bytes(), s.as_bytes()], |r| row::member_at(r, 0))
+            let own = all(&mut stmt, params![t.as_bytes(), s.as_bytes()], |r| row::member_at(r, 0))?;
+            Ok(row::with_inherited(own, parent_members(conn, t, s, None)?))
         })
         .await
     }
