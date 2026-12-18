@@ -647,7 +647,7 @@ Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipi
    (from the DBK seed, "dbk-pq"), sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key
    for the local database. ML-KEM keys derive from seeds already kept, so the key store holds nothing new.
 Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
-   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev")
+   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev" | "child")
 File: random 32 B file key per blob, carried inside the encrypted change
 ```
 
@@ -890,6 +890,52 @@ signed.
   server refuses changes from roles outside `write_roles` in private spaces up front, so it and devices agree.
   Limits: the kind a device checks against is the one the server lists at the handshake; a device certified
   before devices kept the certifying account is checked as before, on its certificate alone.
+- **Parent spaces** (#165, `Client::attach_space`, `Client::detach_space`). A private space can be put under another
+  private space: the parent's members are then members of it, with their role there (§8.1), and open it without a
+  wrap each. A family's bikes work this way.
+  - **One wrap per epoch for the whole parent.** A child's epoch key is sealed once as a `ChildWrap`:
+    `XChaCha20-Poly1305(HKDF(EK_parent, "teisync/v1/child"), EK_child)`, with both spaces and epochs as associated
+    data, signed by the member that made it. Whoever holds the parent's epoch key opens every child under it. So an
+    account that joins a family gets the family's keys, and with them every bike: nothing is posted to any bike. It
+    reads a bike's past as far as it got the family's. A `ChildWrap` is about 250 bytes. It is symmetric, so it is as
+    safe against a quantum computer as the hybrid wrap that brought the parent's key.
+  - **In the child's log.** `Attach { parent, parent_epoch }`, by an admin of the child who may write in the parent,
+    comes with the keys of the epochs so far. `Detach`, by an admin, waits for a rotation as a `Leave` does, and is
+    posted with it: the new key goes only to the child's own members. The log keeps the child's own members and
+    admins, and only they change it. It doesn't list the parent's.
+  - **Following the parent.** While a space has a parent, its epochs start with `Follow { epoch, parent_epoch }`
+    instead of `Rotate`. When the parent starts a new epoch (someone left the family), its children are due one too.
+    Any member of the parent may start it, as any remaining member may after a `Leave`; the first post wins. Until
+    then no device that is in the parent seals anything in the child: whoever left holds its key.
+  - **Who started an epoch is checked against the parent's log.** A child's log can't say who is in the parent, so it
+    records the author of a `Follow`, and the server and every device in the parent check that it was a member of the
+    parent in that epoch. A `Follow` by anyone else brings no key: devices in a space under a parent seal only with the
+    key of the log's newest epoch, so they wait, and one of them starts another.
+  - **Members outside the parent.** A workshop that is only in one bike doesn't see the family's log. It takes epoch
+    keys only as direct wraps from an admin of the bike, as before. When a member of the family started the epoch, an
+    admin's device posts `HandOut { epoch }` with those wraps, on its own; until then the workshop's writes wait. If
+    every admin of the bike has left the family, they detach it.
+  - **Certificates.** Members of the parent check each other's devices by the certificates posted in the parent. Each
+    device also posts its certificate once in every child it is in, so members from outside the parent, and whoever
+    the child goes to later (a buyer), can check what it wrote there. That is one certificate per device per child,
+    posted by the background task; keys still cost nothing per child.
+  - **A member who left the parent** but is in the child's own log keeps the child, as a member from outside the
+    parent: its copy of the parent's log stops where it left, so it no longer counts.
+  - **The server** mirrors `Attach` and `Detach` into the space's `parent`. It takes an entry that puts a space under
+    the parent only at the parent's newest epoch (else 409), and only with the new key sealed for the parent's
+    members. A private parent with children can't be deleted by its members or the admin API (409): the children's
+    admins detach them first. Erasing the parent's only account deletes it anyway, with the children nobody else is
+    in; an admin of a child left behind detaches it before its members change.
+
+  *Threat model.* The adversary is an account that left the parent, with every key it held, and the server helping.
+  Data sealed in a child after it follows the parent is safe from it, and in the parent's own devices that is all
+  data sealed after they heard of the removal. Limits: (a) a member outside the parent may seal under the child's old
+  epoch until the `Follow` reaches it, as after any rotation; (b) such a member can't check which accounts of the
+  parent may write, so with a colluding server an account that holds the child's current key could add changes only
+  that member's devices take (#282); (c) the server can withhold a `Follow` or a `HandOut` (availability, not secrecy).
+
+  *Compatibility.* Additive: four new log entries, one new key event and one HKDF purpose. A space that never had a
+  parent writes the bytes it wrote before. A version from before this can't read the log of a space that has one.
 - **On the device** the keyring lives in the local database: epoch keys and device seeds sealed under the AVK, the
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
@@ -1183,7 +1229,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Quotas.** Spaces an account is in only through a parent don't count towards how many it may make.
   - **Upgrade.** A `parent` stored before this only named another space, unchecked. The migration clears it, so no
     space opens to anyone by upgrading; set it again.
-  - **Private spaces** can't get a parent through the admin API: the server has no key to wrap theirs with.
+  - **Private spaces** get a parent from an admin's device (§7.3), never from the admin API: the server has no key to
+    wrap theirs with. Their parent is private too.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -2147,5 +2194,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
 | 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |
+| 2026-12-17 | §7.1, §7.3: private spaces under a parent: log entries `Attach`, `Detach`, `Follow` and `HandOut`, the key event `ChildWrap` and the HKDF purpose `child` (all additive); `Client::attach_space` and `Client::detach_space`, C ABI 230 and 231 | Joining a family opens every family bike without a wrap for each, and a sold bike gets a new key (#165) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

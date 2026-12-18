@@ -848,7 +848,8 @@ impl Client {
         Ok(self.ring()?.card()?)
     }
 
-    /// The members of a private space and their roles, from its membership log on this device.
+    /// The members of a private space and their roles, from its membership log on this device. The members of its parent
+    /// count, when this account is one of them.
     pub fn members(&self, space: SpaceId) -> Result<Vec<(keys::SignPublic, keys::Member)>, Error> {
         Ok(self.ring()?.members(space))
     }
@@ -1318,6 +1319,27 @@ impl Client {
     pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
         let ring = self.ring()?;
         self.keys()?.change(space, || Ok(ring.leave_events(space)?)).await
+    }
+
+    /// Puts the private `space` under `parent`, another private space: the parent's members become members of it, with
+    /// their role there, and read all of it. One key wrap per epoch serves them all, so whoever joins the parent later
+    /// opens every space under it too (a family and its bikes). When someone leaves the parent, its spaces start new
+    /// epochs on their own. The space's own members and admins stay, and only its admins change it. This account must
+    /// be an admin of `space` and a member of `parent` who may write there. A parent can't have a parent itself.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn attach_space(&self, space: SpaceId, parent: SpaceId) -> Result<(), Error> {
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.attach_events(space, parent)?)).await
+    }
+
+    /// Takes the private `space` out of its parent and starts a new epoch (a bike is sold): the parent's members stop
+    /// receiving it at once, keep what they could already read and read nothing written after. Only the space's own
+    /// members are left. Only an admin of the space can. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn detach_space(&self, space: SpaceId) -> Result<(), Error> {
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.detach_events(space)?)).await
     }
 
     /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or

@@ -926,6 +926,24 @@ public enum Method
    * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
    */
   METHOD_CONTACT_RECOVERY_CANCEL(99),
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  METHOD_ATTACH_SPACE(230),
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  METHOD_DETACH_SPACE(231),
   UNRECOGNIZED(-1),
   ;
 
@@ -1839,6 +1857,24 @@ public enum Method
    * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
    */
   public static final int METHOD_CONTACT_RECOVERY_CANCEL_VALUE = 99;
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  public static final int METHOD_ATTACH_SPACE_VALUE = 230;
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  public static final int METHOD_DETACH_SPACE_VALUE = 231;
 
 
   @java.lang.Override
@@ -1973,6 +2009,8 @@ public enum Method
       case 97: return METHOD_CONTACT_RECOVERY_COLLECT;
       case 98: return METHOD_CONTACT_RECOVERY_FINISH;
       case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
+      case 230: return METHOD_ATTACH_SPACE;
+      case 231: return METHOD_DETACH_SPACE;
       default: return null;
     }
   }

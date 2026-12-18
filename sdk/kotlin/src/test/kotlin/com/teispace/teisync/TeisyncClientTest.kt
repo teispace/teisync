@@ -581,6 +581,8 @@ class TeisyncClientTest {
             assertInvalid { client.accept(space) }
             assertInvalid { client.decline(space) }
             assertInvalid { client.leave(space) }
+            assertInvalid { client.attachSpace(space, newSpace()) }
+            assertInvalid { client.detachSpace(space) }
             assertInvalid { client.setRole(space, Role.ROLE_ADMIN, identity = card.identity) }
             assertInvalid { client.deletePrivateSpace(space) }
             assertInvalid { client.createInvite(space, Role.ROLE_WRITER) }
