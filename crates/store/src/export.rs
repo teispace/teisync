@@ -22,7 +22,7 @@ use teisync_foundation::{BlobRefBytes, FieldTag, Points, RecordId, SpaceId, Valu
 use teisync_merge::Record;
 pub use teisync_schema::json::{FileIn, FileOut};
 use teisync_schema::json::{field_json, json_value, untyped_json};
-use teisync_schema::{Collection, CollectionKind, FieldType, sqlite};
+use teisync_schema::{Collection, CollectionKind, FieldType, Schema, sqlite};
 
 use crate::codec::dec;
 use crate::local::is_local_space;
@@ -217,7 +217,8 @@ impl Store {
                 .map_err(|e| StoreError::Invalid(format!("line {at} of the export: {e}")))?;
             match item {
                 None => n.skipped += 1,
-                Some(i @ Item::Series { .. }) => {
+                // A series chunk goes alone, and so does a key of a kv collection that keeps only its latest entries.
+                Some(i) if i.alone(&self.schema) => {
                     self.flush(target, &mut batch)?;
                     batch.push(i);
                     self.flush(target, &mut batch)?;
@@ -333,4 +334,15 @@ enum Item {
     Items { coll: String, id: RecordId, items: Vec<Value> },
     Kv { coll: String, key: Vec<u8>, value: Value },
     Series { coll: String, parent: RecordId, points: Points },
+}
+
+impl Item {
+    /// Whether it is written in a change of its own.
+    fn alone(&self, schema: &Schema) -> bool {
+        match self {
+            Self::Series { .. } => true,
+            Self::Kv { coll, .. } => schema.collection(coll).is_some_and(Collection::latest),
+            Self::Record { .. } | Self::Items { .. } => false,
+        }
+    }
 }

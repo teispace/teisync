@@ -1,0 +1,129 @@
+//! kv collections that keep only their latest entries (#263, design §5): one key per write, and entries that lapse
+//! `ttl_ms` after their write.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teisync_foundation::{Clock, SpaceId, Value};
+use teisync_schema::Schema;
+use teisync_store::{Store, StoreError};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+[collections.position]
+id = 2
+kind = "kv"
+log = "latest"
+ttl_ms = 1000
+[collections.flags]
+id = 3
+kind = "kv"
+log = "latest"
+"#;
+
+/// A clock the test moves by hand.
+struct TestClock(Arc<AtomicU64>);
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn device() -> (Store, Arc<AtomicU64>) {
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let now = Arc::new(AtomicU64::new(10_000));
+    (Store::open_in_memory(schema, Arc::new(TestClock(now.clone()))).unwrap(), now)
+}
+
+#[test]
+fn a_write_carries_one_key_and_nothing_else() {
+    let (mut s, _) = device();
+    let space = SpaceId::new_v7(1);
+    let invalid = |r: Result<_, StoreError>| matches!(r, Err(StoreError::Invalid(why)) if why.contains("one key"));
+
+    assert!(invalid(s.write(space, |w| {
+        w.kv_put("position", b"ana", "27.7,85.3", None)?;
+        w.kv_put("position", b"bo", "27.6,85.2", None)
+    })));
+    assert!(invalid(s.write(space, |w| {
+        w.kv_put("position", b"ana", "27.7,85.3", None)?;
+        w.create("note", [("body", "hi".into())]).map(|_| ())
+    })));
+    assert!(invalid(s.write(space, |w| {
+        w.kv_put("position", b"ana", "27.7,85.3", None)?;
+        w.kv_put("flags", b"ana", true, None)
+    })));
+    assert!(s.pending(space, 10).unwrap().is_empty(), "a refused write leaves nothing behind");
+
+    // One key goes, a put or a delete.
+    s.write(space, |w| w.kv_put("position", b"ana", "27.8,85.3", None)).unwrap();
+    s.write(space, |w| w.kv_del("flags", b"ana")).unwrap();
+    assert_eq!(s.pending(space, 10).unwrap().len(), 2);
+    assert_eq!(s.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("27.8,85.3")));
+
+    // A local space keeps everything, so the rule doesn't apply there.
+    let local = s.create_local_space("guest").unwrap();
+    s.write(local, |w| {
+        w.kv_put("position", b"ana", "1", None)?;
+        w.kv_put("position", b"bo", "2", None)
+    })
+    .unwrap();
+    assert_eq!(s.kv_entries(local, "position").unwrap().len(), 2);
+}
+
+#[test]
+fn entries_lapse_ttl_ms_after_their_write() {
+    let (mut s, now) = device();
+    let space = SpaceId::new_v7(1);
+    s.write(space, |w| w.kv_put("position", b"ana", "27.7,85.3", None)).unwrap();
+    s.write(space, |w| w.kv_put("flags", b"ana", true, None)).unwrap();
+    now.store(10_500, Ordering::Relaxed);
+    s.write(space, |w| w.kv_put("position", b"bo", "27.6,85.2", Some(10_700))).unwrap();
+    assert_eq!(s.kv_entries(space, "position").unwrap().len(), 2);
+
+    // A put's own expiry comes first when it is sooner.
+    now.store(10_700, Ordering::Relaxed);
+    assert_eq!(s.kv_get(space, "position", b"bo").unwrap(), None);
+    assert_eq!(s.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("27.7,85.3")));
+
+    // The collection's TTL counts from the write.
+    now.store(11_000, Ordering::Relaxed);
+    assert_eq!(s.kv_get(space, "position", b"ana").unwrap(), None);
+    assert!(s.kv_entries(space, "position").unwrap().is_empty());
+
+    // Without a TTL an entry stays until it is replaced or deleted.
+    now.store(u64::from(u32::MAX), Ordering::Relaxed);
+    assert_eq!(s.kv_get(space, "flags", b"ana").unwrap(), Some(Value::Bool(true)));
+}
+
+#[test]
+fn an_import_writes_one_key_per_change() {
+    let (mut s, now) = device();
+    let (guest, account) = (s.create_local_space("guest").unwrap(), SpaceId::new_v7(1));
+    s.write(guest, |w| {
+        w.kv_put("flags", b"a", 1i64, None)?;
+        w.kv_put("flags", b"b", 2i64, None)?;
+        w.kv_put("flags", b"c", 3i64, None)?;
+        w.kv_put("position", b"ana", "27.7,85.3", None)
+    })
+    .unwrap();
+    now.store(10_600, Ordering::Relaxed);
+    s.write(guest, |w| w.kv_put("position", b"bo", "27.6,85.2", None)).unwrap();
+
+    // Ana's position lapsed at 11 000 and stays out; Bo's keeps the time it lapses at, 11 600.
+    now.store(11_000, Ordering::Relaxed);
+    let imported = s.import_local(guest, account).unwrap();
+    assert_eq!(imported.entries, 4);
+    let pending = s.pending(account, 10).unwrap();
+    assert_eq!(pending.len(), 4);
+    assert!(pending.iter().all(|cs| cs.kv_key().is_some()));
+    assert_eq!(s.kv_entries(account, "flags").unwrap().len(), 3);
+    assert_eq!(s.kv_get(account, "position", b"ana").unwrap(), None);
+    assert_eq!(s.kv_get(account, "position", b"bo").unwrap(), Some(Value::from("27.6,85.2")));
+    now.store(11_600, Ordering::Relaxed);
+    assert_eq!(s.kv_get(account, "position", b"bo").unwrap(), None);
+}
