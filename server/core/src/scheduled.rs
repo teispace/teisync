@@ -247,7 +247,7 @@ impl<S: SyncStore> Server<S> {
             None => None,
         };
         let (payload, fired) = match notice {
-            Some(n) => (Some(n.to_bytes()), Fired::Sent),
+            Some(n) => (Some(n.to_bytes()), Fired::Sent(n.class)),
             None => (None, Fired::Dropped),
         };
         if self.store.scheduled_fire(t, a, &timer.name, timer.generation, payload, now).await? {
@@ -262,8 +262,8 @@ impl<S: SyncStore> Server<S> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Fired {
-    /// Its notification is queued for the notify worker.
-    Sent,
+    /// Its notification, of this class, is queued for the notify worker.
+    Sent(NotifyClass),
     /// It was dropped: its account is no longer an active member, or none of its recipients is left.
     Dropped,
     /// It was extended, re-armed or cancelled since the lease: nothing happened.

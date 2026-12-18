@@ -9,7 +9,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{ADMIN, TENANT, http, subject, token};
+use common::{ADMIN, TENANT, http, http_full, subject, token};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -210,6 +210,16 @@ async fn a_silent_phone_alerts_the_family_on_time() {
     assert_eq!(status, 404);
     let (_, list) = http(&server.addr, "GET", "/v1/scheduled", &token(&ann), "").await;
     assert_eq!(serde_json::from_str::<Value>(&list).unwrap()["scheduled"], json!([]));
+
+    // The restarted server's metrics: the timer fired, its notification was queued and relayed to both.
+    let text = http_full(&server.metrics, "GET", "/metrics", &[], "").await.2;
+    for line in [
+        "teisync_notify_scheduled_fired_total{result=\"sent\"} 1",
+        "teisync_notify_queued_total{source=\"scheduled\",class=\"critical\"} 1",
+        "teisync_notify_pushes_total{sender=\"relay\",class=\"critical\",outcome=\"sent\"} 2",
+    ] {
+        assert!(text.contains(line), "{line} missing from:\n{text}");
+    }
     drop(server);
 }
 

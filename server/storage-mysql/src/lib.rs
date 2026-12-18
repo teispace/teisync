@@ -30,8 +30,8 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     KvKey, KvLatestRow, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
     StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
@@ -3107,6 +3107,26 @@ impl SyncStore for MyStore {
         .await
         .my()?;
         Ok(c.affected_rows())
+    }
+
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        let mut c = self.conn().await?;
+        let r: Option<Row> = c
+            .query_first(
+                "SELECT (SELECT count(*) FROM notify_jobs), (SELECT min(created_ms) FROM notify_jobs), \
+                 (SELECT min(due_ms) FROM notify_jobs), (SELECT count(*) FROM scheduled_notify), \
+                 (SELECT min(due_ms) FROM scheduled_notify)",
+            )
+            .await
+            .my()?;
+        let r = r.ok_or_else(|| corrupt("notify stats"))?;
+        Ok(NotifyStats {
+            jobs: get::<i64>(&r, 0)?.max(0) as u64,
+            oldest_job_ms: get(&r, 1)?,
+            next_job_ms: get(&r, 2)?,
+            timers: get::<i64>(&r, 3)?.max(0) as u64,
+            next_timer_ms: get(&r, 4)?,
+        })
     }
 
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
