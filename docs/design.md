@@ -469,6 +469,16 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 - **Reads.** The read API (§8.1) gives an account the same records and fields; the backend without `subject`, and
   the admin export, read everything (they are the app's own view). A device export holds what the device was sent.
 - **Private spaces** sync in full and sealed, so the server can't enforce visibility there: a device refuses writes
+  to restricted collections in a private space (`invalid`, from the grant's mode).
+- **On the device.** Every store subscribes to each `@visible/<collection>` when it opens, so apps don't. A
+  restricted collection's records stay only while a subscription holds them, also in spaces that sync in full: a
+  bucket removal drops them, and a snapshot bootstrap leaves them alone (it never carries them). An own write to one
+  is kept like an own write in a space that syncs by rules: after its ack (or when the log brings it back first,
+  without its restricted ops, which then come from the outbox copy), until the next `StreamStatus`, which the
+  device asks for once the space's queue drains. A write for another buyer therefore leaves the writer's device.
+  When a schema update restricts a collection the device already synced, its old records go the same way: at the next
+  `StreamStatus`, unless the subscription holds them (private spaces keep theirs). When an update lifts the
+  restriction, the device ends the subscription and keeps what it held.
   to restricted collections in a private space (part 2).
 - **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
   subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
@@ -2073,6 +2083,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
+| 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; devices subscribe on their own and keep restricted records only while held; private spaces refuse restricted writes; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §6.6: `Ephemeral.seq` (field 9): the sending device orders its messages per channel and receivers drop late ones; the HTTP batch takes the highest | Batches posted from the background can arrive out of order (#179) |
 | 2026-12-17 | §8.1, §8.2: `SyncStore::storage_size` (the database's bytes, and rows and bytes of the tables that grow with use) sampled into `teisync_storage_*` gauges; field classes for logs, metrics and spans | Dashboards must show storage growth, and what may reach a log store or a collector must be written down and tested (#193) |
 | 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
