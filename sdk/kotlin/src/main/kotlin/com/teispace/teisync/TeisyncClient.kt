@@ -10,6 +10,7 @@ import com.teispace.teisync.proto.client.v1.AccountCardReply
 import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
+import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
@@ -64,6 +65,7 @@ import com.teispace.teisync.proto.client.v1.accountHasKeysRequest
 import com.teispace.teisync.proto.client.v1.accountRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
 import com.teispace.teisync.proto.client.v1.appendSeriesRequest
+import com.teispace.teisync.proto.client.v1.askToJoinRequest
 import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
 import com.teispace.teisync.proto.client.v1.attachSpaceRequest
@@ -1446,6 +1448,14 @@ public class TeisyncClient(
     public suspend fun decline(space: ByteString) {
         call(Method.METHOD_DECLINE, declineRequest { this.space = space })
     }
+
+    /**
+     * Asks to join the readable or server space [space] (a club, a team): the app's backend decides, and the space syncs
+     * once the membership is active. True when the request is stored, false when this account is in the space already.
+     * Throws FORBIDDEN for an account the space banned, INVALID for a private space. Needs `apiUrl` and the network.
+     */
+    public suspend fun askToJoin(space: ByteString): Boolean =
+        AskToJoinReply.parseFrom(call(Method.METHOD_ASK_TO_JOIN, askToJoinRequest { this.space = space })).requested
 
     /**
      * Leaves the private space [space]. This account stops receiving it at once and keeps what it could already read;

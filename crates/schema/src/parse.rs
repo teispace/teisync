@@ -13,7 +13,9 @@ use crate::model::{
     UploadMode,
 };
 use crate::protect::{self, FieldClass, ServerEncrypt};
-use crate::rules::{DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
+use crate::rules::{
+    DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, MembershipSource, Since, SpaceKind, Stream, SyncMode, Test, Who,
+};
 use crate::visibility::{Declared, MAX_ROLE_LISTS, Visibility, Visible};
 
 /// Why a schema was refused. Every message names the collection and field.
@@ -367,6 +369,8 @@ struct RawSpace {
     sync: Option<String>,
     #[serde(default)]
     write_roles: Option<Vec<u16>>,
+    #[serde(default)]
+    members: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -413,7 +417,12 @@ fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, 
             }
             Some(r) => r.iter().copied().collect::<BTreeSet<u16>>().into_iter().collect(),
         };
-        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles });
+        let members = match rs.members.as_deref() {
+            None | Some("members") => MembershipSource::Members,
+            Some("external") => MembershipSource::External,
+            Some(m) => return Err(bad(format!("space kind `{name}`: unknown members `{m}` (members, external)"))),
+        };
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members });
     }
     Ok(out)
 }
@@ -1059,6 +1068,10 @@ colour="red""#,
         assert_eq!(s.write_roles("team"), DEFAULT_WRITE_ROLES, "declared without them: admins and writers");
         assert_eq!(s.write_roles("undeclared"), [1, 2]);
         assert!(Schema::from_toml("version = 1\n[spaces.closed]\nwrite_roles = []").is_err(), "nobody writes");
+        let s = Schema::from_toml("version = 1\n[spaces.org]\nmembers = \"external\"").unwrap();
+        assert_eq!(s.membership("org"), MembershipSource::External);
+        assert_eq!(s.membership("team"), MembershipSource::Members);
+        assert!(Schema::from_toml("version = 1\n[spaces.org]\nmembers = \"ldap\"").is_err());
     }
 
     #[test]

@@ -35,6 +35,7 @@ mod keys;
 pub mod limits;
 mod link;
 mod materialise;
+mod membership;
 pub mod notify;
 mod read;
 mod record_limits;
@@ -69,6 +70,7 @@ pub use keys::{
 };
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
+pub use membership::{Asked, EXPIRED};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
