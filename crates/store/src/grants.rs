@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{AccountId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
-use crate::left::drop_left;
+use crate::left::{drop_left, pending_in};
 use crate::sql::Cached;
 use crate::store::{meta, set_meta};
 use crate::{ChangeTags, Store, StoreError};
@@ -22,22 +22,28 @@ impl Store {
     pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<Vec<SpaceId>, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
-        // Each candidate once, with the kind the last list said (empty when no list had it).
-        let before: Vec<(Vec<u8>, String)> = {
+        // Each candidate once, with the kind the last list said (empty when no list had it), and whether one did.
+        let before: Vec<(Vec<u8>, String, bool)> = {
             let mut st = tx.prepare_cached(
-                "SELECT space, max(kind) FROM (SELECT space, kind FROM _ts_grant \
-                 UNION ALL SELECT space, '' FROM _ts_space WHERE applied_seq > 0 \
-                 UNION ALL SELECT space, '' FROM _ts_boot) \
+                "SELECT space, max(kind), max(listed) FROM (SELECT space, kind, 1 AS listed FROM _ts_grant \
+                 UNION ALL SELECT space, '', 0 FROM _ts_space WHERE applied_seq > 0 \
+                 UNION ALL SELECT space, '', 0 FROM _ts_boot) \
                  WHERE space NOT IN (SELECT space FROM _ts_local_space) GROUP BY space",
             )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
         };
         let mut tags = ChangeTags::default();
-        for (space, kind) in before {
+        for (space, kind, listed) in before {
             let Some(space) = SpaceId::from_slice(&space) else { continue };
-            if !grants.iter().any(|g| g.space == space) {
-                tags.merge(drop_left(&tx, &self.schema, space, &kind, now)?);
+            if grants.iter().any(|g| g.space == space) {
+                continue;
             }
+            // Never listed, and written here: its changes go up first, and the server's answer to them decides
+            // (refused for good, or taken if the account is in after all); a later list drops the rest.
+            if !listed && pending_in(&tx, space)? {
+                continue;
+            }
+            tags.merge(drop_left(&tx, &self.schema, space, &kind, now)?);
         }
         set_meta(&tx, "account", account.as_bytes())?;
         tx.exec("DELETE FROM _ts_grant", [])?;

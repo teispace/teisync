@@ -399,7 +399,10 @@ impl Store {
         if is_discarded(&cs) {
             // The server took its turn. If it had the change itself already (it was on its way when discarded), the
             // stream brings it here like another device's change: it isn't marked applied.
-            self.conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+            let tx = self.conn.transaction()?;
+            tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+            crate::left::synced_after_all(&tx, change, space)?;
+            tx.commit()?;
             return Ok(());
         }
         // In a space that syncs by rules, and for a restricted collection anywhere (design §6.3.2), what this device
@@ -443,6 +446,9 @@ impl Store {
         let tx = self.conn.transaction()?;
         let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        if is_discarded(&cs) {
+            crate::left::synced_after_all(&tx, change, space)?;
+        }
         let mut touched = std::mem::replace(&mut cs.ops, ops);
         let mut tags = ChangeTags::default();
         series::unwrite(&tx, space, &touched, &mut tags)?;

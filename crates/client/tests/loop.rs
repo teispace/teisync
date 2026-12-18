@@ -897,7 +897,15 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     let acts = engine.handle(&mut store, 9_000, Event::Connected).unwrap();
     assert!(matches!(sent(&acts)[..], [Outgoing::Hello { cursors, .. }] if cursors.contains(&(home, Seq(2)))));
 
-    // The account was removed from `home`; `club` became read-only.
+    engine.handle(&mut store, 9_001, welcome(vec![grant(home), grant(club)])).unwrap();
+    let feed = store.subscribe("feed", &BTreeMap::new()).unwrap();
+    // The write went up and is to be tried again later (the server's clock is behind).
+    let later = PushOutcome::Rejected { kind: ErrorKind::ClockAhead, message: "later".into(), retryable: true };
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, later)] };
+    engine.handle(&mut store, 9_001, Event::Received(answer)).unwrap();
+
+    // On the open connection, the server lists the spaces again: the account was removed from `home`, and `club`
+    // became read-only.
     let readonly = SpaceGrant { status: SpaceStatus::ReadOnly, ..grant(club) };
     let acts = engine.handle(&mut store, 9_001, welcome(vec![readonly.clone()])).unwrap();
     assert_eq!(notes(&store, home), 0, "the records went");
@@ -909,10 +917,11 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
         [(mine, "forbidden")]
     );
     assert_eq!(store.pending_summary().unwrap(), vec![]);
-    // Its turn goes up empty, so the server's device sequence for the space has no gap.
+    // Its turn goes up empty, so the server's device sequence for the space has no gap; and subscriptions are asked
+    // for again, since the server counts what they held there as still on the device.
     match &sent(&acts)[..] {
-        [Outgoing::Push { space, changes }] => {
-            assert_eq!(*space, home);
+        [Outgoing::Push { space, changes }, Outgoing::Subscribe { id, .. }] => {
+            assert_eq!((*space, *id), (home, feed));
             assert!(matches!(&changes[..], [Envelope::Plain(cs)] if cs.change_id == mine && cs.ops.is_empty()));
         }
         other => panic!("{other:?}"),

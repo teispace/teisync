@@ -3,7 +3,7 @@
 //! is back in the space later, it reads the space from the start.
 
 use rusqlite::{Connection, params};
-use teisync_foundation::{ErrorKind, SpaceId};
+use teisync_foundation::{ChangeId, ErrorKind, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_schema::Schema;
 
@@ -121,10 +121,39 @@ pub(crate) fn drop_left(
         tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
     }
     tx.exec("UPDATE _ts_space SET applied_seq = 0, cursor = NULL WHERE space = ?1", [s])?;
+    // Dropped again before the app dismissed it: the first time and the counts stay.
     tx.exec(
-        "INSERT OR REPLACE INTO _ts_left (space, kind, left_ms, couldnt_sync) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO _ts_left (space, kind, left_ms, couldnt_sync) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (space) DO UPDATE SET couldnt_sync = couldnt_sync + excluded.couldnt_sync, \
+         kind = CASE WHEN kind = '' THEN excluded.kind ELSE kind END",
         params![s, kind, i64::try_from(now_ms).unwrap_or(i64::MAX), refused],
     )?;
     tags.left.insert(space);
     Ok(tags)
+}
+
+/// Whether `space` has a change waiting that isn't only a kept turn.
+pub(crate) fn pending_in(tx: &Connection, space: SpaceId) -> Result<bool, StoreError> {
+    let mut st = tx.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1")?;
+    let bodies = st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
+    for b in bodies {
+        if !is_discarded(&dec::<ChangeSet>(&b?)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The server took `change` after all: it was on its way when its space was dropped (the answer was lost), and the
+/// kept turn's push came back as accepted. It isn't one that couldn't sync, so it comes off that list and off its
+/// space's count.
+pub(crate) fn synced_after_all(conn: &Connection, change: ChangeId, space: SpaceId) -> Result<(), StoreError> {
+    let gone = conn.exec(
+        "DELETE FROM _ts_couldnt_sync WHERE change_id = ?1 AND code = ?2 AND message = ?3",
+        params![change.as_bytes(), ErrorKind::Forbidden.code(), LEFT_MESSAGE],
+    )?;
+    if gone > 0 {
+        conn.exec("UPDATE _ts_left SET couldnt_sync = max(couldnt_sync - 1, 0) WHERE space = ?1", [space.as_bytes()])?;
+    }
+    Ok(())
 }

@@ -217,3 +217,50 @@ fn a_space_joined_and_lost_between_two_lists_goes_too() {
     let left = d.left_spaces().unwrap();
     assert_eq!(left.iter().map(|l| (l.space, l.kind.as_str())).collect::<Vec<_>>(), [(home, "")]);
 }
+
+/// A change on its way when its space was dropped, whose answer was lost: the kept turn's push comes back accepted,
+/// so it did sync, and comes off "Couldn't sync". A space dropped again before the app dismissed it keeps the first
+/// time and adds up the counts.
+#[test]
+fn a_change_the_server_took_after_all_comes_off_couldnt_sync() {
+    let mut d = device();
+    let home = SpaceId::new_v7(1);
+    let listed = [grant(home, "family", SpaceMode::Readable, SpaceStatus::Active)];
+    d.set_grants(account(), &listed).unwrap();
+    d.apply_remote(home, &log(home, &["groceries"])).unwrap();
+    let (_, a) = d.write(home, |w| w.create("task", [("name", "a".into())])).unwrap();
+    let (_, b) = d.write(home, |w| w.create("task", [("name", "b".into())])).unwrap();
+    d.set_grants(account(), &[]).unwrap();
+    assert_eq!(d.couldnt_sync().unwrap().len(), 2);
+    let first = d.left_spaces().unwrap()[0].clone();
+    assert_eq!(first.couldnt_sync, 2);
+
+    d.ack(a.unwrap(), Seq(3)).unwrap();
+    d.reject(b.unwrap(), ErrorKind::Forbidden.code(), "not a member").unwrap();
+    assert_eq!(d.couldnt_sync().unwrap().iter().map(|c| Some(c.0.change_id)).collect::<Vec<_>>(), [b]);
+    assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 1);
+
+    // Its log read again (a late answer), then dropped again: the first time stays, the counts add up.
+    d.apply_remote(home, &log(home, &["bills"])).unwrap();
+    assert_eq!(d.set_grants(account(), &[]).unwrap(), [home]);
+    let again = d.left_spaces().unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].left_ms, again[0].couldnt_sync, again[0].kind.as_str()), (first.left_ms, 1, "family"));
+}
+
+/// A space never listed whose log this device read, with a change made here: the change goes up first, and the
+/// server's answer decides. Once it is refused, the next list drops the space.
+#[test]
+fn a_space_never_listed_with_a_change_waiting_waits_for_the_server() {
+    let mut d = device();
+    let home = SpaceId::new_v7(1);
+    d.set_grants(account(), &[]).unwrap();
+    d.apply_remote(home, &log(home, &["groceries"])).unwrap();
+    let (_, mine) = d.write(home, |w| w.create("task", [("name", "mine".into())])).unwrap();
+    assert_eq!(d.set_grants(account(), &[]).unwrap(), vec![]);
+    assert_eq!(names(&d, home).len(), 2, "kept while its change waits");
+    d.reject(mine.unwrap(), ErrorKind::Forbidden.code(), "not a member").unwrap();
+    assert_eq!(d.set_grants(account(), &[]).unwrap(), [home]);
+    assert_eq!(names(&d, home), vec![]);
+    assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 0, "the server's refusal is in Couldn't sync already");
+}

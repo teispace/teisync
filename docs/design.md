@@ -1823,12 +1823,17 @@ export class TeisyncEvents {
   from one storage read (a failed read sends nothing, and a failed handshake is an error, never a `Welcome`). A space
   the new list doesn't have is dropped, in the transaction that stores the list (`Store::set_grants`), when the
   stored list had it or the device has read its log: an open connection reads a space it just joined before the
-  list that has it comes, so an account removed meanwhile never sees it listed. Dropping a space means:
+  list that has it comes, so an account removed meanwhile never sees it listed. Such a space with a change made here
+  waits for the server's answer to that change (refused for good, or taken if the account is in after all), and a
+  later list drops the rest. Dropping a space means:
   - each change still pending goes to "Couldn't sync" (`forbidden`, "this account no longer has access to the
     space"), and an empty change keeps its turn in the outbox, as `discard_pending` does. The server refuses that
-    one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back;
+    one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back.
+    A turn it answers as taken was a change on its way whose answer was lost: it synced, and leaves "Couldn't sync";
   - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
-    changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each;
+    changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each. On an
+    open connection the device asks for its subscriptions again, since the server counts what they held as still
+    there (a server space's window the account may still read);
   - its applied seq goes back to 0 (the device sequence stays), so if the account is back the device reads the
     space from the start, the log from 0 or a snapshot past the floor, and nothing is missing;
   - private spaces keep their keyring (key log, cursor, epoch keys): the key log is a signed chain the device checks

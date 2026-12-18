@@ -655,7 +655,8 @@ impl SyncEngine {
         // A space the last list had and this one doesn't: the account lost access (design §8b). The store dropped
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
-        for space in store.set_grants(account, spaces)? {
+        let dropped = store.set_grants(account, spaces)?;
+        for &space in &dropped {
             self.pulling.remove(&space);
             self.resnapshot.remove(&space);
             self.key_pulls.remove(&space);
@@ -685,6 +686,14 @@ impl SyncEngine {
             self.push_next(store, s, out)?;
         }
         if !opened {
+            // A space was dropped with what windows and subscriptions held there, which the server still counts as
+            // held on this connection: they are asked for again, so what the account may still read (a server
+            // space's window) comes back, and a space it is back in reads from the start.
+            if !dropped.is_empty() {
+                for sub in store.subscriptions()? {
+                    out.push(Action::Send(self.subscribe_msg(sub)));
+                }
+            }
             return Ok(());
         }
         // A schema update lifted a visibility restriction (design §6.3.2): the log this device read left that
