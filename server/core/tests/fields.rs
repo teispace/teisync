@@ -456,11 +456,11 @@ async fn a_subject_shredded_before_the_backup_knew_its_key_stays_shredded() {
     let mut dev = w.device().await;
     w.push(&mut dev, vec![person(RecordId::new_v7(1), [7; 16], "1990")]).await;
     w.server.shred_subject(w.tenant, [7; 16]).await.unwrap();
-    // Erasing an account with no key destroys nothing: there is nothing sealed for it.
-    assert!(!w.server.shred_account(w.tenant, AccountId::from_bytes([9; 16])).await.unwrap());
+    // An account erased before anything was sealed for it can't get values later either.
+    assert!(w.server.shred_account(w.tenant, AccountId::from_bytes([9; 16])).await.unwrap());
 
     let restored = open(&backup, &w.service, &w.clock).await;
-    for who in [[7; 16]] {
+    for who in [[7; 16], [9; 16]] {
         let write = restored.write_as_server(w.tenant, w.space, vec![person(RecordId::new_v7(2), who, "1991")]).await;
         assert_eq!(write.unwrap_err().kind(), ErrorKind::NotFound);
     }
@@ -588,6 +588,48 @@ async fn without_keys_encrypted_fields_are_refused_and_the_wrong_keys_stop_the_s
     let write = bare.write_as_server(w.tenant, w.space, vec![set(rec, BIRTH, "CLEAR-1991")]).await;
     assert_eq!(write.unwrap_err().kind(), ErrorKind::Unsupported);
     assert!(!holds(&w.database(), "CLEAR-1991"));
+    // A device's push to a space with nothing sealed yet: only the change that writes an encrypted field is refused.
+    let fresh = Arc::new(SqliteStore::open(w.dir.0.join("fresh.db")).await.unwrap());
+    fresh.migrate().await.unwrap();
+    let member = Member { account: w.alice, role: ROLE_ADMIN, state: MemberState::Active };
+    let ns = NewSpace {
+        id: w.space,
+        kind: "home".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![member],
+    };
+    fresh.create_space(w.tenant, ns).await.unwrap();
+    let bare = Server::new(fresh, Some(schema.clone()), Arc::new(Wall(w.clock.clone())));
+    let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: vec![] };
+    let (session, _) = bare.hello(w.tenant, w.alice, &hello).await.unwrap();
+    let change = |n: u64, ops| {
+        Envelope::Plain(ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: w.space,
+            device_id: session.device,
+            device_seq: DeviceSeq(n),
+            base_seq: Seq::ZERO,
+            hlc: Hlc::new(w.now(), 0),
+            schema: 1,
+            mutation: None,
+            ops,
+        })
+    };
+    let changes = vec![change(1, vec![set(rec, NICK, "S.")]), change(2, vec![set(rec, BIRTH, "CLEAR-1992")])];
+    let pushed = bare.push(&session, w.space, changes).await.unwrap();
+    let Incoming::PushResult { results, .. } = pushed.reply else { panic!() };
+    assert!(matches!(results[0].1, PushOutcome::Accepted(_)), "{results:?}");
+    refused(&results[1].1, ErrorKind::Unsupported, "no keys");
+
+    // Another database pointed at this one's key directory.
+    let other = SqliteStore::open(w.dir.0.join("other.db")).await.unwrap();
+    other.migrate().await.unwrap();
+    let keys = FieldKeys::new(w.service.clone(), Duration::from_secs(60));
+    let shared = Server::new(Arc::new(other), Some(schema.clone()), Arc::new(Wall(w.clock.clone())));
+    let refused_start = shared.with_field_keys(Arc::new(keys)).check_field_keys().await.unwrap_err();
+    assert!(refused_start.to_string().contains("isn't available"), "{refused_start}");
 
     let with = |dir: &str, master: u8| {
         let keys = KeyDir::set_up(w.dir.0.join(dir), Secret::from_bytes([master; 32])).unwrap();

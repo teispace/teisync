@@ -107,7 +107,10 @@ impl KeyDir {
 
 impl FieldCipher for KeyDir {
     fn create<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, NewKey> {
-        self.blocking(name, |d, n| Ok(NewKey { secret: d.create(n)?, wrapped: Vec::new() }))
+        self.blocking(name, |d, n| {
+            let (secret, existed) = d.create(n)?;
+            Ok(NewKey { secret, wrapped: Vec::new(), existed })
+        })
     }
 
     fn open<'a>(&'a self, name: &'a FieldKeyName, _wrapped: &'a [u8]) -> CipherFuture<'a, Secret32> {
@@ -146,7 +149,8 @@ impl Inner {
         }
     }
 
-    fn create(&self, name: &FieldKeyName) -> Result<Secret32, CipherError> {
+    /// The key, and whether it was there already.
+    fn create(&self, name: &FieldKeyName) -> Result<(Secret32, bool), CipherError> {
         let (key, mark) = self.paths(name);
         // Made already: by another node, or before a database write that failed. Whoever made it may not have synced
         // its name yet, and the caller is about to seal with it.
@@ -154,7 +158,7 @@ impl Inner {
             Err(CipherError::Missing) => {}
             Ok(secret) => {
                 self.sync_up(&key).map_err(|e| io_error(&e))?;
-                return Ok(secret);
+                return Ok((secret, true));
             }
             Err(e) => return Err(e),
         }
@@ -167,7 +171,7 @@ impl Inner {
             remove(&key).map_err(|e| io_error(&e))?;
             return Err(CipherError::Destroyed);
         }
-        if made { Ok(secret) } else { self.read(name) }
+        if made { Ok((secret, false)) } else { self.read(name).map(|s| (s, true)) }
     }
 
     fn destroy(&self, name: &FieldKeyName) -> Result<(), CipherError> {
@@ -330,10 +334,11 @@ mod tests {
     async fn a_key_is_kept_sealed_and_opens_again() {
         let temp = Temp::new();
         let made = temp.keys(1).create(&name(7, 1)).await.unwrap();
-        assert!(made.wrapped.is_empty(), "the database keeps nothing");
+        assert!(made.wrapped.is_empty() && !made.existed, "the database keeps nothing");
         let again = temp.keys(1);
         assert_eq!(again.open(&name(7, 1), &[]).await.unwrap(), made.secret, "after a restart");
-        assert_eq!(again.create(&name(7, 1)).await.unwrap().secret, made.secret, "made once");
+        let twice = again.create(&name(7, 1)).await.unwrap();
+        assert!(twice.secret == made.secret && twice.existed, "made once");
         let other = again.create(&name(8, 1)).await.unwrap().secret;
         assert_ne!(other, made.secret);
         let space = FieldKeyName { scope: FieldKeyScope::Space(SpaceId::from_bytes([7; 16])), ..name(7, 1) };

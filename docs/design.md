@@ -330,8 +330,8 @@ The server merges and delivers records without opening sealed values, so these a
   (about 70 bytes a value, and padding to 32).
 
 **Destroying a key (crypto-shredding).** `DELETE /v1/admin/subjects/{id}/key?tenant=…` destroys a subject's key,
-erasing an account (§8.1) destroys its key as a subject if it has one, and deleting a space destroys the space's key.
-Whether there is a key decides, not a node's schema. From then on:
+erasing an account (§8.1) destroys its key as a subject (on any server with `[field_keys]`, whatever its schema), and
+deleting a space destroys the space's key. From then on:
 
 - every value it sealed reads as null, with the stamp it was written at: in the log, the records, and any backup of
   the database, whatever its age. The rest of the record stays;

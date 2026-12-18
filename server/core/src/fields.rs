@@ -272,6 +272,20 @@ impl FieldKeys {
     /// Opens a key made for this, or makes it the first time: the key service this database's keys are in answers, and
     /// with the right master key or credentials.
     async fn check<S: SyncStore>(&self, store: &S, now: u64) -> Result<(), CoreError> {
+        let name = FieldKeyName { tenant: TenantId::nil(), scope: FieldKeyScope::Check, generation: 1 };
+        if store.field_keys(name.tenant, name.scope).await?.is_empty() {
+            // A new database makes its own check key: one already there belongs to another database's keys.
+            let made = self.cipher.create(&name).await.map_err(|e| trouble(&name, e))?;
+            if made.existed {
+                return Err(CipherError::Refused(
+                    "the key service already holds a check key: it holds another database's keys (or a first start \
+                     stopped halfway). Give each database its own key directory or prefix"
+                        .into(),
+                )
+                .into());
+            }
+            store.field_key_put(name, made.wrapped, ms(now)).await?;
+        }
         match self.for_writing(store, TenantId::nil(), FieldKeyScope::Check, now).await? {
             WriteKey::Seal(_) => Ok(()),
             _ => Err(CipherError::Destroyed.into()),
@@ -372,6 +386,16 @@ fn stored_subject(coll: &Collection, tenant: TenantId, rec: &mut Record) -> Opti
         FieldKeyScope::Subject(id) => Some(id),
         _ => None,
     })
+}
+
+/// Whether an op writes a value (or a part of one) into an encrypted field.
+fn writes_encrypted(schema: &Schema, op: &Op) -> bool {
+    let Some(coll) = schema.by_id(op.collection()) else { return false };
+    let encrypted = |t: FieldTag| coll.field_by_tag(t).is_some_and(|f| f.server_encrypt.is_some());
+    match writes(op) {
+        Some(values) => values.into_iter().any(|(t, v)| encrypted(t) && !v.is_null()),
+        None => op.tag().is_some_and(encrypted),
+    }
 }
 
 /// Whether any op writes to a collection with encrypted fields.
@@ -566,12 +590,12 @@ impl<S: SyncStore> Server<S> {
         }
     }
 
-    /// Destroys the key of an account as a subject, if it has one: nothing sealed for it opens again. Part of erasing
-    /// an account; see [`Server::shred_subject`]. Decided by the keys there are, not by this node's schema, which may
-    /// be older than another's. Returns whether there was a key: what was destroyed, for the audit log.
+    /// Destroys the key of an account as a subject: nothing sealed for it opens again, and a device that was offline
+    /// can't store new values for it. Part of erasing an account; see [`Server::shred_subject`]. Decided by whether the
+    /// server has keys at all, not by this node's schema, which may be older than another's. Returns whether it did,
+    /// for the audit log.
     pub async fn shred_account(&self, tenant: TenantId, account: AccountId) -> Result<bool, CoreError> {
-        let scope = FieldKeyScope::Subject(*account.as_bytes());
-        if self.field_keys.is_none() || self.store.field_keys(tenant, scope).await?.is_empty() {
+        if self.field_keys.is_none() {
             return Ok(false);
         }
         self.shred_subject(tenant, *account.as_bytes()).await?;
@@ -674,7 +698,16 @@ impl<S: SyncStore> Server<S> {
             return Ok(Sealed::AsTheyAre);
         }
         if self.field_keys.is_none() {
-            return Err(no_keys());
+            // Refused one by one: the device's other changes go on.
+            let why = no_keys().to_string();
+            for (e, v) in changes.iter().zip(verdicts.iter_mut()) {
+                if let (Envelope::Plain(cs), Verdict::Accept(_)) = (e, &*v)
+                    && cs.ops.iter().any(|op| writes_encrypted(schema, op))
+                {
+                    *v = Verdict::Refuse(ErrorKind::Unsupported, why.clone());
+                }
+            }
+            return Ok(Sealed::AsTheyAre);
         }
         let mut seal = Sealer {
             tenant,
