@@ -500,7 +500,7 @@ pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
     store.prune(t, s, Seq(16)).await.unwrap();
     commit(store, t, s, accepts(&[put(a, 10, 10, key(5, 1), 2)])).await.unwrap();
     assert_eq!(log_seqs(store, t, s).await, vec![16]);
-    let kept = store.kv_page(t, s, CollectionId(5), None, 10).await.unwrap();
+    let kept = store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap();
     assert_eq!(kept.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>(), vec![15]);
     store.space_delete(t, s, vec![]).await.unwrap();
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
@@ -509,7 +509,7 @@ pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
 }
 
 /// A prune leaves the change each key of a latest kv collection keeps, below the floor too, with its bytes;
-/// `kv_page` reads them by key digest, a collection at a time, in pages; a newer write or a lapse still drops them.
+/// `kv_page` reads them by key digest, a collection at a time, in pages (rows and bytes); a newer write or a lapse still drops them.
 pub async fn prune_keeps_the_latest_kv_changes<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let a = DeviceId::from_bytes([1; 16]);
@@ -540,36 +540,42 @@ pub async fn prune_keeps_the_latest_kv_changes<S: SyncStore>(store: &S) {
     assert_eq!(log_seqs(store, t, s).await, Vec::<u64>::new(), "the log from the floor doesn't show them");
 
     // By key digest, whatever the seq; pages resume after the last key.
-    let page = store.kv_page(t, s, CollectionId(5), None, 10).await.unwrap();
+    let page = store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap();
     assert_eq!((seqs(&page), page.next, page.as_of), (vec![3, 1], None, Seq(5)));
     let c = page.changes.iter().find(|c| c.seq == Seq(1)).unwrap();
     assert_eq!((c.change_id, c.device_id, c.hlc, &c.body), (first.change_id, a, first.hlc, &first.body));
-    let one = store.kv_page(t, s, CollectionId(5), None, 1).await.unwrap();
+    let one = store.kv_page(t, s, CollectionId(5), None, Limit::rows(1)).await.unwrap();
     assert_eq!((seqs(&one), one.next), (vec![3], Some([1; 16])));
-    let two = store.kv_page(t, s, CollectionId(5), one.next, 1).await.unwrap();
+    let two = store.kv_page(t, s, CollectionId(5), one.next, Limit::rows(1)).await.unwrap();
     assert_eq!((seqs(&two), two.next), (vec![1], None));
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(6), None, 10).await.unwrap()), vec![4]);
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(7), None, 10).await.unwrap()), Vec::<u64>::new());
+    // The byte budget ends a page too, past its first change.
+    let budget = |bytes| Limit { rows: 10, bytes };
+    let small = store.kv_page(t, s, CollectionId(5), None, budget(15)).await.unwrap();
+    assert_eq!((seqs(&small), small.next), (vec![3], Some([1; 16])));
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, budget(1)).await.unwrap()), vec![3]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, budget(20)).await.unwrap()), vec![3, 1]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(6), None, Limit::rows(10)).await.unwrap()), vec![4]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(7), None, Limit::rows(10)).await.unwrap()), Vec::<u64>::new());
 
     // 6: a newer k1 of 5: the kept one below the floor goes, bytes too.
     commit(store, t, s, accepts(&[put(6, 200, key(5, 1), None, 4)])).await.unwrap();
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, 10).await.unwrap()), vec![6, 1]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6, 1]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 10 + 5 + 4);
     // k2's change lapses below the floor and goes.
     assert_eq!(store.kv_expire(t, s, 1_100, 10).await.unwrap(), 1);
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, 10).await.unwrap()), vec![6]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 5 + 4);
     // A prune past the head keeps them all.
     assert_eq!(store.prune(t, s, Seq(100)).await.unwrap(), 0);
     assert_eq!(store.space_head(t, s).await.unwrap().floor, Seq(7));
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, 10).await.unwrap()), vec![6]);
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(6), None, 10).await.unwrap()), vec![4]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(6), None, Limit::rows(10)).await.unwrap()), vec![4]);
 
-    let other = store.kv_page(TenantId::new_random(), s, CollectionId(5), None, 10).await;
+    let other = store.kv_page(TenantId::new_random(), s, CollectionId(5), None, Limit::rows(10)).await;
     assert!(matches!(other, Err(StoreError::SpaceNotFound)), "{other:?}");
     store.space_delete(t, s, vec![]).await.unwrap();
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
-    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, 10).await.unwrap()), Vec::<u64>::new());
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), Vec::<u64>::new());
 }
 
 /// Pruning drops old changes, raises the floor, sends old cursors to bootstrap, and still refuses old retries.

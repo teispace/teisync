@@ -1163,15 +1163,16 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// One page of the changes kv collection `coll` (one that keeps only its latest entries, design §5) keeps for
-    /// its keys, in key digest order after `after`, at most `limit`: what a bootstrap snapshot sends for it (design
-    /// §6.5). Below the floor too, since a prune leaves them. [`StoreError::SpaceNotFound`] when absent.
+    /// its keys, in key digest order after `after`, at most `limit.rows` and, past the first change, `limit.bytes` of
+    /// bodies: what a bootstrap snapshot sends for it (design §6.5). Below the floor too, since a prune leaves them.
+    /// [`StoreError::SpaceNotFound`] when absent.
     fn kv_page(
         &self,
         tenant: TenantId,
         space: SpaceId,
         coll: CollectionId,
         after: Option<[u8; 16]>,
-        limit: u32,
+        limit: Limit,
     ) -> impl Future<Output = Result<KvPage, StoreError>> + Send;
 
     /// Remembers a field key just made (design §5.1), unless its scope already has that generation (then `false`, and

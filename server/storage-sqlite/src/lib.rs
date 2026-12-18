@@ -3484,13 +3484,13 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<[u8; 16]>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KvPage, StoreError> {
         call(&self.reader, move |conn| {
             let tx = conn.transaction().db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
             let after: &[u8] = after.as_ref().map_or(&[], |k| k.as_slice());
-            let limit = limit.max(1);
+            let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
             let mut stmt = tx
                 .prepare_cached(
                     "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
@@ -3500,13 +3500,20 @@ impl SyncStore for SqliteStore {
                      ORDER BY k.kv_key LIMIT ?5",
                 )
                 .db()?;
-            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1]).db()?;
+            let mut rows =
+                stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(max_rows) + 1]).db()?;
             let mut changes = Vec::new();
-            let mut last = None;
+            let (mut last, mut bytes) = (None, 0usize);
             while let Some(r) = rows.next().db()? {
-                if changes.len() == limit as usize {
+                if changes.len() == max_rows as usize {
                     return Ok(KvPage { as_of: info.seq, changes, next: last });
                 }
+                let body: Vec<u8> = r.get(6).db()?;
+                // A page stops at the byte budget, but always holds one change.
+                if !changes.is_empty() && bytes + body.len() > max_bytes {
+                    return Ok(KvPage { as_of: info.seq, changes, next: last });
+                }
+                bytes += body.len();
                 let key: Vec<u8> = r.get(0).db()?;
                 last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
                 let change_id: Vec<u8> = r.get(2).db()?;
@@ -3517,7 +3524,7 @@ impl SyncStore for SqliteStore {
                     device_id: id(&device_id, DeviceId::from_slice, "device id")?,
                     device_seq: DeviceSeq(r.get::<_, i64>(4).db()? as u64),
                     hlc: Hlc::from_u64(r.get::<_, i64>(5).db()? as u64),
-                    body: r.get(6).db()?,
+                    body,
                 });
             }
             Ok(KvPage { as_of: info.seq, changes, next: None })

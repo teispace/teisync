@@ -905,7 +905,7 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         s: SpaceId,
         coll: CollectionId,
         after: Option<[u8; 16]>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KvPage, StoreError> {
         timed("kv_page", self.0.kv_page(t, s, coll, after, limit)).await
     }
