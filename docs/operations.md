@@ -121,7 +121,10 @@ follow the unit's comments for the key and for ports below 1024.
 7. **Events** for your backend: one `[[events.feeds]]` per consumer; verify the `teisync-signature` header, reject
    stale timestamps and de-duplicate by event `id`.
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
-   push its edits through the log (90 by default). Devices offline longer catch up from records.
+   push its edits through the log (90 by default). Devices offline longer catch up from records. The same pass, every
+   `interval_secs`, drops entries of kv collections with `log = "latest"` once their `ttl_ms` has passed, and late
+   writes to them it had to keep for a while (`teisync_retention_expired_kv_entries_total`), also with
+   `history_days = 0`.
 9. **Logs**: `[log] format = "json"` for collectors. Logs and traces never carry private values (what they may
    carry, by field class: [security model §6.9](security-model.md#69-logs-metrics-and-traces-193)); keep
    `level = "info"`.

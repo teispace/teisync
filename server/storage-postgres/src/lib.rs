@@ -18,19 +18,20 @@ use teisync_foundation::{
     SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
-    SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS,
+    PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit, storage_size,
+    KvKey, KvLatestRow, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
+    plan_commit, plan_kv, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -67,6 +68,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0027_field_keys.sql"),
     include_str!("migrations/0028_member_expiry.sql"),
     include_str!("migrations/0029_membership_feeds.sql"),
+    include_str!("migrations/0030_kv_latest.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -3341,6 +3343,12 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key).await.pg()?;
+        tx.execute("DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+            .await
+            .pg()?;
+        tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+            .await
+            .pg()?;
         tx.execute(
             "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
             &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
@@ -3416,6 +3424,47 @@ impl SyncStore for PgStore {
         }
         tx.commit().await.pg()?;
         Ok(n)
+    }
+
+    async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
+                     WHERE tenant_id = $1 AND space_id = $2 AND lapses_ms > 0 AND lapses_ms <= $3 AND change_seq < $5
+                     ORDER BY lapses_ms LIMIT $4"
+                ),
+                &[&tb, &sb, &sql_u64(now_ms), &i64::from(limit), &(head.0 as i64)],
+            )
+            .await
+            .pg()?;
+        let lapsed: Vec<(KvKey, KvLatestRow)> = rows.iter().map(kv_latest).collect::<Result<_, _>>()?;
+        let gone = expired_plan(&lapsed, &read_stale(&tx, t, s, head).await?);
+        if gone.dropped.is_empty() {
+            return Ok(0);
+        }
+        let colls: Vec<i64> = lapsed.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
+        let digests: Vec<&[u8]> = lapsed.iter().map(|(k, _)| &k.key[..]).collect();
+        tx.execute(
+            "DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2
+               AND (coll, kv_key) IN (SELECT * FROM UNNEST($3::bigint[], $4::bytea[]))",
+            &[&tb, &sb, &colls, &digests],
+        )
+        .await
+        .pg()?;
+        write_kv(&tx, t, s, &gone).await?;
+        tx.execute(
+            "UPDATE spaces SET bytes = GREATEST(bytes - $3, 0) WHERE tenant_id = $1 AND space_id = $2",
+            &[&tb, &sb, &i64::try_from(gone.freed).unwrap_or(i64::MAX)],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(gone.dropped.len() as u64)
     }
 }
 
@@ -3511,15 +3560,18 @@ impl PgWrite {
             }
         }
 
+        let keys = batch.kv_keys();
+        let stale = if keys.is_empty() { Vec::new() } else { read_stale(c, t, s, Seq(u64::MAX)).await? };
+        let kv = plan_kv(batch, &plan.seqs, read_kv(c, t, s, &keys).await?, &stale);
         // The head moves first, under the row lock this write already holds.
         let stmt = c
             .prepare_cached(
-                "UPDATE spaces SET seq = seq + $3, bytes = bytes + $4 WHERE tenant_id = $1 AND space_id = $2
+                "UPDATE spaces SET seq = seq + $3, bytes = GREATEST(bytes + $4, 0) WHERE tenant_id = $1 AND space_id = $2
                  RETURNING seq",
             )
             .await
             .pg()?;
-        let added = batch.change_bytes() as i64;
+        let added = (batch.change_bytes() as i64).saturating_sub(i64::try_from(kv.freed).unwrap_or(i64::MAX));
         let new_head = Columns::seq(&c.query_one(&stmt, &[&tb, &sb, &(plan.accepted as i64), &added]).await.pg()?, 0)?;
         if new_head != plan.head {
             return Err(StoreError::backend(ErrorKind::Internal, "space head moved under the write lock"));
@@ -3615,9 +3667,101 @@ impl PgWrite {
         insert_events(c, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         index_series(c, t, s, &indexed).await?;
         delete_series(c, t, s, &batch.series_deleted, plan.head).await?;
+        write_kv(c, t, s, &kv).await?;
         c.batch_execute("COMMIT").await.pg()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
+}
+
+/// The changes kept for `keys` of kv collections that keep only their latest entries.
+async fn read_kv(
+    c: &Object,
+    t: TenantId,
+    s: SpaceId,
+    keys: &[KvKey],
+) -> Result<BTreeMap<KvKey, KvLatestRow>, StoreError> {
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
+    let digests: Vec<&[u8]> = keys.iter().map(|k| &k.key[..]).collect();
+    let stmt = c
+        .prepare_cached(&format!(
+            "SELECT {KV_LATEST_COLUMNS} FROM kv_latest WHERE tenant_id = $1 AND space_id = $2
+               AND (coll, kv_key) IN (SELECT * FROM UNNEST($3::bigint[], $4::bytea[]))"
+        ))
+        .await
+        .pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &digests]).await.pg()?;
+    rows.iter().map(kv_latest).collect()
+}
+
+/// The changes kept as heads that lost (`kv_stale`), below `below`: `(seq, bytes)`.
+async fn read_stale<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    below: Seq,
+) -> Result<Vec<(Seq, u64)>, StoreError> {
+    let stmt = c
+        .prepare_cached(
+            "SELECT change_seq, bytes FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3",
+        )
+        .await
+        .pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &sql_u64(below.0)]).await.pg()?;
+    rows.iter().map(|r| Ok((r.seq(0)?, r.int_as(1, "bytes")?))).collect()
+}
+
+/// Drops the changes `kv` supersedes from the log (and from `kv_stale`), remembers the new stale heads, and keeps the
+/// winners (the space's bytes were counted with the head).
+async fn write_kv<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<(), StoreError> {
+    let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+    if !kv.dropped.is_empty() {
+        let seqs: Vec<i64> = kv.dropped.iter().map(|q| q.0 as i64).collect();
+        let stmt = c
+            .prepare_cached(
+                "WITH gone AS (DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq = ANY($3))
+                 DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)",
+            )
+            .await
+            .pg()?;
+        c.execute(&stmt, &[&tb, &sb, &seqs]).await.pg()?;
+    }
+    if !kv.stale.is_empty() {
+        let seqs: Vec<i64> = kv.stale.iter().map(|(q, _)| q.0 as i64).collect();
+        let bytes: Vec<i64> = kv.stale.iter().map(|(_, n)| sql_u64(*n)).collect();
+        let stmt = c
+            .prepare_cached(
+                "INSERT INTO kv_stale (tenant_id, space_id, change_seq, bytes)
+                 SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bigint[])",
+            )
+            .await
+            .pg()?;
+        c.execute(&stmt, &[&tb, &sb, &seqs, &bytes]).await.pg()?;
+    }
+    if kv.rows.is_empty() {
+        return Ok(());
+    }
+    let colls: Vec<i64> = kv.rows.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
+    let digests: Vec<&[u8]> = kv.rows.iter().map(|(k, _)| &k.key[..]).collect();
+    let changes: Vec<i64> = kv.rows.iter().map(|(_, r)| r.change.0 as i64).collect();
+    let hlcs: Vec<i64> = kv.rows.iter().map(|(_, r)| r.stamp.hlc.as_u64() as i64).collect();
+    let devices: Vec<&[u8]> = kv.rows.iter().map(|(_, r)| &r.stamp.device.as_bytes()[..]).collect();
+    let bytes: Vec<i64> = kv.rows.iter().map(|(_, r)| sql_u64(r.bytes)).collect();
+    let lapses: Vec<i64> = kv.rows.iter().map(|(_, r)| r.lapses_ms.map_or(0, sql_u64)).collect();
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO kv_latest (tenant_id, space_id, coll, kv_key, change_seq, hlc, device_id, bytes, lapses_ms)
+             SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bytea[], $5::bigint[], $6::bigint[], $7::bytea[],
+                                          $8::bigint[], $9::bigint[])
+             ON CONFLICT (tenant_id, space_id, coll, kv_key) DO UPDATE SET change_seq = excluded.change_seq,
+               hlc = excluded.hlc, device_id = excluded.device_id, bytes = excluded.bytes, lapses_ms = excluded.lapses_ms",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&tb, &sb, &colls, &digests, &changes, &hlcs, &devices, &bytes, &lapses]).await.pg()?;
+    Ok(())
 }
 
 /// Indexes the changes that hold only chunks of one series: `(series, first chunk number, change seq, bytes)`.

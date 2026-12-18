@@ -277,8 +277,13 @@ member's position on a family map. A write to one carries one key of it and noth
 key, no other ops), and devices and the server refuse one that doesn't (`invalid`), so the server can drop a change
 once a newer one for its key arrives and a device opening the space reads one change per key instead of every put.
 `ttl_ms` (at most ten years) bounds an entry's life: devices hide it `ttl_ms` after its write's stamp, or at its own
-`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. The
-server's side, dropping superseded and expired changes, comes in later parts of #263.
+`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. In
+readable and server spaces the server keeps one change per key (§6.5, §8.2): the one with the highest stamp, as
+devices merge, so a late write from a device that was offline is dropped at once rather than replacing a newer
+value, and the retention pass drops a key's change once `ttl_ms` has passed since its stamp. A per-put `expires_at`
+only shortens what devices show: a device behind may still hold an older entry for the key, which lapses on it no
+later than the newer one, so dropping at the TTL never leaves it showing a value that should be gone. Private spaces
+keep every change for now (#263).
 
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
 type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
@@ -604,6 +609,18 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   record's history, its delete included, stays until `history_days`, so a device behind still learns of the delete.
   Private spaces are not expired (the server can't read a delete there); a deleted series' chunks already leave the
   log at once (§9b). Metric: `teisync_retention_expired_records_total`.
+- **Latest kv entries** (kv collections with `log = "latest"`, §5): in readable and server spaces a commit keeps one
+  change per key, the one with the highest stamp, and drops the rest from the log and the space's byte count (gaps
+  in the log are fine, as for deleted series). With `ttl_ms`, the same pass (any schema, and with `history_days = 0`
+  too) drops a key's change once the TTL has passed since its stamp, at most `max_changes_per_space` per space and
+  pass, so a device opening the space later downloads one change per live key. The change at the head is never
+  dropped (a device moves its place in the log by the changes it gets, so a gap at the head would have it pull
+  again and again): a late write that loses as the commit's last change stays in the log (devices merge it away)
+  until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
+  at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
+  themselves, so the pass's interval only bounds how long the log holds it. kv collections, latest ones included,
+  still turn log retention off: snapshot pages don't carry kv entries. Metric:
+  `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
 
@@ -1426,6 +1443,14 @@ changes from `changes`, subtracts their bytes from the space and records the ser
 the floor; deleting a space empties both. Trash expiry (§6.5) adds `records_expired` (tenant, space, collection,
 record): `trash_page` reads a collection's tombstones, `trash_expire` deletes the ones nothing wrote since and
 records them, and `SpaceWrite::expired` says which records a push writes have expired.
+
+kv collections with `log = "latest"` (§5) add `kv_latest` (tenant, space, collection, a 16-byte digest of the key,
+the change kept, its stamp, bytes and when it lapses). `NewChange.kv` names the key (`SHA-256("teisync/v1/kv-key" ‖
+collection (4, BE) ‖ key)`, first 16 bytes) and the lapse time; a commit keeps the change with the highest stamp
+per key (`plan_kv`, the same on every backend) and deletes the others from `changes`, subtracting their bytes,
+except the head, which `kv_stale` (tenant, space, change, bytes) remembers until a change follows it. `kv_expire`
+drops lapsed keys' changes and stale ones below the head under the space's lock, the soonest first; prune drops index rows below the
+floor, and deleting a space empties it.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
@@ -2296,5 +2321,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
 | 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
 | 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
+| 2026-12-18 | §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`) | A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2) |
 | 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

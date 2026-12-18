@@ -16,6 +16,7 @@ fn families() -> BTreeSet<String> {
     let t = Duration::from_millis(3);
     m.snapshot_page(1);
     m.retention_pass(1, 1, false, t);
+    m.retention_kv_expired(1);
     m.connection_opened();
     m.connection_closed("test");
     m.frame("in", 1);

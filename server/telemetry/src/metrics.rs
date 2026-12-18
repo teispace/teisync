@@ -75,6 +75,7 @@ pub struct Metrics {
     snapshot_records: Counter,
     retention_pruned: Counter,
     retention_expired: Counter,
+    retention_expired_kv: Counter,
     retention_passes: Family<L1, Counter>,
     retention_pass_seconds: Histogram,
     notify_queued: Family<L2, Counter>,
@@ -150,6 +151,7 @@ impl Metrics {
             snapshot_records: Counter::default(),
             retention_pruned: Counter::default(),
             retention_expired: Counter::default(),
+            retention_expired_kv: Counter::default(),
             retention_passes: Family::default(),
             retention_pass_seconds: Histogram::new(exponential_buckets(0.01, 2.0, 16)),
             notify_queued: Family::default(),
@@ -240,6 +242,11 @@ impl Metrics {
             "retention_expired_records",
             "Records expired from Trash under their collection's retention_days",
             m.retention_expired.clone(),
+        );
+        r.register(
+            "retention_expired_kv_entries",
+            "Entries of kv collections with log = latest dropped from logs once their ttl_ms passed",
+            m.retention_expired_kv.clone(),
         );
         r.register("retention_passes", "Retention passes, by outcome", m.retention_passes.clone());
         r.register_with_unit(
@@ -337,6 +344,11 @@ impl Metrics {
         self.retention_expired.inc_by(expired);
         self.retention_passes.get_or_create(&[("outcome", outcome(ok))]).inc();
         self.retention_pass_seconds.observe(took.as_secs_f64());
+    }
+
+    /// A retention pass dropped `n` lapsed entries of kv collections that keep only their latest entries.
+    pub fn retention_kv_expired(&self, n: u64) {
+        self.retention_expired_kv.inc_by(n);
     }
 
     /// A connection completed its handshake.
