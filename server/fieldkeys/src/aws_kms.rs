@@ -82,13 +82,15 @@ impl AwsKms {
         json!({ "teisync-field-key": hex(&Sha256::digest(name.to_bytes())) })
     }
 
-    async fn call(&self, action: &str, body: &Json) -> Result<Json, CipherError> {
+    /// Sends `body` (wiped afterwards) and returns the answer's bytes (wiped when dropped). The HTTP client keeps a
+    /// copy of the body while it sends it, as any would.
+    async fn call(&self, action: &str, body: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, CipherError> {
         let credential = self.credentials.get_credential().await.map_err(|_| {
             // The cause may name what was tried, and with which keys.
             CipherError::Unavailable("AWS credentials aren't available".into())
         })?;
-        let body = Zeroizing::new(serde_json::to_vec(body).map_err(|_| CipherError::Refused("a request".into()))?);
-        let mut signed = HttpRequest::new(HttpRequestBody::from(body.to_vec()));
+        // Signed over the body's hash, so the signer needs no copy of it.
+        let mut signed = HttpRequest::new(HttpRequestBody::empty());
         *signed.method_mut() = reqwest::Method::POST;
         *signed.uri_mut() = self.url.parse().map_err(|_| CipherError::Refused("endpoint isn't a URL".into()))?;
         let headers = signed.headers_mut();
@@ -96,7 +98,7 @@ impl AwsKms {
         let target = format!("TrentService.{action}").parse();
         headers.insert("x-amz-target", target.map_err(|_| CipherError::Refused("a request".into()))?);
         AwsAuthorizer::new(&credential, "kms", &self.config.region)
-            .try_authorize(&mut signed, None)
+            .try_authorize(&mut signed, Some(&Sha256::digest(&*body)))
             .map_err(|_| CipherError::Refused("the AWS request couldn't be signed".into()))?;
 
         let down = |e: reqwest::Error| CipherError::Unavailable(format!("AWS KMS: {}", e.without_url()));
@@ -110,10 +112,11 @@ impl AwsKms {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let parsed = serde_json::from_slice::<Json>(&bytes).unwrap_or_default();
         if status.is_success() {
-            return Ok(parsed);
+            return Ok(bytes);
         }
+        // An error holds no key.
+        let parsed = serde_json::from_slice::<Json>(&bytes).unwrap_or_default();
         // `AccessDeniedException`, maybe behind a namespace and `#`. The message may name the key's account: left out.
         let kind = parsed["__type"].as_str().unwrap_or_default().rsplit('#').next().unwrap_or_default();
         let kind: String = kind.chars().filter(char::is_ascii_alphanumeric).take(64).collect();
@@ -128,10 +131,18 @@ impl AwsKms {
 
     async fn seal_key(&self, name: &FieldKeyName, key: &Secret32) -> Result<Vec<u8>, CipherError> {
         let plain = Zeroizing::new(STANDARD.encode(key.expose()));
-        let body = json!({
-            "KeyId": self.config.key_id, "Plaintext": plain.as_str(), "EncryptionContext": Self::context(name),
-        });
-        let answer = self.call("Encrypt", &body).await?;
+        let key_id = serde_json::to_string(&self.config.key_id).map_err(|_| CipherError::Refused("key_id".into()))?;
+        // By hand, into a buffer that is wiped: the key's base64 needs no escaping.
+        let body = Zeroizing::new(
+            format!(
+                r#"{{"KeyId":{key_id},"Plaintext":"{}","EncryptionContext":{}}}"#,
+                plain.as_str(),
+                Self::context(name)
+            )
+            .into_bytes(),
+        );
+        let answer = self.call("Encrypt", body).await?;
+        let answer = serde_json::from_slice::<Json>(&answer).unwrap_or_default();
         let sealed = answer["CiphertextBlob"].as_str().and_then(|b| STANDARD.decode(b).ok());
         sealed.ok_or_else(|| CipherError::Unavailable("AWS KMS sent no ciphertext".into()))
     }
@@ -141,13 +152,24 @@ impl AwsKms {
             "KeyId": self.config.key_id, "CiphertextBlob": STANDARD.encode(sealed),
             "EncryptionContext": Self::context(name),
         });
-        let answer = self.call("Decrypt", &body).await?;
-        let plain = answer["Plaintext"].as_str().and_then(|b| STANDARD.decode(b).ok()).map(Zeroizing::new);
+        let body = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| CipherError::Refused("a request".into()))?);
+        let answer = self.call("Decrypt", body).await?;
+        // Borrowed from the answer, which is wiped, rather than copied into a value that isn't.
+        let plain = serde_json::from_slice::<Opened<'_>>(&answer).ok().and_then(|o| STANDARD.decode(o.plaintext).ok());
+        let plain = plain.map(Zeroizing::new);
         plain
             .and_then(|p| <[u8; 32]>::try_from(p.as_slice()).ok())
             .map(Secret32::from_bytes)
             .ok_or_else(|| CipherError::Unavailable("AWS KMS sent no key".into()))
     }
+}
+
+/// A Decrypt answer, read in place.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Opened<'a> {
+    #[serde(borrow)]
+    plaintext: &'a str,
 }
 
 impl Sealer for AwsKms {
