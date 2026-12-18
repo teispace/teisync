@@ -6,18 +6,21 @@
 //!
 //! - [`KeyDir`]: a file per key in a directory of its own, sealed under a master key the operator holds.
 //! - [`OpenBao`]: a transit key per field key in OpenBao (or HashiCorp Vault), which wraps it.
+//! - [`KeyDir`] with [`AwsKms`]: the key directory's files sealed by an AWS KMS key instead of a master key.
 //!
 //! The sync database keeps only what a backend gives it to keep ([`NewKey::wrapped`]), useless without the backend,
 //! and which keys were destroyed. A backup of the key directory or the key service does hold keys: how long such
 //! backups are kept bounds how long destroyed data could still be recovered.
 
+mod aws_kms;
 mod dir;
 mod openbao;
 
 use std::future::Future;
 use std::pin::Pin;
 
-pub use dir::KeyDir;
+pub use aws_kms::{AwsKms, AwsKmsConfig};
+pub use dir::{KeyDir, MasterKey, Sealer};
 pub use openbao::{BaoToken, OpenBao, OpenBaoConfig};
 use teisync_crypto::keys::Secret as Secret32;
 use teisync_foundation::{ErrorKind, FieldKeyName};

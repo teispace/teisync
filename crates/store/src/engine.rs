@@ -37,7 +37,8 @@ const ENGINE_DDL: &[&str] = &[
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \
      status INTEGER NOT NULL, role INTEGER NOT NULL, parent BLOB) WITHOUT ROWID",
-    // Per space: the device's last device_seq, the cursor, and the highest server seq applied.
+    // Per space: the device's last device_seq and the highest server seq applied. `cursor` is unused (nothing ever
+    // set it; whether a space syncs in full comes from its grant, `Store::syncs_in_full`), kept so the layout stays.
     "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \
      cursor BLOB, applied_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
     // A bootstrap snapshot in progress (design §6.5): its seq and where the next page starts; and the records its

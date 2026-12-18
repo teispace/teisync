@@ -28,15 +28,17 @@ impl Store {
     /// Whether `space` syncs by rules on this device: its kind says so in the schema, and it isn't private. Known
     /// from the last handshake's grants.
     pub fn syncs_by_rules(&self, space: SpaceId) -> Result<bool, StoreError> {
-        let grant: Option<(String, i16)> = self
-            .conn
-            .row("SELECT kind, mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        Ok(grant.is_some_and(|(kind, mode)| {
-            SpaceMode::from_code(mode) != Some(SpaceMode::Private) && self.schema.sync_mode(&kind) == SyncMode::Rules
-        }))
+        Ok(sync_of(&self.conn, &self.schema, space)? == Some(SyncMode::Rules))
+    }
+
+    /// Whether this device syncs `space` in full, from its log (design §6.3): the last handshake granted it, and it
+    /// doesn't sync by rules (a private space never does). The engine follows the log of every such space, so a
+    /// record no subscription or window holds any more stays (unless its collection is restricted, §6.3.2): the
+    /// log has already moved past it and wouldn't bring it back. A space the account left, one read only through
+    /// windows (a server space it isn't a member of) and one that syncs by rules keep a record only while something
+    /// holds it.
+    pub fn syncs_in_full(&self, space: SpaceId) -> Result<bool, StoreError> {
+        syncs_in_full(&self.conn, &self.schema, space)
     }
 
     /// Whether this device holds its own acknowledged writes in `space` that only a subscription can keep: in a space
@@ -257,25 +259,50 @@ fn held_in(conn: &Connection, id: u64, space: SpaceId) -> Result<Vec<Key>, Store
     Ok(out)
 }
 
+/// How `space` syncs on this device, from the last handshake's grants: `None` when no grant lists it (never
+/// granted, or the account left it). A private space syncs in full whatever its kind says.
+fn sync_of(conn: &Connection, schema: &Schema, space: SpaceId) -> Result<Option<SyncMode>, StoreError> {
+    let grant: Option<(String, i16)> = conn
+        .row("SELECT kind, mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(grant.map(|(kind, mode)| {
+        if SpaceMode::from_code(mode) == Some(SpaceMode::Private) { SyncMode::Full } else { schema.sync_mode(&kind) }
+    }))
+}
+
+/// [`Store::syncs_in_full`], on a connection or transaction.
+pub(crate) fn syncs_in_full(conn: &Connection, schema: &Schema, space: SpaceId) -> Result<bool, StoreError> {
+    Ok(sync_of(conn, schema, space)?.is_some_and(|m| m != SyncMode::Rules))
+}
+
 /// Removes from the device each of `keys` that nothing keeps: no subscription holds it, no window lists it, its
-/// space isn't synced in full (or its collection is restricted, design §6.3.2: the log never carries it, so only
-/// subscriptions keep it), and no local change to it is waiting.
+/// space isn't synced in full ([`Store::syncs_in_full`]; or its collection is restricted, design §6.3.2: the log
+/// never carries it, so only subscriptions keep it), and no local change to it is waiting.
 pub(crate) fn drop_unheld(conn: &Connection, schema: &Schema, keys: Vec<Key>) -> Result<ChangeTags, StoreError> {
     let keys: BTreeSet<Key> = keys.into_iter().collect();
+    let mut full = std::collections::BTreeMap::new();
     let mut unheld = Vec::with_capacity(keys.len());
     for (space, coll, id) in keys {
         let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
-        let full_keeps = !schema.restricted(coll);
-        let kept: bool = conn.row(
+        let held: bool = conn.row(
             "SELECT EXISTS (SELECT 1 FROM _ts_held WHERE space = ?1 AND coll = ?2 AND id = ?3) \
-             OR EXISTS (SELECT 1 FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3) \
-             OR (?4 AND EXISTS (SELECT 1 FROM _ts_space WHERE space = ?1 AND cursor IS NOT NULL))",
-            params![s, coll.0, i, full_keeps],
+             OR EXISTS (SELECT 1 FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3)",
+            params![s, coll.0, i],
             |r| r.get(0),
         )?;
-        if !kept {
-            unheld.push((space, coll, id));
+        if held {
+            continue;
         }
+        if !schema.restricted(coll) {
+            let in_full = match full.entry(space) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => *e.insert(syncs_in_full(conn, schema, space)?),
+            };
+            if in_full {
+                continue;
+            }
+        }
+        unheld.push((space, coll, id));
     }
     drop_unless_pending(conn, schema, unheld)
 }

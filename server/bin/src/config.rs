@@ -184,6 +184,19 @@ pub(crate) enum FieldKeysConfig {
         #[serde(default = "default_bao_timeout")]
         timeout_secs: u64,
     },
+    /// A key directory whose files an AWS KMS key seals, instead of a master key. Credentials come from the `AWS_*`
+    /// variables or the machine's role.
+    #[serde(rename = "aws_kms")]
+    AwsKms {
+        dir: PathBuf,
+        /// The key's ARN, id or alias (`alias/teisync-fields`): a symmetric encryption key.
+        key_id: String,
+        region: String,
+        /// A VPC endpoint, or another address for KMS; the region's public one when absent.
+        endpoint: Option<String>,
+        #[serde(default = "default_bao_timeout")]
+        timeout_secs: u64,
+    },
 }
 
 fn default_bao_mount() -> String {
@@ -205,6 +218,12 @@ impl std::fmt::Debug for FieldKeysConfig {
             Self::OpenBao { address, mount, .. } => {
                 f.debug_struct("OpenBao").field("address", address).field("mount", mount).finish_non_exhaustive()
             }
+            Self::AwsKms { dir, key_id, region, .. } => f
+                .debug_struct("AwsKms")
+                .field("dir", dir)
+                .field("key_id", key_id)
+                .field("region", region)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -215,6 +234,7 @@ impl FieldKeysConfig {
         match self {
             Self::Local { .. } => "local",
             Self::OpenBao { .. } => "openbao",
+            Self::AwsKms { .. } => "aws_kms",
         }
     }
 
@@ -254,6 +274,21 @@ impl FieldKeysConfig {
                     timeout: Duration::from_secs(*timeout_secs),
                 };
                 Ok(std::sync::Arc::new(OpenBao::new(config).map_err(|e| bad(e.to_string()))?))
+            }
+            Self::AwsKms { dir, key_id, region, endpoint, timeout_secs } => {
+                use teisync_fieldkeys::{AwsKms, AwsKmsConfig, KeyDir};
+                if !(1..=300).contains(timeout_secs) {
+                    return Err(bad("timeout_secs: 1 to 300".into()));
+                }
+                let config = AwsKmsConfig {
+                    key_id: key_id.clone(),
+                    region: region.clone(),
+                    endpoint: endpoint.clone(),
+                    timeout: Duration::from_secs(*timeout_secs),
+                };
+                let kms = std::sync::Arc::new(AwsKms::from_env(config).map_err(|e| bad(e.to_string()))?);
+                let keys = if set_up { KeyDir::set_up_sealed_by(dir, kms) } else { KeyDir::open_sealed_by(dir, kms) };
+                Ok(std::sync::Arc::new(keys.map_err(|e| bad(e.to_string()))?))
             }
         }
     }
@@ -1479,6 +1514,7 @@ mod tests {
             ("franking", keys::<FrankingConfig>("")),
             ("field_keys", keys::<FieldKeysConfig>("store = \"local\"\n")),
             ("field_keys", keys::<FieldKeysConfig>("store = \"openbao\"\n")),
+            ("field_keys", keys::<FieldKeysConfig>("store = \"aws_kms\"\n")),
             ("events", keys::<EventsConfig>("")),
             ("events.feeds", keys::<FeedConfig>("")),
             ("tls", keys::<Tls>("")),

@@ -218,6 +218,14 @@ listen = "0.0.0.0:9464"
 # namespace = "apps"                    # only when the engine is in one
 # token_file = "/run/openbao/token"     # kept current by an agent; or TEISYNC_OPENBAO_TOKEN
 # timeout_secs = 10                     # per request (1 to 300)
+# Or a key directory whose files an AWS KMS key seals instead of master_key (credentials: AWS_* or the machine's
+# role, with kms:Encrypt and kms:Decrypt on the key). The directory still holds what a destroy removes.
+# store = "aws_kms"
+# dir = "/var/lib/teisync/field-keys"
+# key_id = "alias/teisync-fields"       # a symmetric encryption key: ARN, id or alias
+# region = "eu-west-1"
+# endpoint = "https://vpce-….kms.eu-west-1.vpce.amazonaws.com"   # only for a VPC endpoint
+# timeout_secs = 10
 
 [files]
 # Where file bytes live. "fs": a directory this server serves through signed URLs (one node).

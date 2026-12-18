@@ -3827,9 +3827,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "object_store",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "teisync-crypto",
  "teisync-foundation",
  "thiserror",

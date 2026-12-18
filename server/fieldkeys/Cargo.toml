@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+object_store = { workspace = true, features = ["aws"] }
+sha2.workspace = true
 base64.workspace = true
 reqwest = { workspace = true, features = ["rustls", "json"] }
 serde.workspace = true
@@ -19,6 +21,8 @@ tokio = { workspace = true, features = ["rt", "fs"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+serde_json.workspace = true
 axum = { workspace = true, features = ["json", "http1", "tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 uuid.workspace = true
