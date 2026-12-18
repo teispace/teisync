@@ -504,3 +504,91 @@ async fn an_account_starts_fresh_on_its_sign_in_and_members_only_hear_of_it() {
     let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
     assert_eq!((m.role, m.state), (ROLE_WRITER, MemberState::Active));
 }
+
+/// A private space goes under a parent, and follows it, only on entries the parent's own log backs, and only with the
+/// key the parent's members need.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: attach, join, follow, detach
+async fn a_private_space_follows_its_parent() {
+    let path = std::env::temp_dir().join(format!("teisync-keys-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock));
+    let tenant = TenantId::new_random();
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let (mut who, mut stores, mut rings) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let w = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+        let mut s = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+        rings.push(StoreKeyring::open(&mut s, w.keys.clone()).unwrap());
+        stores.push(s);
+        who.push(w);
+    }
+    let [family, bike, other] = [1, 2, 3].map(SpaceId::new_v7);
+    let mut seqs = std::collections::HashMap::new();
+    // Posts as `i` and, when the server takes it, has every ring of `to` read it.
+    macro_rules! post {
+        ($i:expr, $space:expr, $events:expr, $to:expr) => {{
+            let events: Vec<Vec<u8>> = $events;
+            let posted = server.post_keys(tenant, who[$i].account, $space, events.clone()).await.unwrap();
+            let at = seqs.entry($space).or_insert(0);
+            for e in &events {
+                *at += 1;
+                for r in $to {
+                    rings[r].receive(&mut stores[r], $space, Seq(*at), e).unwrap();
+                }
+            }
+            posted
+        }};
+    }
+    for (owner, space) in [(0, family), (0, bike), (1, other)] {
+        server.create_private_space(tenant, who[owner].account, space, "notes").await.unwrap();
+        post!(owner, space, rings[owner].create_events(space, 1).unwrap(), [0, 1, 2]);
+    }
+    let add = |ring: &StoreKeyring, w: &Who, role| ring.add_events(family, &AccountCard::new(&w.keys).unwrap(), role);
+    post!(0, family, add(&rings[0], &who[1], 3).unwrap(), [0, 1, 2]);
+
+    // Ben reads the family and may not write there, so he can't put his space under it.
+    let attach = rings[1].attach_events(other, family).unwrap();
+    assert_eq!(refused(server.post_keys(tenant, who[1].account, other, attach).await), ErrorKind::Forbidden);
+    let attach = rings[0].attach_events(bike, family).unwrap();
+    let alone = vec![attach[0].clone()];
+    assert_eq!(refused(server.post_keys(tenant, who[0].account, bike, alone).await), ErrorKind::Invalid, "no key");
+    let posted = post!(0, bike, attach, [0, 1]);
+    assert_eq!(posted.moved, Some(None));
+    assert_eq!(server.store().space(tenant, bike).await.unwrap().unwrap().parent, Some(family));
+    assert_eq!(
+        server.store().membership(tenant, bike, who[1].account).await.unwrap().map(|m| (m.role, m.state)),
+        Some((3, MemberState::Active))
+    );
+    assert!(seqs_for(&posted, who[1].account).len() > 1, "ben's devices hear of it at once");
+    assert_eq!(seqs_for(&posted, who[2].account), []);
+    let left =
+        server.delete_private_space(tenant, who[0].account, family, rings[0].delete_event(family).unwrap()).await;
+    assert_eq!(refused(left), ErrorKind::Conflict, "a family with bikes stays");
+
+    // The family starts an epoch: an entry from before it is stale, one by a stranger is refused, Ben's is taken.
+    post!(0, family, add(&rings[0], &who[2], 2).unwrap(), [0, 1, 2]);
+    let gone = who[2].keys.identity_public();
+    post!(0, family, rings[0].remove_events(family, gone).unwrap(), [0, 1]);
+    let log = rings[1].log(bike).unwrap();
+    for (i, parent_epoch, want) in [(1, 0, ErrorKind::Conflict), (2, 1, ErrorKind::Forbidden)] {
+        let entry = log.sign(&who[i].keys, Action::Follow { epoch: 1, parent_epoch }).unwrap();
+        let entry = vec![KeyPayload::Member(entry).to_bytes().unwrap()];
+        assert_eq!(refused(server.post_keys(tenant, who[i].account, bike, entry).await), want);
+    }
+    let follow = rings[1].rotate_events(bike).unwrap().unwrap();
+    assert_eq!(
+        refused(server.post_keys(tenant, who[1].account, bike, vec![follow[0].clone()]).await),
+        ErrorKind::Invalid
+    );
+    post!(1, bike, follow, [0, 1]);
+    assert_eq!(rings[0].current(bike).unwrap().secret(), rings[1].current(bike).unwrap().secret());
+
+    // Out of the family: Ben hears why, and is out.
+    let posted = post!(0, bike, rings[0].detach_events(bike).unwrap(), [0, 1]);
+    assert_eq!(posted.moved, Some(Some(family)));
+    assert_ne!(seqs_for(&posted, who[1].account), []);
+    assert!(server.store().membership(tenant, bike, who[1].account).await.unwrap().is_none());
+    assert!(rings[1].current(bike).is_none() && rings[0].current(bike).is_some());
+}

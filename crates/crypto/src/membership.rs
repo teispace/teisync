@@ -19,10 +19,19 @@
 //! role, loses the ML-KEM binding of its old box, and, as a member, starts the next epoch, which the old root key
 //! never gets. Members see the change in the log ([`Log::identity_changes`]).
 //!
+//! **Parents.** An admin puts the space under a parent space with an `Attach` entry: the parent's members are then
+//! members here too (the log doesn't list them), and each epoch key is also wrapped once under the parent's epoch
+//! key ([`crate::child::ChildWrap`]). From then on epochs start with `Follow`, which names the parent's epoch the new
+//! key goes under. A member the space has through its parent may author one, so this log alone can't say whether its
+//! author was allowed: whoever holds the parent's log checks that ([`Log::starter`]), and nobody seals with an epoch
+//! whose key didn't arrive. Such a member isn't known to members that aren't in the parent, so its key goes to them
+//! only from an admin (`HandOut`). `Detach` takes the space out again, and waits for a rotation as a `Leave` does:
+//! the parent's members hold the current key.
+//!
 //! **Deleting.** An admin closes the log with a `Delete` entry: nothing applies after it. The server erases the
 //! space when it takes one; members that see it know the delete was an admin's, not the server's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use teisync_foundation::SpaceId;
@@ -116,6 +125,42 @@ pub enum Action {
         /// The new identity's box key.
         boxk: BoxPublic,
     },
+    /// An admin puts the space under a parent space, whose members become members here. The space's epoch keys follow,
+    /// wrapped under the parent's epoch `parent_epoch`.
+    Attach {
+        /// The parent.
+        parent: SpaceId,
+        /// The parent's epoch when it was attached.
+        parent_epoch: u32,
+    },
+    /// An admin takes the space out of its parent; only its own members are left. A new epoch follows.
+    Detach,
+    /// Starts a new epoch of a space that has a parent, wrapped under the parent's epoch `parent_epoch`: after the
+    /// parent started a new epoch, or whenever a space without one would `Rotate`.
+    Follow {
+        /// The new epoch number.
+        epoch: u32,
+        /// The parent's epoch its key is wrapped under.
+        parent_epoch: u32,
+    },
+    /// An admin gives the space's own members the keys of every epoch up to `epoch` that a member of the parent
+    /// started: those members can't check such a member, so they take these keys only from an admin.
+    HandOut {
+        /// The newest epoch handed out.
+        epoch: u32,
+    },
+}
+
+/// Who started an epoch, and under which epoch of which parent ([`Log::starter`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Starter {
+    /// The account that signed the entry.
+    pub author: SignPublic,
+    /// Whether it was a member of the space itself then. If not, it may only have acted as a member of the parent,
+    /// which the parent's log says.
+    pub own: bool,
+    /// The parent and its epoch, when the space had one.
+    pub parent: Option<(SpaceId, u32)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -192,6 +237,14 @@ pub struct Log {
     held: BTreeMap<([u8; 32], u16), u32>,
     /// Where `Repin` moved each identity.
     moved: BTreeMap<[u8; 32], SignPublic>,
+    /// The parent space now.
+    parent: Option<SpaceId>,
+    /// Each parent epoch the space was under, oldest first: the space's epoch at the time, the parent and its epoch.
+    under: Vec<(u32, SpaceId, u32)>,
+    /// Who started each epoch while the space had a parent.
+    starters: BTreeMap<u32, Starter>,
+    /// Epochs a member of the parent started and no admin handed out to the space's own members yet.
+    owed: BTreeSet<u32>,
 }
 
 impl Log {
@@ -261,6 +314,9 @@ impl Log {
         } else if matches!(b.action, Action::Rotate { .. }) {
             // After a leave or a removal any remaining member may start the next epoch.
             author_is_admin || after_own_box || self.pending && author_is_member
+        } else if matches!(b.action, Action::Follow { .. }) {
+            // A member of the parent may start one too, and only the parent's log says who is ([`Log::starter`]).
+            true
         } else if matches!(b.action, Action::Leave) {
             author_is_member
         } else {
@@ -282,6 +338,7 @@ impl Log {
     }
 
     /// Checks and applies the next entry. A refused entry changes nothing.
+    #[allow(clippy::too_many_lines)] // one arm per action
     pub fn apply(&mut self, e: Entry) -> Result<(), CryptoError> {
         let b = &e.body;
         if Some(b.space) != self.space || b.index != self.entries.len() as u64 {
@@ -306,6 +363,7 @@ impl Log {
         if !self.keeps_an_admin(b) {
             return Err(CryptoError::Chain("a space needs an admin"));
         }
+        self.check_parent(&b.action)?;
         match &b.action {
             Action::Add { account, boxk, role } => {
                 self.invited.remove(&account.0);
@@ -328,6 +386,8 @@ impl Log {
             Action::SetRole { account, role } => {
                 let m = self.members.get_mut(&account.0).ok_or(CryptoError::Chain("not a member"))?;
                 m.role = *role;
+                // As for a moved box: the author may not be able to start the epoch a demotion needs.
+                self.pending |= self.parent.is_some();
             }
             Action::Remove { account } => {
                 // A member, or an invitation an admin takes back.
@@ -354,7 +414,12 @@ impl Log {
                 self.pending = false;
             }
             Action::SetBox { boxk } => {
-                if let Some(m) = self.members.get_mut(&b.author.0).or_else(|| self.invited.get_mut(&b.author.0)) {
+                if let Some(m) = self.members.get_mut(&b.author.0) {
+                    m.boxk = *boxk;
+                    // The author may be unable to start the next epoch itself (it isn't in the parent): another
+                    // member does, as after a leave.
+                    self.pending |= self.parent.is_some();
+                } else if let Some(m) = self.invited.get_mut(&b.author.0) {
                     m.boxk = *boxk;
                 }
             }
@@ -369,10 +434,13 @@ impl Log {
                 self.pq.insert(account.0, (*boxk, pq.clone()));
             }
             Action::Repin { chain, boxk } => self.repin(b.author, chain, *boxk)?,
+            a @ (Action::Attach { .. } | Action::Detach | Action::Follow { .. } | Action::HandOut { .. }) => {
+                self.apply_parent(b.author, a);
+            }
         }
         // What each member holds from here on: a new epoch for everyone, or one member's new role or place.
         match &b.action {
-            Action::Rotate { .. } => {
+            Action::Rotate { .. } | Action::Follow { .. } => {
                 let members: Vec<_> = self.members.iter().map(|(k, m)| (*k, m.role)).collect();
                 for (k, role) in members {
                     self.note_held(k, role);
@@ -384,6 +452,56 @@ impl Log {
         }
         self.entries.push(e);
         Ok(())
+    }
+
+    /// Applies an action about the space's parent ([`Log::check_parent`] took it).
+    fn apply_parent(&mut self, author: SignPublic, action: &Action) {
+        match action {
+            Action::Attach { parent, parent_epoch } => {
+                self.parent = Some(*parent);
+                self.under.push((self.epoch, *parent, *parent_epoch));
+            }
+            Action::Detach => {
+                self.parent = None;
+                self.pending = true;
+            }
+            Action::Follow { epoch, parent_epoch } => {
+                let own = self.members.contains_key(&author.0);
+                let parent = self.parent.map(|p| (p, *parent_epoch));
+                self.epoch = *epoch;
+                self.under.extend(parent.map(|(p, e)| (*epoch, p, e)));
+                self.starters.insert(*epoch, Starter { author, own, parent });
+                if own {
+                    self.rotators.insert(*epoch, author);
+                } else {
+                    self.owed.insert(*epoch);
+                }
+                self.pending = false;
+            }
+            Action::HandOut { epoch } => self.owed.retain(|e| e > epoch),
+            _ => {}
+        }
+    }
+
+    /// What an action needs of the space's parent.
+    fn check_parent(&self, action: &Action) -> Result<(), CryptoError> {
+        let refuse = |why| Err(CryptoError::Chain(why));
+        let newest = self.under.last().map_or(0, |(_, _, e)| *e);
+        match (action, self.parent) {
+            (Action::Attach { .. }, Some(_)) => refuse("the space has a parent already"),
+            (Action::Attach { parent, .. }, None) if Some(*parent) == self.space => {
+                refuse("a space can't be its own parent")
+            }
+            (Action::Attach { .. }, None) if self.pending => refuse("a new epoch is due first"),
+            (Action::Detach | Action::Follow { .. }, None) => refuse("the space has no parent"),
+            (Action::Rotate { .. }, Some(_)) => refuse("a space with a parent starts epochs under the parent's"),
+            (Action::Follow { epoch, .. }, _) if *epoch <= self.epoch => refuse("epoch must increase"),
+            (Action::Follow { parent_epoch, .. }, _) if *parent_epoch < newest => {
+                refuse("the space is under a later epoch of its parent already")
+            }
+            (Action::HandOut { epoch }, _) if *epoch > self.epoch => refuse("no such epoch yet"),
+            _ => Ok(()),
+        }
     }
 
     fn note_member(&mut self, account: [u8; 32]) {
@@ -479,6 +597,41 @@ impl Log {
             }
         }
         false
+    }
+
+    /// The parent space now, if any.
+    pub fn parent(&self) -> Option<SpaceId> {
+        self.parent
+    }
+
+    /// The epoch of the parent that the space's current epoch is under (`None` without a parent).
+    pub fn parent_epoch(&self) -> Option<u32> {
+        self.parent.and_then(|_| self.under.last()).map(|(_, _, e)| *e)
+    }
+
+    /// Whether the keys of `epoch` were ever to be wrapped under epoch `parent_epoch` of `parent`: an `Attach` there
+    /// covers every epoch so far, a `Follow` the one it starts.
+    pub fn was_under(&self, epoch: u32, parent: SpaceId, parent_epoch: u32) -> bool {
+        self.under.iter().any(|(e, p, pe)| {
+            (*p, *pe) == (parent, parent_epoch) && if self.starters.contains_key(e) { *e == epoch } else { *e >= epoch }
+        })
+    }
+
+    /// The parents the space had in `epoch` or later, each with the epoch it was in: the ones whose members may have
+    /// sealed with the key of `epoch`.
+    pub fn parents_since(&self, epoch: u32) -> impl Iterator<Item = (SpaceId, u32)> + '_ {
+        self.under.iter().filter(move |(e, _, _)| *e >= epoch).map(|(_, p, pe)| (*p, *pe))
+    }
+
+    /// Who started `epoch` with a `Follow` (`None` for an epoch the space had no parent in).
+    pub fn starter(&self, epoch: u32) -> Option<Starter> {
+        self.starters.get(&epoch).copied()
+    }
+
+    /// The epochs a member of the parent started whose keys no admin handed to the space's own members yet
+    /// (`HandOut`), oldest first.
+    pub fn owed(&self) -> impl Iterator<Item = u32> + '_ {
+        self.owed.iter().copied()
     }
 
     /// Who started `epoch` with a `Rotate` (`None` for epoch 0, or an epoch the log hasn't reached).
@@ -967,5 +1120,59 @@ mod tests {
         let replayed = Log::replay(space, log.entries().to_vec()).unwrap();
         assert_eq!(replayed.identity_changes(), log.identity_changes());
         assert_eq!(replayed.members().count(), 3);
+    }
+
+    #[test]
+    fn a_space_under_a_parent_starts_epochs_under_the_parents() {
+        let (space, family) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let [alice, shop, bob] = [(); 3].map(|()| AccountKeys::generate().unwrap());
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let step = |log: &mut Log, who: &AccountKeys, a: Action| log.apply(log.sign(who, a).unwrap());
+        let add = Action::Add { account: shop.identity_public(), boxk: shop.box_public(), role: 2 };
+        step(&mut log, &alice, add).unwrap();
+
+        // Only an admin attaches, once, and not to itself. Nothing about a parent is taken without one.
+        let attach = |parent, parent_epoch| Action::Attach { parent, parent_epoch };
+        let follow = |epoch, parent_epoch| Action::Follow { epoch, parent_epoch };
+        assert!(step(&mut log, &shop, attach(family, 4)).is_err());
+        assert!(step(&mut log, &alice, attach(space, 4)).is_err());
+        assert!(step(&mut log, &alice, follow(1, 4)).is_err() && step(&mut log, &alice, Action::Detach).is_err());
+        step(&mut log, &alice, attach(family, 4)).unwrap();
+        assert!(step(&mut log, &alice, attach(SpaceId::new_v7(3), 1)).is_err());
+        assert_eq!((log.parent(), log.parent_epoch()), (Some(family), Some(4)));
+        assert!(log.was_under(0, family, 4) && !log.was_under(1, family, 4) && !log.was_under(0, family, 5));
+
+        // Epochs go under the parent's now, never back to an earlier one. Bob isn't in this log: it can't tell
+        // whether he was in the family, so it says who he is and owes the shop the key.
+        assert!(step(&mut log, &alice, Action::Rotate { epoch: 1 }).is_err());
+        assert!(step(&mut log, &bob, follow(1, 3)).is_err() && step(&mut log, &bob, follow(0, 5)).is_err());
+        step(&mut log, &bob, follow(1, 5)).unwrap();
+        let b = bob.identity_public();
+        assert_eq!(log.starter(1), Some(Starter { author: b, own: false, parent: Some((family, 5)) }));
+        assert_eq!((log.epoch(), log.rotator(1), log.may_wrap(&b, 1)), (1, None, false));
+        assert_eq!(log.owed().collect::<Vec<_>>(), [1]);
+        assert!(log.was_under(1, family, 5) && !log.was_under(0, family, 5));
+        assert_eq!(log.parents_since(0).collect::<Vec<_>>(), [(family, 4), (family, 5)]);
+        assert_eq!(log.parents_since(1).collect::<Vec<_>>(), [(family, 5)]);
+        // An admin hands it out.
+        assert!(step(&mut log, &shop, Action::HandOut { epoch: 1 }).is_err());
+        assert!(step(&mut log, &alice, Action::HandOut { epoch: 2 }).is_err());
+        step(&mut log, &alice, Action::HandOut { epoch: 1 }).unwrap();
+        assert_eq!(log.owed().count(), 0);
+
+        // A moved box or a new role waits for an epoch that someone under the parent can start.
+        step(&mut log, &shop, Action::SetBox { boxk: BoxPublic([7; 32]) }).unwrap();
+        assert!(log.pending_rotation());
+        step(&mut log, &alice, follow(2, 5)).unwrap();
+        assert!(!log.pending_rotation() && log.may_wrap(&alice.identity_public(), 2) && log.owed().count() == 0);
+
+        // Out of the parent: a new epoch is due, an ordinary one, and only then another parent.
+        step(&mut log, &alice, Action::Detach).unwrap();
+        assert!(log.pending_rotation() && log.parent().is_none() && log.parent_epoch().is_none());
+        assert!(step(&mut log, &alice, attach(family, 6)).is_err());
+        assert!(step(&mut log, &bob, Action::Rotate { epoch: 3 }).is_err(), "the parent's members are out");
+        step(&mut log, &shop, Action::Rotate { epoch: 3 }).unwrap();
+        assert!(!log.was_under(3, family, 5) && log.parents_since(3).count() == 0);
+        assert_eq!(Log::replay(space, log.entries().to_vec()).unwrap().under, log.under);
     }
 }

@@ -1378,6 +1378,7 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
         ],
         members: vec![Member { account: bob, role: 2, state: MemberState::Active }],
         outbox: vec![],
+        ..KeyBatch::default()
     };
     assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended(vec![Seq(1), Seq(2), Seq(3), Seq(4)]));
     assert_eq!(store.membership(t, s, bob).await.unwrap().map(|m| m.role), Some(2));
@@ -1387,6 +1388,7 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
         events: vec![key_event(Device, None, None, bob, 5), key_event(M, Some(1), None, alice, 6)],
         members: vec![Member { account: carol, role: 2, state: MemberState::Active }],
         outbox: vec![],
+        ..KeyBatch::default()
     };
     assert_eq!(store.key_append(t, s, clash).await.unwrap(), KeyAppend::IndexTaken);
     assert_eq!(store.membership(t, s, carol).await.unwrap(), None);
@@ -1656,12 +1658,14 @@ pub async fn outbox_events_commit_with_writes<S: SyncStore>(store: &S) {
         events: vec![key_event(KeyEventKind::Member, Some(0), None, alice, 1)],
         members: vec![Member { account: alice, role: 1, state: MemberState::Active }],
         outbox: vec![ev(&f, None, 7)],
+        ..KeyBatch::default()
     };
     store.key_append(t, s, batch).await.unwrap();
     let clash = KeyBatch {
         events: vec![key_event(KeyEventKind::Member, Some(0), None, alice, 2)],
         members: vec![],
         outbox: vec![ev(&f, None, 8)],
+        ..KeyBatch::default()
     };
     assert_eq!(store.key_append(t, s, clash).await.unwrap(), KeyAppend::IndexTaken);
     let keyed = pending(store, &f).await;
@@ -1969,6 +1973,18 @@ pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
     store.update_space(t, bike, detach).await.unwrap();
     assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
     assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+    store.update_space(t, bike, attach(other.id)).await.unwrap();
+
+    // A key log's entry moves the space in the transaction that stores it, under the same rules.
+    let event = |i| key_event(KeyEventKind::Member, Some(i), None, dee, 0);
+    let moved = |i, parent| KeyBatch { events: vec![event(i)], parent, ..KeyBatch::default() };
+    store.key_append(t, bike, moved(0, ParentUpdate::Attach(family))).await.unwrap();
+    assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 1, active)));
+    let e = store.key_append(t, bike, moved(1, ParentUpdate::Attach(nowhere))).await.unwrap_err();
+    assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+    assert_eq!(store.key_head(t, bike).await.unwrap(), Seq(1), "and nothing is stored when it can't");
+    store.key_append(t, bike, moved(1, ParentUpdate::Detach)).await.unwrap();
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
     store.update_space(t, bike, attach(other.id)).await.unwrap();
 
     // A deleted parent leaves its children, with their own members only.

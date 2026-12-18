@@ -2089,6 +2089,7 @@ impl SyncStore for MyStore {
             #[allow(clippy::cast_sign_loss)]
             seqs.push(Seq(seq as u64));
         }
+        set_parent(&mut tx, t, s, batch.parent).await?;
         upsert_members(&mut tx, t, s, &batch.members).await?;
         insert_events(&mut tx, t, s, &batch.outbox, |_| space_head).await?;
         tx.commit().await.my()?;
