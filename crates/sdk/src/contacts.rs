@@ -289,6 +289,9 @@ impl crate::private::Keys {
     }
 
     pub(crate) async fn save_recovery_contacts(&self, cards: &[AccountCard], threshold: u8) -> Result<(), Error> {
+        // The server keeps contacts signed by the account's pinned identity, which this device's registration pins,
+        // as `save_recovery` does.
+        self.ensure_registered().await?;
         let set = ContactSet::seal(self.ring.account(), cards, threshold, self.now_ms()).map_err(crypto)?;
         let api = self.contacts_api();
         let body = json!({ "contacts": hex(&set.to_bytes().map_err(crypto)?) });
