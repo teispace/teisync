@@ -2239,7 +2239,9 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - declared plaintext fields for Live Activities (opt-in, coarse);
     - dead-man alerts the server fires when a phone stops reporting: scheduled notifications (`/v1/scheduled/{name}`)
       that fire at a set time or after a silence the app's heartbeats (extends) keep restarting, stored so they
-      survive restarts, and fired by moving them into `notify_jobs` in one transaction;
+      survive restarts, and fired by moving them into `notify_jobs` in one transaction; the SDK
+      (`Client::schedule_notify`, `extend_scheduled`, `cancel_scheduled`, `scheduled`; C ABI 260 to 263) seals the
+      payload for the members of a private space before it leaves the device;
     - delivery and acknowledgement receipts.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
@@ -2353,4 +2355,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
 | 2026-12-18 | §6.3.1: a space syncs in full on a device when the last handshake granted it and it doesn't sync by rules (`Store::syncs_in_full`); released and window records stay there, and a restricted collection's window records go after the TTL like its released ones. `Store::cursor` and `Store::set_cursor` are gone (`_ts_space.cursor` stays, unused) | Nothing ever set the cursor these checks read, so devices dropped records from spaces they sync in full, and the log never brought them back (#301) |
 | 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
+| 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

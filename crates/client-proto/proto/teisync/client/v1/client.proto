@@ -264,6 +264,16 @@ enum Method {
   // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
   // network and OpenRequest.api_url.
   METHOD_ASK_TO_JOIN = 232;
+  // ScheduleNotifyRequest -> ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+  // (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+  // switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+  METHOD_SCHEDULE_NOTIFY = 260;
+  // ExtendScheduledRequest -> ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+  METHOD_EXTEND_SCHEDULED = 261;
+  // CancelScheduledRequest -> CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+  METHOD_CANCEL_SCHEDULED = 262;
+  // ScheduledRequest -> ScheduledReply. The account's armed scheduled notifications. Needs the network.
+  METHOD_SCHEDULED = 263;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2420,4 +2430,107 @@ message WatchersRequest {
 message WatchersReply {
   // Absent before the first answer.
   optional uint32 watchers = 1;
+}
+
+// How urgent a notification is; the server maps it to each platform's priority and interruption level.
+enum NotifyClass {
+  // An ordinary notification.
+  NOTIFY_CLASS_UNSPECIFIED = 0;
+  // Breaks through Focus and silent mode where the app is allowed to (SOS, crash alerts).
+  NOTIFY_CLASS_CRITICAL = 1;
+  // Shown at once, through Focus where the user allows it (arrivals, check-ins).
+  NOTIFY_CLASS_TIME_SENSITIVE = 2;
+  // An ordinary notification.
+  NOTIFY_CLASS_NORMAL = 3;
+  // A silent wake-up for the app to sync; it may carry nothing.
+  NOTIFY_CLASS_BACKGROUND = 4;
+}
+
+// Arms, or re-arms, the account's scheduled notification `name` for the members of `space`. Arming the same name
+// again replaces it. Give exactly one of `fire_at_ms` and `silence_ms`. Fails with NOT_FOUND while this device holds
+// no key for a private space (or doesn't know the space yet), FORBIDDEN when the account or a recipient isn't an
+// active member, CONFLICT past 16 armed per account, UNSUPPORTED when the server sends no notifications, INVALID for
+// a bad name or notification.
+message ScheduleNotifyRequest {
+  // The timer's name: 1 to 64 letters, digits, `-`, `_` or `.`, unique per account.
+  string name = 1;
+  // The space (16 bytes).
+  bytes space = 2;
+  // The recipients' account ids (16 bytes each, at most 1000); empty for every member but this account.
+  repeated bytes to = 3;
+  // How urgent.
+  NotifyClass notify_class = 4;
+  // Replaces earlier notifications with the same key on the device (1 to 64 bytes; empty: none).
+  string collapse_key = 5;
+  // What the recipients' app opens (empty: none). Sealed on this device in a private space, with `purpose` and
+  // `context`, as METHOD_SEAL_FOR_SPACE seals; sent as given in any other space. At most 1,924 bytes.
+  bytes payload = 6;
+  // The seal's purpose, needed for a payload in a private space.
+  SealPurpose purpose = 7;
+  // What the payload is about, bound into the seal (at most 1024 bytes).
+  bytes context = 8;
+  // Plaintext fields the push itself shows (a Live Activity's state): text, numbers or booleans, at most 512 bytes
+  // as JSON. The server and the push service read them.
+  map<string, teisync.sync.v1.ValueMsg> disclosed = 9;
+  // Fires at this time (Unix milliseconds, at most 30 days ahead); 0 to fire after `silence_ms` instead.
+  uint64 fire_at_ms = 10;
+  // Fires once the account's devices have been silent this long (5 seconds to 7 days): arming and every
+  // METHOD_EXTEND_SCHEDULED make it due that long from then. 0 to fire at `fire_at_ms` instead.
+  uint64 silence_ms = 11;
+}
+
+// Armed.
+message ScheduleNotifyReply {
+  // When it is due (Unix milliseconds, the server's clock).
+  uint64 due_ms = 1;
+}
+
+// The heartbeat of the account's scheduled notification `name`: a silence timer becomes due its silence from now,
+// or either kind moves to `fire_at_ms`. Fails with NOT_FOUND once it fired or was cancelled.
+message ExtendScheduledRequest {
+  // The timer's name.
+  string name = 1;
+  // When it fires now (Unix milliseconds); 0 for a silence timer's silence from now. A set time needs one.
+  uint64 fire_at_ms = 2;
+}
+
+// Extended.
+message ExtendScheduledReply {
+  // When it is due (Unix milliseconds, the server's clock).
+  uint64 due_ms = 1;
+}
+
+// Cancels the account's scheduled notification `name`.
+message CancelScheduledRequest {
+  // The timer's name.
+  string name = 1;
+}
+
+// Cancelled, or already gone.
+message CancelScheduledReply {
+  // Whether it was still armed (false: it already fired, or was cancelled).
+  bool cancelled = 1;
+}
+
+// The account's armed scheduled notifications, whichever of its devices armed them.
+message ScheduledRequest {}
+
+// The armed scheduled notifications, without what they send.
+message ScheduledReply {
+  // The timers.
+  repeated ScheduledNotify scheduled = 1;
+}
+
+// One armed scheduled notification.
+message ScheduledNotify {
+  // Its name.
+  string name = 1;
+  // The space whose members it notifies (16 bytes).
+  bytes space = 2;
+  // When it fires next (Unix milliseconds, the server's clock).
+  uint64 due_ms = 3;
+  // The silence that fires it, in milliseconds; 0 for a set time.
+  uint64 silence_ms = 4;
+  // When it was first armed (Unix milliseconds).
+  uint64 created_ms = 5;
 }
