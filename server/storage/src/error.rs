@@ -18,6 +18,13 @@ pub enum StoreError {
     /// meanwhile. Nothing was written.
     #[error("a membership changed meanwhile")]
     MemberChanged,
+    /// A membership feed's event isn't the next of its stream: `expected` is the next one. One below it was applied
+    /// before.
+    #[error("the feed expects event {expected}")]
+    FeedOrder {
+        /// The next event's number.
+        expected: u64,
+    },
     /// The space doesn't accept writes in its current status.
     #[error("space is {0:?}")]
     NotWritable(SpaceStatus),
@@ -69,7 +76,9 @@ impl StoreError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::SpaceNotFound => ErrorKind::NotFound,
-            Self::SpaceExists | Self::DuplicateChange(_) | Self::MemberChanged => ErrorKind::Conflict,
+            Self::SpaceExists | Self::DuplicateChange(_) | Self::MemberChanged | Self::FeedOrder { .. } => {
+                ErrorKind::Conflict
+            }
             Self::NotWritable(_) => ErrorKind::Forbidden,
             Self::DeviceSeqGap { .. } | Self::Invalid(_) => ErrorKind::Invalid,
             Self::TooLarge(_) => ErrorKind::TooLarge,

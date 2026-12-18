@@ -43,7 +43,7 @@ pub const ACCOUNT_TABLES: [&str; 13] = [
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 18] = [
+pub const SPACE_TABLES: [&str; 19] = [
     "changes",
     "series",
     "series_deleted",
@@ -61,6 +61,7 @@ pub const SPACE_TABLES: [&str; 18] = [
     "share_links",
     "space_limits",
     "scheduled_notify",
+    "membership_feeds",
     "spaces",
 ];
 /// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
@@ -69,7 +70,7 @@ pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_row
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
-    DeviceRegistration, Expect, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage,
+    DeviceRegistration, Expect, FeedId, FeedStats, FeedStep, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage,
     KnownChange, KnownOutcome, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate,
     PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify,

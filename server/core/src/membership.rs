@@ -39,6 +39,10 @@ impl<S: SyncStore> Server<S> {
                 "a private space takes invitations, not requests".into(),
             ));
         }
+        if self.schema.as_ref().is_some_and(|s| s.membership(&info.kind) == teisync_schema::MembershipSource::External)
+        {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "this space's members come from outside".into()));
+        }
         if info.status != SpaceStatus::Active {
             return Err(CoreError::Refused(ErrorKind::Forbidden, "the space takes no requests now".into()));
         }

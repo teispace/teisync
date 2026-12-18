@@ -4,6 +4,7 @@
 
 mod admin;
 mod admin_events;
+mod admin_feed;
 mod admin_limits;
 mod admin_records;
 mod admin_shares;

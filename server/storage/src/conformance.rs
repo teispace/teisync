@@ -22,10 +22,11 @@ use teisync_foundation::{
 
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
-    Expect, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
-    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
+    Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState,
+    NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey,
+    RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -2026,6 +2027,19 @@ pub async fn members_expire_ask_and_are_banned<S: SyncStore>(store: &S) {
     let due =
         SpaceUpdate { expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at))], ..SpaceUpdate::default() };
     store.update_space(t, family, due).await.unwrap();
+    // A feed's events apply once, in order, per source.
+    let step = |source: &str, seq| SpaceUpdate {
+        feed: Some(FeedStep { source: source.into(), seq }),
+        members: vec![m(cy, MemberState::Active)],
+        ..SpaceUpdate::default()
+    };
+    store.update_space(t, family, step("idp", 1)).await.unwrap();
+    for (seq, expected) in [(1, 2), (3, 2)] {
+        let e = store.update_space(t, family, step("idp", seq)).await.unwrap_err();
+        assert!(matches!(e, StoreError::FeedOrder { expected: x } if x == expected), "{e:?}");
+    }
+    store.update_space(t, family, step("idp", 2)).await.unwrap();
+    store.update_space(t, family, step("other", 1)).await.unwrap();
     // A role change keeps it, a new state ends it, and `None` takes it off.
     let keep =
         SpaceUpdate { members: vec![Member { role: 3, ..m(cy, MemberState::Active) }], ..SpaceUpdate::default() };

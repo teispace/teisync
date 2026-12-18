@@ -252,6 +252,7 @@ kind = "kv"
 sync = "rules"
 write_roles = [1, 2]        # member roles that write its spaces (default admin and writer); in private spaces the
                             # server and members' devices both check it (§7.3)
+# members = "external"      # its members come only from the app's identity service, through the membership feed (§8.1)
 
 [streams.my_open_notes]     # a sync rule: compiled into shared buckets on the server
 collection = "note"
@@ -1177,6 +1178,17 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     circle); `null` takes it off, and a change of state drops it. Every node checks every 2 s and removes what has
     passed, with a `member.changed` event whose `cause` is `expired`, and the account's connections leave the space.
     `GET …/members` shows it. Private spaces have no expiry: their members are in a signed log the server can't write.
+- **External membership** (§14.1 G9). A space kind declared `members = "external"` takes its members only from an
+  authority outside teisync (an organisation's identity service). It posts a [CloudEvents](https://cloudevents.io)
+  batch to `POST /v1/admin/membership/events` (admin token): each event of `type` `teisync.member.set`, `subject` the
+  space, a `sequence` 1, 2, 3… per `source` and space, and `data` `{"tenant", "subject", "issuer"?, "role", "state"
+  (active, removed, banned), "expires_ms"?}`.
+  - **Ordered and idempotent.** An event applies only as the next of its stream, in the transaction that sets the
+    membership (`membership_feeds` keeps the last number). One applied before answers `duplicate`; one past the next
+    answers `out_of_order` with the `expected` number, and the authority sends from there. Other streams go on.
+  - **Nobody else.** For these spaces `PUT …/members` answers 409, creating one with members 400, and asking to join
+    403. Readable and server spaces only. Each change writes `member.changed` with `cause: "external"`, and the batch
+    is audited as `members.feed`.
 - **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
   `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
   a `space.parent` event carrying the new `parent`).
@@ -1430,7 +1442,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
-  absent for the admin API; `cause: "account.erased"` when an erasure ended it, `"expired"` when its expiry did), `space.created`, `space.status`
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it, `"expired"` when its expiry did, `"external"` from the membership feed), `space.created`, `space.status`
   (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
@@ -2163,4 +2175,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
+| 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

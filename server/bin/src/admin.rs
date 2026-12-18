@@ -246,6 +246,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin.clone()))
         .merge(crate::admin_limits::routes(admin.clone()))
+        .merge(crate::admin_feed::routes(admin.clone()))
         .merge(crate::admin_shares::routes(admin.clone()))
         .merge(crate::admin_records::routes(admin))
 }
@@ -721,6 +722,9 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
+    if !members.is_empty() && a.external(&body.kind) {
+        return fail(StatusCode::BAD_REQUEST, "this kind's members come from the external feed");
+    }
     if parent.is_some() && mode == SpaceMode::Private {
         return fail(StatusCode::BAD_REQUEST, PRIVATE_PARENT);
     }
@@ -863,6 +867,13 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
+    match a.store.space(tenant, space).await {
+        Ok(Some(i)) if a.external(&i.kind) => {
+            return fail(StatusCode::CONFLICT, "this space's members come from the external feed");
+        }
+        Ok(_) => {}
+        Err(e) => return store_fail(&e),
+    }
     if let Err(e) = a.write_members_until(tenant, space, &members, expiries, Actor::admin()).await {
         return core_fail(&e);
     }

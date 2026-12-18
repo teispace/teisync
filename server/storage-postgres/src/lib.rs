@@ -66,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0026_space_parents.sql"),
     include_str!("migrations/0027_field_keys.sql"),
     include_str!("migrations/0028_member_expiry.sql"),
+    include_str!("migrations/0029_membership_feeds.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -517,6 +518,29 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(f) = &u.feed {
+            let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &f.source];
+            let last = tx
+                .query_opt(
+                    "SELECT seq FROM membership_feeds WHERE tenant_id = $1 AND space_id = $2 AND source = $3 FOR UPDATE",
+                    &key,
+                )
+                .await
+                .pg()?
+                .map(|r| get::<i64>(&r, 0))
+                .transpose()?;
+            let expected = last.map_or(1, |n| n as u64 + 1);
+            if f.seq != expected {
+                return Err(StoreError::FeedOrder { expected });
+            }
+            tx.execute(
+                "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tenant_id, space_id, source) DO UPDATE SET seq = excluded.seq",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &f.source, &row::sql_u64(f.seq)],
+            )
+            .await
+            .pg()?;
+        }
         for e in &u.expect {
             let found = tx
                 .query_opt(

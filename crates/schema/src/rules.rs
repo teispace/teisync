@@ -348,6 +348,21 @@ pub struct SpaceKind {
     /// the server refuses changes from other roles, and members' devices refuse a sealed change whose author's
     /// account didn't hold one of these roles in the change's key epoch or later (design §7.3).
     pub write_roles: Vec<u16>,
+    /// Where its members come from (`members = "external"`: only from the app's identity service, through the admin
+    /// API's membership feed).
+    pub members: MembershipSource,
+}
+
+/// Where a space kind's members come from (design §14.1 G9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum MembershipSource {
+    /// The admin API, members' requests and invitations, and private spaces' signed logs (the default).
+    #[default]
+    Members,
+    /// Only an external authority (an organisation's identity service), through the ordered membership feed. Other
+    /// changes to its members are refused. Readable and server spaces only.
+    External,
 }
 
 #[cfg(test)]

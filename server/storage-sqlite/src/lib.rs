@@ -61,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0026_space_parents.sql"),
     include_str!("0027_field_keys.sql"),
     include_str!("0028_member_expiry.sql"),
+    include_str!("0029_membership_feeds.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -471,6 +472,26 @@ impl SyncStore for SqliteStore {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if let Some(f) = &u.feed {
+                let last: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM membership_feeds WHERE tenant_id = ?1 AND space_id = ?2 AND source = ?3",
+                        params![t.as_bytes(), s.as_bytes(), f.source],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .db()?;
+                let expected = last.map_or(1, |n| n as u64 + 1);
+                if f.seq != expected {
+                    return Err(StoreError::FeedOrder { expected });
+                }
+                tx.execute(
+                    "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (tenant_id, space_id, source) DO UPDATE SET seq = excluded.seq",
+                    params![t.as_bytes(), s.as_bytes(), f.source, row::sql_u64(f.seq)],
+                )
+                .db()?;
+            }
             for e in &u.expect {
                 let row: Option<(Member, Option<i64>)> = tx
                     .query_row(

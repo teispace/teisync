@@ -150,9 +150,22 @@ pub struct SpaceUpdate {
     pub expiries: Vec<(AccountId, Option<i64>)>,
     /// Outbox events to write with it (each carries the space's head).
     pub events: Vec<NewOutboxEvent>,
+    /// A step of an ordered membership feed: applied only when it is the next of its stream, which it then becomes
+    /// ([`StoreError::FeedOrder`](crate::StoreError::FeedOrder) otherwise, and nothing is written).
+    pub feed: Option<FeedStep>,
     /// What the update expects of memberships first; when one isn't so, it fails with
     /// [`StoreError::MemberChanged`](crate::StoreError::MemberChanged) and writes nothing.
     pub expect: Vec<Expect>,
+}
+
+/// One event of an external membership feed (design §14.1 G9): its stream is the source and the space, and its
+/// sequence numbers go 1, 2, 3…
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FeedStep {
+    /// The feed's source (CloudEvents `source`).
+    pub source: String,
+    /// The event's number in the stream.
+    pub seq: u64,
 }
 
 /// An account's own membership as an update expects it ([`SpaceUpdate::expect`]).

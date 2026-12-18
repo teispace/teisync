@@ -63,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0022_space_parents.sql"),
     include_str!("migrations/0023_field_keys.sql"),
     include_str!("migrations/0024_member_expiry.sql"),
+    include_str!("migrations/0025_membership_feeds.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -607,6 +608,26 @@ impl SyncStore for MyStore {
         let mut tx = self.write_tx().await?;
         // From here on, an error drops `tx`, which rolls back.
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(f) = &u.feed {
+            let last: Option<i64> = tx
+                .exec_first(
+                    "SELECT seq FROM membership_feeds WHERE tenant_id = ? AND space_id = ? AND source = ? FOR UPDATE",
+                    (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str()),
+                )
+                .await
+                .my()?;
+            let expected = last.map_or(1, |n| n as u64 + 1);
+            if f.seq != expected {
+                return Err(StoreError::FeedOrder { expected });
+            }
+            tx.exec_drop(
+                "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE seq = new.seq",
+                (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str(), row::sql_u64(f.seq)),
+            )
+            .await
+            .my()?;
+        }
         for e in &u.expect {
             let found: Option<Row> = tx
                 .exec_first(
