@@ -802,6 +802,18 @@ pub struct SnapshotPage {
     pub next: Option<RecordId>,
 }
 
+/// A page of the changes a kv collection that keeps only its latest entries keeps for its keys (design §6.5), for
+/// bootstrap.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct KvPage {
+    /// The head when this page was read.
+    pub as_of: Seq,
+    /// Each key's kept change, in key digest order. Below the floor too: a prune leaves them.
+    pub changes: Vec<StoredChange>,
+    /// The key digest the next page starts after, if any.
+    pub next: Option<[u8; 16]>,
+}
+
 /// What registering a device's key did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceRegistration {
