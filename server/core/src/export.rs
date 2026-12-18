@@ -230,7 +230,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
             if *coll != c.id {
                 break;
             }
-            let Some(value) = entry.as_ref().and_then(|e| e.read(now)) else { continue };
+            let Some(value) = entry.as_ref().and_then(|e| e.read_within(now, c.kv_ttl_ms())) else { continue };
             let mut v = json!({ "type": "kv", "collection": c.name, "value": untyped_json(value, &mut *file) });
             match std::str::from_utf8(key) {
                 Ok(k) => v["key"] = k.into(),
