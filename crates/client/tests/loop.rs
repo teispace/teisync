@@ -247,6 +247,46 @@ fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
     }
 }
 
+/// Changes to a space that takes no writes are refused for now: they wait on the device, and go up at once when the
+/// server, on the same connection, lists the space as active again.
+#[test]
+fn changes_wait_while_their_space_is_not_active() {
+    use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 4);
+    let (frozen, open) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let welcome = |status| {
+        let spaces = vec![SpaceGrant { status, ..grant(frozen) }, grant(open)];
+        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+    };
+    let pushes = |acts: &[Action]| -> Vec<SpaceId> {
+        acts.iter()
+            .filter_map(|a| if let Action::Send(Outgoing::Push { space, .. }) = a { Some(*space) } else { None })
+            .collect()
+    };
+    for s in [frozen, open] {
+        store.write(s, |w| w.create("note", [("body", "x".into())])).unwrap();
+    }
+    store.subscribe("feed", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 1_001, welcome(SpaceStatus::Frozen)).unwrap();
+    assert_eq!(pushes(&acts), [frozen, open]);
+    let id = store.pending(frozen, 1).unwrap()[0].change_id;
+    let refused = PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "frozen".into(), retryable: true };
+    let answer = Incoming::PushResult { space: frozen, results: vec![(id, refused)] };
+    engine.handle(&mut store, 1_002, Event::Received(answer)).unwrap();
+    assert_eq!(store.pending(frozen, 10).unwrap().len(), 1, "kept, not given up on");
+    let acts = engine.handle(&mut store, 1_003, Event::LocalWrite(frozen)).unwrap();
+    assert_eq!(pushes(&acts), [], "it sits out a pause");
+    let acts = engine.handle(&mut store, 1_004, welcome(SpaceStatus::Active)).unwrap();
+    assert_eq!(pushes(&acts), [frozen], "and goes up once the space is open; the other push is still in flight");
+    assert!(
+        !acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Subscribe { .. }))),
+        "an open connection keeps its subscriptions"
+    );
+}
+
 /// Regression: a change the server refused for now (`clock_ahead`) waited until something else happened (a local
 /// write, a reconnect). With none, it never went up. Now ticks push it again after a growing pause.
 #[test]

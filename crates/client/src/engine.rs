@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -172,6 +172,9 @@ pub struct SyncEngine {
     resubscribe: BTreeSet<u64>,
     /// The ephemeral channels this device shows, told to the server on every connection.
     watching: BTreeSet<(SpaceId, String)>,
+    /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
+    /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
+    closed: BTreeSet<SpaceId>,
 }
 
 impl SyncEngine {
@@ -196,6 +199,7 @@ impl SyncEngine {
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
             watching: BTreeSet::new(),
+            closed: BTreeSet::new(),
         }
     }
 
@@ -609,7 +613,8 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// The handshake's answer: the account's spaces, then pushes and subscriptions go out.
+    /// The account's spaces, then pushes and subscriptions go out: the handshake's answer, or the list again on an
+    /// open connection because something about the spaces changed.
     fn welcome(
         &mut self,
         store: &mut Store,
@@ -624,12 +629,22 @@ impl SyncEngine {
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.
         self.reopen_quarantined(store)?;
-        self.conn = Conn::Live;
+        // On an open connection the server has the subscriptions already, and follows the account's spaces itself.
+        let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
+        let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
+        // Open again: its changes don't sit out the rest of a pause it got for being closed.
+        for open in self.closed.difference(&closed) {
+            self.retry.remove(open);
+        }
+        self.closed = closed;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         for s in spaces {
             self.push_next(store, s, out)?;
+        }
+        if !opened {
+            return Ok(());
         }
         for sub in store.subscriptions()? {
             out.push(Action::Send(self.subscribe_msg(sub)));

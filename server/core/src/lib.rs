@@ -335,16 +335,8 @@ impl<S: SyncStore> Server<S> {
             if self.syncs_by_rules(&info) {
                 by_rules.insert(space);
             }
-            let role =
-                memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
-            grants.push(SpaceGrant {
-                space,
-                kind: info.kind,
-                mode: info.mode,
-                status: info.status,
-                role,
-                parent: info.parent,
-            });
+            let role = memberships.iter().find(|(s, _)| *s == space).map_or(ROLE_ADMIN, |(_, m)| m.role);
+            grants.push(grant(info, role));
         }
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
@@ -366,6 +358,14 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok((session, out))
+    }
+
+    /// The account's spaces as they are now, as the `Welcome` that replaces the list a device holds: for an open
+    /// connection whose account's spaces, roles or space statuses changed.
+    pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
+        let infos = self.store.account_space_infos(session.tenant, session.account).await?;
+        let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
+        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -668,7 +668,14 @@ impl<S: SyncStore> Server<S> {
         };
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
-        let mut w = self.store.begin_write(t, space).await?;
+        let mut w = match self.store.begin_write(t, space).await {
+            Ok(w) => w,
+            // The space takes no writes now. Its status can change back, so the changes wait on the device.
+            Err(e @ StoreError::NotWritable(_)) if crate::access::active(member.as_ref()) => {
+                return self.not_writable(t, space, &changes, &e).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let info = w.space().clone();
 
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
@@ -754,6 +761,37 @@ impl<S: SyncStore> Server<S> {
         let rules = self.syncs_by_rules(&info);
         let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
         Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
+    }
+
+    /// The answer to a push into a space that takes no writes: every change it doesn't know is refused for now.
+    async fn not_writable(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        changes: &[Envelope],
+        why: &StoreError,
+    ) -> Result<Pushed, CoreError> {
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        // A change stored before its answer was lost is done, whatever the space's status is now.
+        let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
+        let known: HashMap<ChangeId, KnownOutcome> = self
+            .store
+            .known_changes(tenant, space, &ids)
+            .await?
+            .into_iter()
+            .map(|k| (k.change_id, k.outcome))
+            .collect();
+        let refused = PushOutcome::Rejected { kind: why.kind(), message: why.to_string(), retryable: true };
+        let results =
+            ids.into_iter().map(|id| (id, known.get(&id).map_or_else(|| refused.clone(), known_outcome))).collect();
+        Ok(Pushed {
+            reply: Incoming::PushResult { space, results },
+            space,
+            accepted: Vec::new(),
+            head: info.seq,
+            buckets: Vec::new(),
+            rules: self.syncs_by_rules(&info),
+        })
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
@@ -967,12 +1005,7 @@ impl<S: SyncStore> Server<S> {
             let v = if let Some((kind, why)) = &stopped {
                 Verdict::Later(*kind, format!("waiting for an earlier change: {why}"))
             } else if let Some(k) = known.get(&e.change_id()) {
-                Verdict::Known(match k {
-                    KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
-                    KnownOutcome::Rejected(code) => {
-                        rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
-                    }
-                })
+                Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
                 if device_seq <= prev {
@@ -1357,6 +1390,28 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         Some(Envelope::Sealed(s))
     } else {
         postcard::from_bytes(body).ok().map(Envelope::Plain)
+    }
+}
+
+/// A space as its members' devices are told of it.
+fn grant(info: SpaceInfo, role: u16) -> SpaceGrant {
+    SpaceGrant {
+        space: info.id,
+        kind: info.kind,
+        mode: info.mode,
+        status: info.status,
+        role: u32::from(role),
+        parent: info.parent,
+    }
+}
+
+/// The answer to a change pushed again.
+fn known_outcome(k: &KnownOutcome) -> PushOutcome {
+    match k {
+        KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
+        KnownOutcome::Rejected(code) => {
+            rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
+        }
     }
 }
 

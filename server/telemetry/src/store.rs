@@ -12,7 +12,7 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StorageSize,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize,
     StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
 };
 
@@ -122,8 +122,8 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("space", self.0.space(t, s)).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        timed("set_space_status", self.0.set_space_status(t, s, status)).await
+    async fn update_space(&self, t: TenantId, s: SpaceId, update: SpaceUpdate) -> Result<(), StoreError> {
+        timed("update_space", self.0.update_space(t, s, update)).await
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<Self::Write<'_>, StoreError> {
@@ -190,6 +190,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        timed("account_space_infos", self.0.account_space_infos(t, a)).await
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        timed("known_changes", self.0.known_changes(t, s, ids)).await
     }
 
     async fn account_space_count(

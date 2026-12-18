@@ -286,6 +286,7 @@ pub(crate) fn grant(g: SpaceGrant) -> pb::SpaceGrant {
         SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
         SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
         SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        SpaceStatus::Deleting => pb::SpaceStatus::Deleting,
         _ => pb::SpaceStatus::Unspecified,
     };
     pb::SpaceGrant {

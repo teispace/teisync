@@ -1155,6 +1155,9 @@ public nonisolated enum Teisync_Client_V1_SpaceStatus: SwiftProtobuf.Enum, Swift
 
   /// Kept for history only.
   case archived // = 4
+
+  /// Being deleted: its data goes soon, and it takes no writes.
+  case deleting // = 5
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -1168,6 +1171,7 @@ public nonisolated enum Teisync_Client_V1_SpaceStatus: SwiftProtobuf.Enum, Swift
     case 2: self = .readOnly
     case 3: self = .frozen
     case 4: self = .archived
+    case 5: self = .deleting
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -1179,6 +1183,7 @@ public nonisolated enum Teisync_Client_V1_SpaceStatus: SwiftProtobuf.Enum, Swift
     case .readOnly: return 2
     case .frozen: return 3
     case .archived: return 4
+    case .deleting: return 5
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -1190,6 +1195,7 @@ public nonisolated enum Teisync_Client_V1_SpaceStatus: SwiftProtobuf.Enum, Swift
     .readOnly,
     .frozen,
     .archived,
+    .deleting,
   ]
 
 }
@@ -6271,7 +6277,7 @@ nonisolated extension Teisync_Client_V1_SpaceMode: SwiftProtobuf._ProtoNameProvi
 }
 
 nonisolated extension Teisync_Client_V1_SpaceStatus: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SPACE_STATUS_UNSPECIFIED\0\u{1}SPACE_STATUS_ACTIVE\0\u{1}SPACE_STATUS_READ_ONLY\0\u{1}SPACE_STATUS_FROZEN\0\u{1}SPACE_STATUS_ARCHIVED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SPACE_STATUS_UNSPECIFIED\0\u{1}SPACE_STATUS_ACTIVE\0\u{1}SPACE_STATUS_READ_ONLY\0\u{1}SPACE_STATUS_FROZEN\0\u{1}SPACE_STATUS_ARCHIVED\0\u{1}SPACE_STATUS_DELETING\0")
 }
 
 nonisolated extension Teisync_Client_V1_PrivateState: SwiftProtobuf._ProtoNameProviding {

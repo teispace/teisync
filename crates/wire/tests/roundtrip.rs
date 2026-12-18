@@ -84,6 +84,7 @@ fn every_message_survives_the_wire() {
             grant(space, SpaceMode::Private, SpaceStatus::Active, None),
             grant(SpaceId::new_v7(2), SpaceMode::Server, SpaceStatus::ReadOnly, Some(space)),
             grant(SpaceId::new_v7(3), SpaceMode::Readable, SpaceStatus::Archived, None),
+            grant(SpaceId::new_v7(4), SpaceMode::Readable, SpaceStatus::Deleting, None),
         ],
     };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);

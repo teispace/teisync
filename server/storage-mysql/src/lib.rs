@@ -31,9 +31,9 @@ use teisync_storage::{
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
     SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
-    storage_size,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error,
+    plan_commit, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -283,6 +283,38 @@ async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_m
     .my()
 }
 
+/// The stored outcomes of `ids`, unknown ones left out.
+async fn known_changes<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    ids: &[ChangeId],
+) -> Result<Vec<KnownChange>, StoreError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+             WHERE tenant_id = ? AND space_id = ? AND change_id IN ({})",
+            vec!["?"; chunk.len()].join(",")
+        );
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        p.extend(chunk.iter().map(|c| b(c.as_bytes())));
+        for r in q.exec::<Row, _, _>(sql, p).await.my()? {
+            #[allow(clippy::cast_sign_loss)]
+            out.push(KnownChange {
+                change_id: Columns::id(&r, 0, ChangeId::from_slice, "change id")?,
+                device_id: Columns::id(&r, 1, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
+                outcome: match get::<Option<String>>(&r, 4)? {
+                    Some(code) => KnownOutcome::Rejected(code),
+                    None => KnownOutcome::Accepted(Columns::seq(&r, 3)?),
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
 async fn read_space<Q: Queryable>(
     q: &mut Q,
     t: TenantId,
@@ -513,19 +545,21 @@ impl SyncStore for MyStore {
         read_space(&mut self.conn().await?, t, s, false).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        // Matched rows, not changed ones, decide "not found": a status set to itself is fine.
-        let found = read_space(&mut c, t, s, false).await?.is_some();
-        if !found {
-            return Err(StoreError::SpaceNotFound);
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+        let mut tx = self.write_tx().await?;
+        // From here on, an error drops `tx`, which rolls back.
+        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(status) = u.status {
+            tx.exec_drop(
+                "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
+                (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
         }
-        c.exec_drop(
-            "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
-            (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
-        )
-        .await
-        .my()
+        upsert_members(&mut tx, t, s, &u.members).await?;
+        insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
+        tx.commit().await.my()
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<MyWrite, StoreError> {
@@ -644,6 +678,29 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         Ok(n.unwrap_or(0) as u64)
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                 m.account_id, m.role, m.state
+                 FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ? ORDER BY s.space_id",
+                (b(t.as_bytes()), b(a.as_bytes()), int(MemberState::Active.code())),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| {
+                Ok((row::space_at(r, Columns::id(r, 0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
+            })
+            .collect()
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        known_changes(&mut self.conn().await?, t, s, ids).await
     }
 
     async fn account_spaces_in(
@@ -3263,30 +3320,7 @@ impl SpaceWrite for MyWrite {
 
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
-        let tx = self.tx()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(CHUNK) {
-            let sql = format!(
-                "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
-                 WHERE tenant_id = ? AND space_id = ? AND change_id IN ({})",
-                vec!["?"; chunk.len()].join(",")
-            );
-            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
-            p.extend(chunk.iter().map(|c| b(c.as_bytes())));
-            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
-                #[allow(clippy::cast_sign_loss)]
-                out.push(KnownChange {
-                    change_id: Columns::id(&r, 0, ChangeId::from_slice, "change id")?,
-                    device_id: Columns::id(&r, 1, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
-                    outcome: match get::<Option<String>>(&r, 4)? {
-                        Some(code) => KnownOutcome::Rejected(code),
-                        None => KnownOutcome::Accepted(Columns::seq(&r, 3)?),
-                    },
-                });
-            }
-        }
-        Ok(out)
+        known_changes(self.tx()?, t, s, ids).await
     }
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {

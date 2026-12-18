@@ -16,8 +16,8 @@ use crate::types::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StorageSize, StoreCaps,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize,
+    StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -67,6 +67,18 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         space: SpaceId,
         status: SpaceStatus,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.update_space(tenant, space, SpaceUpdate { status: Some(status), ..SpaceUpdate::default() })
+    }
+
+    /// Changes a space itself and its members, in one transaction that holds the space's lock. It works whatever the
+    /// space's status: status stops changes to the space's data, not its administration. Fails with
+    /// [`StoreError::SpaceNotFound`]; then nothing is written.
+    fn update_space(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        update: SpaceUpdate,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Locks an active space for writing and reads its head. Concurrent writers to the same space wait here, so
@@ -121,6 +133,30 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
         self.account_spaces_in(tenant, account, MemberState::Active)
     }
+
+    /// The spaces an account is an active member of, each with its membership: what a device is told of them.
+    fn account_space_infos(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceInfo, Member)>, StoreError>> + Send {
+        async move {
+            let mut out = Vec::new();
+            for (space, m) in self.account_spaces(tenant, account).await? {
+                out.extend(self.space(tenant, space).await?.map(|i| (i, m)));
+            }
+            Ok(out)
+        }
+    }
+
+    /// The outcomes already stored for `ids` in `space`, whatever its status (unknown ids are left out): what a
+    /// retried push into a space that takes no writes is answered with.
+    fn known_changes(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        ids: &[ChangeId],
+    ) -> impl Future<Output = Result<Vec<KnownChange>, StoreError>> + Send;
 
     /// How many spaces of `mode` an account is an active member of with `role` (for quotas: the private spaces it
     /// administers).

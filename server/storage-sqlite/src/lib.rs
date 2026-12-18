@@ -24,8 +24,9 @@ use teisync_storage::{
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
     SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit, storage_size,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit,
+    storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -409,15 +410,22 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| read_space(conn, t, s)).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
         call(&self.writer, move |conn| {
-            let n = conn
-                .execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if let Some(status) = u.status {
+                tx.execute(
                     "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
                     params![t.as_bytes(), s.as_bytes(), status.code()],
                 )
                 .db()?;
-            if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+            }
+            for m in &u.members {
+                upsert_member(&tx, t, s, m)?;
+            }
+            insert_events(&tx, t, s, &u.events, |_| info.seq)?;
+            tx.commit().db()
         })
         .await
     }
@@ -548,6 +556,28 @@ impl SyncStore for SqliteStore {
             Ok(n as u64)
         })
         .await
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                     m.account_id, m.role, m.state
+                     FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3 ORDER BY s.space_id",
+                )
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()], |r| {
+                Ok((row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
+            })
+        })
+        .await
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        let ids = ids.to_vec();
+        call(&self.reader, move |conn| known_all(conn, t, s, ids)).await
     }
 
     async fn account_spaces_in(
@@ -2991,6 +3021,15 @@ impl SqliteWrite {
     }
 }
 
+/// The stored outcomes of `ids`, unknown ones left out.
+fn known_all(conn: &Connection, t: TenantId, s: SpaceId, ids: Vec<ChangeId>) -> Result<Vec<KnownChange>, StoreError> {
+    let mut out = Vec::new();
+    for c in ids {
+        out.extend(known(conn, t, s, c)?);
+    }
+    Ok(out)
+}
+
 fn known(conn: &Connection, t: TenantId, s: SpaceId, c: ChangeId) -> Result<Option<KnownChange>, StoreError> {
     let raw: Option<(Vec<u8>, i64, i64, Option<String>)> = conn
         .prepare_cached(
@@ -3254,14 +3293,7 @@ impl SpaceWrite for SqliteWrite {
 
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
         let (t, s, ids) = (self.tenant, self.info.id, ids.to_vec());
-        self.run(move |conn| {
-            let mut out = Vec::new();
-            for c in ids {
-                out.extend(known(conn, t, s, c)?);
-            }
-            Ok(out)
-        })
-        .await
+        self.run(move |conn| known_all(conn, t, s, ids)).await
     }
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {

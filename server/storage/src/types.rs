@@ -116,6 +116,18 @@ pub struct NewSpace {
     pub members: Vec<Member>,
 }
 
+/// What [`SyncStore::update_space`](crate::SyncStore::update_space) changes about a space, all in one transaction.
+/// The default changes nothing.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct SpaceUpdate {
+    /// The new status.
+    pub status: Option<SpaceStatus>,
+    /// Members to add or change.
+    pub members: Vec<Member>,
+    /// Outbox events to write with it (each carries the space's head).
+    pub events: Vec<NewOutboxEvent>,
+}
+
 /// A stored space.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SpaceInfo {
