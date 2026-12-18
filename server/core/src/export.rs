@@ -280,7 +280,8 @@ impl<S: SyncStore> ExportLines<'_, S> {
         let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, PAGE).await?;
         let fields: Vec<_> = c.live_fields().into_iter().filter(|f| f.may_export()).collect();
         for row in &page.records {
-            let rec: Record = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            let mut rec: Record = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            self.server.open_records(self.tenant, self.space.id, std::slice::from_mut(&mut rec)).await?;
             if c.kind == CollectionKind::Append {
                 let items = match rec.get(FieldTag(0)) {
                     Some(Value::List(items)) => items,

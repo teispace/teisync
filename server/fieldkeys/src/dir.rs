@@ -21,6 +21,7 @@ use crate::{CipherError, CipherFuture, FieldCipher, NewKey};
 ///                                              …-<generation>.destroyed                     empty: it was destroyed
 /// ```
 ///
+/// - One directory per sync database: a destroy for one would reach the other's data.
 /// - The directory must not be inside what backs the database up: a destroyed key has to be gone from the backups
 ///   too. Back it up on its own and keep those copies only as long as a destroyed key may linger.
 /// - Every node needs the same directory: a shared volume with hard links (NFS has them). Without one, use a key
@@ -46,21 +47,37 @@ impl std::fmt::Debug for Inner {
 const MARKER: &str = "teisync-field-keys";
 
 impl KeyDir {
-    /// Keys in `dir`, sealed under `master`: 32 random bytes. A missing or empty directory is set up, readable by
-    /// this user only; one that holds something else is refused.
-    ///
-    /// This can't tell a new directory from the wrong one (an unmounted volume is empty too). Before using it with a
-    /// database that has keys, open one of them: in the wrong directory it is [`CipherError::Missing`].
+    /// Keys in `dir`, sealed under `master`: 32 random bytes. The directory must have been set up
+    /// ([`KeyDir::set_up`]): an empty one may be the mount point of a volume that isn't there.
     pub fn open(dir: impl Into<PathBuf>, master: Secret32) -> Result<Self, CipherError> {
         let inner = Inner { dir: dir.into(), master };
+        if !exists(&inner.dir.join(MARKER))? {
+            return Err(CipherError::Refused("the directory isn't a key directory, or its volume isn't there".into()));
+        }
+        Ok(Self { inner: Arc::new(inner) })
+    }
+
+    /// [`KeyDir::open`], setting a missing or empty directory up first (readable by this user only). Only for a
+    /// database that has no keys yet: anywhere else an empty directory is the wrong one. One that holds anything but
+    /// key files is refused.
+    pub fn set_up(dir: impl Into<PathBuf>, master: Secret32) -> Result<Self, CipherError> {
+        let inner = Inner { dir: dir.into(), master };
+        let marker = inner.dir.join(MARKER);
         let set_up = || {
             make_dir(&inner.dir)?;
-            if !inner.dir.join(MARKER).try_exists()? {
-                if fs::read_dir(&inner.dir)?.next().is_some() {
+            if marker.try_exists()? {
+                return Ok(true);
+            }
+            for entry in fs::read_dir(&inner.dir)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                // A new file system's own; another node setting up at the same time, or a crash while it did.
+                let ours = name == "lost+found" || (name.starts_with(&format!("{MARKER}.")) && name.ends_with(".tmp"));
+                if !ours {
                     return Ok(false);
                 }
-                inner.write_new(&inner.dir.join(MARKER), b"")?;
             }
+            inner.write_new(&marker, b"")?;
             Ok(true)
         };
         if !set_up().map_err(|e| io_error(&e))? {
@@ -90,7 +107,10 @@ impl KeyDir {
 
 impl FieldCipher for KeyDir {
     fn create<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, NewKey> {
-        self.blocking(name, |d, n| Ok(NewKey { secret: d.create(n)?, wrapped: Vec::new() }))
+        self.blocking(name, |d, n| {
+            let (secret, existed) = d.create(n)?;
+            Ok(NewKey { secret, wrapped: Vec::new(), existed })
+        })
     }
 
     fn open<'a>(&'a self, name: &'a FieldKeyName, _wrapped: &'a [u8]) -> CipherFuture<'a, Secret32> {
@@ -129,7 +149,8 @@ impl Inner {
         }
     }
 
-    fn create(&self, name: &FieldKeyName) -> Result<Secret32, CipherError> {
+    /// The key, and whether it was there already.
+    fn create(&self, name: &FieldKeyName) -> Result<(Secret32, bool), CipherError> {
         let (key, mark) = self.paths(name);
         // Made already: by another node, or before a database write that failed. Whoever made it may not have synced
         // its name yet, and the caller is about to seal with it.
@@ -137,7 +158,7 @@ impl Inner {
             Err(CipherError::Missing) => {}
             Ok(secret) => {
                 self.sync_up(&key).map_err(|e| io_error(&e))?;
-                return Ok(secret);
+                return Ok((secret, true));
             }
             Err(e) => return Err(e),
         }
@@ -150,7 +171,7 @@ impl Inner {
             remove(&key).map_err(|e| io_error(&e))?;
             return Err(CipherError::Destroyed);
         }
-        if made { Ok(secret) } else { self.read(name) }
+        if made { Ok((secret, false)) } else { self.read(name).map(|s| (s, true)) }
     }
 
     fn destroy(&self, name: &FieldKeyName) -> Result<(), CipherError> {
@@ -285,7 +306,7 @@ mod tests {
             Self(std::env::temp_dir().join(format!("teisync-keys-{}", uuid::Uuid::new_v4())))
         }
         fn keys(&self, master: u8) -> KeyDir {
-            KeyDir::open(&self.0, Secret32::from_bytes([master; 32])).unwrap()
+            KeyDir::set_up(&self.0, Secret32::from_bytes([master; 32])).unwrap()
         }
         fn files(&self) -> Vec<PathBuf> {
             fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -313,10 +334,11 @@ mod tests {
     async fn a_key_is_kept_sealed_and_opens_again() {
         let temp = Temp::new();
         let made = temp.keys(1).create(&name(7, 1)).await.unwrap();
-        assert!(made.wrapped.is_empty(), "the database keeps nothing");
+        assert!(made.wrapped.is_empty() && !made.existed, "the database keeps nothing");
         let again = temp.keys(1);
         assert_eq!(again.open(&name(7, 1), &[]).await.unwrap(), made.secret, "after a restart");
-        assert_eq!(again.create(&name(7, 1)).await.unwrap().secret, made.secret, "made once");
+        let twice = again.create(&name(7, 1)).await.unwrap();
+        assert!(twice.secret == made.secret && twice.existed, "made once");
         let other = again.create(&name(8, 1)).await.unwrap().secret;
         assert_ne!(other, made.secret);
         let space = FieldKeyName { scope: FieldKeyScope::Space(SpaceId::from_bytes([7; 16])), ..name(7, 1) };
@@ -401,8 +423,10 @@ mod tests {
         gone(keys.create(&name(8, 1)).await.map(|_| ()));
         gone(keys.destroy(&name(7, 1)).await);
         assert_eq!(temp.files(), Vec::<PathBuf>::new(), "nothing written to the mount point");
-        // A server started on the mount point sets it up, and then misses the key.
-        assert_eq!(temp.keys(1).open(&name(7, 1), &[]).await, Err(CipherError::Missing));
+        // A server started on the mount point, for a database that has keys, doesn't take it.
+        let master = || Secret32::from_bytes([1; 32]);
+        assert!(matches!(KeyDir::open(&temp.0, master()), Err(CipherError::Refused(_))));
+        assert_eq!(temp.files(), Vec::<PathBuf>::new(), "and leaves no mark there");
         fs::remove_dir_all(&temp.0).unwrap();
         fs::rename(&away, &temp.0).unwrap();
         assert!(keys.open(&name(7, 1), &[]).await.is_ok());
@@ -410,8 +434,15 @@ mod tests {
         let other = Temp::new();
         fs::create_dir(&other.0).unwrap();
         fs::write(other.0.join("data.db"), b"x").unwrap();
-        let refused = KeyDir::open(&other.0, Secret32::from_bytes([1; 32]));
+        let refused = KeyDir::set_up(&other.0, master());
         assert!(matches!(refused, Err(CipherError::Refused(_))), "{refused:?}");
+
+        // A new volume's own directory, and another node's half-made mark, are fine to set up in.
+        let fresh = Temp::new();
+        fs::create_dir_all(fresh.0.join("lost+found")).unwrap();
+        fs::write(fresh.0.join(format!("{MARKER}.00ff.tmp")), b"").unwrap();
+        KeyDir::set_up(&fresh.0, master()).unwrap();
+        assert!(KeyDir::open(&fresh.0, master()).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

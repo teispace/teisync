@@ -27,6 +27,9 @@ pub struct NewKey {
     /// What the sync database keeps, to open the key with again: the key sealed by the key service, or nothing when
     /// the backend keeps it all itself.
     pub wrapped: Vec<u8>,
+    /// Whether the key service already had it: another server made it first, or this one before a database write that
+    /// failed, or another database uses the same key service.
+    pub existed: bool,
 }
 
 /// Why a key couldn't be made, opened or destroyed. Messages never hold a key or a credential.
