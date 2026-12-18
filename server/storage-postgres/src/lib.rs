@@ -22,16 +22,17 @@ use teisync_storage::row::{
     PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
-    plan_commit, plan_kv, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch,
+    BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage,
+    CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep,
+    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
+    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES,
+    SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
+    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv,
+    storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -70,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0029_membership_feeds.sql"),
     include_str!("migrations/0030_kv_latest.sql"),
     include_str!("migrations/0031_kv_latest_by_change.sql"),
+    include_str!("migrations/0033_account_limits.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -270,10 +272,10 @@ async fn read_space<C: GenericClient>(
     for_update: bool,
 ) -> Result<Option<SpaceInfo>, StoreError> {
     let sql = if for_update {
-        "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces
+        "SELECT kind, mode, status, parent, seq, floor, created, bytes, account_id FROM spaces
          WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE"
     } else {
-        "SELECT kind, mode, status, parent, seq, floor, created, bytes FROM spaces WHERE tenant_id = $1 AND space_id = $2"
+        "SELECT kind, mode, status, parent, seq, floor, created, bytes, account_id FROM spaces WHERE tenant_id = $1 AND space_id = $2"
     };
     let stmt = c.prepare_cached(sql).await.pg()?;
     let Some(r) = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()? else {
@@ -344,6 +346,176 @@ async fn read_limits<C: GenericClient>(c: &C, t: TenantId, s: SpaceId) -> Result
     SpaceLimits::from_rows(
         rows.iter().map(|r| Ok((get::<i64>(r, 0)?, get::<i64>(r, 1)?))).collect::<Result<Vec<_>, StoreError>>()?,
     )
+}
+
+/// An account's limits (empty when none are set).
+async fn read_account_limits<C: GenericClient>(c: &C, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
+    let stmt =
+        c.prepare_cached("SELECT item, cap FROM account_limits WHERE tenant_id = $1 AND account_id = $2").await.pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..]]).await.pg()?;
+    AccountLimits::from_rows(
+        rows.iter().map(|r| Ok((get::<i64>(r, 0)?, get::<i64>(r, 1)?))).collect::<Result<Vec<_>, StoreError>>()?,
+    )
+}
+
+/// An account's running totals.
+async fn read_usage<C: GenericClient>(c: &C, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+    let stmt =
+        c.prepare_cached("SELECT item, used FROM account_usage WHERE tenant_id = $1 AND account_id = $2").await.pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..]]).await.pg()?;
+    AccountUsage::from_rows(
+        rows.iter().map(|r| Ok((get::<i64>(r, 0)?, get::<i64>(r, 1)?))).collect::<Result<Vec<_>, StoreError>>()?,
+    )
+}
+
+/// Takes an account's lock until the transaction ends: the row of its bytes total, made when missing. Everything
+/// that writes an account's totals takes it first, after the lock of the space it writes (if any), so totals are
+/// read and written one transaction at a time and never deadlock.
+async fn lock_account<C: GenericClient>(c: &C, t: TenantId, a: AccountId) -> Result<(), StoreError> {
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO account_usage (tenant_id, account_id, item, used) VALUES ($1, $2, -1, 0)
+             ON CONFLICT (tenant_id, account_id, item) DO UPDATE SET used = account_usage.used",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..]]).await.pg()?;
+    Ok(())
+}
+
+/// Adds `deltas` (item, amount) to an account's totals under its lock; none goes below 0.
+async fn add_usage<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    a: AccountId,
+    deltas: &[(i64, i64)],
+) -> Result<(), StoreError> {
+    let (items, ds): (Vec<i64>, Vec<i64>) = deltas.iter().filter(|(_, d)| *d != 0).copied().unzip();
+    if items.is_empty() {
+        return Ok(());
+    }
+    lock_account(c, t, a).await?;
+    let key: [&(dyn ToSql + Sync); 4] = [&&t.as_bytes()[..], &&a.as_bytes()[..], &items, &ds];
+    let update = c
+        .prepare_cached(
+            "UPDATE account_usage u SET used = GREATEST(u.used + d.n, 0)
+             FROM UNNEST($3::bigint[], $4::bigint[]) AS d(item, n)
+             WHERE u.tenant_id = $1 AND u.account_id = $2 AND u.item = d.item",
+        )
+        .await
+        .pg()?;
+    c.execute(&update, &key).await.pg()?;
+    let insert = c
+        .prepare_cached(
+            "INSERT INTO account_usage (tenant_id, account_id, item, used)
+             SELECT $1, $2, d.item, d.n FROM UNNEST($3::bigint[], $4::bigint[]) AS d(item, n) WHERE d.n > 0
+             ON CONFLICT (tenant_id, account_id, item) DO NOTHING",
+        )
+        .await
+        .pg()?;
+    c.execute(&insert, &key).await.pg()?;
+    Ok(())
+}
+
+/// What space `s` (storing `bytes`) adds to its account's totals: its bytes, itself, and its live records per
+/// collection.
+async fn space_usage<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    bytes: u64,
+) -> Result<Vec<(i64, i64)>, StoreError> {
+    let mut out = vec![(AccountLimits::BYTES_ITEM, sql_u64(bytes)), (AccountLimits::SPACES_ITEM, 1)];
+    let stmt = c
+        .prepare_cached(
+            "SELECT coll, COUNT(*) FROM records WHERE tenant_id = $1 AND space_id = $2 AND NOT deleted GROUP BY coll",
+        )
+        .await
+        .pg()?;
+    for r in c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()? {
+        out.push((get::<i64>(&r, 0)?, get::<i64>(&r, 1)?));
+    }
+    Ok(out)
+}
+
+/// Moves what a write changed in space `before` to its account's totals: the bytes it stores now against
+/// `before.bytes`, and `live` (collection, change in live records).
+async fn follow_account<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    before: &SpaceInfo,
+    live: &BTreeMap<i64, i64>,
+) -> Result<(), StoreError> {
+    let Some(a) = before.account else { return Ok(()) };
+    let stmt = c.prepare_cached("SELECT bytes FROM spaces WHERE tenant_id = $1 AND space_id = $2").await.pg()?;
+    let bytes: i64 = get(&c.query_one(&stmt, &[&&t.as_bytes()[..], &&before.id.as_bytes()[..]]).await.pg()?, 0)?;
+    let mut deltas = vec![(AccountLimits::BYTES_ITEM, bytes.saturating_sub(sql_u64(before.bytes)))];
+    deltas.extend(live.iter().map(|(c, d)| (*c, *d)));
+    add_usage(c, t, a, &deltas).await
+}
+
+/// How each collection's live records change when `records` are written over what space `s` holds.
+async fn live_delta<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    records: &[RecordUpsert],
+) -> Result<BTreeMap<i64, i64>, StoreError> {
+    // The last upsert per key wins.
+    let last: BTreeMap<RecordKey, bool> = records.iter().map(|r| (r.key, r.deleted)).collect();
+    let colls: Vec<i64> = last.keys().map(|k| i64::from(k.coll.0)).collect();
+    let ids: Vec<&[u8]> = last.keys().map(|k| &k.rec.as_bytes()[..]).collect();
+    let stmt = c
+        .prepare_cached(
+            "SELECT r.coll, r.rec FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+             JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec
+             WHERE NOT r.deleted",
+        )
+        .await
+        .pg()?;
+    let mut live = std::collections::BTreeSet::new();
+    for r in c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids]).await.pg()? {
+        let coll = u32::try_from(get::<i64>(&r, 0)?).map_err(|_| corrupt("collection id"))?;
+        live.insert(RecordKey { coll: CollectionId(coll), rec: r.id(1, RecordId::from_slice, "record id")? });
+    }
+    let mut out: BTreeMap<i64, i64> = BTreeMap::new();
+    for (key, deleted) in last {
+        *out.entry(i64::from(key.coll.0)).or_default() += i64::from(!deleted) - i64::from(live.contains(&key));
+    }
+    out.retain(|_, d| *d != 0);
+    Ok(out)
+}
+
+/// Counts an account's totals again from its spaces, under its lock.
+async fn rebuild_usage<C: GenericClient>(c: &C, t: TenantId, a: AccountId) -> Result<(), StoreError> {
+    lock_account(c, t, a).await?;
+    let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
+    c.execute("DELETE FROM account_usage WHERE tenant_id = $1 AND account_id = $2 AND item <> -1", &key).await.pg()?;
+    c.execute(
+        "UPDATE account_usage SET used = (SELECT COALESCE(SUM(bytes), 0)::bigint FROM spaces
+           WHERE tenant_id = $1 AND account_id = $2)
+         WHERE tenant_id = $1 AND account_id = $2 AND item = -1",
+        &key,
+    )
+    .await
+    .pg()?;
+    c.execute(
+        "INSERT INTO account_usage (tenant_id, account_id, item, used)
+         SELECT $1::bytea, $2::bytea, -2, COUNT(*) FROM spaces WHERE tenant_id = $1 AND account_id = $2",
+        &key,
+    )
+    .await
+    .pg()?;
+    c.execute(
+        "INSERT INTO account_usage (tenant_id, account_id, item, used)
+         SELECT $1::bytea, $2::bytea, r.coll, COUNT(*) FROM spaces s
+         JOIN records r ON r.tenant_id = s.tenant_id AND r.space_id = s.space_id AND NOT r.deleted
+         WHERE s.tenant_id = $1 AND s.account_id = $2 GROUP BY r.coll",
+        &key,
+    )
+    .await
+    .pg()?;
+    Ok(())
 }
 
 async fn upsert_members<C: GenericClient>(
@@ -480,10 +652,15 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let parent = space.parent.as_ref().map(|p| &p.as_bytes()[..]);
+        let account = match (space.account, space.parent) {
+            (Some(a), _) => Some(a),
+            (None, Some(p)) => read_space(&tx, t, p, false).await?.and_then(|i| i.account),
+            (None, None) => None,
+        };
         let stmt = tx
             .prepare_cached(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7) ON CONFLICT DO NOTHING",
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8) ON CONFLICT DO NOTHING",
             )
             .await
             .pg()?;
@@ -498,6 +675,7 @@ impl SyncStore for PgStore {
                     &SpaceStatus::Active.code(),
                     &parent,
                     &space.created_ms,
+                    &account.as_ref().map(|a| &a.as_bytes()[..]),
                 ],
             )
             .await
@@ -507,6 +685,21 @@ impl SyncStore for PgStore {
         }
         if let Some(p) = space.parent {
             check_parent(&tx, t, space.id, p).await?;
+        }
+        if let Some(a) = account {
+            // After the space's lock (and its parent's), as every write to an account's totals.
+            lock_account(&tx, t, a).await?;
+            if space.capped
+                && let Some(cap) = read_account_limits(&tx, t, a).await?.spaces
+            {
+                let held = read_usage(&tx, t, a).await?.spaces;
+                if held >= cap {
+                    return Err(StoreError::LimitReached(format!(
+                        "limit_reached: the account holds {held} of {cap} spaces"
+                    )));
+                }
+            }
+            add_usage(&tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)]).await?;
         }
         upsert_members(&tx, t, space.id, &space.members).await?;
         insert_events(&tx, t, space.id, &events, |_| Seq::ZERO).await?;
@@ -778,12 +971,13 @@ impl SyncStore for PgStore {
     }
 
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
-        const OWN: &str = "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+        const OWN: &str =
+            "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes, s.account_id,
              m.account_id, m.role, m.state
              FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
              WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3";
         const CHILDREN: &str =
-            "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
+            "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes, c.account_id,
              m.account_id, m.role, m.state
              FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
              WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3
@@ -799,7 +993,7 @@ impl SyncStore for PgStore {
                 .iter()
                 .map(|r| {
                     let id = Columns::id(r, 0, SpaceId::from_slice, "space id")?;
-                    Ok((row::space_at(r, id, 1)?, row::member_at(r, 9)?))
+                    Ok((row::space_at(r, id, 1)?, row::member_at(r, 10)?))
                 })
                 .collect::<Result<Vec<_>, StoreError>>()?;
             read.push(spaces);
@@ -1061,6 +1255,74 @@ impl SyncStore for PgStore {
         tx.commit().await.pg()
     }
 
+    async fn account_limits(&self, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
+        read_account_limits(&self.client().await?, t, a).await
+    }
+
+    async fn set_account_limits(&self, t: TenantId, a: AccountId, limits: &AccountLimits) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
+        tx.execute("DELETE FROM account_limits WHERE tenant_id = $1 AND account_id = $2", &key).await.pg()?;
+        let (items, caps): (Vec<i64>, Vec<i64>) = limits.to_rows().into_iter().unzip();
+        tx.execute(
+            "INSERT INTO account_limits (tenant_id, account_id, item, cap)
+             SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bigint[])",
+            &[&&t.as_bytes()[..], &&a.as_bytes()[..], &items, &caps],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()
+    }
+
+    async fn account_usage(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        read_usage(&self.client().await?, t, a).await
+    }
+
+    async fn account_usage_rebuild(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        rebuild_usage(&tx, t, a).await?;
+        let usage = read_usage(&tx, t, a).await?;
+        tx.commit().await.pg()?;
+        Ok(usage)
+    }
+
+    async fn set_space_account(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        account: Option<AccountId>,
+    ) -> Result<Option<AccountId>, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if info.account == account {
+            return Ok(account);
+        }
+        let held = space_usage(&tx, t, s, info.bytes).await?;
+        // Both accounts' locks in id order, so two moves the other way round can't deadlock.
+        let mut both: Vec<AccountId> = info.account.into_iter().chain(account).collect();
+        both.sort_unstable();
+        for a in both {
+            lock_account(&tx, t, a).await?;
+        }
+        if let Some(a) = info.account {
+            let gone: Vec<(i64, i64)> = held.iter().map(|(item, n)| (*item, -n)).collect();
+            add_usage(&tx, t, a, &gone).await?;
+        }
+        if let Some(a) = account {
+            add_usage(&tx, t, a, &held).await?;
+        }
+        tx.execute(
+            "UPDATE spaces SET account_id = $3 WHERE tenant_id = $1 AND space_id = $2",
+            &[&&t.as_bytes()[..], &&s.as_bytes()[..], &account.as_ref().map(|a| &a.as_bytes()[..])],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(info.account)
+    }
     async fn device_register(
         &self,
         t: TenantId,
@@ -2259,6 +2521,11 @@ impl SyncStore for PgStore {
         let tx = client.transaction().await.pg()?;
         let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
         let mut n = u64::from(existed);
+        // Spaces first, then the account's totals: the order every write takes their locks in.
+        n += tx
+            .execute("UPDATE spaces SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
+            .await
+            .pg()?;
         for table in ACCOUNT_TABLES {
             n += tx
                 .execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND account_id = $2"), &key)
@@ -2717,7 +2984,7 @@ impl SyncStore for PgStore {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes FROM spaces
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes, account_id FROM spaces
                  WHERE tenant_id = $1 AND space_id > $2 ORDER BY space_id LIMIT $3",
             )
             .await
@@ -2757,7 +3024,12 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         // The row lock waits for a commit in flight; writers that come after find no space.
-        let head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let head = info.seq;
+        let billed = match info.account {
+            Some(a) => Some((a, space_usage(&tx, t, s, info.bytes).await?)),
+            None => None,
+        };
         let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
         let orphans = tx
             .query(
@@ -2774,6 +3046,11 @@ impl SyncStore for PgStore {
             tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
         }
         tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = $1 AND parent = $2", &key).await.pg()?;
+        // Last: the children's rows above are locked before the account's.
+        if let Some((a, held)) = billed {
+            let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
+            add_usage(&tx, t, a, &gone).await?;
+        }
         insert_events(&tx, t, s, &events, |_| head).await?;
         tx.commit().await.pg()?;
         Ok(orphans)
@@ -3352,6 +3629,7 @@ impl SyncStore for PgStore {
         )
         .await
         .pg()?;
+        follow_account(&tx, t, &info, &BTreeMap::new()).await?;
         tx.commit().await.pg()?;
         Ok(n)
     }
@@ -3426,7 +3704,8 @@ impl SyncStore for PgStore {
     async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
-        let head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let head = info.seq;
         let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
         let rows = tx
             .query(
@@ -3460,6 +3739,7 @@ impl SyncStore for PgStore {
         )
         .await
         .pg()?;
+        follow_account(&tx, t, &info, &BTreeMap::new()).await?;
         tx.commit().await.pg()?;
         Ok(gone.dropped.len() as u64)
     }
@@ -3593,6 +3873,11 @@ impl PgWrite {
         let (t, s) = self.key();
         let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
         let head = self.head();
+        let live = if self.info.account.is_some() && !batch.records.is_empty() {
+            live_delta(c, t, s, &batch.records).await?
+        } else {
+            BTreeMap::new()
+        };
 
         let devices = batch.devices();
         let device_bytes: Vec<&[u8]> = devices.iter().map(|d| &d.as_bytes()[..]).collect();
@@ -3732,6 +4017,7 @@ impl PgWrite {
         index_series(c, t, s, &indexed).await?;
         delete_series(c, t, s, &batch.series_deleted, plan.head).await?;
         write_kv(c, t, s, &kv).await?;
+        follow_account(c, t, &self.info, &live).await?;
         c.batch_execute("COMMIT").await.pg()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
@@ -3963,6 +4249,19 @@ impl SpaceWrite for PgWrite {
     async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
         let (t, s) = self.key();
         read_limits(self.tx.conn()?, t, s).await
+    }
+
+    async fn account_limits(&mut self) -> Result<Option<AccountHold>, StoreError> {
+        let Some(account) = self.info.account else { return Ok(None) };
+        let c = self.tx.conn()?;
+        let limits = read_account_limits(c, self.tenant, account).await?;
+        if limits.is_empty() {
+            return Ok(None);
+        }
+        lock_account(c, self.tenant, account).await?;
+        // A statement after the lock: it sees what the write that held it last committed.
+        let usage = read_usage(c, self.tenant, account).await?;
+        Ok(Some(AccountHold { account, limits, usage }))
     }
 
     async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {

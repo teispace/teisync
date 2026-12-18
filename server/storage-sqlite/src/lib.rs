@@ -19,16 +19,16 @@ use teisync_storage::row::{
     PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit,
-    plan_kv, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch,
+    BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage,
+    CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin,
+    KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep,
+    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
+    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES,
+    SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
+    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit, plan_kv, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -65,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0029_membership_feeds.sql"),
     include_str!("0030_kv_latest.sql"),
     include_str!("0031_kv_latest_by_change.sql"),
+    include_str!("0033_account_limits.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -441,9 +442,23 @@ impl SyncStore for SqliteStore {
             if read_space(&tx, t, space.id)?.is_some() {
                 return Err(StoreError::SpaceExists);
             }
+            let parent = space.parent.map(|p| read_space(&tx, t, p)).transpose()?.flatten();
+            let account = space.account.or_else(|| parent.and_then(|p| p.account));
+            if let Some(a) = account {
+                let cap = read_account_limits(&tx, t, a)?.spaces.filter(|_| space.capped);
+                let held = read_usage(&tx, t, a)?.spaces;
+                if let Some(cap) = cap
+                    && held >= cap
+                {
+                    return Err(StoreError::LimitReached(format!(
+                        "limit_reached: the account holds {held} of {cap} spaces"
+                    )));
+                }
+                add_usage(&tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)])?;
+            }
             tx.execute(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7)",
+                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?8)",
                 params![
                     t.as_bytes(),
                     space.id.as_bytes(),
@@ -451,7 +466,8 @@ impl SyncStore for SqliteStore {
                     space.mode.code(),
                     SpaceStatus::Active.code(),
                     space.parent.as_ref().map(SpaceId::as_bytes),
-                    space.created_ms
+                    space.created_ms,
+                    account.as_ref().map(AccountId::as_bytes)
                 ],
             )
             .db()?;
@@ -713,17 +729,17 @@ impl SyncStore for SqliteStore {
                 all(
                     &mut *conn.prepare_cached(sql).db()?,
                     params![t.as_bytes(), a.as_bytes(), MemberState::Active.code()],
-                    |r| Ok((row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?)),
+                    |r| Ok((row::space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 10)?)),
                 )
             };
             let own = read(
-                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes, s.account_id,
                      m.account_id, m.role, m.state
                      FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
                      WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3",
             )?;
             let children = read(
-                "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
+                "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes, c.account_id,
                  m.account_id, m.role, m.state
                  FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
                  WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3
@@ -1011,6 +1027,75 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn account_limits(&self, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
+        call(&self.reader, move |conn| read_account_limits(conn, t, a)).await
+    }
+
+    async fn set_account_limits(&self, t: TenantId, a: AccountId, limits: &AccountLimits) -> Result<(), StoreError> {
+        let rows = limits.to_rows();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let key = params![t.as_bytes(), a.as_bytes()];
+            tx.execute("DELETE FROM account_limits WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
+            for (item, cap) in rows {
+                tx.prepare_cached(
+                    "INSERT INTO account_limits (tenant_id, account_id, item, cap) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .db()?
+                .execute(params![t.as_bytes(), a.as_bytes(), item, cap])
+                .db()?;
+            }
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn account_usage(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        call(&self.reader, move |conn| read_usage(conn, t, a)).await
+    }
+
+    async fn account_usage_rebuild(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            rebuild_usage(&tx, t, a)?;
+            let usage = read_usage(&tx, t, a)?;
+            tx.commit().db()?;
+            Ok(usage)
+        })
+        .await
+    }
+
+    async fn set_space_account(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        account: Option<AccountId>,
+    ) -> Result<Option<AccountId>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if info.account == account {
+                return Ok(account);
+            }
+            let held = space_usage(&tx, t, s, info.bytes)?;
+            if let Some(a) = info.account {
+                let gone: Vec<(i64, i64)> = held.iter().map(|(item, n)| (*item, -n)).collect();
+                add_usage(&tx, t, a, &gone)?;
+            }
+            if let Some(a) = account {
+                add_usage(&tx, t, a, &held)?;
+            }
+            tx.execute(
+                "UPDATE spaces SET account_id = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+                params![t.as_bytes(), s.as_bytes(), account.as_ref().map(AccountId::as_bytes)],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(info.account)
+        })
+        .await
+    }
+
     async fn device_register(
         &self,
         t: TenantId,
@@ -1122,6 +1207,8 @@ impl SyncStore for SqliteStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let key = params![t.as_bytes(), a.as_bytes()];
             let mut n = usize::from(existed);
+            n +=
+                tx.execute("UPDATE spaces SET account_id = NULL WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
             for table in ACCOUNT_TABLES {
                 n += tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND account_id = ?2"), key).db()?;
             }
@@ -2705,7 +2792,7 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes FROM spaces
+                    "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes, account_id FROM spaces
                      WHERE tenant_id = ?1 AND space_id > ?2 ORDER BY space_id LIMIT ?3",
                 )
                 .db()?;
@@ -2745,7 +2832,9 @@ impl SyncStore for SqliteStore {
     ) -> Result<Vec<[u8; 16]>, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            let head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let head = info.seq;
+            let billed = info.account.map(|a| space_usage(&tx, t, s, info.bytes).map(|u| (a, u))).transpose()?;
             let key = params![t.as_bytes(), s.as_bytes()];
             let orphans: Vec<Vec<u8>> = tx
                 .prepare(
@@ -2761,6 +2850,10 @@ impl SyncStore for SqliteStore {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
             tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = ?1 AND parent = ?2", key).db()?;
+            if let Some((a, held)) = billed {
+                let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
+                add_usage(&tx, t, a, &gone)?;
+            }
             insert_events(&tx, t, s, &events, |_| head)?;
             tx.commit().db()?;
             orphans.iter().map(|b| <[u8; 16]>::try_from(b.as_slice()).map_err(|_| corrupt("blob id"))).collect()
@@ -3369,6 +3462,7 @@ impl SyncStore for SqliteStore {
                 params![t.as_bytes(), s.as_bytes(), before.0 as i64, freed],
             )
             .db()?;
+            follow_account(&tx, t, &info, &BTreeMap::new())?;
             tx.commit().db()?;
             Ok(n as u64)
         })
@@ -3442,7 +3536,8 @@ impl SyncStore for SqliteStore {
     async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            let head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let head = info.seq;
             let (tb, sb) = (t.as_bytes(), s.as_bytes());
             let lapsed = {
                 let mut stmt = tx
@@ -3472,6 +3567,7 @@ impl SyncStore for SqliteStore {
                 params![tb, sb, freed],
             )
             .db()?;
+            follow_account(&tx, t, &info, &BTreeMap::new())?;
             tx.commit().db()?;
             Ok(gone.dropped.len() as u64)
         })
@@ -3643,6 +3739,7 @@ fn upsert_bucket_row(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // one transaction, one statement per table, in order
 fn commit_batch(
     conn: &mut Connection,
     t: TenantId,
@@ -3651,7 +3748,8 @@ fn commit_batch(
     caps: &StoreCaps,
 ) -> Result<CommitOutcome, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-    let head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
+    let before = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+    let head = before.seq;
     let mut last = HashMap::new();
     for d in batch.devices() {
         if let Some(v) = last_device_seq(&tx, t, s, d)? {
@@ -3721,6 +3819,11 @@ fn commit_batch(
         .execute(params![tb, sb, d.as_bytes(), n.0 as i64])
         .db()?;
     }
+    let live = if before.account.is_some() && !batch.records.is_empty() {
+        live_delta(&tx, t, s, &batch.records)?
+    } else {
+        BTreeMap::new()
+    };
     for r in &batch.records {
         tx.prepare_cached(
             "INSERT INTO records (tenant_id, space_id, coll, rec, seq, deleted, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -3748,6 +3851,7 @@ fn commit_batch(
         params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64, freed],
     )
     .db()?;
+    follow_account(&tx, t, &before, &live)?;
     tx.commit().db()?;
     Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
 }
@@ -3913,6 +4017,118 @@ fn read_limits(conn: &Connection, t: TenantId, s: SpaceId) -> Result<SpaceLimits
     SpaceLimits::from_rows(rows)
 }
 
+/// An account's limits (empty when none are set).
+fn read_account_limits(conn: &Connection, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
+    let rows: Vec<(i64, i64)> = conn
+        .prepare_cached("SELECT item, cap FROM account_limits WHERE tenant_id = ?1 AND account_id = ?2")
+        .db()?
+        .query_map(params![t.as_bytes(), a.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    AccountLimits::from_rows(rows)
+}
+
+/// An account's running totals.
+fn read_usage(conn: &Connection, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+    let rows: Vec<(i64, i64)> = conn
+        .prepare_cached("SELECT item, used FROM account_usage WHERE tenant_id = ?1 AND account_id = ?2")
+        .db()?
+        .query_map(params![t.as_bytes(), a.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    AccountUsage::from_rows(rows)
+}
+
+/// Adds `deltas` (item, amount) to an account's totals; none goes below 0. The writer's lock is the account's.
+fn add_usage(conn: &Connection, t: TenantId, a: AccountId, deltas: &[(i64, i64)]) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO account_usage (tenant_id, account_id, item, used) VALUES (?1, ?2, ?3, MAX(?4, 0))
+             ON CONFLICT (tenant_id, account_id, item) DO UPDATE SET used = MAX(used + ?4, 0)",
+        )
+        .db()?;
+    for (item, d) in deltas.iter().filter(|(_, d)| *d != 0) {
+        stmt.execute(params![t.as_bytes(), a.as_bytes(), item, d]).db()?;
+    }
+    Ok(())
+}
+
+/// What space `s` (storing `bytes`) adds to its account's totals: its bytes, itself, and its live records per
+/// collection.
+fn space_usage(conn: &Connection, t: TenantId, s: SpaceId, bytes: u64) -> Result<Vec<(i64, i64)>, StoreError> {
+    let mut out = vec![(AccountLimits::BYTES_ITEM, sql_u64(bytes)), (AccountLimits::SPACES_ITEM, 1)];
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT coll, COUNT(*) FROM records WHERE tenant_id = ?1 AND space_id = ?2 AND NOT deleted GROUP BY coll",
+        )
+        .db()?;
+    out.extend(all(&mut stmt, params![t.as_bytes(), s.as_bytes()], |r| Ok((r.int(0)?, r.int(1)?)))?);
+    Ok(out)
+}
+
+/// Counts an account's totals again from its spaces.
+fn rebuild_usage(conn: &Connection, t: TenantId, a: AccountId) -> Result<(), StoreError> {
+    let key = params![t.as_bytes(), a.as_bytes()];
+    conn.execute("DELETE FROM account_usage WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
+    conn.execute(
+        "INSERT INTO account_usage (tenant_id, account_id, item, used)
+         SELECT ?1, ?2, -1, COALESCE(SUM(bytes), 0) FROM spaces WHERE tenant_id = ?1 AND account_id = ?2
+         UNION ALL SELECT ?1, ?2, -2, COUNT(*) FROM spaces WHERE tenant_id = ?1 AND account_id = ?2
+         UNION ALL SELECT ?1, ?2, r.coll, COUNT(*) FROM spaces s
+           JOIN records r ON r.tenant_id = s.tenant_id AND r.space_id = s.space_id AND NOT r.deleted
+           WHERE s.tenant_id = ?1 AND s.account_id = ?2 GROUP BY r.coll",
+        key,
+    )
+    .db()?;
+    Ok(())
+}
+
+/// Moves what a write changed in space `before` to its account's totals: the bytes it stores now against
+/// `before.bytes`, and `live` (collection, change in live records).
+fn follow_account(
+    conn: &Connection,
+    t: TenantId,
+    before: &SpaceInfo,
+    live: &BTreeMap<i64, i64>,
+) -> Result<(), StoreError> {
+    let Some(a) = before.account else { return Ok(()) };
+    let bytes: i64 = conn
+        .prepare_cached("SELECT bytes FROM spaces WHERE tenant_id = ?1 AND space_id = ?2")
+        .db()?
+        .query_row(params![t.as_bytes(), before.id.as_bytes()], |r| r.get(0))
+        .db()?;
+    let mut deltas = vec![(AccountLimits::BYTES_ITEM, bytes.saturating_sub(sql_u64(before.bytes)))];
+    deltas.extend(live.iter().map(|(c, d)| (*c, *d)));
+    add_usage(conn, t, a, &deltas)
+}
+
+/// How each collection's live records change when `records` are written over what space `s` holds.
+fn live_delta(
+    conn: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    records: &[RecordUpsert],
+) -> Result<BTreeMap<i64, i64>, StoreError> {
+    // The last upsert per key wins.
+    let last: BTreeMap<RecordKey, bool> = records.iter().map(|r| (r.key, r.deleted)).collect();
+    let mut stmt = conn
+        .prepare_cached("SELECT deleted FROM records WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4")
+        .db()?;
+    let mut out: BTreeMap<i64, i64> = BTreeMap::new();
+    for (key, deleted) in last {
+        let was: Option<bool> = stmt
+            .query_row(params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()], |r| r.get(0))
+            .optional()
+            .db()?;
+        let d = i64::from(!deleted) - i64::from(was == Some(false));
+        *out.entry(i64::from(key.coll.0)).or_default() += d;
+    }
+    out.retain(|_, d| *d != 0);
+    Ok(out)
+}
+
 impl SpaceWrite for SqliteWrite {
     fn head(&self) -> Seq {
         self.info.seq
@@ -3982,6 +4198,20 @@ impl SpaceWrite for SqliteWrite {
     async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         self.run(move |conn| read_limits(conn, t, s)).await
+    }
+
+    async fn account_limits(&mut self) -> Result<Option<AccountHold>, StoreError> {
+        let Some(account) = self.info.account else { return Ok(None) };
+        let t = self.tenant;
+        // The writer's lock is every account's: nothing else writes until this commits.
+        self.run(move |conn| {
+            let limits = read_account_limits(conn, t, account)?;
+            if limits.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(AccountHold { account, limits, usage: read_usage(conn, t, account)? }))
+        })
+        .await
     }
 
     async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {

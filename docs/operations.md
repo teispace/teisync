@@ -116,8 +116,10 @@ follow the unit's comments for the key and for ports below 1024.
    10,000 devices at 200 pushes/s; see [benchmarks](benchmarks.md)). Put PgBouncer (transaction mode) in front of
    Postgres when several nodes share it.
 6. **Limits**: the defaults are safe; raise per-tenant rates for large tenants. The app's backend sets per-space
-   plan limits through `PUT /v1/admin/spaces/{space}/limits` and per-account file quotas through
-   `PUT /v1/admin/accounts/{account}/quota`.
+   plan limits through `PUT /v1/admin/spaces/{space}/limits`, caps summed across an account's spaces through
+   `PUT /v1/admin/accounts/{account}/limits`, and per-account file quotas through
+   `PUT /v1/admin/accounts/{account}/quota`. If an account's totals ever drift (a database restored in part),
+   `POST /v1/admin/accounts/{account}/usage/rebuild` counts them again.
 7. **Events** for your backend: one `[[events.feeds]]` per consumer; verify the `teisync-signature` header, reject
    stale timestamps and de-duplicate by event `id`.
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still

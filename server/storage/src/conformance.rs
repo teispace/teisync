@@ -21,18 +21,20 @@ use teisync_foundation::{
 };
 
 use crate::{
-    AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
-    Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, KvKey, KvLatest, KvPage, Limit,
-    LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos,
-    OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StoreError, StoredFieldKey, SyncStore,
+    AccountLimits, AccountUsage, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch,
+    CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, KvKey,
+    KvLatest, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
+    NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
+    ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
 
 fn new_space(mode: SpaceMode, members: Vec<Member>) -> NewSpace {
     NewSpace {
+        account: None,
+        capped: false,
         id: SpaceId::new_v7(NOW_MS as u64),
         kind: "test".into(),
         mode,
@@ -137,6 +139,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     purge_trash_empties_old_tombstones(&*store).await;
     trash_expiry_drops_tombstones_still_unchanged(&*store).await;
     space_limits_and_live_records(&*store).await;
+    account_limits_and_totals_follow_spaces(&*store).await;
+    account_totals_hold_under_concurrent_writers(store.clone()).await;
     audit_log_appends_and_pages(&*store).await;
     storage_size_names_every_sized_table(&*store).await;
     field_keys_are_made_once_and_stay_destroyed(&*store).await;
@@ -412,7 +416,10 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
     assert_eq!(store.series_chunks(t, s, other, None, 10).await.unwrap(), []);
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap().len(), 1);
     store.space_delete(t, s, vec![]).await.unwrap();
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap(), []);
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(w.series_deleted(&[track]).await.unwrap(), []);
@@ -503,7 +510,10 @@ pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
     let kept = store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap();
     assert_eq!(kept.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>(), vec![15]);
     store.space_delete(t, s, vec![]).await.unwrap();
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     commit(store, t, s, accepts(&[put(a, 1, 10, key(5, 1), 2)])).await.unwrap();
     assert_eq!(log_seqs(store, t, s).await, vec![1]);
 }
@@ -574,7 +584,10 @@ pub async fn prune_keeps_the_latest_kv_changes<S: SyncStore>(store: &S) {
     let other = store.kv_page(TenantId::new_random(), s, CollectionId(5), None, Limit::rows(10)).await;
     assert!(matches!(other, Err(StoreError::SpaceNotFound)), "{other:?}");
     store.space_delete(t, s, vec![]).await.unwrap();
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), Vec::<u64>::new());
 }
 
@@ -2110,8 +2123,12 @@ pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
     let [ana, ben, cy, dee] = [(); 4].map(|()| AccountId::new_random());
     let m = |account, role, state| Member { account, role, state };
     let active = MemberState::Active;
-    let make =
-        |parent: Option<SpaceId>, members: Vec<Member>| NewSpace { parent, ..new_space(SpaceMode::Readable, members) };
+    let make = |parent: Option<SpaceId>, members: Vec<Member>| NewSpace {
+        account: None,
+        capped: false,
+        parent,
+        ..new_space(SpaceMode::Readable, members)
+    };
     let family = make(None, vec![m(ana, 1, active), m(ben, 2, active), m(cy, 3, MemberState::Invited)]);
     store.create_space(t, family.clone()).await.unwrap();
     let (family, other) = (family.id, make(None, vec![m(cy, 2, active)]));
@@ -2202,7 +2219,8 @@ pub async fn members_expire_ask_and_are_banned<S: SyncStore>(store: &S) {
     let m = |account, state| Member { account, role: 2, state };
     let family = new_space(SpaceMode::Readable, vec![m(ana, MemberState::Active), m(ben, MemberState::Active)]);
     store.create_space(t, family.clone()).await.unwrap();
-    let bike = NewSpace { parent: Some(family.id), ..new_space(SpaceMode::Readable, vec![]) };
+    let bike =
+        NewSpace { account: None, capped: false, parent: Some(family.id), ..new_space(SpaceMode::Readable, vec![]) };
     store.create_space(t, bike.clone()).await.unwrap();
     let (family, bike) = (family.id, bike.id);
     for state in [MemberState::Requested, MemberState::Banned] {
@@ -2395,7 +2413,10 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
         1
     );
     assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(store.space(t, s).await.unwrap().unwrap().seq, Seq::ZERO);
 }
 
@@ -2779,8 +2800,174 @@ pub async fn space_limits_and_live_records<S: SyncStore>(store: &S) {
 
     store.set_space_limits(t, s, &plan).await.unwrap();
     store.space_delete(t, s, vec![]).await.unwrap();
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(store.space_limits(t, s).await.unwrap(), SpaceLimits::default(), "deleted with the space");
+}
+
+/// An account's limits are replaced whole; its totals follow the bytes, live records and number of the spaces that
+/// count toward it through commits, prunes, space creation (a child takes its parent's account), moves, deletion and
+/// erasure, and a rebuild counts the same. A device's space past the `spaces` limit isn't made.
+pub async fn account_limits_and_totals_follow_spaces<S: SyncStore>(store: &S) {
+    let (t, a, b) = (TenantId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let usage = |bytes, spaces, records: &[(u32, u64)]| AccountUsage {
+        bytes,
+        spaces,
+        records: records.iter().map(|&(c, n)| (CollectionId(c), n)).collect(),
+    };
+    assert_eq!(store.account_limits(t, a).await.unwrap(), AccountLimits::default());
+    assert_eq!(store.account_usage(t, a).await.unwrap(), AccountUsage::default());
+    let plan = AccountLimits { bytes: Some(u64::MAX), spaces: Some(9), records: [(CollectionId(1), 3)].into() };
+    store.set_account_limits(t, a, &plan).await.unwrap();
+    let capped = AccountLimits { bytes: Some(i64::MAX as u64), ..plan.clone() };
+    assert_eq!(store.account_limits(t, a).await.unwrap(), capped, "bytes past i64::MAX are stored as i64::MAX");
+    assert_eq!(store.account_limits(TenantId::new_random(), a).await.unwrap(), AccountLimits::default());
+    let smaller = AccountLimits { spaces: Some(2), ..AccountLimits::default() };
+    store.set_account_limits(t, a, &smaller).await.unwrap();
+    assert_eq!(store.account_limits(t, a).await.unwrap(), smaller, "replaced whole");
+
+    // A space of the account, and a child that takes its parent's account.
+    let parent = NewSpace { account: Some(a), ..new_space(SpaceMode::Readable, vec![]) };
+    let p = parent.id;
+    store.create_space(t, parent).await.unwrap();
+    let child = NewSpace { parent: Some(p), ..new_space(SpaceMode::Readable, vec![]) };
+    let c = child.id;
+    store.create_space(t, child).await.unwrap();
+    assert_eq!(store.space(t, c).await.unwrap().unwrap().account, Some(a));
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(0, 2, &[]));
+    // A device's third space is past the limit; the backend's isn't held to it.
+    let third = NewSpace { account: Some(a), capped: true, ..new_space(SpaceMode::Private, vec![]) };
+    let e = store.create_space(t, third.clone()).await.unwrap_err();
+    assert!(matches!(&e, StoreError::LimitReached(why) if why.starts_with("limit_reached")), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::Quota);
+    assert!(store.space(t, third.id).await.unwrap().is_none(), "nothing made");
+    store.create_space(t, NewSpace { capped: false, ..third.clone() }).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(0, 3, &[]));
+    store.space_delete(t, third.id, vec![]).await.unwrap();
+
+    // Commits: change bytes and live records (tombstones don't count, the last upsert per key wins).
+    let up = |n: u64, coll, deleted| RecordUpsert {
+        key: RecordKey { coll: CollectionId(coll), rec: RecordId::from_bytes([n as u8; 16]) },
+        deleted,
+        body: vec![1],
+    };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 1, vec![0; 10]))],
+        records: vec![up(1, 1, false), up(2, 1, false), up(3, 1, true), up(4, 2, false), up(4, 2, true)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, p, batch).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(10, 2, &[(1, 2)]));
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 2, vec![0; 5]))],
+        records: vec![up(1, 1, true), up(3, 1, false), up(5, 1, false), up(4, 2, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, p, batch).await.unwrap();
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![0; 7]))],
+        records: vec![up(9, 1, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, c, batch).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(22, 2, &[(1, 4), (2, 1)]));
+
+    // A write into either space reads the totals, when the account has limits.
+    assert_eq!(store.begin_write(t, p).await.unwrap().account_limits().await.unwrap().unwrap().usage.bytes, 22);
+    let mut w = store.begin_write(t, c).await.unwrap();
+    let held = w.account_limits().await.unwrap().unwrap();
+    assert_eq!((held.account, held.limits, held.usage), (a, smaller, usage(22, 2, &[(1, 4), (2, 1)])));
+    drop(w);
+    store.set_account_limits(t, a, &AccountLimits::default()).await.unwrap();
+    assert!(store.begin_write(t, p).await.unwrap().account_limits().await.unwrap().is_none(), "no limits");
+
+    // A prune takes its bytes off the account too.
+    assert_eq!(store.prune(t, p, Seq(2)).await.unwrap(), 1);
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(12, 2, &[(1, 4), (2, 1)]));
+    assert_eq!(store.account_usage_rebuild(t, a).await.unwrap(), usage(12, 2, &[(1, 4), (2, 1)]));
+
+    // Moving the child moves what it holds; moving it again to the same account changes nothing.
+    assert_eq!(store.set_space_account(t, c, Some(b)).await.unwrap(), Some(a));
+    assert_eq!(store.set_space_account(t, c, Some(b)).await.unwrap(), Some(b));
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(5, 1, &[(1, 3), (2, 1)]));
+    assert_eq!(store.account_usage(t, b).await.unwrap(), usage(7, 1, &[(1, 1)]));
+    assert!(matches!(store.set_space_account(t, SpaceId::new_v7(1), Some(b)).await, Err(StoreError::SpaceNotFound)));
+
+    // A rebuild counts the same; one that drifted comes back.
+    assert_eq!(store.account_usage_rebuild(t, b).await.unwrap(), usage(7, 1, &[(1, 1)]));
+    assert_eq!(store.account_usage_rebuild(t, AccountId::new_random()).await.unwrap(), AccountUsage::default());
+
+    // Deleting a space takes what it held off; so does making it count toward nobody.
+    store.space_delete(t, c, vec![]).await.unwrap();
+    assert_eq!(store.account_usage(t, b).await.unwrap(), usage(0, 0, &[]));
+    assert_eq!(store.set_space_account(t, p, None).await.unwrap(), Some(a));
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(0, 0, &[]));
+    assert_eq!(store.space(t, p).await.unwrap().unwrap().account, None);
+    store.set_space_account(t, p, Some(a)).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(5, 1, &[(1, 3), (2, 1)]));
+
+    // Erasing the account forgets its limits and totals, and its spaces count toward nobody.
+    store.set_account_limits(t, a, &plan).await.unwrap();
+    assert!(store.account_erase(t, a, "w".into(), false, vec![]).await.unwrap());
+    assert_eq!(store.account_limits(t, a).await.unwrap(), AccountLimits::default());
+    assert_eq!(store.account_usage(t, a).await.unwrap(), AccountUsage::default());
+    assert_eq!(store.space(t, p).await.unwrap().unwrap().account, None);
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 3, vec![0; 3]))],
+        records: vec![up(6, 1, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, p, batch).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), AccountUsage::default());
+}
+
+/// Two spaces of one account written at once, each write adding a record only while the account's totals, read
+/// under its lock, are below its limit: together they never pass it.
+pub async fn account_totals_hold_under_concurrent_writers<S: SyncStore>(store: Arc<S>) {
+    const CAP: u64 = 7;
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let limits = AccountLimits { records: [(CollectionId(1), CAP)].into(), ..AccountLimits::default() };
+    store.set_account_limits(t, a, &limits).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let ns = NewSpace { account: Some(a), ..new_space(SpaceMode::Readable, vec![]) };
+        spaces.push(ns.id);
+        store.create_space(t, ns).await.unwrap();
+    }
+    let writer = |store: Arc<S>, s: SpaceId| async move {
+        let d = DeviceId::new_random();
+        let mut added = 0u64;
+        for _ in 0..CAP {
+            let mut w = store.begin_write(t, s).await.unwrap();
+            let held = w.account_limits().await.unwrap().unwrap();
+            if held.usage.records.get(&CollectionId(1)).copied().unwrap_or(0) >= CAP {
+                break;
+            }
+            tokio::task::yield_now().await;
+            added += 1;
+            let batch = CommitBatch {
+                entries: vec![BatchEntry::Accept(change(d, added, vec![1]))],
+                records: vec![RecordUpsert {
+                    key: RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(added) },
+                    deleted: false,
+                    body: vec![1],
+                }],
+                ..CommitBatch::default()
+            };
+            w.commit(batch).await.unwrap();
+        }
+        added
+    };
+    let x = tokio::spawn(writer(store.clone(), spaces[0]));
+    let y = tokio::spawn(writer(store.clone(), spaces[1]));
+    let added = x.await.unwrap() + y.await.unwrap();
+    assert_eq!(added, CAP, "the two writers together stop at the limit");
+    let used = store.account_usage(t, a).await.unwrap();
+    assert_eq!(used.records.get(&CollectionId(1)), Some(&CAP));
+    assert_eq!(store.account_usage_rebuild(t, a).await.unwrap(), used);
 }
 
 /// A field key is remembered once per generation, and a destroyed scope stays destroyed, also one that had no key.

@@ -68,7 +68,16 @@ async fn upload_commit_download() {
         Member { account: account_id(tenant, ISS, "writer"), role: ROLE_ADMIN, state: MemberState::Active },
         Member { account: account_id(tenant, ISS, "reader"), role: ROLE_READER, state: MemberState::Active },
     ];
-    let ns = NewSpace { id: space, kind: "t".into(), mode: SpaceMode::Private, parent: None, created_ms: 1, members };
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "t".into(),
+        mode: SpaceMode::Private,
+        parent: None,
+        created_ms: 1,
+        members,
+    };
     store.create_space(tenant, ns).await.unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,7 +178,16 @@ async fn release_quota_usage_and_garbage_collection() {
     let writer = account_id(tenant, ISS, "writer");
     let space = SpaceId::new_v7(1);
     let members = vec![Member { account: writer, role: ROLE_ADMIN, state: MemberState::Active }];
-    let ns = NewSpace { id: space, kind: "t".into(), mode: SpaceMode::Private, parent: None, created_ms: 1, members };
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "t".into(),
+        mode: SpaceMode::Private,
+        parent: None,
+        created_ms: 1,
+        members,
+    };
     store.create_space(tenant, ns).await.unwrap();
     // A feed takes file events.
     let spec = r#"{"kind":"pull","kinds":["file.*"]}"#;

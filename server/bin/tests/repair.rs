@@ -31,6 +31,8 @@ fn member(account: AccountId, role: u16, state: MemberState) -> Member {
 async fn seed<S: SyncStore>(store: &S, t: TenantId, spaces: &[(SpaceId, Vec<Member>)], identity: AccountId) {
     for (id, members) in spaces {
         let space = NewSpace {
+            account: None,
+            capped: false,
             id: *id,
             kind: "team".into(),
             mode: SpaceMode::Readable,

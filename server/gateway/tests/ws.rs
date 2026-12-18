@@ -54,6 +54,8 @@ async fn clients_sync_over_websockets() {
     let account = account_id(tenant, ISS, "user-1");
     let space = SpaceId::new_v7(1);
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "notes".into(),
         mode: SpaceMode::Readable,

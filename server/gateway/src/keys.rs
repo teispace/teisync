@@ -171,7 +171,14 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
             StatusCode::CREATED.into_response()
         }
         Ok(false) => StatusCode::OK.into_response(),
-        Err(e) => keys_refusal(&e),
+        Err(e) => {
+            if let CoreError::Refused(ErrorKind::Quota, why) = &e
+                && why.starts_with("limit_reached")
+            {
+                teisync_telemetry::metrics().plan_limited("account", "spaces");
+            }
+            keys_refusal(&e)
+        }
     }
 }
 

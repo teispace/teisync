@@ -8,14 +8,14 @@ use teisync_foundation::{
     TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
-    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow, SyncStore,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue,
+    BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk,
+    DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange,
+    KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
+    NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord,
+    ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -76,6 +76,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
 
     async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
         timed("limits", self.0.limits()).await
+    }
+
+    async fn account_limits(&mut self) -> Result<Option<AccountHold>, StoreError> {
+        timed("write_account_limits", self.0.account_limits()).await
     }
 
     async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {
@@ -566,6 +570,31 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
         timed("set_space_limits", self.0.set_space_limits(t, s, limits)).await
+    }
+
+    async fn account_limits(&self, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
+        timed("account_limits", self.0.account_limits(t, a)).await
+    }
+
+    async fn set_account_limits(&self, t: TenantId, a: AccountId, limits: &AccountLimits) -> Result<(), StoreError> {
+        timed("set_account_limits", self.0.set_account_limits(t, a, limits)).await
+    }
+
+    async fn account_usage(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        timed("account_usage", self.0.account_usage(t, a)).await
+    }
+
+    async fn account_usage_rebuild(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        timed("account_usage_rebuild", self.0.account_usage_rebuild(t, a)).await
+    }
+
+    async fn set_space_account(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        account: Option<AccountId>,
+    ) -> Result<Option<AccountId>, StoreError> {
+        timed("set_space_account", self.0.set_space_account(t, s, account)).await
     }
 
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {

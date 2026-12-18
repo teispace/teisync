@@ -42,6 +42,7 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `push_changes_total` | counter | `outcome` | Pushed changes |
 | `errors_total` | counter | `kind` | Errors and refusals sent to clients, by error kind |
 | `limited_total` | counter | `op`, `scope` | Requests refused by a rate limit |
+| `plan_limited_total` | counter | `scope` (`space`, `account`), `limit` (`bytes`, `records`, `spaces`) | Changes and new spaces held back by a limit the app's backend set (§8.3): bytes wait on the device, records and spaces are refused for good |
 | `snapshot_pages_total` | counter | | Bootstrap snapshot pages sent to devices behind the floor |
 | `snapshot_records_total` | counter | | Records and kv entries in those pages |
 

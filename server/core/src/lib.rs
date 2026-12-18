@@ -89,8 +89,8 @@ use teisync_foundation::{
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
-    BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange, NewSpace, RecordKey,
-    Rejection, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    AccountHold, BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange,
+    NewSpace, RecordKey, Rejection, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -187,6 +187,17 @@ pub struct Pushed {
     pub buckets: Vec<BucketId>,
     /// The space syncs by rules: its log goes to nobody, so the changes aren't published to its topic.
     pub rules: bool,
+    /// The limits of the app's backend that held changes back (design §8.3), one per change, for metrics.
+    pub limited: Vec<PlanLimit>,
+}
+
+/// A limit the app's backend set (design §8.3) that held something back, for metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanLimit {
+    /// Whose limit: `space` or `account`.
+    pub scope: &'static str,
+    /// Which: `bytes`, `records` or `spaces`.
+    pub limit: &'static str,
 }
 
 /// The sync server over a storage backend.
@@ -331,6 +342,9 @@ impl<S: SyncStore> Server<S> {
             let id = SpaceId::personal(tenant, account);
             if !listed.iter().any(|(i, _)| i.id == id) {
                 let ns = NewSpace {
+                    // The personal space counts toward its account, but its `spaces` limit doesn't hold it back.
+                    account: Some(account),
+                    capped: false,
                     id,
                     kind: p.kind.clone(),
                     mode: p.mode,
@@ -739,7 +753,9 @@ impl<S: SyncStore> Server<S> {
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
         let limits = w.limits().await?;
-        let (sealed, mut batch) = loop {
+        // Holds the account's lock to the commit when it has limits: its other spaces' pushes judge after this one.
+        let account = w.account_limits().await?;
+        let (sealed, mut batch, limited) = loop {
             let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, fetched).await? {
                 fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
                 fields::Sealed::Changes(sealed) => Some(sealed),
@@ -748,14 +764,15 @@ impl<S: SyncStore> Server<S> {
             let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
             let series = series_indexes(stored, &mut verdicts);
             let deleted = deleted_series(&mut w, &series, &verdicts).await?;
-            let mut gates = self.gates(&mut w, &info, &limits, stored, &verdicts).await?;
+            let mut gates = self.gates(&mut w, &info, &limits, account.as_ref(), stored, &verdicts).await?;
             let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
-            let batch = self.batch(&info, &limits, &mut gates, &changes, stored, &series, deleted, &mut verdicts)?;
+            let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
+            let (batch, limited) = self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts)?;
             let refused = accepted.iter().zip(&verdicts).any(|(was, v)| *was && matches!(v, Verdict::Refuse(..)));
             // What is refused here gives its records no subject, so the changes after it are sealed again without it.
             // That refuses no more for these limits, so it ends.
             if sealed.is_none() || !refused {
-                break (sealed, batch);
+                break (sealed, batch, limited);
             }
         };
         let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
@@ -813,7 +830,7 @@ impl<S: SyncStore> Server<S> {
         let rules = self.syncs_by_rules(&info);
         let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
         let reply = Incoming::PushResult { space, results };
-        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head, buckets, rules })))
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head, buckets, rules, limited })))
     }
 
     /// The answer to a push into a space that takes no writes: every change it doesn't know is refused for now.
@@ -844,6 +861,7 @@ impl<S: SyncStore> Server<S> {
             head: info.seq,
             buckets: Vec::new(),
             rules: self.syncs_by_rules(&info),
+            limited: Vec::new(),
         })
     }
 
@@ -979,7 +997,8 @@ impl<S: SyncStore> Server<S> {
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
         let rules = self.syncs_by_rules(&info);
         let accepted = vec![(seq, self.for_devices(e))];
-        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head: out.head, buckets, rules })))
+        let limited = Vec::new();
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head: out.head, buckets, rules, limited })))
     }
 
     /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the
@@ -1174,13 +1193,14 @@ impl<S: SyncStore> Server<S> {
         verdicts
     }
 
-    /// What the accepted changes of a readable or server space need to be judged against its record limits and
-    /// Trash expiry.
+    /// What the accepted changes of a readable or server space need to be judged against its record limits, its
+    /// account's, and Trash expiry.
     async fn gates<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
         info: &SpaceInfo,
         limits: &SpaceLimits,
+        account: Option<&AccountHold>,
         changes: &[Envelope],
         verdicts: &[Verdict],
     ) -> Result<Gates<'_>, CoreError> {
@@ -1193,7 +1213,7 @@ impl<S: SyncStore> Server<S> {
                 _ => None,
             })
         };
-        let records = RecordLimits::load(w, schema, limits, accepted()).await?;
+        let records = RecordLimits::load(w, schema, limits, account, accepted()).await?;
         let trash = TrashGate::load(w, schema, accepted()).await?;
         Ok(Gates { records, trash })
     }
@@ -1201,29 +1221,24 @@ impl<S: SyncStore> Server<S> {
     /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
     /// becomes a refusal (`too_large`), and so does a chunk of a series in `deleted` or deleted by an earlier
     /// change of the batch (`not_found`, design §9b). In a space with a size quota (`[limits]` for private spaces,
-    /// or the space's own `limits.bytes`), the first change that doesn't fit and everything after it wait (`quota`,
-    /// retried): nothing is lost, and the device's order holds. A change that deletes series always fits, since it
-    /// frees space. A change that would take a collection past the space's record limit is refused for good
-    /// (`quota`, `limit_reached`), and so is one that writes a record expired from Trash (`not_found`, design §6.5).
+    /// the space's own `limits.bytes`, or its account's), the first change that doesn't fit and everything after it
+    /// wait (`quota`, retried): nothing is lost, and the device's order holds. A change that deletes series always
+    /// fits, since it frees space. A change that would take a collection past the space's or the account's record
+    /// limit is refused for good (`quota`, `limit_reached`), and so is one that writes a record expired from Trash
+    /// (`not_found`, design §6.5).
     #[allow(clippy::too_many_arguments)]
     fn batch(
         &self,
-        info: &SpaceInfo,
-        limits: &SpaceLimits,
+        mut room: Room,
         gates: &mut Gates<'_>,
         changes: &[Envelope],
         stored: &[Envelope],
         series: &[SeriesIndex],
         mut deleted: HashSet<SeriesKey>,
         verdicts: &mut [Verdict],
-    ) -> Result<CommitBatch, CoreError> {
+    ) -> Result<(CommitBatch, Vec<PlanLimit>), CoreError> {
         let mut batch = CommitBatch::default();
-        let server = self.config.limits.max_private_space_bytes.filter(|_| info.mode == SpaceMode::Private);
-        let room = match (server, limits.bytes) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let mut used = info.bytes;
+        let mut limited = Vec::new();
         let mut full: Option<String> = None;
         for (((sent, e), v), index) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series) {
             if let Some(why) = &full {
@@ -1252,12 +1267,9 @@ impl<S: SyncStore> Server<S> {
                     let max = max.min(self.store.caps().max_value_bytes);
                     let why = format!("a {sent}-byte change; the limit is {max} (put large values in files)");
                     *v = Verdict::Refuse(ErrorKind::TooLarge, why);
-                } else if let Some(room) = room
-                    && index.deleted.is_empty()
-                    && used.saturating_add(size) > room
-                {
-                    let why = format!("the space is full: it stores {used} of {room} bytes");
+                } else if let Some((limit, why)) = room.full(size).filter(|_| index.deleted.is_empty()) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
+                    limited.push(limit);
                     full = Some(why);
                     continue;
                 } else if let (Some(gate), Envelope::Plain(cs)) = (&gates.trash, e)
@@ -1265,11 +1277,12 @@ impl<S: SyncStore> Server<S> {
                 {
                     *v = Verdict::Refuse(ErrorKind::NotFound, why);
                 } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
-                    && let Err(why) = limits.admit(cs)
+                    && let Err((limit, why)) = limits.admit(cs)
                 {
+                    limited.push(limit);
                     *v = Verdict::Refuse(ErrorKind::Quota, why);
                 } else {
-                    used = used.saturating_add(size);
+                    room.take(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
                         change_id: e.change_id(),
                         device_id: e.device(),
@@ -1296,7 +1309,7 @@ impl<S: SyncStore> Server<S> {
                 }));
             }
         }
-        Ok(batch)
+        Ok((batch, limited))
     }
 
     /// The rules for one new change.
@@ -1419,6 +1432,46 @@ impl<S: SyncStore> Server<S> {
             Some(key) => s.verify(key).map_err(bad),
             None if !self.config.require_device_keys => devices::well_formed(s).map_err(bad),
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
+        }
+    }
+}
+
+/// The bytes a push may still add: to the space, against the smaller of `[limits]` (private spaces) and its own limit,
+/// and to its account's spaces together, against the account's limit.
+struct Room {
+    /// (limit, bytes stored) of the space.
+    space: Option<(u64, u64)>,
+    /// (limit, bytes stored) of the account's spaces.
+    account: Option<(u64, u64)>,
+}
+
+impl Room {
+    fn new(info: &SpaceInfo, limits: &SpaceLimits, account: Option<&AccountHold>, private: Option<u64>) -> Self {
+        let server = private.filter(|_| info.mode == SpaceMode::Private);
+        let space = match (server, limits.bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            space: space.map(|limit| (limit, info.bytes)),
+            account: account.and_then(|h| h.limits.bytes.map(|limit| (limit, h.usage.bytes))),
+        }
+    }
+
+    /// Which limit `size` more bytes don't fit, and why, if they don't.
+    fn full(&self, size: u64) -> Option<(PlanLimit, String)> {
+        if let Some((limit, used)) = self.space.filter(|(limit, used)| used.saturating_add(size) > *limit) {
+            let why = format!("the space is full: it stores {used} of {limit} bytes");
+            return Some((PlanLimit { scope: "space", limit: "bytes" }, why));
+        }
+        let (limit, used) = self.account.filter(|(limit, used)| used.saturating_add(size) > *limit)?;
+        let why = format!("the account is full: its spaces store {used} of {limit} bytes");
+        Some((PlanLimit { scope: "account", limit: "bytes" }, why))
+    }
+
+    fn take(&mut self, size: u64) {
+        for (_, used) in self.space.iter_mut().chain(self.account.iter_mut()) {
+            *used = used.saturating_add(size);
         }
     }
 }

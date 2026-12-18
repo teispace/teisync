@@ -1555,10 +1555,24 @@ Change capture from an app's existing database (Postgres logical replication, My
   readable or server space (a private space can be held to bytes only, as the server can't count its records): a
   change that would take a collection past its cap is refused for good with `quota` and a message starting
   `limit_reached`, while changes that delete records, or keep the count, always go through, even past a lowered cap.
-  Records already stored stay. The backend's own writes (`/changes`) are not limited. A plan that covers several
-  spaces sets each of them. For R1, plans are per space plus the account's own file quota: a personal space has one
-  member, so a plan applies by setting that space's limits. Caps summed across every space an account holds are
-  not built (#265).
+  Records already stored stay. The backend's own writes (`/changes`) are not limited, but they count.
+  **Account limits** are caps summed across the spaces that count toward an account (#265). Each space counts toward
+  at most one account, stored on the space: the account that made it from a device, the account of a personal space,
+  the one the admin API names (`"account"` when it creates a space; a child space without one takes its parent's),
+  and, for spaces from before, the space's only active admin. Role changes move nothing. `PUT
+  /v1/admin/spaces/{space}/account` (`{"tenant", "account"}`, `null` for none) moves a space and what it holds. The
+  backend sets the caps through `PUT /v1/admin/accounts/{account}/limits` (`{"tenant", "bytes", "spaces", "records":
+  {"<collection>": n}}`, replaced whole; `GET` reads them with what the spaces hold, `used`). `bytes` caps the change
+  bytes of the account's spaces together, in any mode: a push past it waits on the device. `records` caps a table
+  collection's live records across its readable and server spaces: past it, a change is refused for good (`quota`,
+  `limit_reached`), as for a space. `spaces` caps how many spaces count toward it when a device makes a private
+  space (`quota`, `limit_reached`); the admin API and the personal space aren't held to it. A space's own cap and
+  its account's both apply. Storage keeps running totals per account (bytes, spaces, live records per collection)
+  in the same transaction as each space's own counters (commit, prune, kv expiry, space creation, move and
+  deletion). Every write to an account's totals first locks one row of them, after the space's lock, so there's no
+  deadlock and no global lock. A push takes that lock when it judges only if the account has limits, so two spaces
+  of one account can't both pass a cap. `POST /v1/admin/accounts/{account}/usage/rebuild` counts the totals again
+  from the spaces. Refusals are counted in `teisync_plan_limited_total{scope, limit}`.
   A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
   refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
   device's other changes go on. Cluster-wide limits (a Valkey script) are later.
@@ -2402,4 +2416,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
 | 2026-12-18 | §6.3.1, §7.3, §8.1, §8b: a device drops a space the account lost access to (left, removed, banned, deleted): at the `Welcome` that no longer lists it, its pending changes go to "Couldn't sync" (each keeping its turn as an empty change), its data and bookkeeping go, and its applied seq returns to 0; private spaces keep their keyring; `ChangeTags::left` and `left_spaces`/`dismiss_left_spaces` (C ABI 280, 281; `ChangesItem.left_spaces = 4`) tell the app | A removed member kept reading the space on the device, and dropping only part of it left a hole if the account came back (#304) |
+| 2026-12-18 | §8.3: account limits: each space counts toward at most one account (`spaces.account_id`: the device that made it, the personal space's account, or the one the admin API names; a child takes its parent's; spaces from before, their only active admin). `PUT/GET /v1/admin/accounts/{account}/limits` caps bytes, spaces and live records per table collection across them; `PUT /v1/admin/spaces/{space}/account` moves a space; `POST …/usage/rebuild` recounts. Running totals in `account_usage`, kept with each space's counters under a per-account lock row (migrations 0033 on Postgres and SQLite, 0029 on MySQL); `teisync_plan_limited_total` | Plans that cap an account's total across its spaces (#265) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
