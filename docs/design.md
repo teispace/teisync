@@ -759,7 +759,11 @@ the server which parent ids have series and how many chunks, not what is in them
 the key blinded for the epoch, `HMAC(blind subkey, "teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)[..16]`, so the
 server keeps one change per key without reading keys or values; members refuse a change whose body doesn't write that
 key. It shows the server which changes write the same key within an epoch; after a rotation keys blind anew, so a key
-may keep one older change per epoch until its TTL (devices merge by stamp). Readable spaces use the same envelope
+may keep one older change per epoch until its TTL (devices merge by stamp). As with the series index, the server acts
+on it before any member opens the change: a writer whose index names a key its body doesn't write can have the
+server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
+can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
+which in private spaces devices check. Readable spaces use the same envelope
 without encryption, still signed.
 
 ### 7.3 Membership and rotation
