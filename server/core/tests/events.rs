@@ -93,7 +93,16 @@ impl World {
 
     async fn space(&self, mode: SpaceMode, kind: &str, members: Vec<Member>) -> SpaceId {
         let id = SpaceId::new_v7(NOW);
-        let ns = NewSpace { id, kind: kind.into(), mode, parent: None, created_ms: 1, members };
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id,
+            kind: kind.into(),
+            mode,
+            parent: None,
+            created_ms: 1,
+            members,
+        };
         self.server.store().create_space(self.tenant, ns).await.unwrap();
         id
     }

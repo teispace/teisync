@@ -55,6 +55,8 @@ async fn a_refresh_sends_only_what_changed() {
     let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "feed".into(),
         mode: SpaceMode::Server,
@@ -122,6 +124,8 @@ async fn a_filter_says_what_the_device_holds_and_its_mistakes_are_caught() {
     let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "feed".into(),
         mode: SpaceMode::Server,

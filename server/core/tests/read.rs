@@ -76,8 +76,16 @@ async fn accounts_read_what_their_rules_allow_and_the_backend_reads_all() {
         Member { account: alice, role: ROLE_WRITER, state: MemberState::Active },
         Member { account: bob, role: ROLE_READER, state: MemberState::Active },
     ];
-    let ns =
-        |id, mode| NewSpace { id, kind: "notes".into(), mode, parent: None, created_ms: 1, members: members.clone() };
+    let ns = |id, mode| NewSpace {
+        account: None,
+        capped: false,
+        id,
+        kind: "notes".into(),
+        mode,
+        parent: None,
+        created_ms: 1,
+        members: members.clone(),
+    };
     server.store().create_space(tenant, ns(space, SpaceMode::Readable)).await.unwrap();
 
     // Six notes, alternating owners; the last of alice's goes to Trash.

@@ -122,6 +122,11 @@ pub struct NewSpace {
     pub created_ms: i64,
     /// Its first members.
     pub members: Vec<Member>,
+    /// The account it counts toward (design §8.3, account limits). `None` takes the parent's, if it has one.
+    pub account: Option<AccountId>,
+    /// Whether the account's `spaces` limit holds this one back ([`StoreError::LimitReached`](crate::StoreError)):
+    /// a device making a space. The app's backend and the personal space aren't held to it.
+    pub capped: bool,
 }
 
 /// What happens to a space's parent (design §14.1, G9/G22).
@@ -207,6 +212,8 @@ pub struct SpaceInfo {
     pub created_ms: i64,
     /// The bytes of the changes it stores (bodies, below the head and from the floor; files count apart).
     pub bytes: u64,
+    /// The account it counts toward, if any (design §8.3, account limits).
+    pub account: Option<AccountId>,
 }
 
 /// The limits the app's backend set on one space (design §8.3): what its plan allows. An empty value means none
@@ -255,6 +262,122 @@ impl SpaceLimits {
         }
         Ok(out)
     }
+}
+
+/// The limits the app's backend set on an account (design §8.3): caps summed across the spaces that count toward it
+/// ([`SpaceInfo::account`]). An empty value means none are set.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct AccountLimits {
+    /// The most bytes of changes its spaces may store together.
+    pub bytes: Option<u64>,
+    /// The most spaces that may count toward it, checked when a device makes one.
+    pub spaces: Option<u64>,
+    /// The most live records each collection may hold across its readable and server spaces.
+    pub records: BTreeMap<CollectionId, u64>,
+}
+
+impl AccountLimits {
+    /// The row item that stands for [`AccountLimits::bytes`] (and [`AccountUsage::bytes`]); any item from 0 up is a
+    /// collection id.
+    pub const BYTES_ITEM: i64 = -1;
+    /// The row item that stands for [`AccountLimits::spaces`] (and [`AccountUsage::spaces`]).
+    pub const SPACES_ITEM: i64 = -2;
+
+    /// Whether no limit is set.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_none() && self.spaces.is_none() && self.records.is_empty()
+    }
+
+    /// The limits as `(item, max)` rows, the way every backend stores them. Maxima past `i64::MAX` are stored as
+    /// `i64::MAX`.
+    pub fn to_rows(&self) -> Vec<(i64, i64)> {
+        let max = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let bytes = self.bytes.map(|n| (Self::BYTES_ITEM, max(n)));
+        let spaces = self.spaces.map(|n| (Self::SPACES_ITEM, max(n)));
+        spaces.into_iter().chain(bytes).chain(self.records.iter().map(|(c, n)| (i64::from(c.0), max(*n)))).collect()
+    }
+
+    /// The limits from stored `(item, max)` rows; [`StoreError::Corrupt`](crate::StoreError::Corrupt) on an item or
+    /// maximum out of range.
+    pub fn from_rows(rows: impl IntoIterator<Item = (i64, i64)>) -> Result<Self, crate::StoreError> {
+        let mut out = Self::default();
+        for (item, n) in usage_rows(rows, "account limit")? {
+            match item {
+                UsageItem::Bytes => out.bytes = Some(n),
+                UsageItem::Spaces => out.spaces = Some(n),
+                UsageItem::Records(c) => {
+                    out.records.insert(c, n);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What the spaces that count toward an account hold together (design §8.3): running totals kept with each space's
+/// own counters.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct AccountUsage {
+    /// The bytes of changes they store.
+    pub bytes: u64,
+    /// How many spaces count toward it.
+    pub spaces: u64,
+    /// The live records of each collection, in readable and server spaces; collections with none are left out.
+    pub records: BTreeMap<CollectionId, u64>,
+}
+
+impl AccountUsage {
+    /// The usage from stored `(item, used)` rows (items as in [`AccountLimits`]); rows of 0 records are left out.
+    pub fn from_rows(rows: impl IntoIterator<Item = (i64, i64)>) -> Result<Self, crate::StoreError> {
+        let mut out = Self::default();
+        for (item, n) in usage_rows(rows, "account usage")? {
+            match item {
+                UsageItem::Bytes => out.bytes = n,
+                UsageItem::Spaces => out.spaces = n,
+                UsageItem::Records(_) if n == 0 => {}
+                UsageItem::Records(c) => {
+                    out.records.insert(c, n);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An account's limits and what its spaces hold, read under the account's lock by a write that is held to them
+/// ([`SpaceWrite::account_limits`](crate::SpaceWrite::account_limits)).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct AccountHold {
+    /// The account.
+    pub account: AccountId,
+    /// Its limits (never empty).
+    pub limits: AccountLimits,
+    /// What its spaces hold, the space being written included.
+    pub usage: AccountUsage,
+}
+
+enum UsageItem {
+    Bytes,
+    Spaces,
+    Records(CollectionId),
+}
+
+fn usage_rows(
+    rows: impl IntoIterator<Item = (i64, i64)>,
+    what: &str,
+) -> Result<Vec<(UsageItem, u64)>, crate::StoreError> {
+    let corrupt = || crate::StoreError::Corrupt(what.into());
+    rows.into_iter()
+        .map(|(item, n)| {
+            let n = u64::try_from(n).map_err(|_| corrupt())?;
+            let item = match item {
+                AccountLimits::BYTES_ITEM => UsageItem::Bytes,
+                AccountLimits::SPACES_ITEM => UsageItem::Spaces,
+                c => UsageItem::Records(CollectionId(u32::try_from(c).map_err(|_| corrupt())?)),
+            };
+            Ok((item, n))
+        })
+        .collect()
 }
 
 /// A space's head, for cursors and "cursor too old" checks.

@@ -12,14 +12,14 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
-    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep,
-    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue,
+    BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk,
+    DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvKey,
+    KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace,
+    NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut,
+    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -48,7 +48,9 @@ pub trait SyncStore: Send + Sync + 'static {
     }
 
     /// Creates a space with its first members and writes `events` to the outbox in the same transaction (seq 0).
-    /// Fails with [`StoreError::SpaceExists`] if the id is taken; then nothing is written.
+    /// Fails with [`StoreError::SpaceExists`] if the id is taken; then nothing is written. The space counts toward
+    /// [`NewSpace::account`], or its parent's account without one; a [`NewSpace::capped`] space past that account's
+    /// `spaces` limit fails with [`StoreError::LimitReached`].
     fn create_space_with(
         &self,
         tenant: TenantId,
@@ -312,6 +314,46 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
         bytes: Option<u64>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The limits the app's backend set on an account (empty when none are set).
+    fn account_limits(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<AccountLimits, StoreError>> + Send;
+
+    /// Replaces an account's limits; empty limits remove them. Spaces already past them keep what they hold.
+    fn set_account_limits(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        limits: &AccountLimits,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// What the spaces that count toward an account hold together: the running totals that commits, prunes, kv
+    /// expiry and space creation, moves and deletion keep in the same transaction as the space's own counters.
+    fn account_usage(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<AccountUsage, StoreError>> + Send;
+
+    /// Counts an account's totals again from its spaces' data, under the account's lock, and returns them: a repair
+    /// for totals that drifted (a database restored in part, a write by hand).
+    fn account_usage_rebuild(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<AccountUsage, StoreError>> + Send;
+
+    /// Makes a space count toward `account` (or none), moving what it holds from one account's totals to the other's
+    /// in one transaction. Returns the account it counted toward before. [`StoreError::SpaceNotFound`] when absent.
+    fn set_space_account(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: Option<AccountId>,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
     /// card, recovery envelopes, sessions, device links, file quota and the windows published under `window_key`.
@@ -1268,6 +1310,11 @@ pub trait SpaceWrite {
     /// The space's limits, read under the lock (empty when none are set).
     fn limits(&mut self) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;
 
+    /// The limits of the account the space counts toward and what that account's spaces hold, when it has limits
+    /// (`None` otherwise). Takes the account's lock until the write ends, so a write into another of its spaces
+    /// reads the totals after this one commits.
+    fn account_limits(&mut self) -> impl Future<Output = Result<Option<AccountHold>, StoreError>> + Send;
+
     /// How many live (not deleted) materialised records collection `coll` holds in the space.
     fn live_records(&mut self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
@@ -1278,7 +1325,8 @@ pub trait SpaceWrite {
     ) -> impl Future<Output = Result<Vec<Option<RecordRow>>, StoreError>> + Send;
 
     /// Writes the batch in one transaction and assigns seqs `head+1..` to the accepted entries in order (see
-    /// [`crate::plan_commit`]). On error nothing is written.
+    /// [`crate::plan_commit`]). The totals of the account the space counts toward follow its bytes and live records
+    /// in the same transaction. On error nothing is written.
     fn commit(self, batch: CommitBatch) -> impl Future<Output = Result<CommitOutcome, StoreError>> + Send
     where
         Self: Sized;

@@ -575,6 +575,8 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let ns = NewSpace {
+            account: Some(account),
+            capped: true,
             id: space,
             kind: kind.to_owned(),
             mode: SpaceMode::Private,
@@ -593,6 +595,7 @@ impl<S: SyncStore> Server<S> {
                     && member.is_some_and(|m| m.role == ROLE_ADMIN && m.state == MemberState::Active);
                 if mine { Ok(false) } else { Err(refused(ErrorKind::Conflict, "the space id is taken")) }
             }
+            Err(StoreError::LimitReached(why)) => Err(refused(ErrorKind::Quota, why)),
             Err(e) => Err(e.into()),
         }
     }

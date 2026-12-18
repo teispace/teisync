@@ -56,6 +56,9 @@ pub enum StoreError {
     /// Stored data couldn't be decoded.
     #[error("stored data is damaged: {0}")]
     Corrupt(String),
+    /// A limit the app's backend set was reached (design §8.3); the message starts with `limit_reached`.
+    #[error("{0}")]
+    LimitReached(String),
     /// The database failed. `kind` says whether to retry (serialisation conflicts, lost connections).
     #[error("{kind}: {source}")]
     Backend {
@@ -84,6 +87,7 @@ impl StoreError {
             Self::TooLarge(_) => ErrorKind::TooLarge,
             Self::Pruned { .. } => ErrorKind::MustResync,
             Self::Corrupt(_) => ErrorKind::Corrupt,
+            Self::LimitReached(_) => ErrorKind::Quota,
             Self::Backend { kind, .. } => *kind,
         }
     }
@@ -98,6 +102,7 @@ mod tests {
         assert_eq!(StoreError::SpaceNotFound.kind(), ErrorKind::NotFound);
         assert_eq!(StoreError::Pruned { floor: Seq(3) }.kind(), ErrorKind::MustResync);
         assert_eq!(StoreError::NotWritable(SpaceStatus::Frozen).kind(), ErrorKind::Forbidden);
+        assert_eq!(StoreError::LimitReached("limit_reached".into()).kind(), ErrorKind::Quota);
         let e = StoreError::backend(ErrorKind::Retry, "serialization failure");
         assert_eq!(e.kind(), ErrorKind::Retry);
         assert_eq!(e.to_string(), "retry: serialization failure");

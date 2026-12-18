@@ -205,6 +205,9 @@ pub(crate) struct SpaceIn {
     parent: Option<String>,
     #[serde(default)]
     members: Vec<MemberIn>,
+    /// The account id the space counts toward for account limits; without one, its parent's (if any).
+    #[serde(default)]
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -385,7 +388,7 @@ pub(crate) fn core_fail(e: &CoreError) -> Response {
 pub(crate) fn store_fail(e: &StoreError) -> Response {
     let status = match e {
         StoreError::SpaceNotFound => StatusCode::NOT_FOUND,
-        StoreError::SpaceExists => StatusCode::CONFLICT,
+        StoreError::SpaceExists | StoreError::LimitReached(_) => StatusCode::CONFLICT,
         StoreError::NotWritable(_) | StoreError::Invalid(_) | StoreError::TooLarge(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -749,9 +752,10 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         if body.members.iter().any(|m| m.expires_ms.is_some()) {
             return Err(fail(StatusCode::BAD_REQUEST, "set when memberships end through PUT …/members"));
         }
-        Ok::<_, Response>((tenant, id, parent, a.members(tenant, &body.members)?))
+        let account = body.account.as_deref().map(|x| parse::<AccountId>("account", x)).transpose()?;
+        Ok::<_, Response>((tenant, id, parent, account, a.members(tenant, &body.members)?))
     })();
-    let (tenant, id, parent, members) = match parsed {
+    let (tenant, id, parent, account, members) = match parsed {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -765,7 +769,17 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         return fail(StatusCode::BAD_REQUEST, PRIVATE_PARENT);
     }
     let detail = serde_json::json!({ "kind": body.kind, "mode": body.mode, "members": members.len() });
-    let ns = NewSpace { id, kind: body.kind, mode, parent, created_ms: now_ms() as i64, members: members.clone() };
+    let ns = NewSpace {
+        id,
+        kind: body.kind,
+        mode,
+        parent,
+        created_ms: now_ms() as i64,
+        members: members.clone(),
+        // The app's backend isn't held to the account's `spaces` limit.
+        account,
+        capped: false,
+    };
     let events = match a.gw.server.events().space_created(tenant, &ns, Actor::admin(), now_ms()) {
         Ok(e) => e,
         Err(e) => return core_fail(&e),
@@ -962,6 +976,7 @@ pub(crate) fn space_json(tenant: TenantId, s: &SpaceInfo) -> serde_json::Value {
         "floor": s.floor.0,
         "created_ms": s.created_ms,
         "bytes": s.bytes,
+        "account": s.account.map(|a| a.to_string()),
     })
 }
 

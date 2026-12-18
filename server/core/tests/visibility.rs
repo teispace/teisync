@@ -102,7 +102,16 @@ impl World {
         let id = SpaceId::new_v7(NOW);
         let members =
             members.iter().map(|&(account, role)| Member { account, role, state: MemberState::Active }).collect();
-        let ns = NewSpace { id, kind: kind.into(), mode: SpaceMode::Readable, parent: None, created_ms: 1, members };
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id,
+            kind: kind.into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members,
+        };
         self.server.store().create_space(self.tenant, ns).await.unwrap();
         id
     }

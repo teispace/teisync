@@ -101,6 +101,8 @@ async fn clients_sync_through_the_server() {
     let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "notes".into(),
         mode: SpaceMode::Readable,
@@ -188,6 +190,8 @@ async fn sign_out_flushes_lists_discards_and_wipes() {
     let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "notes".into(),
         mode: SpaceMode::Readable,
