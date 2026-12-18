@@ -96,7 +96,7 @@ impl std::fmt::Debug for Notice {
 }
 
 /// When a scheduled notification fires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FireWhen {
     /// At this time (Unix milliseconds, at most 30 days ahead); one already past fires at once.
@@ -104,6 +104,17 @@ pub enum FireWhen {
     /// Once the account's devices have been silent this long (5 seconds to 7 days): arming and every
     /// [`crate::Client::extend_scheduled`] make it due that long from then.
     Silence(Duration),
+    /// As [`FireWhen::Silence`], and the account's messages on `channel` in the timer's space count as extends:
+    /// whatever [`crate::Client::send`] or [`crate::Client::send_ephemeral_http`] sends there from any of its
+    /// devices (a rider's live location), so the app needn't send heartbeats too. Another account's messages don't
+    /// count. A message counts once the server has written it, within a quarter of the silence (at most 30 s), so
+    /// send at least every half of the silence. The channel must be declared in the schema.
+    SilenceOn {
+        /// How long a silence fires it (5 seconds to 7 days).
+        silence: Duration,
+        /// The ephemeral channel whose messages extend it.
+        channel: String,
+    },
 }
 
 /// One of the account's armed notifications, as [`crate::Client::scheduled`] lists it (without what it sends).
@@ -119,6 +130,8 @@ pub struct Scheduled {
     pub silence_ms: Option<u64>,
     /// When it was first armed (Unix milliseconds).
     pub created_ms: u64,
+    /// The ephemeral channel whose messages extend it ([`FireWhen::SilenceOn`]), if any.
+    pub extend_on: Option<String>,
 }
 
 fn bad(why: &'static str) -> Error {
@@ -172,9 +185,20 @@ pub(crate) fn arm_body(space: SpaceId, when: FireWhen, notice: &Notice, payload:
     }
     match when {
         FireWhen::At(ms) => body["fire_at_ms"] = json!(ms),
-        FireWhen::Silence(d) => body["silence_ms"] = json!(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        FireWhen::Silence(d) => body["silence_ms"] = json!(millis(d)),
+        FireWhen::SilenceOn { channel, .. } if channel.is_empty() => {
+            return Err(bad("FireWhen::SilenceOn needs a channel"));
+        }
+        FireWhen::SilenceOn { silence, channel } => {
+            body["silence_ms"] = json!(millis(silence));
+            body["extend_on"] = json!({ "channel": channel });
+        }
     }
     Ok(body)
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn due(v: &Json) -> Result<u64, Error> {
@@ -235,6 +259,11 @@ impl Api {
                     due_ms: s.get("due_ms")?.as_u64()?,
                     silence_ms: s.get("silence_ms").and_then(Json::as_u64),
                     created_ms: s.get("created_ms")?.as_u64()?,
+                    extend_on: s
+                        .get("extend_on")
+                        .and_then(|e| e.get("channel"))
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
                 })
             })
             .collect())
@@ -278,6 +307,14 @@ mod tests {
             json!({ "space": space().to_string(), "to": [bo.to_string()], "class": "critical", "sealed": "c0ff",
                 "collapse_key": "ride", "disclosed": { "eta": 12, "kind": "ride_silent" }, "silence_ms": 300_000 })
         );
+        let on = FireWhen::SilenceOn { silence: Duration::from_secs(120), channel: "location".into() };
+        let on = arm_body(space(), on, &Notice::default(), &[]).unwrap();
+        assert_eq!(
+            (on["silence_ms"].as_u64(), on["extend_on"].clone()),
+            (Some(120_000), json!({ "channel": "location" }))
+        );
+        let none = FireWhen::SilenceOn { silence: Duration::from_secs(120), channel: String::new() };
+        assert_eq!(arm_body(space(), none, &Notice::default(), &[]).unwrap_err().kind(), crate::ErrorKind::Invalid);
         let at = arm_body(space(), FireWhen::At(42), &Notice::default(), &[]).unwrap();
         assert_eq!(
             at,

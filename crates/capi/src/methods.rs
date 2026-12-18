@@ -699,9 +699,15 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::ScheduleNotify => {
             let r: pb::ScheduleNotifyRequest = decode(req)?;
             let when = match (r.fire_at_ms, r.silence_ms) {
-                (at, 0) if at > 0 => teisync::FireWhen::At(at),
-                (0, silence) if silence > 0 => teisync::FireWhen::Silence(std::time::Duration::from_millis(silence)),
-                _ => return Err(invalid("give one of fire_at_ms and silence_ms")),
+                (at, 0) if at > 0 && r.extend_on.is_empty() => teisync::FireWhen::At(at),
+                (0, silence) if silence > 0 && r.extend_on.is_empty() => {
+                    teisync::FireWhen::Silence(std::time::Duration::from_millis(silence))
+                }
+                (0, silence) if silence > 0 => teisync::FireWhen::SilenceOn {
+                    silence: std::time::Duration::from_millis(silence),
+                    channel: r.extend_on.clone(),
+                },
+                _ => return Err(invalid("give one of fire_at_ms and silence_ms; extend_on goes with silence_ms")),
             };
             let to = if r.to.is_empty() {
                 teisync::NotifyTo::Members
@@ -746,6 +752,7 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                     due_ms: s.due_ms,
                     silence_ms: s.silence_ms.unwrap_or(0),
                     created_ms: s.created_ms,
+                    extend_on: s.extend_on.unwrap_or_default(),
                 })
                 .collect();
             pb::ScheduledReply { scheduled }.encode_to_vec()

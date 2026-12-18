@@ -2519,6 +2519,10 @@ message ScheduleNotifyRequest {
   // Fires once the account's devices have been silent this long (5 seconds to 7 days): arming and every
   // METHOD_EXTEND_SCHEDULED make it due that long from then. 0 to fire at `fire_at_ms` instead.
   uint64 silence_ms = 11;
+  // With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+  // from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+  // extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+  string extend_on = 12;
 }
 
 // Armed.
@@ -2575,4 +2579,6 @@ message ScheduledNotify {
   uint64 silence_ms = 4;
   // When it was first armed (Unix milliseconds).
   uint64 created_ms = 5;
+  // The ephemeral channel whose messages extend it; empty for none.
+  string extend_on = 6;
 }

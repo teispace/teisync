@@ -58,7 +58,7 @@ public typealias SharedContent = Teisync_Client_V1_ReadShareReply
 /// How urgent a notification is: `.critical`, `.timeSensitive`, `.normal` or `.background`.
 public typealias NotifyClass = Teisync_Client_V1_NotifyClass
 /// One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
-/// `createdMs`.
+/// `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
 public typealias ScheduledNotify = Teisync_Client_V1_ScheduledNotify
 
 /// When a scheduled notification fires.
@@ -68,6 +68,11 @@ public enum FireWhen: Sendable, Equatable {
     /// Once the account's devices have been silent this many milliseconds (5 seconds to 7 days): arming and every
     /// `extendScheduled(name:)` make it due that long from then.
     case silence(UInt64)
+    /// As `.silence`, and the account's messages on `channel` (an ephemeral channel declared in the schema) in the
+    /// timer's space count as extends: what `send` or `sendEphemeralHTTP` sends there from any of its devices, such
+    /// as a rider's live location, so the app needn't send heartbeats too. Another account's messages don't count.
+    /// A message counts within a quarter of the silence (at most 30 s), so send at least every half of it.
+    case silenceOn(UInt64, channel: String)
 }
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
@@ -1645,6 +1650,11 @@ public final class TeisyncClient: @unchecked Sendable {
         switch fire {
         case .at(let ms): req.fireAtMs = ms
         case .silence(let ms): req.silenceMs = ms
+        case .silenceOn(let ms, let channel):
+            // An empty channel would arm a plain silence timer that the messages never extend.
+            guard !channel.isEmpty else { throw TeisyncError(.invalid, "silenceOn needs a channel") }
+            req.silenceMs = ms
+            req.extendOn = channel
         }
         let reply: Teisync_Client_V1_ScheduleNotifyReply = try await call(.scheduleNotify, req)
         return reply.dueMs

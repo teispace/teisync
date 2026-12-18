@@ -69,4 +69,24 @@ public interface ScheduledNotifyOrBuilder extends
    * @return The createdMs.
    */
   long getCreatedMs();
+
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   * @return The extendOn.
+   */
+  java.lang.String getExtendOn();
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   * @return The bytes for extendOn.
+   */
+  com.google.protobuf.ByteString
+      getExtendOnBytes();
 }

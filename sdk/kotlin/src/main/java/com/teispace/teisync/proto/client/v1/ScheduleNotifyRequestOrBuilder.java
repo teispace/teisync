@@ -229,4 +229,28 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue);
    * @return The silenceMs.
    */
   long getSilenceMs();
+
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   * @return The extendOn.
+   */
+  java.lang.String getExtendOn();
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   * @return The bytes for extendOn.
+   */
+  com.google.protobuf.ByteString
+      getExtendOnBytes();
 }

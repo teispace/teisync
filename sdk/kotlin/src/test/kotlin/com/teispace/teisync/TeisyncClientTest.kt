@@ -460,6 +460,25 @@ class TeisyncClientTest {
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
+            // One the rider's location on a channel keeps quiet goes the same way.
+            try {
+                client.scheduleNotify(
+                    "ride",
+                    space,
+                    FireWhen.SilenceOn(60_000, "location"),
+                    notifyClass = NotifyClass.NOTIFY_CLASS_CRITICAL,
+                )
+                fail("scheduled notifications need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            assertNotEquals(FireWhen.SilenceOn(60_000, "location"), FireWhen.Silence(60_000))
+            try {
+                client.scheduleNotify("ride", space, FireWhen.SilenceOn(60_000, ""))
+                fail("a channel is needed")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
             try {
                 client.extendScheduled("a/b")
                 fail("not a timer's name")

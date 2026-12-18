@@ -1,8 +1,9 @@
 //! Scheduled notifications from the SDK through the real binary (#181). A rider's device arms an alert for her
 //! private space; the SDK seals its payload for the space's members before it leaves the device, the server fires
 //! it, and a member opens what the push carried, which names the rider. Silence timers are extended, listed and
-//! cancelled by name. In a readable space the payload goes as given, and nothing is sent for a space the device
-//! doesn't know.
+//! cancelled by name. The rider's live location on a channel keeps a silence alert quiet, and it fires a silence after
+//! her last one, whatever another member sends there (#292). In a readable space the payload goes as given, and
+//! nothing is sent for a space the device doesn't know.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -26,6 +27,10 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" } }
+[channels.location]
+max_bytes = 64
+per_second = 5
+ttl_ms = 60000
 "#;
 
 fn now_ms() -> u64 {
@@ -197,7 +202,7 @@ async fn a_device_schedules_a_sealed_alert_and_a_member_opens_it() {
 
     // A dead-man's switch: extended by name, moved, listed, cancelled; gone after that.
     let silence = FireWhen::Silence(Duration::from_secs(60));
-    let first = a.schedule_notify("ride", ride, silence, &alert).await.unwrap();
+    let first = a.schedule_notify("ride", ride, silence.clone(), &alert).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     let extended = a.extend_scheduled("ride", None).await.unwrap();
     assert!(extended > first && extended <= now_ms() + 60_000, "{first} {extended}");
@@ -213,11 +218,11 @@ async fn a_device_schedules_a_sealed_alert_and_a_member_opens_it() {
 
     // Refused: a bad name before anything is sent, a space the device doesn't know, too short a silence, a
     // recipient outside the space.
-    let e = a.schedule_notify("../x", ride, silence, &alert).await.unwrap_err();
+    let e = a.schedule_notify("../x", ride, silence.clone(), &alert).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Invalid);
     assert_eq!(a.extend_scheduled("a b", None).await.unwrap_err().kind(), ErrorKind::Invalid);
     let unknown = SpaceId::new_v7(now_ms());
-    let e = a.schedule_notify("x", unknown, silence, &alert).await.unwrap_err();
+    let e = a.schedule_notify("x", unknown, silence.clone(), &alert).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
     let short = FireWhen::Silence(Duration::from_secs(1));
     assert_eq!(a.schedule_notify("x", ride, short, &alert).await.unwrap_err().kind(), ErrorKind::Invalid);
@@ -226,6 +231,36 @@ async fn a_device_schedules_a_sealed_alert_and_a_member_opens_it() {
     let e = a.schedule_notify("x", ride, silence, &to_stranger).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Forbidden, "{e}");
     assert_eq!(a.scheduled().await.unwrap(), []);
+
+    // A silence alert her live location keeps quiet: no heartbeats while it streams, sealed, over the connection.
+    let on = |channel: &str| FireWhen::SilenceOn { silence: Duration::from_secs(5), channel: channel.into() };
+    let e = a.schedule_notify("silent", ride, on("typing"), &alert).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "an undeclared channel: {e}");
+    let armed = a.schedule_notify("silent", ride, on("location"), &alert).await.unwrap();
+    let listed = a.scheduled().await.unwrap();
+    assert_eq!((listed[0].name.as_str(), listed[0].extend_on.as_deref()), ("silent", Some("location")));
+    let mut last_sent = 0;
+    for i in 0..8 {
+        last_sent = now_ms();
+        a.send(ride, "location", Value::from(format!("27.7{i},85.3")), 0);
+        b.send(ride, "location", Value::from("27.68,85.31"), 0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(now_ms() > armed + 2_000, "past the first silence");
+    assert_eq!(backend.pushes(ride).len(), 1, "only the check-in: no alert while her location streams");
+    let listed = a.scheduled().await.unwrap();
+    assert!(listed[0].due_ms > armed, "her location moved it: {listed:?}");
+    // Her phone goes quiet; Bo's location keeps coming and doesn't count for her.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+    while backend.pushes(ride).len() < 2 && tokio::time::Instant::now() < deadline {
+        b.send(ride, "location", Value::from("27.68,85.31"), 0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let fired = now_ms();
+    assert_eq!(backend.pushes(ride).len(), 2, "the alert went out");
+    assert!(fired >= last_sent + 5_000, "not before a silence after her last location");
+    assert!(fired < last_sent + 5_000 + 2_500, "on time: {} ms late", fired - last_sent - 5_000);
+    assert_eq!(a.scheduled().await.unwrap(), [], "fired, so gone");
 
     // In a readable space the server reads everything anyway: the payload goes as given.
     let members = json!([{ "subject": ann, "role": 1 }, { "subject": bo, "role": 1 }]);

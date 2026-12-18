@@ -849,12 +849,24 @@ fn the_c_abi_schedules_cancels_and_lists_notifications() {
     assert_eq!(gone.code(), ErrorCode::NotFound);
     assert_eq!(cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled.len(), 0);
 
-    // Refused: neither or both times, a bad name, a payload with no seal purpose, a space this engine doesn't know.
+    // One her location on a channel keeps quiet (#292): listed with the channel; an undeclared one is refused.
+    let on_location = pb::ScheduleNotifyRequest { extend_on: "location".into(), ..arm.clone() };
+    assert!(cleo.ok::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &on_location).due_ms > 0);
+    let listed = cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled;
+    assert_eq!((listed[0].silence_ms, listed[0].extend_on.as_str()), (600_000, "location"));
+    assert!(cleo.ok::<pb::CancelScheduledReply>(Method::CancelScheduled, &cancel).cancelled);
+    let on_typing = pb::ScheduleNotifyRequest { extend_on: "typing".into(), ..arm.clone() };
+    let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &on_typing).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound, "{e:?}");
+
+    // Refused: neither or both times, a channel with a set time, a bad name, a payload with no seal purpose, a space
+    // this engine doesn't know.
     let neither = pb::ScheduleNotifyRequest { silence_ms: 0, ..arm.clone() };
     let both = pb::ScheduleNotifyRequest { fire_at_ms: 1, ..arm.clone() };
+    let at_on = pb::ScheduleNotifyRequest { silence_ms: 0, fire_at_ms: due + 60_000, ..on_location.clone() };
     let bad_name = pb::ScheduleNotifyRequest { name: "a/b".into(), ..arm.clone() };
     let no_purpose = pb::ScheduleNotifyRequest { purpose: None, ..arm.clone() };
-    for req in [&neither, &both, &bad_name, &no_purpose] {
+    for req in [&neither, &both, &at_on, &bad_name, &no_purpose] {
         let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, req).unwrap_err();
         assert_eq!(e.code(), ErrorCode::Invalid, "{e:?}");
     }
