@@ -48,7 +48,6 @@ fn open(mode: SpaceMode) -> (Store, SpaceId) {
     let space = SpaceId::new_v7(1);
     let g = SpaceGrant { space, kind: "home".into(), mode, status: SpaceStatus::Active, role: 2, parent: None };
     s.set_grants(AccountId::new_random(), &[g]).unwrap();
-    s.set_cursor(space, b"synced").unwrap();
     (s, space)
 }
 
@@ -92,6 +91,33 @@ fn restricted_records_stay_only_while_held_even_in_a_space_synced_in_full() {
     s.set_stream_buckets(id, &[(space, bucket)], None).unwrap();
     assert_eq!(ids(&s, space, "order"), vec![]);
     assert!(!s.holds_own(space).unwrap());
+}
+
+/// A window lists records only for the window TTL. In a space that syncs in full the log keeps them after that,
+/// but not a restricted collection's: the log never carries it, so with no subscription holding it, it goes.
+#[test]
+fn a_restricted_record_a_window_listed_goes_after_the_ttl_even_in_a_space_synced_in_full() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall.clone()).unwrap();
+    let space = SpaceId::new_v7(1);
+    let g = SpaceGrant {
+        space,
+        kind: "home".into(),
+        mode: SpaceMode::Readable,
+        status: SpaceStatus::Active,
+        role: 2,
+        parent: None,
+    };
+    s.set_grants(AccountId::new_random(), &[g]).unwrap();
+    assert!(s.syncs_in_full(space).unwrap());
+    let feed = s.subscribe("feed", &std::collections::BTreeMap::new()).unwrap();
+    let (o, n) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    let listed = [(ORDER, o), (NOTE, n)];
+    let records = [record(ORDER, o, 2, Value::I64(5)), record(NOTE, n, 1, Value::from("milk"))];
+    s.apply_window(feed, space, 1, &listed, &records).unwrap();
+    wall.0.fetch_add(teisync_store::WINDOW_TTL_MS + 1, Ordering::Relaxed);
+    s.apply_window(feed, space, 2, &[], &[]).unwrap();
+    assert_eq!((ids(&s, space, "order"), ids(&s, space, "note")), (vec![], vec![n]));
 }
 
 #[test]

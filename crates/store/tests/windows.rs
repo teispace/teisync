@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{ChangeId, Clock, CollectionId, DeviceId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
+use teisync_foundation::{
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, FieldTag, Hlc, RecordId, SpaceGrant, SpaceId, SpaceMode,
+    SpaceStatus, Stamp, Value,
+};
 use teisync_merge::{DeletePolicy, Op, Record};
 use teisync_schema::Schema;
 use teisync_store::{Store, WINDOW_TTL_MS};
@@ -51,7 +54,17 @@ fn window_records_go_after_the_ttl_unless_needed() {
 
     // The first page lists a, b and c; d sits in a space the device pulls in full.
     store.apply_window(id, feed, 1, &list(&[a, b, c]), &[post(a, "a"), post(b, "b"), post(c, "c")]).unwrap();
-    store.set_cursor(synced, b"cursor").unwrap();
+    // The handshake granted `synced`: the device follows its log.
+    let grant = SpaceGrant {
+        space: synced,
+        kind: "home".into(),
+        mode: SpaceMode::Readable,
+        status: SpaceStatus::Active,
+        role: 2,
+        parent: None,
+    };
+    store.set_grants(AccountId::new_random(), &[grant]).unwrap();
+    assert!(store.syncs_in_full(synced).unwrap() && !store.syncs_in_full(feed).unwrap());
     let other = store.subscribe("mine", &BTreeMap::default()).unwrap();
     store.apply_window(other, synced, 1, &list(&[d]), &[post(d, "d")]).unwrap();
     store.unsubscribe(other).unwrap();

@@ -1,4 +1,4 @@
-//! [`KeyDir`]: field keys as files in a directory, sealed under a master key.
+//! [`KeyDir`]: field keys as files in a directory, sealed under a master key or by a key service.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -11,8 +11,47 @@ use teisync_foundation::FieldKeyName;
 
 use crate::{CipherError, CipherFuture, FieldCipher, NewKey, hex};
 
-/// Field keys in a directory: one file per key, sealed under a master key the operator holds elsewhere (an
-/// environment variable, a secret mount).
+/// What seals the keys in a [`KeyDir`].
+pub trait Sealer: Send + Sync + std::fmt::Debug {
+    /// Seals `key`, the secret of the field key `name`, so that it opens only as `name`.
+    fn seal<'a>(&'a self, name: &'a FieldKeyName, key: &'a Secret32) -> CipherFuture<'a, Vec<u8>>;
+
+    /// Opens what [`Sealer::seal`] sealed for the same name. An error is never taken for a destroyed key.
+    fn open<'a>(&'a self, name: &'a FieldKeyName, sealed: &'a [u8]) -> CipherFuture<'a, Secret32>;
+}
+
+/// A master key the server holds: 32 random bytes the operator keeps elsewhere (an environment variable, a secret
+/// mount).
+pub struct MasterKey(Secret32);
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKey(…)")
+    }
+}
+
+impl MasterKey {
+    /// The key.
+    pub const fn new(key: Secret32) -> Self {
+        Self(key)
+    }
+}
+
+impl Sealer for MasterKey {
+    fn seal<'a>(&'a self, name: &'a FieldKeyName, key: &'a Secret32) -> CipherFuture<'a, Vec<u8>> {
+        let sealed = wrap_key(&self.0, name, key).map_err(|_| CipherError::Unavailable("no randomness".into()));
+        Box::pin(async move { sealed })
+    }
+
+    fn open<'a>(&'a self, name: &'a FieldKeyName, sealed: &'a [u8]) -> CipherFuture<'a, Secret32> {
+        let key = unwrap_key(&self.0, name, sealed)
+            .map_err(|_| CipherError::Refused("a key file doesn't open with this master key".into()));
+        Box::pin(async move { key })
+    }
+}
+
+/// Field keys in a directory: one file per key, sealed under a [`MasterKey`] or by a key service
+/// ([`crate::AwsKms`]).
 ///
 /// ```text
 /// <dir>/teisync-field-keys                                                              marks a key directory
@@ -29,17 +68,13 @@ use crate::{CipherError, CipherFuture, FieldCipher, NewKey, hex};
 #[derive(Debug, Clone)]
 pub struct KeyDir {
     inner: Arc<Inner>,
+    sealer: Arc<dyn Sealer>,
 }
 
+/// The files, whatever sealed them.
+#[derive(Debug)]
 struct Inner {
     dir: PathBuf,
-    master: Secret32,
-}
-
-impl std::fmt::Debug for Inner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyDir").field("dir", &self.dir).finish_non_exhaustive()
-    }
 }
 
 /// The file that marks a key directory. When it is gone (an unmounted volume), nothing is read, made or destroyed.
@@ -49,18 +84,28 @@ impl KeyDir {
     /// Keys in `dir`, sealed under `master`: 32 random bytes. The directory must have been set up
     /// ([`KeyDir::set_up`]): an empty one may be the mount point of a volume that isn't there.
     pub fn open(dir: impl Into<PathBuf>, master: Secret32) -> Result<Self, CipherError> {
-        let inner = Inner { dir: dir.into(), master };
+        Self::open_sealed_by(dir, Arc::new(MasterKey::new(master)))
+    }
+
+    /// [`KeyDir::open`], with keys sealed by `sealer`.
+    pub fn open_sealed_by(dir: impl Into<PathBuf>, sealer: Arc<dyn Sealer>) -> Result<Self, CipherError> {
+        let inner = Inner { dir: dir.into() };
         if !exists(&inner.dir.join(MARKER))? {
             return Err(CipherError::Refused("the directory isn't a key directory, or its volume isn't there".into()));
         }
-        Ok(Self { inner: Arc::new(inner) })
+        Ok(Self { inner: Arc::new(inner), sealer })
     }
 
     /// [`KeyDir::open`], setting a missing or empty directory up first (readable by this user only). Only for a
     /// database that has no keys yet: anywhere else an empty directory is the wrong one. One that holds anything but
     /// key files is refused.
     pub fn set_up(dir: impl Into<PathBuf>, master: Secret32) -> Result<Self, CipherError> {
-        let inner = Inner { dir: dir.into(), master };
+        Self::set_up_sealed_by(dir, Arc::new(MasterKey::new(master)))
+    }
+
+    /// [`KeyDir::set_up`], with keys sealed by `sealer`.
+    pub fn set_up_sealed_by(dir: impl Into<PathBuf>, sealer: Arc<dyn Sealer>) -> Result<Self, CipherError> {
+        let inner = Inner { dir: dir.into() };
         let marker = inner.dir.join(MARKER);
         let set_up = || {
             make_dir(&inner.dir)?;
@@ -82,7 +127,7 @@ impl KeyDir {
         if !set_up().map_err(|e| io_error(&e))? {
             return Err(CipherError::Refused("the directory holds files that aren't field keys".into()));
         }
-        Ok(Self { inner: Arc::new(inner) })
+        Ok(Self { inner: Arc::new(inner), sealer })
     }
 
     /// Runs `f` off the async threads: it syncs files to disk.
@@ -102,18 +147,38 @@ impl KeyDir {
             run.await.map_err(|_| CipherError::Unavailable("the key task stopped".into()))?
         })
     }
+
+    async fn create_key(&self, name: &FieldKeyName) -> Result<NewKey, CipherError> {
+        // Made already: by another node, or before a database write that failed.
+        let (secret, existed) = match self.blocking(name, Inner::read_synced).await {
+            Ok(sealed) => (self.sealer.open(name, &sealed).await?, true),
+            Err(CipherError::Missing) => {
+                let secret = Secret32::random().map_err(|_| CipherError::Unavailable("no randomness".into()))?;
+                let sealed = self.sealer.seal(name, &secret).await?;
+                match self.blocking(name, move |d, n| d.place(n, &sealed)).await? {
+                    None => (secret, false),
+                    // Another node was faster: the file there is the key.
+                    Some(theirs) => (self.sealer.open(name, &theirs).await?, true),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(NewKey { secret, wrapped: Vec::new(), existed })
+    }
+
+    async fn open_key(&self, name: &FieldKeyName) -> Result<Secret32, CipherError> {
+        let sealed = self.blocking(name, Inner::read).await?;
+        self.sealer.open(name, &sealed).await
+    }
 }
 
 impl FieldCipher for KeyDir {
     fn create<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, NewKey> {
-        self.blocking(name, |d, n| {
-            let (secret, existed) = d.create(n)?;
-            Ok(NewKey { secret, wrapped: Vec::new(), existed })
-        })
+        Box::pin(self.create_key(name))
     }
 
     fn open<'a>(&'a self, name: &'a FieldKeyName, _wrapped: &'a [u8]) -> CipherFuture<'a, Secret32> {
-        self.blocking(name, Inner::read)
+        Box::pin(self.open_key(name))
     }
 
     fn destroy<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, ()> {
@@ -131,15 +196,15 @@ impl Inner {
         (dir.join(format!("{file}.key")), dir.join(format!("{file}.destroyed")))
     }
 
-    fn read(&self, name: &FieldKeyName) -> Result<Secret32, CipherError> {
+    /// The sealed key.
+    fn read(&self, name: &FieldKeyName) -> Result<Vec<u8>, CipherError> {
         let (key, mark) = self.paths(name);
         // The mark first: a destroy that stopped halfway leaves both.
         if exists(&mark)? {
             return Err(CipherError::Destroyed);
         }
         match fs::read(&key) {
-            Ok(sealed) => unwrap_key(&self.master, name, &sealed)
-                .map_err(|_| CipherError::Refused("a key file doesn't open with this master key".into())),
+            Ok(sealed) => Ok(sealed),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Destroyed between the two looks.
                 Err(if exists(&mark)? { CipherError::Destroyed } else { CipherError::Missing })
@@ -148,29 +213,23 @@ impl Inner {
         }
     }
 
-    /// The key, and whether it was there already.
-    fn create(&self, name: &FieldKeyName) -> Result<(Secret32, bool), CipherError> {
+    /// The sealed key, for a caller about to seal values with it: whoever made it may not have synced its name yet.
+    fn read_synced(&self, name: &FieldKeyName) -> Result<Vec<u8>, CipherError> {
+        let sealed = self.read(name)?;
+        self.sync_up(&self.paths(name).0).map_err(|e| io_error(&e))?;
+        Ok(sealed)
+    }
+
+    /// Files a newly sealed key. `None` when it is the key now; the one there when another node filed one first.
+    fn place(&self, name: &FieldKeyName, sealed: &[u8]) -> Result<Option<Vec<u8>>, CipherError> {
         let (key, mark) = self.paths(name);
-        // Made already: by another node, or before a database write that failed. Whoever made it may not have synced
-        // its name yet, and the caller is about to seal with it.
-        match self.read(name) {
-            Err(CipherError::Missing) => {}
-            Ok(secret) => {
-                self.sync_up(&key).map_err(|e| io_error(&e))?;
-                return Ok((secret, true));
-            }
-            Err(e) => return Err(e),
-        }
-        let random = |_| CipherError::Unavailable("no randomness".into());
-        let secret = Secret32::random().map_err(random)?;
-        let sealed = wrap_key(&self.master, name, &secret).map_err(random)?;
-        let made = self.write_new(&key, &sealed).map_err(|e| io_error(&e))?;
+        let made = self.write_new(&key, sealed).map_err(|e| io_error(&e))?;
         // A destroy that came meanwhile has left its mark and may have looked for the file before it was there.
         if exists(&mark)? {
             remove(&key).map_err(|e| io_error(&e))?;
             return Err(CipherError::Destroyed);
         }
-        if made { Ok((secret, false)) } else { self.read(name).map(|s| (s, true)) }
+        if made { Ok(None) } else { self.read_synced(name).map(Some) }
     }
 
     fn destroy(&self, name: &FieldKeyName) -> Result<(), CipherError> {

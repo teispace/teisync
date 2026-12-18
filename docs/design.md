@@ -476,7 +476,11 @@ who = "members"                    # members (default) | anyone (server spaces o
   connection subscribed to a poked bucket reads it again from where that connection last left it. A membership
   change re-resolves every sync-rule subscription of the connection, so a removed member's device drops what it held.
 - **What keeps a record on the device.** A record stays while any subscription holds it, a window lists it, a local
-  change to it is pending, or its space syncs in full. A device's own write in a sync-rule space is kept until the
+  change to it is pending, or its space syncs in full. A space syncs in full on a device when the last handshake
+  granted it and it doesn't sync by rules (private spaces always do): the device follows its log, which has moved
+  past the record and wouldn't bring it back. Before its first pull such a space keeps records too, since that pull
+  brings every one. A space the account left, and one read only through windows (a server space the account isn't a
+  member of), keep a record only while something above holds it. A device's own write in a sync-rule space is kept until the
   next `StreamStatus` (the server answers a subscription again once the space's outbox has drained), because the
   answer then holds it if a stream selects it; otherwise it goes. Unsubscribing keeps what only that subscription
   held for the TTL. Records that age out of a `since` window are evicted on the device by the same field.
@@ -1237,6 +1241,7 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
   | Backend | Where a key lives | A destroy |
   |---|---|---|
   | `KeyDir` (local) | a file per key in a directory, sealed under a master key the operator holds (`HKDF(master, "teisync/v1/field/wrap")`, the key's name as associated data) | leaves a mark, then deletes the file; the mark stays, so the key is never made again |
+  | `KeyDir` + `AwsKms` (`store = "aws_kms"`) | as `KeyDir`, each file sealed by a symmetric AWS KMS key (`Encrypt`, with a hash of the key's name as the encryption context) instead of a master key. A KMS key per subject would cost and wait too much to destroy | as `KeyDir` |
   | `OpenBao` (`store = "openbao"`) | the sync database keeps the key wrapped by a transit key of its own (`aes256-gcm96`, the key's name as associated data), which never leaves OpenBao or Vault | makes an empty `<name>-destroyed` transit key as the mark, then deletes the transit key |
 
 - **What bounds a destroy:** a backup of the key directory (or a snapshot of OpenBao) holds keys; after restoring
@@ -2245,7 +2250,9 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - declared plaintext fields for Live Activities (opt-in, coarse);
     - dead-man alerts the server fires when a phone stops reporting: scheduled notifications (`/v1/scheduled/{name}`)
       that fire at a set time or after a silence the app's heartbeats (extends) keep restarting, stored so they
-      survive restarts, and fired by moving them into `notify_jobs` in one transaction;
+      survive restarts, and fired by moving them into `notify_jobs` in one transaction; the SDK
+      (`Client::schedule_notify`, `extend_scheduled`, `cancel_scheduled`, `scheduled`; C ABI 260 to 263) seals the
+      payload for the members of a private space before it leaves the device;
     - delivery and acknowledgement receipts.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
@@ -2349,6 +2356,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
 | 2026-12-18 | §7.7: the OpenBao (and Vault) transit backend for field keys, `[field_keys] store = "openbao"`, `TEISYNC_OPENBAO_TOKEN` | Several nodes without a shared volume; keys in the operator's key service (#171, part 5) |
+| 2026-12-18 | §7.7: a key directory sealed by AWS KMS (`Sealer`, `AwsKms`, `[field_keys] store = "aws_kms"`), signed with the SigV4 signer already in the tree | Operators on AWS keep the master key in KMS (#171, part 6) |
 | 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
 | 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
 | 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
@@ -2356,6 +2364,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
 | 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
 | 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
+| 2026-12-18 | §6.3.1: a space syncs in full on a device when the last handshake granted it and it doesn't sync by rules (`Store::syncs_in_full`); released and window records stay there, and a restricted collection's window records go after the TTL like its released ones. `Store::cursor` and `Store::set_cursor` are gone (`_ts_space.cursor` stays, unused) | Nothing ever set the cursor these checks read, so devices dropped records from spaces they sync in full, and the log never brought them back (#301) |
 | 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
+| 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

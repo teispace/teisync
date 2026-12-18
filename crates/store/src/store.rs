@@ -155,7 +155,7 @@ impl Store {
         let mut full = Vec::with_capacity(granted.len());
         for (s, read) in granted {
             let space = SpaceId::from_slice(&s).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
-            if !self.syncs_by_rules(space)? {
+            if self.syncs_in_full(space)? {
                 full.push((space, read));
             }
         }
@@ -509,15 +509,6 @@ impl Store {
         Ok(Seq(v.unwrap_or(0) as u64))
     }
 
-    /// The stored cursor of `space` (opaque).
-    pub fn cursor(&self, space: SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self
-            .conn
-            .row("SELECT cursor FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
-            .optional()?
-            .flatten())
-    }
-
     /// Erases everything this device holds for the account, keys included: every row of every table (records,
     /// outbox, "Couldn't sync", cursors, sealed key material, the device id) is deleted with SQLite's
     /// `secure_delete` on, so the freed pages are overwritten with zeros, the write-ahead log is truncated, and the
@@ -556,15 +547,6 @@ impl Store {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Stores the cursor of `space`.
-    pub fn set_cursor(&mut self, space: SpaceId, cursor: &[u8]) -> Result<(), StoreError> {
-        self.conn.exec(
-            "INSERT INTO _ts_space (space, cursor) VALUES (?1, ?2) ON CONFLICT(space) DO UPDATE SET cursor = ?2",
-            params![space.as_bytes(), cursor],
-        )?;
         Ok(())
     }
 }
