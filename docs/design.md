@@ -524,11 +524,16 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   device asks for once the space's queue drains. A write for another buyer therefore leaves the writer's device.
   When a schema update restricts a collection the device already synced, its old records go the same way: at the next
   `StreamStatus`, unless the subscription holds them (private spaces keep theirs). When an update lifts the
-  restriction, the device ends the subscription and keeps what it held.
-  to restricted collections in a private space (part 2).
-- **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
-  subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
-  refuses restricted writes in private spaces.
+  restriction, the device ends the subscription and keeps what it held, for good in spaces that sync in full. The
+  collection is back in the log from then on, but the changes the device already read came without its ops, and it
+  skips changes it has applied: so each readable or server space it syncs in full and has read the log of is due a
+  snapshot bootstrap (kept on the device until one ends). On its next connection it asks for one from the start at
+  its applied seq (`PullSnapshot`, no new message), takes it like any bootstrap (§6.5), and pulls the log after it.
+  A server that can't send one refuses it, and the space goes on from its log. The server answers such a request in
+  any readable or server space: the snapshot leaves out restricted collections and the key-value entries and series
+  chunks that only the log carries, which the device already has.
+- **Today** the server (#163 part 1) and devices (part 2) are in place; devices take a snapshot when a restriction
+  is lifted (#275).
 
 ### 6.4 Server-owned data, for offline social features
 
@@ -573,7 +578,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
   that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
-  pulls the log after it. A brand-new device bootstraps the same way. Metrics: `teisync_retention_*`,
+  pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
+  visibility restriction (§6.3.2), which asks for the snapshot itself. Metrics: `teisync_retention_*`,
   `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
   member-built sealed snapshot lands; key-value entries and series chunks (§9b) are not materialised yet, so a schema
   with either turns retention off.
@@ -2275,4 +2281,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
 | 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
 | 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
+| 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

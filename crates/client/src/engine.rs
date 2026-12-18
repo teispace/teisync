@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -151,6 +151,9 @@ pub struct SyncEngine {
     spaces: BTreeSet<SpaceId>,
     in_flight: BTreeMap<SpaceId, usize>,
     pulling: BTreeSet<SpaceId>,
+    /// Spaces whose snapshot this device asked for on this connection, though their log is there: a schema update
+    /// lifted a visibility restriction ([`Store::due_snapshots`]).
+    resnapshot: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
@@ -186,6 +189,7 @@ impl SyncEngine {
             spaces: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             pulling: BTreeSet::new(),
+            resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
             retry: BTreeMap::new(),
@@ -336,6 +340,7 @@ impl SyncEngine {
         self.retry.clear();
         self.in_flight.clear();
         self.pulling.clear();
+        self.resnapshot.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
         self.resubscribe.clear();
@@ -416,6 +421,14 @@ impl SyncEngine {
                 self.push_next(store, space, out)?;
             }
             About::Pull(space) => {
+                // A snapshot asked for after a lifted restriction that the server can't send (an older one, under a
+                // schema with key-value or series collections): the space goes on from its log as before.
+                if self.resnapshot.remove(&space) {
+                    store.forget_due_snapshot(space)?;
+                    if kind == ErrorKind::Unsupported {
+                        return Ok(());
+                    }
+                }
                 // Stop following the space on this connection; the next handshake says whether it's ours again.
                 self.pulling.remove(&space);
                 self.spaces.remove(&space);
@@ -600,12 +613,19 @@ impl SyncEngine {
         match store.apply_snapshot(space, upto, after.is_start(), &after.encode(), &next.encode(), records, more)? {
             SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
             SnapshotTook::Done => {
+                self.resnapshot.remove(&space);
                 self.pulling.remove(&space);
                 self.pull(space, upto, out);
             }
             SnapshotTook::Stale => {
                 // A page from another run: ask again from what is applied, which starts the snapshot over.
                 self.pulling.remove(&space);
+                // Unless this device asked for one itself (a lifted restriction) while the log's floor passed it:
+                // two runs would keep restarting each other, so the one left goes on alone, and its last page
+                // settles both.
+                if self.resnapshot.remove(&space) {
+                    return Ok(());
+                }
                 let have = store.applied_seq(space)?;
                 self.pull(space, have, out);
             }
@@ -634,6 +654,7 @@ impl SyncEngine {
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
         let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
+        let readable: BTreeSet<_> = spaces.iter().filter(|g| g.mode != SpaceMode::Private).map(|g| g.space).collect();
         // Open again: its changes don't sit out the rest of a pause it got for being closed.
         for open in self.closed.difference(&closed) {
             self.retry.remove(open);
@@ -645,6 +666,18 @@ impl SyncEngine {
         }
         if !opened {
             return Ok(());
+        }
+        // A schema update lifted a visibility restriction (design §6.3.2): the log this device read left that
+        // collection's records out, so each readable or server space it syncs in full takes a snapshot, at its
+        // applied seq, then the log after it as usual.
+        for space in store.due_snapshots()? {
+            if !readable.contains(&space) || store.syncs_by_rules(space)? {
+                store.forget_due_snapshot(space)?;
+                continue;
+            }
+            self.resnapshot.insert(space);
+            let upto = store.applied_seq(space)?;
+            out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: SnapshotPos::START }));
         }
         for sub in store.subscriptions()? {
             out.push(Action::Send(self.subscribe_msg(sub)));

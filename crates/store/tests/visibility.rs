@@ -159,3 +159,60 @@ fn records_synced_before_a_collection_was_restricted_go_unless_held() {
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_lifted_restriction_brings_the_records_the_log_left_out_with_a_snapshot() {
+    let dir = std::env::temp_dir().join(format!("teisync-visibility-{}", SpaceId::new_v7(0)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("db");
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let at = |schema: &str| Store::open(&path, Arc::new(Schema::from_toml(schema).unwrap()), wall.clone()).unwrap();
+    let open_schema = SCHEMA.replace("visibility = \"subject:buyer\"\n", "").replace("version = 1", "version = 2");
+    let (space, sealed, unread) = (SpaceId::new_v7(1), SpaceId::new_v7(2), SpaceId::new_v7(3));
+    let (mine, theirs, note) = (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3));
+    let order = |id| record(ORDER, id, 2, Value::I64(5));
+    let n = record(NOTE, note, 1, Value::from("milk"));
+    {
+        let mut s = at(SCHEMA);
+        let grant = |space, mode| SpaceGrant {
+            space,
+            kind: "home".into(),
+            mode,
+            status: SpaceStatus::Active,
+            role: 2,
+            parent: None,
+        };
+        let grants =
+            [grant(space, SpaceMode::Readable), grant(sealed, SpaceMode::Private), grant(unread, SpaceMode::Readable)];
+        s.set_grants(AccountId::new_random(), &grants).unwrap();
+        // The log (here its snapshot) never carries orders: this buyer's comes through the visibility stream.
+        s.apply_snapshot(space, Seq(2), true, b"", b"p1", std::slice::from_ref(&n), false).unwrap();
+        s.apply_snapshot(sealed, Seq(2), true, b"", b"p1", &[], false).unwrap();
+        let id = s.subscriptions().unwrap()[0].id;
+        s.apply_rows(id, space, BucketId([7; 16]), BucketPos::START, BucketPos::at(Seq(2)), &[order(mine)], &[], false)
+            .unwrap();
+        assert_eq!(ids(&s, space, "order"), vec![mine]);
+        assert_eq!(s.due_snapshots().unwrap(), Vec::<SpaceId>::new());
+    }
+
+    // The app's next version lifts the restriction: the stream goes, and the space whose log this device read
+    // without orders is due a snapshot (not the private one, whose log carried them, nor one it never read).
+    let mut s = at(&open_schema);
+    assert_eq!(s.subscriptions().unwrap().len(), 0);
+    assert_eq!(s.due_snapshots().unwrap(), vec![space]);
+    assert_eq!(ids(&s, space, "order"), vec![mine]);
+    // What the stream held stays past the window TTL: the full sync keeps it now.
+    wall.0.store(1_000 + teisync_store::WINDOW_TTL_MS + 1, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert_eq!(ids(&s, space, "order"), vec![mine]);
+
+    // The snapshot brings the other buyer's order too, and settles it.
+    s.apply_snapshot(space, Seq(2), true, b"", b"p1", &[order(mine), order(theirs), n], false).unwrap();
+    let mut got = ids(&s, space, "order");
+    got.sort();
+    assert_eq!(got, vec![mine, theirs]);
+    assert_eq!(s.due_snapshots().unwrap(), Vec::<SpaceId>::new());
+    drop(s);
+    assert!(at(&open_schema).due_snapshots().unwrap().is_empty(), "opened again, nothing is due");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

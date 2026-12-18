@@ -77,6 +77,8 @@ impl Store {
             tags.merge(drop_unseen(&tx, &self.schema, space)?);
             tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
             tx.exec("DELETE FROM _ts_boot WHERE space = ?1", [s])?;
+            // Whichever snapshot it was, the space has every record now.
+            tx.exec("DELETE FROM _ts_resnap WHERE space = ?1", [s])?;
             advance_seq(&tx, space, upto)?;
             SnapshotTook::Done
         };
