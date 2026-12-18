@@ -319,6 +319,28 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Scheduled notifications need the server; a bad name is refused before anything is sent.
+        do {
+            _ = try await client.scheduleNotify(
+                name: "ride", space: space, when: .silence(60_000), notifyClass: .critical,
+                payload: Data("x".utf8), label: "test/v1/alert", disclosed: ["kind": .text("ride")]
+            )
+            XCTFail("scheduled notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.extendScheduled(name: "a/b")
+            XCTFail("not a timer's name")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.scheduled()
+            XCTFail("scheduled notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
         do {
             _ = try await client.sealForSpace(space: space, label: "test/v1/alert", plaintext: Data("x".utf8))

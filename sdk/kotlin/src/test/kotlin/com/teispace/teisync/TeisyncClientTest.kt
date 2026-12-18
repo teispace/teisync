@@ -445,6 +445,33 @@ class TeisyncClientTest {
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
+            // Scheduled notifications need the server; a bad name is refused before anything is sent.
+            try {
+                client.scheduleNotify(
+                    "ride",
+                    space,
+                    FireWhen.Silence(60_000),
+                    notifyClass = NotifyClass.NOTIFY_CLASS_CRITICAL,
+                    payload = ByteString.copyFromUtf8("x"),
+                    label = "test/v1/alert",
+                    disclosed = mapOf("kind" to Values.text("ride")),
+                )
+                fail("scheduled notifications need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                client.extendScheduled("a/b")
+                fail("not a timer's name")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                client.scheduled()
+                fail("scheduled notifications need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
             // A space never opened private here; opening one needs the server, which starts its key log.
             assertEquals(PrivateState.PRIVATE_STATE_NOT_OPENED, client.privateState(space))
             try {

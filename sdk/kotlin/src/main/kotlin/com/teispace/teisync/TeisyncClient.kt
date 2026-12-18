@@ -133,6 +133,10 @@ import com.teispace.teisync.proto.client.v1.readShareRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
 import com.teispace.teisync.proto.client.v1.revokeShareRequest
 import com.teispace.teisync.proto.client.v1.sharesRequest
+import com.teispace.teisync.proto.client.v1.cancelScheduledRequest
+import com.teispace.teisync.proto.client.v1.extendScheduledRequest
+import com.teispace.teisync.proto.client.v1.scheduleNotifyRequest
+import com.teispace.teisync.proto.client.v1.scheduledRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
 import com.teispace.teisync.proto.client.v1.PasskeyRefReply
@@ -260,6 +264,27 @@ public typealias ShareLinkInfo = com.teispace.teisync.proto.client.v1.ShareLinkI
 
 /** What a share link shows: `contentType`, `title`, `body`. */
 public typealias SharedContent = com.teispace.teisync.proto.client.v1.ReadShareReply
+
+/** How urgent a notification is: critical, time-sensitive, normal or background. */
+public typealias NotifyClass = com.teispace.teisync.proto.client.v1.NotifyClass
+
+/**
+ * One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
+ * `createdMs`.
+ */
+public typealias ScheduledNotify = com.teispace.teisync.proto.client.v1.ScheduledNotify
+
+/** When a scheduled notification fires. */
+public sealed class FireWhen {
+    /** At [ms] (Unix milliseconds, at most 30 days ahead); a time already past fires at once. */
+    public data class At(val ms: Long) : FireWhen()
+
+    /**
+     * Once the account's devices have been silent [ms] milliseconds (5 seconds to 7 days): arming and every
+     * [TeisyncClient.extendScheduled] make it due that long from then.
+     */
+    public data class Silence(val ms: Long) : FireWhen()
+}
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
@@ -1611,6 +1636,86 @@ public class TeisyncClient(
                 },
             ),
         )
+
+    /**
+     * Arms, or re-arms, the account's scheduled notification [name] (1 to 64 letters, digits, `-`, `_` or `.`) for
+     * the members of [space] ([to]: these account ids instead, 16 bytes each): the server sends it at a set time, or
+     * once the account's devices stop calling [extendScheduled] (a dead-man's switch), even when this device has died.
+     * Arming the same name again replaces it. In a private space [payload] is sealed here for the space's members
+     * with [label], [context] and [signLabel], as [sealForSpace] seals, and the recipients open it with [openSealed];
+     * in any other space it goes as given. [disclosed] holds plaintext fields the push itself shows (text, numbers or
+     * booleans). Returns when it is due (Unix milliseconds). Fails with NOT_FOUND while this device holds no key for
+     * a private space or doesn't know the space yet, CONFLICT past 16 armed per account and UNSUPPORTED when the
+     * server sends no notifications. Needs `apiUrl`.
+     */
+    public suspend fun scheduleNotify(
+        name: String,
+        space: ByteString,
+        fire: FireWhen,
+        to: List<ByteString> = emptyList(),
+        notifyClass: NotifyClass = NotifyClass.NOTIFY_CLASS_NORMAL,
+        collapseKey: String = "",
+        payload: ByteString = ByteString.EMPTY,
+        label: String = "",
+        context: ByteString = ByteString.EMPTY,
+        disclosed: Map<String, Value> = emptyMap(),
+        signLabel: String = "",
+    ): Long {
+        val request = scheduleNotifyRequest {
+            this.name = name
+            this.space = space
+            this.to.addAll(to)
+            this.notifyClass = notifyClass
+            this.collapseKey = collapseKey
+            this.payload = payload
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.disclosed.putAll(disclosed)
+            when (fire) {
+                is FireWhen.At -> this.fireAtMs = fire.ms
+                is FireWhen.Silence -> this.silenceMs = fire.ms
+            }
+        }
+        return com.teispace.teisync.proto.client.v1.ScheduleNotifyReply
+            .parseFrom(call(Method.METHOD_SCHEDULE_NOTIFY, request))
+            .dueMs
+    }
+
+    /**
+     * The heartbeat of the account's scheduled notification [name]: a silence timer becomes due its silence from
+     * now, or either kind moves to [fireAtMs] when given (a set time needs one). Returns when it is due. Fails with
+     * NOT_FOUND once it fired or was cancelled. Needs `apiUrl`.
+     */
+    public suspend fun extendScheduled(name: String, fireAtMs: Long? = null): Long {
+        val request = extendScheduledRequest {
+            this.name = name
+            this.fireAtMs = fireAtMs ?: 0L
+        }
+        return com.teispace.teisync.proto.client.v1.ExtendScheduledReply
+            .parseFrom(call(Method.METHOD_EXTEND_SCHEDULED, request))
+            .dueMs
+    }
+
+    /**
+     * Cancels the account's scheduled notification [name], so it never goes out. Returns whether it was still armed
+     * (false: it already fired, or was cancelled). Needs `apiUrl`.
+     */
+    public suspend fun cancelScheduled(name: String): Boolean =
+        com.teispace.teisync.proto.client.v1.CancelScheduledReply
+            .parseFrom(call(Method.METHOD_CANCEL_SCHEDULED, cancelScheduledRequest { this.name = name }))
+            .cancelled
+
+    /**
+     * The account's armed scheduled notifications, whichever of its devices armed them, without what they send.
+     * Needs `apiUrl`.
+     */
+    public suspend fun scheduled(): List<ScheduledNotify> =
+        com.teispace.teisync.proto.client.v1.ScheduledReply
+            .parseFrom(call(Method.METHOD_SCHEDULED, scheduledRequest {}))
+            .scheduledList
 
     /**
      * Redeems an invite [code] (case, spaces and dashes don't matter): claims it for this account, once, and says what

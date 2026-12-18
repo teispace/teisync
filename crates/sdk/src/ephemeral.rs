@@ -292,6 +292,13 @@ impl Http {
         token.clone_into(&mut self.token.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// The HTTP client, the server's base URL and the current token, for the other HTTP calls that need no
+    /// account keys (scheduled notifications).
+    pub(crate) fn api(&self) -> crate::scheduled::Api {
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        crate::scheduled::Api { http: self.client.clone(), url: self.url.clone(), token }
+    }
+
     /// Sends the payloads (an `Err` is this message's answer already, and it isn't sent) and reads one answer per
     /// message.
     pub(crate) async fn post(

@@ -944,6 +944,40 @@ public enum Method
    * <code>METHOD_DETACH_SPACE = 231;</code>
    */
   METHOD_DETACH_SPACE(231),
+  /**
+   * <pre>
+   * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+   * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+   * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULE_NOTIFY = 260;</code>
+   */
+  METHOD_SCHEDULE_NOTIFY(260),
+  /**
+   * <pre>
+   * ExtendScheduledRequest -&gt; ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_EXTEND_SCHEDULED = 261;</code>
+   */
+  METHOD_EXTEND_SCHEDULED(261),
+  /**
+   * <pre>
+   * CancelScheduledRequest -&gt; CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CANCEL_SCHEDULED = 262;</code>
+   */
+  METHOD_CANCEL_SCHEDULED(262),
+  /**
+   * <pre>
+   * ScheduledRequest -&gt; ScheduledReply. The account's armed scheduled notifications. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULED = 263;</code>
+   */
+  METHOD_SCHEDULED(263),
   UNRECOGNIZED(-1),
   ;
 
@@ -1875,6 +1909,40 @@ public enum Method
    * <code>METHOD_DETACH_SPACE = 231;</code>
    */
   public static final int METHOD_DETACH_SPACE_VALUE = 231;
+  /**
+   * <pre>
+   * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+   * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+   * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULE_NOTIFY = 260;</code>
+   */
+  public static final int METHOD_SCHEDULE_NOTIFY_VALUE = 260;
+  /**
+   * <pre>
+   * ExtendScheduledRequest -&gt; ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_EXTEND_SCHEDULED = 261;</code>
+   */
+  public static final int METHOD_EXTEND_SCHEDULED_VALUE = 261;
+  /**
+   * <pre>
+   * CancelScheduledRequest -&gt; CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CANCEL_SCHEDULED = 262;</code>
+   */
+  public static final int METHOD_CANCEL_SCHEDULED_VALUE = 262;
+  /**
+   * <pre>
+   * ScheduledRequest -&gt; ScheduledReply. The account's armed scheduled notifications. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULED = 263;</code>
+   */
+  public static final int METHOD_SCHEDULED_VALUE = 263;
 
 
   @java.lang.Override
@@ -2011,6 +2079,10 @@ public enum Method
       case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
       case 230: return METHOD_ATTACH_SPACE;
       case 231: return METHOD_DETACH_SPACE;
+      case 260: return METHOD_SCHEDULE_NOTIFY;
+      case 261: return METHOD_EXTEND_SCHEDULED;
+      case 262: return METHOD_CANCEL_SCHEDULED;
+      case 263: return METHOD_SCHEDULED;
       default: return null;
     }
   }

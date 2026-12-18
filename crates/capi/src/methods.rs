@@ -91,6 +91,10 @@ macro_rules! remote_methods {
             | Method::SendEphemeralHttp
             | Method::Watch
             | Method::Unwatch
+            | Method::ScheduleNotify
+            | Method::ExtendScheduled
+            | Method::CancelScheduled
+            | Method::Scheduled
     };
 }
 
@@ -687,6 +691,60 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             client.revoke_share(convert::space(&r.space)?, id).await.map_err(sdk)?;
             pb::RevokeShareReply {}.encode_to_vec()
         }
+        Method::ScheduleNotify => {
+            let r: pb::ScheduleNotifyRequest = decode(req)?;
+            let when = match (r.fire_at_ms, r.silence_ms) {
+                (at, 0) if at > 0 => teisync::FireWhen::At(at),
+                (0, silence) if silence > 0 => teisync::FireWhen::Silence(std::time::Duration::from_millis(silence)),
+                _ => return Err(invalid("give one of fire_at_ms and silence_ms")),
+            };
+            let to = if r.to.is_empty() {
+                teisync::NotifyTo::Members
+            } else {
+                teisync::NotifyTo::Accounts(r.to.iter().map(|a| convert::account(a)).collect::<Result<_, _>>()?)
+            };
+            let (class, space) = (notify_class(r.notify_class()), convert::space(&r.space)?);
+            let purpose = r.purpose.unwrap_or_default();
+            let notice = teisync::Notice {
+                to,
+                class,
+                collapse_key: Some(r.collapse_key).filter(|k| !k.is_empty()),
+                payload: r.payload,
+                label: purpose.label,
+                sign_label: purpose.sign_label,
+                context: r.context,
+                disclosed: convert::params(r.disclosed)?,
+            };
+            let due_ms = client.schedule_notify(&r.name, space, when, &notice).await.map_err(sdk)?;
+            pb::ScheduleNotifyReply { due_ms }.encode_to_vec()
+        }
+        Method::ExtendScheduled => {
+            let r: pb::ExtendScheduledRequest = decode(req)?;
+            let at = Some(r.fire_at_ms).filter(|&at| at > 0);
+            pb::ExtendScheduledReply { due_ms: client.extend_scheduled(&r.name, at).await.map_err(sdk)? }
+                .encode_to_vec()
+        }
+        Method::CancelScheduled => {
+            let name = decode::<pb::CancelScheduledRequest>(req)?.name;
+            pb::CancelScheduledReply { cancelled: client.cancel_scheduled(&name).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::Scheduled => {
+            decode::<pb::ScheduledRequest>(req)?;
+            let scheduled = client
+                .scheduled()
+                .await
+                .map_err(sdk)?
+                .into_iter()
+                .map(|s| pb::ScheduledNotify {
+                    name: s.name,
+                    space: s.space.as_bytes().to_vec(),
+                    due_ms: s.due_ms,
+                    silence_ms: s.silence_ms.unwrap_or(0),
+                    created_ms: s.created_ms,
+                })
+                .collect();
+            pb::ScheduledReply { scheduled }.encode_to_vec()
+        }
         Method::ReadShare => {
             let r: pb::ReadShareRequest = decode(req)?;
             let pin = Some(r.pin.as_str()).filter(|p| !p.is_empty());
@@ -1038,6 +1096,16 @@ fn file_mode(mode: pb::FileMode) -> FileMode {
         pb::FileMode::Inline => FileMode::Inline,
         pb::FileMode::Direct => FileMode::Direct,
         pb::FileMode::Unspecified | pb::FileMode::Sealed => FileMode::Sealed,
+    }
+}
+
+/// How urgent a notification is; unspecified is normal.
+fn notify_class(class: pb::NotifyClass) -> teisync::NotifyClass {
+    match class {
+        pb::NotifyClass::Critical => teisync::NotifyClass::Critical,
+        pb::NotifyClass::TimeSensitive => teisync::NotifyClass::TimeSensitive,
+        pb::NotifyClass::Background => teisync::NotifyClass::Background,
+        pb::NotifyClass::Unspecified | pb::NotifyClass::Normal => teisync::NotifyClass::Normal,
     }
 }
 

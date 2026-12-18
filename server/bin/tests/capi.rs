@@ -780,3 +780,77 @@ fn the_c_abi_franks_a_message_and_reads_its_tag() {
     assert!(verify_report(secret, text.as_bytes(), &k, &c, space, account("ana"), record, &t));
     assert!(!verify_report(secret, text.as_bytes(), &k, &c, space, account("ben"), record, &t), "nobody else");
 }
+
+#[test]
+fn the_c_abi_schedules_cancels_and_lists_notifications() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Nothing here fires, so the relay is never called.
+    let extra = "[notify]\n[notify.relay]\nurl = \"http://127.0.0.1:9/push\"\nsecret = \"a-relay-secret-for-tests\"\n";
+    let server = rt.block_on(common::start_with(SCHEMA, &common::Options { extra, ..Default::default() }));
+    let addr = server.addr.clone();
+    let who = common::subject("cleo");
+    let cleo = Engine::open(&pb::OpenRequest {
+        schema: SCHEMA.into(),
+        path: server.dir.join("cleo.db").display().to_string(),
+        token: token(&who),
+        server_url: format!("ws://{addr}/v1/sync"),
+        api_url: format!("http://{addr}"),
+        account_root: vec![0xc1; 32],
+        ..Default::default()
+    });
+    let _: pb::StartReply = cleo.ok(Method::Start, &pb::StartRequest {});
+    let ride = cleo
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "ride".into() },
+        )
+        .space;
+    eventually("cleo holds the ride's key", || {
+        cleo.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: ride.clone() }).has_key
+    });
+
+    // A dead-man's switch: the payload is sealed in the engine, the disclosed fields go as they are.
+    let arm = pb::ScheduleNotifyRequest {
+        name: "ride".into(),
+        space: ride.clone(),
+        notify_class: pb::NotifyClass::Critical.into(),
+        collapse_key: "ride".into(),
+        payload: b"rider down near km 12".to_vec(),
+        purpose: Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() }),
+        context: b"ride".to_vec(),
+        disclosed: [("kind".to_owned(), Value::from("ride_silent").into())].into(),
+        silence_ms: 600_000,
+        ..Default::default()
+    };
+    let due = cleo.ok::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &arm).due_ms;
+    assert!(due > 0);
+    let listed = cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled;
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].name.as_str(), &listed[0].space, listed[0].silence_ms), ("ride", &ride, 600_000));
+    let extend = pb::ExtendScheduledRequest { name: "ride".into(), fire_at_ms: 0 };
+    assert!(cleo.ok::<pb::ExtendScheduledReply>(Method::ExtendScheduled, &extend).due_ms >= due);
+    let later = due + 3_600_000;
+    let moved = pb::ExtendScheduledRequest { name: "ride".into(), fire_at_ms: later };
+    assert_eq!(cleo.ok::<pb::ExtendScheduledReply>(Method::ExtendScheduled, &moved).due_ms, later);
+    let cancel = pb::CancelScheduledRequest { name: "ride".into() };
+    assert!(cleo.ok::<pb::CancelScheduledReply>(Method::CancelScheduled, &cancel).cancelled);
+    assert!(!cleo.ok::<pb::CancelScheduledReply>(Method::CancelScheduled, &cancel).cancelled, "already gone");
+    let gone = cleo.call::<pb::ExtendScheduledReply>(Method::ExtendScheduled, &extend).unwrap_err();
+    assert_eq!(gone.code(), ErrorCode::NotFound);
+    assert_eq!(cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled.len(), 0);
+
+    // Refused: neither or both times, a bad name, a payload with no seal purpose, a space this engine doesn't know.
+    let neither = pb::ScheduleNotifyRequest { silence_ms: 0, ..arm.clone() };
+    let both = pb::ScheduleNotifyRequest { fire_at_ms: 1, ..arm.clone() };
+    let bad_name = pb::ScheduleNotifyRequest { name: "a/b".into(), ..arm.clone() };
+    let no_purpose = pb::ScheduleNotifyRequest { purpose: None, ..arm.clone() };
+    for req in [&neither, &both, &bad_name, &no_purpose] {
+        let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, req).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Invalid, "{e:?}");
+    }
+    let elsewhere = pb::ScheduleNotifyRequest { space: SpaceId::new_v7(1).as_bytes().to_vec(), ..arm.clone() };
+    let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &elsewhere).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound);
+    drop(cleo);
+    drop(server);
+}

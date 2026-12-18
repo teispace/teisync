@@ -2142,7 +2142,9 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - declared plaintext fields for Live Activities (opt-in, coarse);
     - dead-man alerts the server fires when a phone stops reporting: scheduled notifications (`/v1/scheduled/{name}`)
       that fire at a set time or after a silence the app's heartbeats (extends) keep restarting, stored so they
-      survive restarts, and fired by moving them into `notify_jobs` in one transaction;
+      survive restarts, and fired by moving them into `notify_jobs` in one transaction; the SDK
+      (`Client::schedule_notify`, `extend_scheduled`, `cancel_scheduled`, `scheduled`; C ABI 260 to 263) seals the
+      payload for the members of a private space before it leaves the device;
     - delivery and acknowledgement receipts.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
@@ -2245,4 +2247,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.1, §7.3: private spaces under a parent: log entries `Attach`, `Detach`, `Follow` and `HandOut`, the key event `ChildWrap` and the HKDF purpose `child` (all additive); `Client::attach_space` and `Client::detach_space`, C ABI 230 and 231 | Joining a family opens every family bike without a wrap for each, and a sold bike gets a new key (#165) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
+| 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
