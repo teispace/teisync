@@ -535,6 +535,17 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("scheduled_extend", self.0.scheduled_extend(t, a, name, generation, due_ms)).await
     }
 
+    async fn scheduled_heard(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        timed("scheduled_heard", self.0.scheduled_heard(t, a, space, channel, heard_ms)).await
+    }
+
     async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
         timed("scheduled_cancel", self.0.scheduled_cancel(t, a, name)).await
     }

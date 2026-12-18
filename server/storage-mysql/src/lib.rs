@@ -67,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0025_membership_feeds.sql"),
     include_str!("migrations/0026_kv_latest.sql"),
     include_str!("migrations/0027_kv_latest_by_change.sql"),
+    include_str!("migrations/0028_scheduled_channel.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -2469,10 +2470,11 @@ impl SyncStore for MyStore {
         }
         tx.exec_drop(
             "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
-                                           created_ms, payload)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) AS new
+                                           created_ms, payload, channel, heard_ms)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) AS new
              ON DUPLICATE KEY UPDATE space_id = new.space_id, due_ms = new.due_ms, silence_ms = new.silence_ms,
-                 generation = scheduled_notify.generation + 1, payload = new.payload",
+                 generation = scheduled_notify.generation + 1, payload = new.payload, channel = new.channel,
+                 heard_ms = new.heard_ms",
             (
                 tb,
                 ab,
@@ -2482,6 +2484,8 @@ impl SyncStore for MyStore {
                 int(s.silence_ms),
                 int(s.created_ms),
                 b(&s.payload),
+                s.channel.as_deref().map_or(Value::NULL, Value::from),
+                int(s.heard_ms),
             ),
         )
         .await
@@ -2542,6 +2546,35 @@ impl SyncStore for MyStore {
         Ok(c.affected_rows() > 0)
     }
 
+    async fn scheduled_heard(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let mut c = self.conn().await?;
+        let key = (b(t.as_bytes()), b(a.as_bytes()), b(space.as_bytes()), Value::from(channel));
+        c.exec_drop(
+            "UPDATE scheduled_notify SET heard_ms = ?
+             WHERE tenant_id = ? AND account_id = ? AND space_id = ? AND channel = ? AND silence_ms > 0
+               AND heard_ms < ?",
+            (int(heard_ms), key.0.clone(), key.1.clone(), key.2.clone(), key.3.clone(), int(heard_ms)),
+        )
+        .await
+        .my()?;
+        let shortest: Option<Option<i64>> = c
+            .exec_first(
+                "SELECT CAST(min(silence_ms) AS SIGNED) FROM scheduled_notify
+                 WHERE tenant_id = ? AND account_id = ? AND space_id = ? AND channel = ? AND silence_ms > 0",
+                key,
+            )
+            .await
+            .my()?;
+        Ok(shortest.flatten())
+    }
+
     async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
         let mut c = self.conn().await?;
         c.exec_drop(
@@ -2596,8 +2629,9 @@ impl SyncStore for MyStore {
     ) -> Result<bool, StoreError> {
         let mut tx = self.write_tx().await?;
         tx.exec_drop(
-            "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation)),
+            "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?
+               AND heard_ms + silence_ms <= ?",
+            (b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation), int(now_ms)),
         )
         .await
         .my()?;

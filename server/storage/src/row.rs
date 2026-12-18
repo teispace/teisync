@@ -321,7 +321,7 @@ pub fn notify_job<B>(r: &impl Columns<B>) -> Result<NotifyJob, StoreError> {
 
 /// The columns [`scheduled`] reads.
 pub const SCHEDULED_COLUMNS: &str =
-    "tenant_id, account_id, name, space_id, due_ms, silence_ms, generation, created_ms, payload";
+    "tenant_id, account_id, name, space_id, due_ms, silence_ms, generation, created_ms, payload, channel, heard_ms";
 
 /// A scheduled notification from a row of [`SCHEDULED_COLUMNS`].
 pub fn scheduled<B>(r: &impl Columns<B>) -> Result<ScheduledNotify, StoreError> {
@@ -335,6 +335,8 @@ pub fn scheduled<B>(r: &impl Columns<B>) -> Result<ScheduledNotify, StoreError> 
         generation: r.int(6)?,
         created_ms: r.int(7)?,
         payload: r.bytes(8)?,
+        channel: r.opt_text(9)?,
+        heard_ms: r.int(10)?,
     })
 }
 

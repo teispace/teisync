@@ -65,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0029_membership_feeds.sql"),
     include_str!("0030_kv_latest.sql"),
     include_str!("0031_kv_latest_by_change.sql"),
+    include_str!("0032_scheduled_channel.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1285,11 +1286,12 @@ impl SyncStore for SqliteStore {
             }
             tx.execute(
                 "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
-                                               created_ms, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+                                               created_ms, payload, channel, heard_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10)
                  ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = excluded.space_id,
                      due_ms = excluded.due_ms, silence_ms = excluded.silence_ms,
-                     generation = scheduled_notify.generation + 1, payload = excluded.payload",
+                     generation = scheduled_notify.generation + 1, payload = excluded.payload,
+                     channel = excluded.channel, heard_ms = excluded.heard_ms",
                 params![
                     s.tenant.as_bytes(),
                     s.account.as_bytes(),
@@ -1298,7 +1300,9 @@ impl SyncStore for SqliteStore {
                     s.due_ms,
                     s.silence_ms,
                     s.created_ms,
-                    s.payload
+                    s.payload,
+                    s.channel,
+                    s.heard_ms
                 ],
             )
             .db()?;
@@ -1354,6 +1358,35 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn scheduled_heard(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let channel = channel.to_owned();
+        call(&self.writer, move |conn| {
+            let key = params![t.as_bytes(), a.as_bytes(), space.as_bytes(), channel, heard_ms];
+            conn.execute(
+                "UPDATE scheduled_notify SET heard_ms = ?5
+                 WHERE tenant_id = ?1 AND account_id = ?2 AND space_id = ?3 AND channel = ?4 AND silence_ms > 0
+                   AND heard_ms < ?5",
+                key,
+            )
+            .db()?;
+            conn.query_row(
+                "SELECT min(silence_ms) FROM scheduled_notify
+                 WHERE tenant_id = ?1 AND account_id = ?2 AND space_id = ?3 AND channel = ?4 AND silence_ms > 0",
+                params![t.as_bytes(), a.as_bytes(), space.as_bytes(), channel],
+                |r| r.get(0),
+            )
+            .db()
         })
         .await
     }
@@ -1417,8 +1450,9 @@ impl SyncStore for SqliteStore {
             let n = tx
                 .execute(
                     "DELETE FROM scheduled_notify
-                     WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3 AND generation = ?4",
-                    params![t.as_bytes(), a.as_bytes(), name, generation],
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3 AND generation = ?4
+                       AND heard_ms + silence_ms <= ?5",
+                    params![t.as_bytes(), a.as_bytes(), name, generation, now_ms],
                 )
                 .db()?;
             if n == 0 {

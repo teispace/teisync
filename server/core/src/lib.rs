@@ -28,6 +28,7 @@ pub mod events;
 mod export;
 pub mod fields;
 mod franking;
+mod heard;
 mod intents;
 mod invites;
 mod json;
@@ -59,6 +60,7 @@ pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Form
 pub use export::{ExportCounts, ExportLines};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
+pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
     InviteClaimed, MAX_INVITE_PART_BYTES, MAX_INVITE_TTL_MS, MAX_OPEN_INVITES, MIN_INVITE_TTL_MS, NewInvite,
@@ -200,6 +202,8 @@ pub struct Server<S> {
     limiter: Arc<Limiter>,
     events: Arc<Events>,
     field_keys: Option<Arc<FieldKeys>>,
+    /// What this node heard on channels that extend silence timers, not yet written.
+    heard: Arc<heard::Heard>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
@@ -248,6 +252,7 @@ impl<S: SyncStore> Server<S> {
             config: Config::default(),
             events: Arc::new(Events::default()),
             field_keys: None,
+            heard: Arc::default(),
         }
     }
 
@@ -458,6 +463,8 @@ impl<S: SyncStore> Server<S> {
             return Err(CoreError::Refused(ErrorKind::Invalid, "private spaces take sealed messages only".into()));
         }
         let ttl_ms = if ttl_ms == 0 { declared.ttl_ms } else { ttl_ms.min(declared.ttl_ms) };
+        // A message on a channel extends the account's silence timers that name it (design §14.2 B6).
+        self.hear(sender.tenant, sender.account, space, channel);
         let msg = Incoming::Ephemeral {
             space,
             channel: channel.to_owned(),

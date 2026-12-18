@@ -348,6 +348,10 @@ async fn serve<S: SyncStore, B: Bus>(
         Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),
     );
     member_expiry::start(gw.clone());
+    if config.notify.is_some() {
+        // Timers armed with a channel on other nodes: this one counts the account's messages at once.
+        teisync_gateway::listen_armed(gw.clone());
+    }
     let mut app = sync_routes(&gw);
     if let Some(sessions) = sessions {
         info!(issuer = sessions.issuer(), "sessions on");
