@@ -11,11 +11,11 @@ use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow, SyncStore,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -192,6 +192,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        timed("expired_members", self.0.expired_members(now_ms, limit)).await
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        timed("member_expiries", self.0.member_expiries(t, s)).await
     }
 
     async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
@@ -841,6 +849,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("outbox_purge", self.0.outbox_purge(feed, delivered_before_ms, dead_before_ms, limit)).await
     }
 
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        timed("notify_stats", self.0.notify_stats()).await
+    }
+
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         timed("outbox_stats", self.0.outbox_stats()).await
     }
@@ -881,5 +893,9 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
         timed("trash_expire", self.0.trash_expire(t, s, records)).await
+    }
+
+    async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        timed("kv_expire", self.0.kv_expire(t, s, now_ms, limit)).await
     }
 }

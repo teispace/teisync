@@ -946,6 +946,15 @@ public enum Method
   METHOD_DETACH_SPACE(231),
   /**
    * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  METHOD_ASK_TO_JOIN(232),
+  /**
+   * <pre>
    * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
    * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
    * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
@@ -1911,6 +1920,15 @@ public enum Method
   public static final int METHOD_DETACH_SPACE_VALUE = 231;
   /**
    * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
+  /**
+   * <pre>
    * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
    * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
    * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
@@ -2079,6 +2097,7 @@ public enum Method
       case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
       case 230: return METHOD_ATTACH_SPACE;
       case 231: return METHOD_DETACH_SPACE;
+      case 232: return METHOD_ASK_TO_JOIN;
       case 260: return METHOD_SCHEDULE_NOTIFY;
       case 261: return METHOD_EXTEND_SCHEDULED;
       case 262: return METHOD_CANCEL_SCHEDULED;

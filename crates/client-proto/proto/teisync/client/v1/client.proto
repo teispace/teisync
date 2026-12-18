@@ -261,6 +261,9 @@ enum Method {
   // DetachSpaceRequest -> DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
   // the network and OpenRequest.api_url.
   METHOD_DETACH_SPACE = 231;
+  // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+  // network and OpenRequest.api_url.
+  METHOD_ASK_TO_JOIN = 232;
   // ScheduleNotifyRequest -> ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
   // (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
   // switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
@@ -1667,6 +1670,20 @@ message LeaveRequest {
 
 // The account left.
 message LeaveReply {}
+
+// Asks to join a readable or server space (a club, a team): the app's backend decides through the admin API, and the
+// space syncs once the membership is active. Fails with FORBIDDEN for an account the space banned, and INVALID for a
+// private space (those take invitations).
+message AskToJoinRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// What asking did.
+message AskToJoinReply {
+  // True when the request is stored; false when this account is in the space already.
+  bool requested = 1;
+}
 
 // Puts a private space under another one: the parent's members become members of it, with their role there, and read
 // all of it. Whoever joins the parent later opens every space under it too, and when someone leaves the parent its

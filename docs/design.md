@@ -67,7 +67,8 @@ tenant (an app or organisation using one server)
   - `table`: records with typed fields, indexes and queries. Stored as real SQLite tables on devices.
   - `kv`: a key-value map (`key: string|bytes → value`) with last-writer-wins per key, optional TTL, no schema per
     value. Used for settings, flags, preferences, small caches and app state. A kv collection syncs, encrypts and
-    streams like any table.
+    streams like any table. With `log = "latest"` it keeps only each key's latest entry, with a TTL for the
+    collection (§5): last-known values.
   - `append`: high-volume append-only items (GPS points, sensor samples, messages), stored as immutable chunk
     records (up to 1,000 items each), not one record per item. An append collection with a `parent` (a table
     collection) holds **series** instead: each parent record (a ride) owns one series (its track) of numeric points,
@@ -248,10 +249,17 @@ birth    = { tag = 3, type = "text", class = "c3", server_encrypt = "subject_key
 id = 13
 kind = "kv"
 
+[collections.last_position] # a kv collection that keeps only each key's latest write
+id = 15
+kind = "kv"
+log = "latest"              # history (default) | latest
+ttl_ms = 86400000           # latest only: an entry lives this long after its write; absent = until replaced
+
 [spaces.team]               # a space kind; sync = "rules": devices hold only what their streams select (§6.3.1)
 sync = "rules"
 write_roles = [1, 2]        # member roles that write its spaces (default admin and writer); in private spaces the
                             # server and members' devices both check it (§7.3)
+# members = "external"      # its members come only from the app's identity service, through the membership feed (§8.1)
 
 [streams.my_open_notes]     # a sync rule: compiled into shared buckets on the server
 collection = "note"
@@ -263,6 +271,19 @@ max_bytes = 256             # payload limit before sealing; default 1024, at mos
 per_second = 2              # per connection; a burst of twice that; default 5, at most 50
 ttl_ms = 30000              # how long receivers keep a message; default 30000, at most 600000
 ```
+
+**Latest kv collections** (`log = "latest"`) keep only each key's latest entry: last-known values, such as each
+member's position on a family map. A write to one carries one key of it and nothing else (puts and deletes of that
+key, no other ops), and devices and the server refuse one that doesn't (`invalid`), so the server can drop a change
+once a newer one for its key arrives and a device opening the space reads one change per key instead of every put.
+`ttl_ms` (at most ten years) bounds an entry's life: devices hide it `ttl_ms` after its write's stamp, or at its own
+`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. The
+server keeps one change per key (§6.5, §8.2): the one with the highest stamp, as
+devices merge, so a late write from a device that was offline is dropped at once rather than replacing a newer
+value, and the retention pass drops a key's change once `ttl_ms` has passed since its stamp. A per-put `expires_at`
+only shortens what devices show: a device behind may still hold an older entry for the key, which lapses on it no
+later than the newer one, so dropping at the TTL never leaves it showing a value that should be gone. Private spaces
+do the same by the key blinded in the sealed header (§7.2).
 
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
 type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
@@ -523,11 +544,17 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   device asks for once the space's queue drains. A write for another buyer therefore leaves the writer's device.
   When a schema update restricts a collection the device already synced, its old records go the same way: at the next
   `StreamStatus`, unless the subscription holds them (private spaces keep theirs). When an update lifts the
-  restriction, the device ends the subscription and keeps what it held.
-  to restricted collections in a private space (part 2).
-- **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
-  subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
-  refuses restricted writes in private spaces.
+  restriction, the device ends the subscription and keeps what it held, for good in spaces that sync in full. The
+  collection is back in the log from then on, but the changes the device already read came without its ops, and it
+  skips changes it has applied: so each readable or server space it syncs in full and has read the log of is due a
+  snapshot bootstrap (kept on the device until one ends). On its next connection it asks for one from the start at
+  its applied seq (`PullSnapshot`, no new message), with the space's log and pushes waiting until the last page, and
+  takes it like any bootstrap (§6.5) except that nothing goes: the log is there, so the snapshot only adds. Then it
+  pulls the log after it. A server that can't send one refuses it, and the space goes on from its log. The server answers such a request in
+  any readable or server space: the snapshot leaves out restricted collections and the key-value entries and series
+  chunks that only the log carries, which the device already has.
+- **Today** the server (#163 part 1) and devices (part 2) are in place; devices take a snapshot when a restriction
+  is lifted (#275).
 
 ### 6.4 Server-owned data, for offline social features
 
@@ -572,7 +599,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
   that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
-  pulls the log after it. A brand-new device bootstraps the same way. Metrics: `teisync_retention_*`,
+  pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
+  visibility restriction (§6.3.2), which asks for the snapshot itself. Metrics: `teisync_retention_*`,
   `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
   member-built sealed snapshot lands; key-value entries and series chunks (§9b) are not materialised yet, so a schema
   with either turns retention off.
@@ -588,6 +616,19 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   record's history, its delete included, stays until `history_days`, so a device behind still learns of the delete.
   Private spaces are not expired (the server can't read a delete there); a deleted series' chunks already leave the
   log at once (§9b). Metric: `teisync_retention_expired_records_total`.
+- **Latest kv entries** (kv collections with `log = "latest"`, §5): in every space (private ones by the blinded key
+  of §7.2) a commit keeps one
+  change per key, the one with the highest stamp, and drops the rest from the log and the space's byte count (gaps
+  in the log are fine, as for deleted series). With `ttl_ms`, the same pass (any schema, and with `history_days = 0`
+  too) drops a key's change once the TTL has passed since its stamp, at most `max_changes_per_space` per space and
+  pass, so a device opening the space later downloads one change per live key. The change at the head is never
+  dropped (a device moves its place in the log by the changes it gets, so a gap at the head would have it pull
+  again and again): a late write that loses as the commit's last change stays in the log (devices merge it away)
+  until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
+  at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
+  themselves, so the pass's interval only bounds how long the log holds it. kv collections, latest ones included,
+  still turn log retention off: snapshot pages don't carry kv entries. Metric:
+  `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
 
@@ -707,7 +748,7 @@ SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
-         ext[2] = the series index)
+         ext[2] = the series index, ext[3] = the kv index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
@@ -720,8 +761,17 @@ values and mutation names stay inside the ciphertext. The one exception is the *
 chunk number) and the series it deletes. The server needs it to drop a deleted series' chunks and refuse late ones
 (§9b). It is authenticated with the header, and every member checks it against the decrypted body and refuses a
 change whose index disagrees, so a device can't hide chunks from a delete or delete what it didn't name. It shows
-the server which parent ids have series and how many chunks, not what is in them. Readable spaces use the same envelope without encryption, still
-signed.
+the server which parent ids have series and how many chunks, not what is in them. The **kv index** (`KvIndexMsg` in
+`ext[3]`, only when the change writes one key of a kv collection with `log = "latest"`, §5) names the collection and
+the key blinded for the epoch, `HMAC(blind subkey, "teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)[..16]`, so the
+server keeps one change per key without reading keys or values; members refuse a change whose body doesn't write that
+key. It shows the server which changes write the same key within an epoch; after a rotation keys blind anew, so a key
+may keep one older change per epoch until its TTL (devices merge by stamp). As with the series index, the server acts
+on it before any member opens the change: a writer whose index names a key its body doesn't write can have the
+server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
+can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
+which in private spaces devices check. Readable spaces use the same envelope
+without encryption, still signed.
 
 ### 7.3 Membership and rotation
 
@@ -1176,8 +1226,10 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
   | Backend | Where a key lives | A destroy |
   |---|---|---|
   | `KeyDir` (local) | a file per key in a directory, sealed under a master key the operator holds (`HKDF(master, "teisync/v1/field/wrap")`, the key's name as associated data) | leaves a mark, then deletes the file; the mark stays, so the key is never made again |
+  | `OpenBao` (`store = "openbao"`) | the sync database keeps the key wrapped by a transit key of its own (`aes256-gcm96`, the key's name as associated data), which never leaves OpenBao or Vault | makes an empty `<name>-destroyed` transit key as the mark, then deletes the transit key |
 
-- **What bounds a destroy:** a backup of the key directory holds keys. Back it up apart from the database, and keep
+- **What bounds a destroy:** a backup of the key directory (or a snapshot of OpenBao) holds keys; after restoring
+  one, `teisync-server destroy-field-keys` destroys again what the database marks destroyed. Back it up apart from the database, and keep
   those copies only as long as a destroyed key may linger. Losing the directory loses every encrypted field.
 - A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
   directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
@@ -1215,8 +1267,10 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
-  sent to clients by kind, HTTP requests by route template, file transfers, and the database's size (sampled
-  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite). Each connection
+  sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled
+  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite), and push
+  notifications (queued, each push by sender, class and outcome, send and delivery latency, give-ups, and the
+  backlog and scheduled timers sampled through `SyncStore::notify_stats`). Each connection
   logs inside a `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when
   sane, echoed back). Logs are text or JSON lines. What logs and spans may carry goes by field class (security model
   §6.9).
@@ -1255,6 +1309,33 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
   server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
   any status.
+- **Member states and expiry** (§14.1 G9). A membership is `invited` (private spaces), `requested`, `active`, `left`,
+  `removed` or `banned`.
+  - **Asking to join.** A signed-in account asks to join a readable or server space with
+    `POST /v1/spaces/{space}/requests` (`Client::ask_to_join`; 202, or 200 when it is in already). That stores a
+    `requested` membership without a role: it reads and writes nothing, and the backend hears of it as `member.changed`
+    and decides through `PUT …/members`. A private space takes invitations and invite codes instead.
+  - **Banned** is removed and kept out: the account can't ask again, and a ban in a child keeps a member of the parent
+    out of it, and it can't call a server space's mutations or read its streams for anyone. The admin API sets
+    `"state"` on a member: `active`, `removed`, `requested` or `banned`. Asking and expiring change a membership only
+    if it is still as read (`SpaceUpdate::expect`), so they never undo an approval, a ban or an extension.
+  - **Expiry.** `"expires_ms"` on an active member in `PUT …/members` ends the membership then (a support grant, a trip
+    circle); `null` takes it off, and a change of state drops it. Every node checks every 2 s and removes what has
+    passed, with a `member.changed` event whose `cause` is `expired`, and the account's connections leave the space.
+    `GET …/members` shows it. Private spaces have no expiry: their members are in a signed log the server can't write.
+- **External membership** (§14.1 G9). A space kind declared `members = "external"` takes its members only from an
+  authority outside teisync (an organisation's identity service). It posts a [CloudEvents](https://cloudevents.io)
+  batch to `POST /v1/admin/membership/events` (admin token): each event of `type` `teisync.member.set`, `subject` the
+  space, a `sequence` 1, 2, 3… per `source` and space, and `data` `{"tenant", "subject", "issuer"?, "role", "state"
+  (active, removed, banned), "expires_ms"?}`.
+  - **Ordered and idempotent.** An event applies only as the next of its stream, in the transaction that sets the
+    membership (`membership_feeds` keeps the last number). One applied before answers `duplicate`; one past the next
+    answers `out_of_order` with the `expected` number, and the authority sends from there. One in its place that
+    can't apply (an unknown subject, a bad role) is refused and still takes its place. Other streams go on.
+  - **Nobody else.** For these spaces `PUT …/members` answers 409, creating one with members 400, and asking to join
+    403, and so do giving them a parent (409) and making one private (400). Erasing an account only ends its
+    membership of them, never deletes them. Each change writes `member.changed` with `cause: "external"`, and the batch
+    is audited as `members.feed`.
 - **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
   `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
   a `space.parent` event carrying the new `parent`).
@@ -1379,6 +1460,14 @@ changes from `changes`, subtracts their bytes from the space and records the ser
 the floor; deleting a space empties both. Trash expiry (§6.5) adds `records_expired` (tenant, space, collection,
 record): `trash_page` reads a collection's tombstones, `trash_expire` deletes the ones nothing wrote since and
 records them, and `SpaceWrite::expired` says which records a push writes have expired.
+
+kv collections with `log = "latest"` (§5) add `kv_latest` (tenant, space, collection, a 16-byte digest of the key,
+the change kept, its stamp, bytes and when it lapses). `NewChange.kv` names the key (`SHA-256("teisync/v1/kv-key" ‖
+collection (4, BE) ‖ key)`, first 16 bytes) and the lapse time; a commit keeps the change with the highest stamp
+per key (`plan_kv`, the same on every backend) and deletes the others from `changes`, subtracting their bytes,
+except the head, which `kv_stale` (tenant, space, change, bytes) remembers until a change follows it. `kv_expire`
+drops lapsed keys' changes and stale ones below the head under the space's lock, the soonest first; prune drops index rows below the
+floor, and deleting a space empties it.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
@@ -1511,7 +1600,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
-  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it, `"expired"` when its expiry did, `"external"` from the membership feed), `space.created`, `space.status`
   (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
@@ -2071,7 +2160,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per day, one-to-one chat spaces) |
 | G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
 | G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, username uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
-| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, requested, active, left, removed, banned, with an expiry) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
 | G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
 | G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
 | Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
@@ -2247,5 +2336,13 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.1, §7.3: private spaces under a parent: log entries `Attach`, `Detach`, `Follow` and `HandOut`, the key event `ChildWrap` and the HKDF purpose `child` (all additive); `Client::attach_space` and `Client::detach_space`, C ABI 230 and 231 | Joining a family opens every family bike without a wrap for each, and a sold bike gets a new key (#165) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
+| 2026-12-18 | §7.7: the OpenBao (and Vault) transit backend for field keys, `[field_keys] store = "openbao"`, `TEISYNC_OPENBAO_TOKEN` | Several nodes without a shared volume; keys in the operator's key service (#171, part 5) |
+| 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
+| 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
+| 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
+| 2026-12-18 | §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`) | A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2) |
+| 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
+| 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
+| 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
 | 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

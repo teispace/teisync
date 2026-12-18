@@ -35,6 +35,7 @@ mod keys;
 pub mod limits;
 mod link;
 mod materialise;
+mod membership;
 pub mod notify;
 mod read;
 mod record_limits;
@@ -69,6 +70,7 @@ pub use keys::{
 };
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
+pub use membership::{Asked, EXPIRED};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
@@ -81,14 +83,14 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, BucketId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey, SpaceGrant, SpaceId,
-    TenantId, Value, within_drift,
+    AccountId, BucketId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey,
+    SpaceGrant, SpaceId, TenantId, Value, within_drift,
 };
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
-    BatchEntry, CommitBatch, KnownOutcome, Limit, Member, MemberState, NewChange, NewSpace, RecordKey, Rejection,
-    SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange, NewSpace, RecordKey,
+    Rejection, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -961,6 +963,7 @@ impl<S: SyncStore> Server<S> {
             hlc: e.hlc(),
             body: encode_body(stored)?,
             series: index.chunk,
+            kv: kv_latest(self.schema.as_deref(), &e),
         }));
         batch.outbox = self.events.changes(
             self.schema.as_deref(),
@@ -1238,6 +1241,8 @@ impl<S: SyncStore> Server<S> {
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
+                // Read from what the device sent, in clear in readable and server spaces.
+                let kv = kv_latest(self.schema.as_deref(), sent);
                 // The limit is on what the device sent: it can't know what sealing adds.
                 let sent = if std::ptr::eq(sent, e) { body.len() } else { encode_body(sent)?.len() };
                 let max = self.config.limits.max_change_bytes;
@@ -1272,6 +1277,7 @@ impl<S: SyncStore> Server<S> {
                         hlc: e.hlc(),
                         body,
                         series: index.chunk,
+                        kv,
                     }));
                     for key in &index.deleted {
                         if deleted.insert(*key) {
@@ -1430,12 +1436,15 @@ struct Gates<'s> {
 const SERIES_DELETED: &str = "the series was deleted";
 
 /// What each change says about series (design §7.2): from the ops of a plain change, from the authenticated
-/// header of a sealed one. A sealed change whose index doesn't read is refused.
+/// header of a sealed one. A sealed change whose series or kv index (§5) doesn't read is refused.
 fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesIndex> {
     changes
         .iter()
         .zip(verdicts.iter_mut())
         .map(|(e, v)| {
+            if e.kv_index().is_err() && matches!(v, Verdict::Accept(_)) {
+                *v = Verdict::Refuse(ErrorKind::Invalid, "the change's kv index doesn't read".into());
+            }
             e.series_index().unwrap_or_else(|_| {
                 if matches!(v, Verdict::Accept(_)) {
                     *v = Verdict::Refuse(ErrorKind::Invalid, "the change's series index doesn't read".into());
@@ -1496,6 +1505,33 @@ impl Have {
     pub fn holds(&self, fp: u64) -> bool {
         self.exact.contains(&fp) || self.filter.as_ref().is_some_and(|f| f.contains(fp))
     }
+}
+
+/// What a change that writes one key of a kv collection keeping only its latest entries tells the store (design §5):
+/// the key's digest and when the entry lapses, `ttl_ms` after the change's stamp. Read from the ops of a plain change,
+/// and from the authenticated header of a sealed one (the key blinded for its epoch, §7.2), which members check
+/// against the body. A sealed change whose index doesn't read says nothing, so its key keeps every change.
+fn kv_latest(schema: Option<&Schema>, e: &Envelope) -> Option<KvLatest> {
+    let (coll, key) = match e {
+        Envelope::Plain(cs) => cs.kv_key().map(|(coll, key)| (coll, kv_digest(coll, key)))?,
+        Envelope::Sealed(_) => e.kv_index().ok().flatten()?,
+    };
+    let c = schema?.by_id(coll).filter(|c| c.latest())?;
+    Some(KvLatest { key: KvKey { coll, key }, lapses_ms: c.kv_ttl_ms().map(|ttl| e.hlc().ms().saturating_add(ttl)) })
+}
+
+/// A kv key's digest in readable and server spaces, which the server indexes:
+/// `SHA-256("teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)`, the first 16 bytes.
+fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"teisync/v1/kv-key");
+    h.update(coll.0.to_be_bytes());
+    h.update(key);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
 }
 
 /// The window key for one account's own list (a personal feed).

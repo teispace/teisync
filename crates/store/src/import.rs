@@ -146,17 +146,27 @@ impl Store {
             .collect()
         };
         let (mine, theirs) = (entries(self, from)?, entries(self, into)?);
+        let (now, ttl) = (self.now_ms(), c.kv_ttl_ms());
+        // The import is a new write, so an entry keeps the time it lapses at (its collection's TTL counts from its
+        // first write). One that has lapsed goes as a delete when the target holds an older entry it hid, and stays
+        // out otherwise.
         let ops: Vec<Op> = mine
             .into_iter()
             .filter(|(k, e)| theirs.get(k).is_none_or(|t| e.stamp > t.stamp))
-            .filter(|(k, e)| e.value.is_some() || theirs.contains_key(k))
-            .map(|(key, e)| match e.value {
-                Some(value) => Op::KvPut { coll: c.id, key, value, expires_at: e.expires_at },
-                None => Op::KvDel { coll: c.id, key },
+            .filter_map(|(key, e)| {
+                let lapses = e.lapses_at(ttl);
+                let hides = theirs.contains_key(&key);
+                match e.value {
+                    Some(_) if lapses.is_some_and(|at| at <= now) => hides.then_some(Op::KvDel { coll: c.id, key }),
+                    Some(value) => Some(Op::KvPut { coll: c.id, key, value, expires_at: lapses }),
+                    None => hides.then_some(Op::KvDel { coll: c.id, key }),
+                }
             })
             .collect();
         out.entries += ops.len();
-        for batch in ops.chunks(IMPORT_BATCH) {
+        // A collection that keeps only its latest entries takes one key per write.
+        let per_write = if c.latest() { 1 } else { IMPORT_BATCH };
+        for batch in ops.chunks(per_write) {
             self.write(into, |w| {
                 w.mutation(IMPORT_MUTATION, 1, Value::Null);
                 batch.iter().try_for_each(|op| w.push_op(op.clone()))

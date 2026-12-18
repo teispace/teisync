@@ -207,6 +207,15 @@ listen = "0.0.0.0:9464"
 # store = "local"                       # a file per key; several nodes need one shared volume
 # dir = "/var/lib/teisync/field-keys"   # one directory per database, outside what backs the database up
 # master_key = "..."                    # 32 bytes, base64 (openssl rand -base64 32); TEISYNC_FIELD_MASTER_KEY overrides
+# Or an OpenBao (or HashiCorp Vault) transit engine, for several nodes without a shared volume (policy in
+# docs/operations.md). Its own snapshots hold the keys: their retention bounds a destroy, as for a directory's copies.
+# store = "openbao"
+# address = "https://bao.internal:8200" # http:// only on this machine (an agent's listener)
+# mount = "transit"                     # the default
+# prefix = "teisync-"                   # the default; one per database sharing the engine
+# namespace = "apps"                    # only when the engine is in one
+# token_file = "/run/openbao/token"     # kept current by an agent; or TEISYNC_OPENBAO_TOKEN
+# timeout_secs = 10                     # per request (1 to 300)
 
 [files]
 # Where file bytes live. "fs": a directory this server serves through signed URLs (one node).

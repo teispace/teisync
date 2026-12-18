@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, Stamp, TenantId,
 };
 pub use teisync_foundation::{BucketId, BucketPos, SeriesKey, SpaceMode, SpaceStatus};
 
@@ -63,6 +63,10 @@ pub enum MemberState {
     Left,
     /// Removed by an admin.
     Removed,
+    /// Asked to join; an admin decides. Reads and writes nothing until then.
+    Requested,
+    /// Removed and kept out: it may not ask to join, and doesn't come in through the space's parent.
+    Banned,
 }
 
 impl MemberState {
@@ -73,6 +77,8 @@ impl MemberState {
             Self::Active => 1,
             Self::Left => 2,
             Self::Removed => 3,
+            Self::Requested => 4,
+            Self::Banned => 5,
         }
     }
 
@@ -83,6 +89,8 @@ impl MemberState {
             1 => Some(Self::Active),
             2 => Some(Self::Left),
             3 => Some(Self::Removed),
+            4 => Some(Self::Requested),
+            5 => Some(Self::Banned),
             _ => None,
         }
     }
@@ -136,10 +144,46 @@ pub struct SpaceUpdate {
     pub status: Option<SpaceStatus>,
     /// What happens to its parent. Parents are one level deep: a space with a parent can't be one.
     pub parent: ParentUpdate,
-    /// Members to add or change.
+    /// Members to add or change. A member whose state changes loses the expiry it had.
     pub members: Vec<Member>,
+    /// When memberships end, applied after `members`: an active member is removed then ([`SyncStore::expired_members`](crate::SyncStore::expired_members)). `None` takes an expiry off.
+    pub expiries: Vec<(AccountId, Option<i64>)>,
     /// Outbox events to write with it (each carries the space's head).
     pub events: Vec<NewOutboxEvent>,
+    /// A step of an ordered membership feed: applied only when it is the next of its stream, which it then becomes
+    /// ([`StoreError::FeedOrder`](crate::StoreError::FeedOrder) otherwise, and nothing is written).
+    pub feed: Option<FeedStep>,
+    /// What the update expects of memberships first; when one isn't so, it fails with
+    /// [`StoreError::MemberChanged`](crate::StoreError::MemberChanged) and writes nothing.
+    pub expect: Vec<Expect>,
+}
+
+/// One event of an external membership feed (design §14.1 G9): its stream is the source and the space, and its
+/// sequence numbers go 1, 2, 3…
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FeedStep {
+    /// The feed's source (CloudEvents `source`).
+    pub source: String,
+    /// The event's number in the stream.
+    pub seq: u64,
+}
+
+/// An account's own membership as an update expects it ([`SpaceUpdate::expect`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Expect {
+    /// The account.
+    pub account: AccountId,
+    /// Its row: `None` for none.
+    pub member: Option<Member>,
+    /// When set, its expiry is at or before this (Unix milliseconds).
+    pub expired_by: Option<i64>,
+}
+
+impl Expect {
+    /// Whether the stored row (`member`, `expires_ms`) is what this expects.
+    pub fn holds(&self, member: Option<Member>, expires_ms: Option<i64>) -> bool {
+        member == self.member && self.expired_by.is_none_or(|by| expires_ms.is_some_and(|at| at <= by))
+    }
 }
 
 /// A stored space.
@@ -240,6 +284,42 @@ pub struct NewChange {
     /// When the change holds only chunks of one series: the series and its first chunk number. The store indexes
     /// it, so deleting the series drops the change (design §9b).
     pub series: Option<(SeriesKey, u64)>,
+    /// When the change writes one key of a kv collection that keeps only its latest entries (design §5): the key and
+    /// when its entry lapses. The store keeps the change with the highest stamp per key and drops the others.
+    pub kv: Option<KvLatest>,
+}
+
+/// A key of a kv collection that keeps only its latest entries, as stores index it (design §5): the collection and a
+/// 16-byte digest of the key, blinded in private spaces (§7.2), so the server matches keys without holding them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct KvKey {
+    /// The kv collection.
+    pub coll: CollectionId,
+    /// The key's digest.
+    pub key: [u8; 16],
+}
+
+/// What a change that writes one key of a kv collection keeping only its latest entries tells the store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KvLatest {
+    /// The key.
+    pub key: KvKey,
+    /// When the entry lapses on the server, in Unix milliseconds (its stamp's time plus the collection's `ttl_ms`):
+    /// [`SyncStore::kv_expire`](crate::SyncStore::kv_expire) drops the change then. `None` keeps it until replaced.
+    pub lapses_ms: Option<u64>,
+}
+
+/// The change a store keeps for a key of a kv collection that keeps only its latest entries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KvLatestRow {
+    /// The change's seq.
+    pub change: Seq,
+    /// The change's stamp: its stamp's time and writing device, the order devices merge entries in.
+    pub stamp: Stamp,
+    /// The change's stored bytes.
+    pub bytes: u64,
+    /// When the entry lapses, in Unix milliseconds.
+    pub lapses_ms: Option<u64>,
 }
 
 /// A series chunk change in a store's index (design §9b).
@@ -568,6 +648,22 @@ pub struct StorageSize {
     pub database_bytes: u64,
     /// Each of the [`SIZED_TABLES`](crate::SIZED_TABLES), in that order.
     pub tables: Vec<TableSize>,
+}
+
+/// The notify worker's backlog, for the notify metrics: queued notifications and armed scheduled ones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NotifyStats {
+    /// Notifications waiting for the notify worker: queued, leased or waiting for a retry.
+    pub jobs: u64,
+    /// When the oldest of them was queued (Unix milliseconds).
+    pub oldest_job_ms: Option<i64>,
+    /// When the earliest of them is due (Unix milliseconds; while one is leased, when its lease ends; a retry is
+    /// due after its backoff).
+    pub next_job_ms: Option<i64>,
+    /// Scheduled notifications armed, across tenants.
+    pub timers: u64,
+    /// When the earliest of them is due (Unix milliseconds; while one is leased, when its lease ends).
+    pub next_timer_ms: Option<i64>,
 }
 
 /// Builds a [`StorageSize`] from `(table, rows, bytes)` rows in any order: every one of the

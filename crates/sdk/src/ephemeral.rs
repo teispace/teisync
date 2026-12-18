@@ -346,6 +346,19 @@ impl Http {
     }
 }
 
+#[cfg(feature = "http")]
+impl Http {
+    /// `POST /v1/spaces/{space}/requests`: `true` when the request is stored, `false` when the account is in already.
+    pub(crate) async fn ask_to_join(&self, space: SpaceId) -> Result<bool, crate::Error> {
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let url = format!("{}/v1/spaces/{space}/requests", self.url);
+        let r = self.client.post(url).bearer_auth(token).send().await;
+        let status = r.as_ref().map(reqwest::Response::status).ok();
+        crate::http::json(r).await?;
+        Ok(status == Some(reqwest::StatusCode::ACCEPTED))
+    }
+}
+
 /// One result of `POST /v1/ephemeral`.
 #[cfg(feature = "http")]
 fn delivery(r: &serde_json::Value) -> Delivery {

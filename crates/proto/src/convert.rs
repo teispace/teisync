@@ -12,8 +12,8 @@ use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SeriesChunk
 
 use crate::error::ProtoError;
 use crate::pb::{
-    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, MutationCallMsg, OpMsg, RecordMsg, SeriesIndexMsg, SeriesRef,
-    StampMsg, ValueList, ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
+    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, KvIndexMsg, MutationCallMsg, OpMsg, RecordMsg, SeriesIndexMsg,
+    SeriesRef, StampMsg, ValueList, ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
 };
 
 fn id16(field: &'static str, bytes: &[u8]) -> Result<[u8; 16], ProtoError> {
@@ -277,6 +277,10 @@ pub const EXT_SERIES: u32 = 2;
 /// (`teisync_crypto::franking::Franking`, 48 bytes; design §7.6).
 pub const EXT_FRANKING: u32 = 1;
 
+/// The sealed header's `ext` key that carries the blinded key a change writes in a kv collection that keeps only its
+/// latest entries (design §5, §7.2).
+pub const EXT_KV: u32 = 3;
+
 /// The sealed change's stamp key that carries the server's franking tag (32 bytes; design §7.6).
 pub const STAMP_FRANKING_TAG: u32 = 1;
 
@@ -315,6 +319,22 @@ pub fn series_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<SeriesIndex, Prot
         return Err(ProtoError::Bad("SeriesIndexMsg (empty)"));
     }
     Ok(index)
+}
+
+/// The ext entry for the blinded key a change writes in kv collection `coll`, a collection that keeps only its
+/// latest entries.
+pub fn kv_ext(coll: CollectionId, key: [u8; 16]) -> Vec<u8> {
+    use prost::Message as _;
+    KvIndexMsg { coll: coll.0, key: key.to_vec() }.encode_to_vec()
+}
+
+/// Reads the blinded kv key from a sealed header's ext slot (`None` when absent).
+pub fn kv_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<Option<(CollectionId, [u8; 16])>, ProtoError> {
+    use prost::Message as _;
+    let Some(b) = ext.get(&EXT_KV) else { return Ok(None) };
+    let m = KvIndexMsg::decode(b.as_slice())?;
+    let key = <[u8; 16]>::try_from(m.key.as_slice()).map_err(|_| ProtoError::Bad("KvIndexMsg.key"))?;
+    Ok(Some((CollectionId(m.coll), key)))
 }
 
 // ---- change sets ----

@@ -6,7 +6,7 @@ use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
 use crate::protect::{FieldClass, ServerEncrypt};
-use crate::rules::{DEFAULT_WRITE_ROLES, SpaceKind, Stream, SyncMode};
+use crate::rules::{DEFAULT_WRITE_ROLES, MembershipSource, SpaceKind, Stream, SyncMode};
 use crate::visibility::{Visibility, Visible};
 
 /// A whole app schema.
@@ -59,6 +59,11 @@ impl Schema {
     /// declared or doesn't say).
     pub fn write_roles(&self, kind: &str) -> &[u16] {
         self.spaces.get(kind).map_or(DEFAULT_WRITE_ROLES, |k| k.write_roles.as_slice())
+    }
+
+    /// Where the members of spaces of `kind` come from ([`MembershipSource::Members`] when the kind isn't declared).
+    pub fn membership(&self, kind: &str) -> MembershipSource {
+        self.spaces.get(kind).map_or(MembershipSource::Members, |k| k.members)
     }
 
     /// The streams that read collection `coll`.
@@ -236,6 +241,8 @@ pub struct Collection {
     pub fields: BTreeMap<String, Field>,
     /// Indexes by name: field names in order.
     pub indexes: BTreeMap<String, Vec<String>>,
+    /// Kv collections only: what the log keeps of its writes (design §5).
+    pub log: KvLog,
     /// Append collections only: the table collection whose records own this collection's series (a ride owns
     /// its track). Such a collection holds series chunks, never plain items.
     pub parent: Option<SeriesParent>,
@@ -245,6 +252,21 @@ pub struct Collection {
     /// The field that says whose data a record is (an account, or any id the app gives a person): the key of
     /// `server_encrypt = "subject_key"` fields. Immutable.
     pub subject: Option<FieldTag>,
+}
+
+/// What a kv collection's log keeps of its writes (design §5).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum KvLog {
+    /// Every write, until the history window: the default.
+    #[default]
+    History,
+    /// Only each key's latest write (last-known values, such as a member's position): the server drops a change
+    /// once a newer one for the same key arrives, and a write carries one key and nothing else.
+    Latest {
+        /// How long an entry lives after the write that made it, in milliseconds (`ttl_ms`); `None` until it is
+        /// replaced or deleted. Devices hide an entry once it has passed, and the server drops it.
+        ttl_ms: Option<u64>,
+    },
 }
 
 /// The owner of an append collection's series.
@@ -281,6 +303,20 @@ impl Collection {
     /// server doesn't fold into records (so it can't bootstrap a device from records without them).
     pub fn log_only(&self) -> bool {
         self.kind == CollectionKind::Kv || (self.kind == CollectionKind::Append && self.parent.is_some())
+    }
+
+    /// Whether it is a kv collection that keeps only its latest entries ([`KvLog::Latest`]).
+    pub fn latest(&self) -> bool {
+        self.kind == CollectionKind::Kv && matches!(self.log, KvLog::Latest { .. })
+    }
+
+    /// How long an entry of a kv collection that keeps only its latest entries lives after its write, in
+    /// milliseconds; `None` when it lives until replaced or deleted.
+    pub fn kv_ttl_ms(&self) -> Option<u64> {
+        match self.log {
+            KvLog::Latest { ttl_ms } if self.kind == CollectionKind::Kv => ttl_ms,
+            _ => None,
+        }
     }
 
     /// Whether the server expires this collection's Trash (design §6.5): a table collection with `retention_days`.

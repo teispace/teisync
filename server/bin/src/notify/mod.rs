@@ -5,10 +5,16 @@
 //! Every node runs one; leases are exclusive, so nodes share the work. A notification's payload stays sealed: the
 //! worker forwards it as it is. Senders: APNs ([`apns`]), FCM ([`fcm`]) and a relay to the app's backend
 //! ([`relay`]) for every platform without its own.
+//!
+//! Metrics (#193, docs/metrics.md): every push attempt by sender, class and outcome with its latency, the time from
+//! queued to sent, pushes given up on and background pushes held back; with the metrics listener on, the backlog
+//! (queued notifications, the oldest one's age and how late the earliest due is, armed timers and how late the
+//! earliest is) is sampled every
+//! [`SAMPLE_EVERY`]. Labels are words the server chooses, never ids, tokens or what a platform answered.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
@@ -16,7 +22,8 @@ use serde_json::json;
 use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
 use teisync_server_core::notify::BACKGROUND_EVERY_MS;
 use teisync_server_core::{Notice, NotifyClass};
-use teisync_storage::{NotifyJob, PushTarget, SyncStore};
+use teisync_storage::{NotifyJob, NotifyStats, PushTarget, SyncStore};
+use teisync_telemetry::{NotifyBacklog, metrics};
 use tracing::{debug, warn};
 
 use crate::BoxError;
@@ -36,6 +43,8 @@ const LEASE: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(600);
 /// Devices remembered for the background limit before old entries are dropped.
 const MAX_REMEMBERED: usize = 100_000;
+/// How often the backlog is sampled for the metrics.
+const SAMPLE_EVERY: Duration = Duration::from_secs(15);
 
 /// One push: a notification, to one target of one recipient.
 pub(crate) struct Push<'a> {
@@ -58,10 +67,25 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
+impl Outcome {
+    /// Its metric label.
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Gone => "gone",
+            Self::Retry(..) => "retry",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
 /// A way to send pushes: a platform adapter, or the relay to the app's backend.
 pub(crate) trait Pusher: Send + Sync {
     /// Sends one push.
     fn send<'a>(&'a self, push: &'a Push<'a>) -> BoxFuture<'a, Outcome>;
+
+    /// Which sender takes pushes to `platform`, for the metrics: `apns`, `fcm`, `relay`, or `none`.
+    fn sender(&self, platform: &str) -> &'static str;
 }
 
 impl Push<'_> {
@@ -162,6 +186,10 @@ impl Pusher for Senders {
         let why = format!("no way to send to {} is configured", push.target.platform);
         Box::pin(async move { Outcome::Failed(why) })
     }
+
+    fn sender(&self, platform: &str) -> &'static str {
+        self.pick(platform).map_or("none", |p| p.sender(platform))
+    }
 }
 
 /// How the worker runs.
@@ -179,6 +207,44 @@ pub(crate) struct Worker<S> {
     s: Settings,
     /// When each device last got a background notification (Unix milliseconds), per node.
     woken: Mutex<HashMap<(TenantId, DeviceId), u64>>,
+}
+
+/// The metrics' view of a backlog sampled at `now_ms`.
+fn backlog(s: NotifyStats, now_ms: u64) -> NotifyBacklog {
+    let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    let secs = |since: Option<i64>| since.map_or(0, |t| u64::try_from(now.saturating_sub(t)).unwrap_or(0) / 1000);
+    NotifyBacklog {
+        pending: s.jobs,
+        oldest_secs: secs(s.oldest_job_ms),
+        overdue_secs: secs(s.next_job_ms),
+        armed: s.timers,
+        timer_overdue_secs: secs(s.next_timer_ms),
+    }
+}
+
+/// Starts the backlog sampler: every [`SAMPLE_EVERY`], the notify backlog goes to the `teisync_notify_*` gauges.
+/// Every node samples the same database, so dashboards take the `max` across nodes.
+pub(crate) fn sample<S: SyncStore>(store: Arc<S>, clock: Arc<dyn Clock>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SAMPLE_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
+            match store.notify_stats().await {
+                Ok(s) => {
+                    metrics().notify_backlog(backlog(s, clock.now_ms()));
+                    failing = false;
+                }
+                // Once per run of failures: the gauges keep their last values meanwhile.
+                Err(e) if !failing => {
+                    failing = true;
+                    warn!(error = %e, "notify: couldn't sample the backlog; trying again next time");
+                }
+                Err(_) => {}
+            }
+        }
+    });
 }
 
 /// Starts the worker on its own task.
@@ -244,28 +310,37 @@ impl<S: SyncStore> Worker<S> {
         }
         pushes.retain(|(_, t)| !notice.done.iter().any(|(d, id)| *d == t.device && *id == t.id));
         if notice.class == NotifyClass::Background {
+            let before = pushes.len();
             pushes.retain(|(_, t)| self.may_wake(job.tenant, t.device));
+            metrics().notify_throttled((before - pushes.len()) as u64);
         }
         let (tenant, current) = (job.tenant, &notice);
-        let results: Vec<(AccountId, PushTarget, Outcome)> = stream::iter(pushes)
+        let results: Vec<(AccountId, PushTarget, Outcome, Duration)> = stream::iter(pushes)
             .map(|(account, target)| async move {
+                let started = Instant::now();
                 let outcome = self.pusher.send(&Push { tenant, account, target: &target, notice: current }).await;
-                (account, target, outcome)
+                (account, target, outcome, started.elapsed())
             })
             .buffer_unordered(PARALLEL)
             .collect()
             .await;
+        let class = notice.class.as_str();
         let mut wait: Option<Duration> = None;
-        let mut failed = 0usize;
-        for (account, target, outcome) in results {
+        let mut failed: Vec<&'static str> = Vec::new();
+        for (account, target, outcome, took) in results {
+            let sender = self.pusher.sender(&target.platform);
+            metrics().notify_push(sender, class, outcome.label(), took);
             match outcome {
-                Outcome::Sent => {}
+                Outcome::Sent => {
+                    let after = self.now().saturating_sub(notice.created_ms);
+                    metrics().notify_delivered(class, Duration::from_millis(after));
+                }
                 Outcome::Gone => {
                     debug!(device = %target.device, "notify: a push target is gone; removing it");
                     let _ = self.store.push_target_delete(tenant, account, target.device, &target.id).await;
                 }
                 Outcome::Retry(why, after) => {
-                    failed += 1;
+                    failed.push(sender);
                     debug!(job = job.id, device = %target.device, "notify: will retry: {why}");
                     wait = Some(wait.unwrap_or_default().max(after.unwrap_or_default()));
                     continue;
@@ -276,9 +351,19 @@ impl<S: SyncStore> Worker<S> {
             }
             notice.done.push((target.device, target.id));
         }
-        if failed == 0 || job.attempts >= self.s.max_attempts {
-            if failed > 0 {
-                warn!(job = job.id, failed, attempts = job.attempts, "notify: giving up on pushes that kept failing");
+        if failed.is_empty() || job.attempts >= self.s.max_attempts {
+            if !failed.is_empty() {
+                let n = failed.len();
+                warn!(
+                    job = job.id,
+                    failed = n,
+                    attempts = job.attempts,
+                    "notify: giving up on pushes that kept failing"
+                );
+                failed.sort_unstable();
+                for sender in failed.chunk_by(|a, b| a == b) {
+                    metrics().notify_given_up(sender[0], class, sender.len() as u64);
+                }
             }
             if let Err(e) = self.store.notify_finish(job.id).await {
                 warn!(job = job.id, "notify: couldn't finish a notification: {e}");
@@ -318,6 +403,24 @@ impl<S: SyncStore> Worker<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backlog_ages_are_whole_seconds_and_never_negative() {
+        let s = NotifyStats {
+            jobs: 3,
+            oldest_job_ms: Some(10_000),
+            next_job_ms: Some(98_000),
+            timers: 2,
+            next_timer_ms: Some(95_000),
+        };
+        let b = backlog(s, 100_500);
+        let want = NotifyBacklog { pending: 3, oldest_secs: 90, overdue_secs: 2, armed: 2, timer_overdue_secs: 5 };
+        assert_eq!(b, want);
+        let early = NotifyStats { next_job_ms: Some(130_000), next_timer_ms: Some(200_000), ..s };
+        let b = backlog(early, 100_500);
+        assert_eq!((b.overdue_secs, b.timer_overdue_secs), (0, 0), "not due yet");
+        assert_eq!(backlog(NotifyStats::default(), 100_500), NotifyBacklog::default(), "nothing waits");
+    }
 
     #[test]
     fn backoff_doubles_up_to_ten_minutes() {

@@ -22,19 +22,20 @@ use teisync_foundation::{
     SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
-    SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS,
+    PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
-    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit, storage_size,
+    KvKey, KvLatestRow, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
+    plan_commit, plan_kv, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -62,6 +63,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_scheduled_notify.sql"),
     include_str!("migrations/0022_space_parents.sql"),
     include_str!("migrations/0023_field_keys.sql"),
+    include_str!("migrations/0024_member_expiry.sql"),
+    include_str!("migrations/0025_membership_feeds.sql"),
+    include_str!("migrations/0026_kv_latest.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -398,7 +402,8 @@ async fn upsert_members<Q: Queryable>(
     for chunk in last.chunks(CHUNK) {
         let sql = format!(
             "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES {} AS new
-             ON DUPLICATE KEY UPDATE role = new.role, state = new.state",
+             ON DUPLICATE KEY UPDATE expires_ms = IF(members.state = new.state, members.expires_ms, NULL),
+               role = new.role, state = new.state",
             marks(chunk.len(), 5)
         );
         let mut p = Vec::with_capacity(chunk.len() * 5);
@@ -605,6 +610,43 @@ impl SyncStore for MyStore {
         let mut tx = self.write_tx().await?;
         // From here on, an error drops `tx`, which rolls back.
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(f) = &u.feed {
+            let last: Option<i64> = tx
+                .exec_first(
+                    "SELECT seq FROM membership_feeds WHERE tenant_id = ? AND space_id = ? AND source = ? FOR UPDATE",
+                    (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str()),
+                )
+                .await
+                .my()?;
+            let expected = last.map_or(1, |n| n as u64 + 1);
+            if f.seq != expected {
+                return Err(StoreError::FeedOrder { expected });
+            }
+            tx.exec_drop(
+                "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE seq = new.seq",
+                (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str(), row::sql_u64(f.seq)),
+            )
+            .await
+            .my()?;
+        }
+        for e in &u.expect {
+            let found: Option<Row> = tx
+                .exec_first(
+                    "SELECT account_id, role, state, expires_ms FROM members
+                     WHERE tenant_id = ? AND space_id = ? AND account_id = ? FOR UPDATE",
+                    (b(t.as_bytes()), b(s.as_bytes()), b(e.account.as_bytes())),
+                )
+                .await
+                .my()?;
+            let (member, at) = match &found {
+                Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
+                None => (None, None),
+            };
+            if !e.holds(member, at) {
+                return Err(StoreError::MemberChanged);
+            }
+        }
         if let Some(status) = u.status {
             tx.exec_drop(
                 "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
@@ -615,6 +657,11 @@ impl SyncStore for MyStore {
         }
         set_parent(&mut tx, t, s, u.parent).await?;
         upsert_members(&mut tx, t, s, &u.members).await?;
+        for (a, at) in &u.expiries {
+            let sql = "UPDATE members SET expires_ms = ? WHERE tenant_id = ? AND space_id = ? AND account_id = ?";
+            let at = at.map_or(Value::NULL, int);
+            tx.exec_drop(sql, (at, b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes()))).await.my()?;
+        }
         insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
         tx.commit().await.my()?;
         Ok(info)
@@ -706,6 +753,42 @@ impl SyncStore for MyStore {
         Ok(SnapshotPage { as_of: info.seq, records, next })
     }
 
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT tenant_id, space_id, account_id, role, state FROM members
+                 WHERE state = ? AND expires_ms IS NOT NULL AND expires_ms <= ? ORDER BY expires_ms LIMIT ?",
+                (int(MemberState::Active.code()), int(now_ms), u64::from(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    Columns::id(r, 0, TenantId::from_slice, "tenant id")?,
+                    Columns::id(r, 1, SpaceId::from_slice, "space id")?,
+                    row::member_at(r, 2)?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT account_id, expires_ms FROM members
+                 WHERE tenant_id = ? AND space_id = ? AND expires_ms IS NOT NULL ORDER BY account_id",
+                (b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+        rows.iter()
+            .map(|r| Ok((Columns::id(r, 0, AccountId::from_slice, "account id")?, Columns::int(r, 1)?)))
+            .collect()
+    }
+
     async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let mut c = self.conn().await?;
         c.exec_first::<Row, _, _>(
@@ -721,7 +804,7 @@ impl SyncStore for MyStore {
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let own = self.own_membership(t, s, a).await?;
-        if own.is_some_and(|m| m.state == MemberState::Active) {
+        if own.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Banned)) {
             return Ok(own);
         }
         Ok(parent_members(&mut self.conn().await?, t, s, Some(a)).await?.pop().or(own))
@@ -755,7 +838,9 @@ impl SyncStore for MyStore {
             "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
              m.account_id, m.role, m.state
              FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
-             WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ?";
+             WHERE m.tenant_id = ? AND m.account_id = ? AND m.state = ?
+               AND NOT EXISTS (SELECT 1 FROM members b WHERE b.tenant_id = c.tenant_id AND b.space_id = c.space_id
+                 AND b.account_id = m.account_id AND b.state = 5)";
         let mut c = self.conn().await?;
         let mut read = Vec::with_capacity(2);
         for sql in [OWN, CHILDREN] {
@@ -3024,6 +3109,26 @@ impl SyncStore for MyStore {
         Ok(c.affected_rows())
     }
 
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        let mut c = self.conn().await?;
+        let r: Option<Row> = c
+            .query_first(
+                "SELECT (SELECT count(*) FROM notify_jobs), (SELECT min(created_ms) FROM notify_jobs), \
+                 (SELECT min(due_ms) FROM notify_jobs), (SELECT count(*) FROM scheduled_notify), \
+                 (SELECT min(due_ms) FROM scheduled_notify)",
+            )
+            .await
+            .my()?;
+        let r = r.ok_or_else(|| corrupt("notify stats"))?;
+        Ok(NotifyStats {
+            jobs: get::<i64>(&r, 0)?.max(0) as u64,
+            oldest_job_ms: get(&r, 1)?,
+            next_job_ms: get(&r, 2)?,
+            timers: get::<i64>(&r, 3)?.max(0) as u64,
+            next_timer_ms: get(&r, 4)?,
+        })
+    }
+
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         let mut c = self.conn().await?;
         let rows: Vec<Row> =
@@ -3281,6 +3386,12 @@ impl SyncStore for MyStore {
         tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
             .await
             .my()?;
+        tx.exec_drop("DELETE FROM kv_latest WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+            .await
+            .my()?;
+        tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+            .await
+            .my()?;
         tx.exec_drop(
             "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
             (key.2, int(freed), key.0, key.1),
@@ -3341,6 +3452,42 @@ impl SyncStore for MyStore {
         tx.commit().await.my()?;
         Ok(n)
     }
+
+    async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let head = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
+        let rows: Vec<Row> = tx
+            .exec(
+                format!(
+                    "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
+                     WHERE tenant_id = ? AND space_id = ? AND lapses_ms > 0 AND lapses_ms <= ? AND change_seq < ?
+                     ORDER BY lapses_ms LIMIT ?"
+                ),
+                (b(t.as_bytes()), b(s.as_bytes()), int(sql_u64(now_ms)), u(head.0), int(limit)),
+            )
+            .await
+            .my()?;
+        let lapsed = rows.iter().map(kv_latest).collect::<Result<Vec<_>, _>>()?;
+        let gone = expired_plan(&lapsed, &read_stale(&mut tx, t, s, head).await?);
+        write_kv(&mut tx, t, s, &gone).await?;
+        for chunk in lapsed.chunks(CHUNK) {
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            for (k, _) in chunk {
+                p.extend([int(k.coll.0), b(&k.key)]);
+            }
+            tx.exec_drop(
+                format!(
+                    "DELETE FROM kv_latest WHERE tenant_id = ? AND space_id = ? AND (coll, kv_key) IN ({})",
+                    marks(chunk.len(), 2)
+                ),
+                p,
+            )
+            .await
+            .my()?;
+        }
+        tx.commit().await.my()?;
+        Ok(gone.dropped.len() as u64)
+    }
 }
 
 /// An open MySQL write: one transaction that holds the space row's lock. Dropping it without
@@ -3371,6 +3518,9 @@ impl MyWrite {
 
         let last = device_seqs(tx, t, s, &batch.devices()).await?;
         let plan = plan_commit(head, batch, &last, &caps)?;
+        let keys = batch.kv_keys();
+        let stale = if keys.is_empty() { Vec::new() } else { read_stale(tx, t, s, Seq(u64::MAX)).await? };
+        let kv = plan_kv(batch, &plan.seqs, read_kv(tx, t, s, &keys).await?, &stale);
 
         let change_ids: Vec<ChangeId> = batch.entries.iter().map(BatchEntry::change_id).collect();
         for chunk in change_ids.chunks(CHUNK) {
@@ -3509,10 +3659,118 @@ impl MyWrite {
         upsert_members(tx, t, s, &batch.members).await?;
         insert_events(tx, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         delete_series(tx, t, s, &batch.series_deleted, plan.head).await?;
+        write_kv(tx, t, s, &kv).await?;
         let tx = self.tx.take().ok_or_else(|| StoreError::backend(ErrorKind::Internal, "no transaction"))?;
         tx.commit().await.my()?;
         Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
     }
+}
+
+/// The changes kept for `keys` of kv collections that keep only their latest entries.
+async fn read_kv(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    keys: &[KvKey],
+) -> Result<BTreeMap<KvKey, KvLatestRow>, StoreError> {
+    let mut out = BTreeMap::new();
+    for chunk in keys.chunks(CHUNK) {
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        for k in chunk {
+            p.extend([int(k.coll.0), b(&k.key)]);
+        }
+        let rows: Vec<Row> = tx
+            .exec(
+                format!(
+                    "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
+                     WHERE tenant_id = ? AND space_id = ? AND (coll, kv_key) IN ({})",
+                    marks(chunk.len(), 2)
+                ),
+                p,
+            )
+            .await
+            .my()?;
+        for r in &rows {
+            let (key, row) = kv_latest(r)?;
+            out.insert(key, row);
+        }
+    }
+    Ok(out)
+}
+
+/// The changes kept as heads that lost (`kv_stale`), below `below`: `(seq, bytes)`.
+async fn read_stale(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    below: Seq,
+) -> Result<Vec<(Seq, u64)>, StoreError> {
+    let rows: Vec<Row> = tx
+        .exec(
+            "SELECT change_seq, bytes FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?",
+            (b(t.as_bytes()), b(s.as_bytes()), int(sql_u64(below.0))),
+        )
+        .await
+        .my()?;
+    rows.iter().map(|r| Ok((r.seq(0)?, r.int_as(1, "bytes")?))).collect()
+}
+
+/// Drops the changes `kv` supersedes from the log (and from `kv_stale`) and the space's byte count, remembers the new
+/// stale heads, and keeps the winners.
+async fn write_kv(tx: &mut Transaction<'static>, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<(), StoreError> {
+    for chunk in kv.dropped.chunks(CHUNK) {
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        p.extend(chunk.iter().map(|q| u(q.0)));
+        let seqs = vec!["?"; chunk.len()].join(",");
+        tx.exec_drop(
+            format!("DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq IN ({seqs})"),
+            p.clone(),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            format!("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq IN ({seqs})"),
+            p,
+        )
+        .await
+        .my()?;
+    }
+    let stale: Vec<[Value; 4]> =
+        kv.stale.iter().map(|(q, n)| [b(t.as_bytes()), b(s.as_bytes()), u(q.0), int(sql_u64(*n))]).collect();
+    insert_rows(tx, "INSERT INTO kv_stale (tenant_id, space_id, change_seq, bytes) VALUES", "", stale).await?;
+    if kv.freed > 0 {
+        tx.exec_drop(
+            "UPDATE spaces SET bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
+            (int(sql_u64(kv.freed)), b(t.as_bytes()), b(s.as_bytes())),
+        )
+        .await
+        .my()?;
+    }
+    let rows: Vec<[Value; 9]> = kv
+        .rows
+        .iter()
+        .map(|(k, r)| {
+            [
+                b(t.as_bytes()),
+                b(s.as_bytes()),
+                int(k.coll.0),
+                b(&k.key),
+                u(r.change.0),
+                u(r.stamp.hlc.as_u64()),
+                b(r.stamp.device.as_bytes()),
+                int(sql_u64(r.bytes)),
+                int(r.lapses_ms.map_or(0, sql_u64)),
+            ]
+        })
+        .collect();
+    insert_rows(
+        tx,
+        "INSERT INTO kv_latest (tenant_id, space_id, coll, kv_key, change_seq, hlc, device_id, bytes, lapses_ms) VALUES",
+        "AS new ON DUPLICATE KEY UPDATE change_seq = new.change_seq, hlc = new.hlc, device_id = new.device_id,
+           bytes = new.bytes, lapses_ms = new.lapses_ms",
+        rows,
+    )
+    .await
 }
 
 /// Drops the indexed changes of `series` from the log and the space's byte count, and remembers the series as

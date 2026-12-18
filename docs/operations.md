@@ -121,7 +121,10 @@ follow the unit's comments for the key and for ports below 1024.
 7. **Events** for your backend: one `[[events.feeds]]` per consumer; verify the `teisync-signature` header, reject
    stale timestamps and de-duplicate by event `id`.
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
-   push its edits through the log (90 by default). Devices offline longer catch up from records.
+   push its edits through the log (90 by default). Devices offline longer catch up from records. The same pass, every
+   `interval_secs`, drops entries of kv collections with `log = "latest"` once their `ttl_ms` has passed, and late
+   writes to them it had to keep for a while (`teisync_retention_expired_kv_entries_total`), also with
+   `history_days = 0`.
 9. **Logs**: `[log] format = "json"` for collectors. Logs and traces never carry private values (what they may
    carry, by field class: [security model §6.9](security-model.md#69-logs-metrics-and-traces-193)); keep
    `level = "info"`.
@@ -141,6 +144,7 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `TEISYNC_FILES_SECRET` | `[files] secret` (`store = "fs"`) | Secret; 64 hex characters |
 | `TEISYNC_SESSION_KEY` | `[sessions] key` | Secret; 32 bytes as base64 |
 | `TEISYNC_FRANKING_SECRET` | `[franking]` secret when neither `secret` nor `secret_env` is given | Secret; 32 to 256 bytes |
+| `TEISYNC_OPENBAO_TOKEN` | The OpenBao token (`[field_keys] store = "openbao"`), instead of `token_file` | Secret. teisync doesn't renew it: use a periodic token, or an agent writing `token_file` |
 | `TEISYNC_FIELD_MASTER_KEY` | `[field_keys] master_key` (`store = "local"`) | Secret; 32 bytes as base64. Keep a copy apart from the server: without it nothing encrypted can be read |
 | Any name a `secret_env` gives | `[[events.feeds]] secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET` and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
 | `TEISYNC_ALLOW_DEV_SECRETS` | `1` allows a tenant's `hs256_dev_secret` | Development and CI only; never in production |
@@ -173,7 +177,8 @@ idempotent. Files must use `store = "s3"` once there is more than one node.
   `/readyz` and the orchestrator's liveness check at `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
   does the same check.
 - Scrape `/metrics` on every node and load `deploy/observability/alerts.yml`; see [metrics](metrics.md) for each
-  metric and the dashboard. An OpenTelemetry collector takes the same metrics through its `prometheus` receiver,
+  metric and the dashboard. With `[notify]` on, the push alerts watch give-ups, failing senders, a stuck queue and
+  scheduled alerts going out late ([metrics § Push notifications](metrics.md#push-notifications)). An OpenTelemetry collector takes the same metrics through its `prometheus` receiver,
   and traces over OTLP from a server built with `otel` ([metrics § OpenTelemetry](metrics.md#opentelemetry)).
 
 ## Shutdown and rolling restarts
@@ -259,6 +264,19 @@ destroying one reaches every database backup. Keep it that way:
   starting the nodes: the copy brings back keys destroyed since it was made, and this destroys every key the database
   marks destroyed (it prints how many; running it again is fine). Restoring only the database needs nothing. When both
   are restored, use the newest database you have for this: an older one doesn't know of later erasures.
+- **OpenBao** (`store = "openbao"`): give the token this policy, with this database's own prefix (here mount `transit`
+  and prefix `teisync-`; databases sharing an engine take prefixes where neither starts with the other, such as
+  `teisync-a-` and `teisync-b-`), and keep OpenBao's snapshots only as long as a destroyed key may linger:
+
+  ```hcl
+  path "transit/keys/teisync-*"    { capabilities = ["create", "read", "update", "delete"] }
+  path "transit/encrypt/teisync-*" { capabilities = ["create", "update"] }
+  path "transit/decrypt/teisync-*" { capabilities = ["create", "update"] }
+  ```
+
+  Every field key is a transit key of its own; a destroyed one leaves an empty `<name>-destroyed` key as its mark.
+  **After restoring OpenBao from a snapshot**, run `teisync-server destroy-field-keys teisync.toml` before starting
+  the nodes, as for a key directory: the snapshot brings back keys destroyed since, without their marks.
 - **A new key directory** is set up only by a server whose database has no field keys yet. Any other start refuses a
   directory without its mark: an empty directory there is a volume that isn't mounted.
 - **Turning `server_encrypt` on** takes two rollouts: first `[field_keys]` on every node, then the schema. A node
@@ -300,6 +318,13 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`. A server
   from before `deleting` existed can't read a space that has it, so first upgrade every node, and take it back
   (`active`) before rolling one back.
+- **Requests, bans and expiry**: `PUT /v1/admin/spaces/{space}/members` takes `"state"` (`active`, `removed`,
+  `requested`, `banned`) and, for an active member of a readable or server space, `"expires_ms"` (`null` takes it off).
+  Expired memberships are removed within a few seconds, with a `member.changed` event (`cause: "expired"`). Accounts ask
+  to join with `POST /v1/spaces/{space}/requests`; the requests show as `requested` members.
+- **Membership from an identity service**: for space kinds with `members = "external"`, post CloudEvents
+  (`teisync.member.set`, `sequence` 1, 2, 3… per source and space) to `POST /v1/admin/membership/events`. Each answer
+  says `applied`, `duplicate`, `out_of_order` (send again from `expected`) or `refused`.
 - **Give a space a parent**: `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}` (`null` takes it out).
   The parent's active members are then members of the space too, at once. Readable and server spaces only. Parents
   stored by a server from before this opened nothing to anyone; the migration clears them, so set them again.

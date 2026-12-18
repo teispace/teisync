@@ -941,6 +941,8 @@ pub const fn state_name(s: MemberState) -> &'static str {
         MemberState::Active => "active",
         MemberState::Left => "left",
         MemberState::Removed => "removed",
+        MemberState::Requested => "requested",
+        MemberState::Banned => "banned",
         _ => "other",
     }
 }

@@ -35,6 +35,7 @@ use teisync_foundation::DeviceId;
 use teisync_foundation::{AccountId, ErrorKind, SpaceId};
 use teisync_server_core::{CoreError, Limited, NotifyClass, NotifyRequest, Recipients};
 use teisync_storage::{PushTarget, SyncStore};
+use teisync_telemetry::metrics;
 
 use crate::Gateway;
 use crate::rest::{fail, fail_kind, limited, principal, unhex_vec};
@@ -270,8 +271,14 @@ async fn notify<S: SyncStore, A: Authenticator, B: Bus>(
     if let Err(r) = gw.server.limiter().check(Limited::Notify, None, p.tenant, Some(p.account)) {
         return limited(&r);
     }
+    let class = req.class.as_str();
     match gw.server.notify(p.tenant, Some(p.account), req).await {
-        Ok((id, n)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response(),
+        Ok((id, n)) => {
+            if n > 0 {
+                metrics().notify_queued("member", class);
+            }
+            (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response()
+        }
         Err(e) => notify_refusal(&e),
     }
 }

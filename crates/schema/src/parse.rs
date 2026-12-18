@@ -9,10 +9,13 @@ use teisync_merge::{DeletePolicy, MergeKind};
 use teisync_foundation::Value;
 
 use crate::model::{
-    Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
+    Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
+    UploadMode,
 };
 use crate::protect::{self, FieldClass, ServerEncrypt};
-use crate::rules::{DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
+use crate::rules::{
+    DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, MembershipSource, Since, SpaceKind, Stream, SyncMode, Test, Who,
+};
 use crate::visibility::{Declared, MAX_ROLE_LISTS, Visibility, Visible};
 
 /// Why a schema was refused. Every message names the collection and field.
@@ -76,6 +79,8 @@ const fn default_channel_ttl() -> u32 {
 const CHANNEL_MAX_BYTES: u32 = 3 * 1024;
 const CHANNEL_MAX_RATE: u32 = 50;
 const CHANNEL_MAX_TTL_MS: u32 = 10 * 60 * 1000;
+/// The longest `ttl_ms` of a kv collection that keeps only its latest entries: ten years.
+const KV_MAX_TTL_MS: u64 = 3650 * 24 * 60 * 60 * 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +106,10 @@ struct RawCollection {
     parent: Option<String>,
     #[serde(default)]
     on_delete: Option<String>,
+    #[serde(default)]
+    log: Option<String>,
+    #[serde(default)]
+    ttl_ms: u64,
     #[serde(default = "default_sync")]
     sync: bool,
     #[serde(default)]
@@ -184,6 +193,25 @@ fn subject_of(
     }
 }
 
+/// What a kv collection's log keeps (`log`, `ttl_ms`, design §5): only kv collections have one, and only one that
+/// keeps its latest entries has a TTL.
+fn kv_log(name: &str, rc: &RawCollection, kind: CollectionKind) -> Result<KvLog, SchemaError> {
+    if rc.ttl_ms > KV_MAX_TTL_MS {
+        return Err(bad(format!("collection `{name}`: ttl_ms must be at most {KV_MAX_TTL_MS} (ten years)")));
+    }
+    match rc.log.as_deref() {
+        Some(_) if kind != CollectionKind::Kv => {
+            Err(bad(format!("collection `{name}`: only kv collections have a log")))
+        }
+        None | Some("history") if rc.ttl_ms > 0 => {
+            Err(bad(format!("collection `{name}`: ttl_ms needs log = \"latest\"")))
+        }
+        None | Some("history") => Ok(KvLog::History),
+        Some("latest") => Ok(KvLog::Latest { ttl_ms: (rc.ttl_ms > 0).then_some(rc.ttl_ms) }),
+        Some(l) => Err(bad(format!("collection `{name}`: unknown log `{l}` (history, latest)"))),
+    }
+}
+
 /// An append collection's parent (`parent`, `on_delete`): a table collection of the same schema.
 fn series_parent(
     raw: &RawSchema,
@@ -263,7 +291,6 @@ impl Schema {
                 Some("private") => Privacy::Private,
                 Some(p) => return Err(bad(format!("collection `{name}`: unknown privacy `{p}`"))),
             };
-            let parent = series_parent(raw, name, rc, kind)?;
             let mut tags = BTreeSet::new();
             let mut fields = BTreeMap::new();
             for (fname, rf) in &rc.fields {
@@ -298,7 +325,8 @@ impl Schema {
                 delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
                 fields,
                 indexes: rc.indexes.clone(),
-                parent,
+                parent: series_parent(raw, name, rc, kind)?,
+                log: kv_log(name, rc, kind)?,
                 sync: rc.sync,
                 subject,
             };
@@ -341,6 +369,8 @@ struct RawSpace {
     sync: Option<String>,
     #[serde(default)]
     write_roles: Option<Vec<u16>>,
+    #[serde(default)]
+    members: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -387,7 +417,12 @@ fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, 
             }
             Some(r) => r.iter().copied().collect::<BTreeSet<u16>>().into_iter().collect(),
         };
-        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles });
+        let members = match rs.members.as_deref() {
+            None | Some("members") => MembershipSource::Members,
+            Some("external") => MembershipSource::External,
+            Some(m) => return Err(bad(format!("space kind `{name}`: unknown members `{m}` (members, external)"))),
+        };
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members });
     }
     Ok(out)
 }
@@ -877,6 +912,28 @@ kind = "append"
     }
 
     #[test]
+    fn kv_collections_may_keep_only_their_latest_entries() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.prefs]\nid = 1\nkind = \"kv\"\n\
+             [collections.last_position]\nid = 2\nkind = \"kv\"\nlog = \"latest\"\nttl_ms = 86400000\n\
+             [collections.flags]\nid = 3\nkind = \"kv\"\nlog = \"latest\"\n",
+        )
+        .unwrap();
+        let c = |n: &str| s.collection(n).unwrap();
+        assert_eq!((c("prefs").log, c("prefs").latest(), c("prefs").kv_ttl_ms()), (KvLog::History, false, None));
+        assert!(c("last_position").latest());
+        assert_eq!(c("last_position").kv_ttl_ms(), Some(86_400_000));
+        assert_eq!((c("flags").latest(), c("flags").kv_ttl_ms()), (true, None));
+
+        let refused = |extra: &str| Schema::from_toml(&format!("version = 1\n{extra}")).unwrap_err().to_string();
+        assert!(refused("[collections.x]\nid = 9\nlog = \"latest\"\n").contains("only kv"));
+        assert!(refused("[collections.x]\nid = 9\nkind = \"kv\"\nlog = \"newest\"\n").contains("unknown log"));
+        assert!(refused("[collections.x]\nid = 9\nkind = \"kv\"\nttl_ms = 5\n").contains("needs log"));
+        let long = "[collections.x]\nid = 9\nkind = \"kv\"\nlog = \"latest\"\nttl_ms = 315360000001\n";
+        assert!(refused(long).contains("at most"));
+    }
+
+    #[test]
     fn loads_and_defaults() {
         let s = Schema::from_toml(NOTES).unwrap();
         let note = s.collection("note").unwrap();
@@ -1011,6 +1068,10 @@ colour="red""#,
         assert_eq!(s.write_roles("team"), DEFAULT_WRITE_ROLES, "declared without them: admins and writers");
         assert_eq!(s.write_roles("undeclared"), [1, 2]);
         assert!(Schema::from_toml("version = 1\n[spaces.closed]\nwrite_roles = []").is_err(), "nobody writes");
+        let s = Schema::from_toml("version = 1\n[spaces.org]\nmembers = \"external\"").unwrap();
+        assert_eq!(s.membership("org"), MembershipSource::External);
+        assert_eq!(s.membership("team"), MembershipSource::Members);
+        assert!(Schema::from_toml("version = 1\n[spaces.org]\nmembers = \"ldap\"").is_err());
     }
 
     #[test]

@@ -83,3 +83,40 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "The change log doubled in a week, past 1 GB"
+
+      # Push notifications (only with [notify] on). A give-up means a member didn't hear about something.
+      - alert: TeisyncPushesGivenUp
+        expr: sum by (sender) (increase(teisync_notify_given_up_total[15m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Pushes through {{ $labels.sender }} were given up on after every attempt"
+
+      # Failed or to be retried, out of at least 20 attempts in 15 minutes; sender "none" means a target's platform
+      # has no sender configured.
+      - alert: TeisyncPushFailuresHigh
+        expr: |
+          sum by (sender) (increase(teisync_notify_pushes_total{outcome=~"failed|retry"}[15m]))
+            / clamp_min(sum by (sender) (increase(teisync_notify_pushes_total[15m])), 1) > 0.2
+          and sum by (sender) (increase(teisync_notify_pushes_total[15m])) >= 20
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 20% of pushes through {{ $labels.sender }} fail"
+
+      # The worker takes a notification when it comes due (queued, or its retry's backoff over); one left past its due
+      # time means the worker is stuck or can't keep up. Its age alone (teisync_notify_oldest_pending_seconds)
+      # also grows while a push is retried, which is normal.
+      - alert: TeisyncNotifyBacklog
+        expr: max(teisync_notify_jobs_overdue_seconds) > 120
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Notifications wait more than 2 minutes past their due time to be sent"
+
+      # Timers fire within poll_ms of their due time; a minute late means dead-man alerts are going out late.
+      - alert: TeisyncScheduledNotifyLate
+        expr: max(teisync_notify_scheduled_overdue_seconds) > 60
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Scheduled notifications (dead-man and check-in alerts) are more than a minute late"

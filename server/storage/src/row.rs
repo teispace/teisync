@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 
 use teisync_foundation::{
-    AccountId, CollectionId, DeviceId, FieldKeyName, FieldKeyScope, RecordId, Seq, SpaceId, TenantId,
+    AccountId, CollectionId, DeviceId, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId, Stamp, TenantId,
 };
 
 use crate::{
-    ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, Member, MemberState, NotifyJob, OutboxEvent, OutboxPos,
-    OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode,
-    SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
+    ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState, NotifyJob,
+    OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink, SpaceInfo,
+    SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -107,12 +107,14 @@ pub fn member_at<B>(r: &impl Columns<B>, at: usize) -> Result<Member, StoreError
 }
 
 /// A space's members with the ones it inherits: `own` rows, and the `parent`'s active members. An account's own active
-/// row wins (it may give another role); a row that isn't active doesn't keep out a member of the parent.
+/// row wins (it may give another role); a row that isn't active doesn't keep out a member of the parent, unless it is a
+/// ban.
 pub fn with_inherited(own: Vec<Member>, parent: Vec<Member>) -> Vec<Member> {
     let mut all: BTreeMap<AccountId, Member> = own.into_iter().map(|m| (m.account, m)).collect();
     for p in parent {
         let m = all.entry(p.account).or_insert(p);
-        if m.state != MemberState::Active {
+        // A ban keeps the parent's member out too.
+        if !matches!(m.state, MemberState::Active | MemberState::Banned) {
             *m = p;
         }
     }
@@ -282,6 +284,25 @@ pub fn field_key<B>(r: &impl Columns<B>) -> Result<StoredFieldKey, StoreError> {
         created_ms: r.int(2)?,
         shredded_ms: Some(r.int(3)?).filter(|ms| *ms != 0),
     })
+}
+
+/// The columns [`kv_latest`] reads.
+pub const KV_LATEST_COLUMNS: &str = "coll, kv_key, change_seq, hlc, device_id, bytes, lapses_ms";
+
+/// A key of a kv collection that keeps only its latest entries and the change kept for it, from a row of
+/// [`KV_LATEST_COLUMNS`] (`lapses_ms` 0: never).
+pub fn kv_latest<B>(r: &impl Columns<B>) -> Result<(KvKey, KvLatestRow), StoreError> {
+    let key = KvKey {
+        coll: CollectionId(r.int_as(0, "collection id")?),
+        key: <[u8; 16]>::try_from(r.bytes(1)?.as_slice()).map_err(|_| corrupt("kv key"))?,
+    };
+    let row = KvLatestRow {
+        change: r.seq(2)?,
+        stamp: Stamp::new(Hlc::from_u64(r.int(3)? as u64), r.id(4, DeviceId::from_slice, "device id")?),
+        bytes: r.int_as(5, "change bytes")?,
+        lapses_ms: Some(r.int_as::<u64>(6, "lapse time")?).filter(|ms| *ms != 0),
+    };
+    Ok((key, row))
 }
 
 /// The columns [`notify_job`] reads.
