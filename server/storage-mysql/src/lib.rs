@@ -29,7 +29,7 @@ use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    KvKey, KvLatestRow, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
     NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
     RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
@@ -66,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0024_member_expiry.sql"),
     include_str!("migrations/0025_membership_feeds.sql"),
     include_str!("migrations/0026_kv_latest.sql"),
+    include_str!("migrations/0027_kv_latest_by_change.sql"),
     include_str!("migrations/0028_scheduled_channel.sql"),
 ];
 
@@ -3399,16 +3400,16 @@ impl SyncStore for MyStore {
             return Ok(0);
         }
         let key = (b(t.as_bytes()), b(s.as_bytes()), u(before.0));
+        // The change each latest kv key keeps stays below the floor: snapshots send it.
         let freed: i64 = tx
             .exec_first(
-                "SELECT CAST(COALESCE(SUM(LENGTH(body)), 0) AS SIGNED) FROM changes
-                 WHERE tenant_id = ? AND space_id = ? AND seq < ?",
+                format!("SELECT CAST(COALESCE(SUM(LENGTH(body)), 0) AS SIGNED) FROM changes WHERE {PRUNED_CHANGES}"),
                 key.clone(),
             )
             .await
             .my()?
             .unwrap_or(0);
-        tx.exec_drop("DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
+        tx.exec_drop(format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), key.clone()).await.my()?;
         let n = tx.affected_rows();
         tx.exec_drop("DELETE FROM dedupe WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
         tx.exec_drop(
@@ -3418,9 +3419,6 @@ impl SyncStore for MyStore {
         .await
         .my()?;
         tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
-            .await
-            .my()?;
-        tx.exec_drop("DELETE FROM kv_latest WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
             .await
             .my()?;
         tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
@@ -3521,6 +3519,57 @@ impl SyncStore for MyStore {
         }
         tx.commit().await.my()?;
         Ok(gone.dropped.len() as u64)
+    }
+
+    async fn kv_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<[u8; 16]>,
+        limit: Limit,
+    ) -> Result<KvPage, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let after: &[u8] = after.as_ref().map_or(&[], |k| &k[..]);
+        let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
+        let rows: Vec<Row> = tx
+            .exec(
+                "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
+                 FROM kv_latest k JOIN changes c
+                   ON c.tenant_id = k.tenant_id AND c.space_id = k.space_id AND c.seq = k.change_seq
+                 WHERE k.tenant_id = ? AND k.space_id = ? AND k.coll = ? AND k.kv_key > ?
+                 ORDER BY k.kv_key LIMIT ?",
+                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(i64::from(max_rows) + 1)),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        let mut changes = Vec::with_capacity(rows.len());
+        let (mut last, mut bytes) = (None, 0usize);
+        for r in &rows {
+            if changes.len() == max_rows as usize {
+                return Ok(KvPage { as_of: info.seq, changes, next: last });
+            }
+            let body: Vec<u8> = get(r, 6)?;
+            // A page stops at the byte budget, but always holds one change.
+            if !changes.is_empty() && bytes + body.len() > max_bytes {
+                return Ok(KvPage { as_of: info.seq, changes, next: last });
+            }
+            bytes += body.len();
+            let key: Vec<u8> = get(r, 0)?;
+            last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
+            #[allow(clippy::cast_sign_loss)]
+            changes.push(StoredChange {
+                seq: Columns::seq(r, 1)?,
+                change_id: Columns::id(r, 2, ChangeId::from_slice, "change id")?,
+                device_id: Columns::id(r, 3, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 4)? as u64),
+                hlc: Hlc::from_u64(get::<i64>(r, 5)? as u64),
+                body,
+            });
+        }
+        Ok(KvPage { as_of: info.seq, changes, next: None })
     }
 }
 
@@ -4047,3 +4096,8 @@ impl FlattenLock for Option<Option<i64>> {
         self.flatten()
     }
 }
+
+/// The changes a prune below the third parameter drops: all of them but the ones latest kv keys keep (parameters:
+/// tenant, space, the cut).
+const PRUNED_CHANGES: &str = "tenant_id = ? AND space_id = ? AND seq < ? AND NOT EXISTS (SELECT 1 FROM kv_latest k \
+     WHERE k.tenant_id = changes.tenant_id AND k.space_id = changes.space_id AND k.change_seq = changes.seq)";

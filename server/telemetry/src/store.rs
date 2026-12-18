@@ -10,7 +10,7 @@ use teisync_foundation::{
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
-    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
@@ -908,5 +908,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
         timed("kv_expire", self.0.kv_expire(t, s, now_ms, limit)).await
+    }
+
+    async fn kv_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<[u8; 16]>,
+        limit: Limit,
+    ) -> Result<KvPage, StoreError> {
+        timed("kv_page", self.0.kv_page(t, s, coll, after, limit)).await
     }
 }

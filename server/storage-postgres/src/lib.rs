@@ -25,7 +25,7 @@ use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    KvKey, KvLatestRow, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
     NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
     RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
@@ -69,6 +69,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0028_member_expiry.sql"),
     include_str!("migrations/0029_membership_feeds.sql"),
     include_str!("migrations/0030_kv_latest.sql"),
+    include_str!("migrations/0031_kv_latest_by_change.sql"),
     include_str!("migrations/0032_scheduled_channel.sql"),
 ];
 
@@ -3355,25 +3356,21 @@ impl SyncStore for PgStore {
             return Ok(0);
         }
         let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64)];
+        // The change each latest kv key keeps stays below the floor: snapshots send it.
         let freed: i64 = tx
             .query_one(
-                "SELECT COALESCE(SUM(octet_length(body)), 0)::bigint FROM changes
-                 WHERE tenant_id = $1 AND space_id = $2 AND seq < $3",
+                &format!("SELECT COALESCE(SUM(octet_length(body)), 0)::bigint FROM changes WHERE {PRUNED_CHANGES}"),
                 &key,
             )
             .await
             .pg()?
             .get(0);
-        let n =
-            tx.execute("DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
+        let n = tx.execute(&format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), &key).await.pg()?;
         tx.execute("DELETE FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
         tx.execute("DELETE FROM bucket_rows WHERE tenant_id = $1 AND space_id = $2 AND NOT present AND seq < $3", &key)
             .await
             .pg()?;
         tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key).await.pg()?;
-        tx.execute("DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
-            .await
-            .pg()?;
         tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
             .await
             .pg()?;
@@ -3494,7 +3491,74 @@ impl SyncStore for PgStore {
         tx.commit().await.pg()?;
         Ok(gone.dropped.len() as u64)
     }
+
+    async fn kv_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<[u8; 16]>,
+        limit: Limit,
+    ) -> Result<KvPage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .pg()?;
+        let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let after: &[u8] = after.as_ref().map_or(&[], |k| &k[..]);
+        let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
+        let stmt = tx
+            .prepare_cached(
+                "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
+                 FROM kv_latest k JOIN changes c
+                   ON c.tenant_id = k.tenant_id AND c.space_id = k.space_id AND c.seq = k.change_seq
+                 WHERE k.tenant_id = $1 AND k.space_id = $2 AND k.coll = $3 AND k.kv_key > $4
+                 ORDER BY k.kv_key LIMIT $5",
+            )
+            .await
+            .pg()?;
+        let rows = tx
+            .query(
+                &stmt,
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &(i64::from(max_rows) + 1)],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        let mut changes = Vec::with_capacity(rows.len());
+        let (mut last, mut bytes) = (None, 0usize);
+        for r in &rows {
+            if changes.len() == max_rows as usize {
+                return Ok(KvPage { as_of: info.seq, changes, next: last });
+            }
+            let body: Vec<u8> = get(r, 6)?;
+            // A page stops at the byte budget, but always holds one change.
+            if !changes.is_empty() && bytes + body.len() > max_bytes {
+                return Ok(KvPage { as_of: info.seq, changes, next: last });
+            }
+            bytes += body.len();
+            let key: Vec<u8> = get(r, 0)?;
+            last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
+            changes.push(StoredChange {
+                seq: r.seq(1)?,
+                change_id: r.id(2, ChangeId::from_slice, "change id")?,
+                device_id: r.id(3, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 4)? as u64),
+                hlc: Hlc::from_u64(get::<i64>(r, 5)? as u64),
+                body,
+            });
+        }
+        Ok(KvPage { as_of: info.seq, changes, next: None })
+    }
 }
+
+/// The changes a prune below `$3` drops: all of them but the ones latest kv keys keep.
+const PRUNED_CHANGES: &str = "tenant_id = $1 AND space_id = $2 AND seq < $3 AND NOT EXISTS (SELECT 1 FROM kv_latest k \
+     WHERE k.tenant_id = changes.tenant_id AND k.space_id = changes.space_id AND k.change_seq = changes.seq)";
 
 /// A connection inside an open transaction. Dropped without [`Tx::finish`] or [`Tx::rollback`], it detaches the
 /// connection from the pool and closes it, which rolls the transaction back on the server, so an open transaction

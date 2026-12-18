@@ -46,6 +46,9 @@ const ENGINE_DDL: &[&str] = &[
      WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_boot_seen (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Spaces due a snapshot bootstrap although their log is there: a schema lifted a visibility restriction
+    // (design §6.3.2), and the log this device read left that collection's records out.
+    "CREATE TABLE IF NOT EXISTS _ts_resnap (space BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID",
     // Change sets waiting for upload, FIFO per space.
     "CREATE TABLE IF NOT EXISTS _ts_outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, change_id BLOB UNIQUE NOT NULL, \
      space BLOB NOT NULL, body BLOB NOT NULL)",
