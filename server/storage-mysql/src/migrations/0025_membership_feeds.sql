@@ -6,4 +6,4 @@ CREATE TABLE membership_feeds (
     source    VARCHAR(255) NOT NULL,
     seq       BIGINT NOT NULL,
     PRIMARY KEY (tenant_id, space_id, source)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

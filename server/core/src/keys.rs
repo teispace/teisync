@@ -554,6 +554,9 @@ impl<S: SyncStore> Server<S> {
         if kind.is_empty() || kind.len() > 64 {
             return Err(invalid("a space kind is 1 to 64 bytes"));
         }
+        if self.schema().is_some_and(|s| s.membership(kind) == teisync_schema::MembershipSource::External) {
+            return Err(invalid("this kind's members come from outside: its spaces are readable or server spaces"));
+        }
         let max = self.config.limits.max_spaces_per_account;
         // Its own: joining a family with many spaces must not use up what it may make.
         let mine = self.store.account_spaces_in(tenant, account, MemberState::Active).await?;

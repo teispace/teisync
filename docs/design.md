@@ -1185,9 +1185,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   (active, removed, banned), "expires_ms"?}`.
   - **Ordered and idempotent.** An event applies only as the next of its stream, in the transaction that sets the
     membership (`membership_feeds` keeps the last number). One applied before answers `duplicate`; one past the next
-    answers `out_of_order` with the `expected` number, and the authority sends from there. Other streams go on.
+    answers `out_of_order` with the `expected` number, and the authority sends from there. One in its place that
+    can't apply (an unknown subject, a bad role) is refused and still takes its place. Other streams go on.
   - **Nobody else.** For these spaces `PUT …/members` answers 409, creating one with members 400, and asking to join
-    403. Readable and server spaces only. Each change writes `member.changed` with `cause: "external"`, and the batch
+    403, and so do giving them a parent (409) and making one private (400). Erasing an account only ends its
+    membership of them, never deletes them. Each change writes `member.changed` with `cause: "external"`, and the batch
     is audited as `members.feed`.
 - **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
   `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with

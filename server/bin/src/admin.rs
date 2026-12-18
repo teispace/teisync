@@ -579,6 +579,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         if info.mode == SpaceMode::Private {
             return Err(fail(StatusCode::BAD_REQUEST, PRIVATE_PARENT));
         }
+        // Its members come from the feed alone: a parent would bring others.
+        if self.external(&info.kind) {
+            return Err(fail(StatusCode::CONFLICT, "this space's members come from the external feed"));
+        }
         if info.parent == parent {
             return Ok(None);
         }
@@ -620,7 +624,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;
             for (space, member) in spaces {
                 let Some(info) = self.store.space(tenant, space).await.map_err(|e| store_fail(&e))? else { continue };
-                if self.shared_with_others(tenant, &info, account).await? {
+                // An organisation's space (its members come from outside) is never the account's to take with it.
+                if self.external(&info.kind) || self.shared_with_others(tenant, &info, account).await? {
                     let gone = Member { state: MemberState::Removed, ..member };
                     self.write_members(tenant, space, &[gone], Actor::erasing(account))
                         .await
@@ -722,8 +727,11 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if !members.is_empty() && a.external(&body.kind) {
-        return fail(StatusCode::BAD_REQUEST, "this kind's members come from the external feed");
+    if (!members.is_empty() || mode == SpaceMode::Private) && a.external(&body.kind) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "this kind's members come from the external feed, into readable or server spaces",
+        );
     }
     if parent.is_some() && mode == SpaceMode::Private {
         return fail(StatusCode::BAD_REQUEST, PRIVATE_PARENT);

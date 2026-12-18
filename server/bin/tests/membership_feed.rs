@@ -85,6 +85,10 @@ async fn an_identity_service_sets_who_is_in() {
     bad["type"] = "member.add".into();
     assert_eq!(post(json!([bad])).await, ["refused"]);
     assert_eq!(post(event(json!(4), &ana, "removed", org)).await, ["applied"], "a single event is a batch too");
+    // One that can't apply in its place is refused and takes it: the stream goes on.
+    let mut odd = event(json!(5), &ana, "active", org);
+    odd["data"]["role"] = 9.into();
+    assert_eq!(post(json!([odd, event(json!(6), &ben, "banned", org)])).await, ["refused", "applied"]);
     assert!(eventually(|| !listed()).await, "and the removal reaches her connection");
 
     // Nobody but the feed changes the org's members: not the admin API, not a request.
@@ -97,6 +101,10 @@ async fn an_identity_service_sets_who_is_in() {
     let (_, out) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &other).await;
     let team: SpaceId = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(post(event(json!(1), &ana, "active", team)).await, ["refused"]);
+    let parent = json!({ "tenant": TENANT, "parent": team.to_string() }).to_string();
+    assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{org}/parent"), ADMIN, &parent).await.0, 409);
+    let private = json!({ "tenant": TENANT, "kind": "org", "mode": "private" }).to_string();
+    assert_eq!(http(&addr, "POST", "/v1/admin/spaces", ADMIN, &private).await.0, 400);
 
     let (code, out) = http(&addr, "GET", &format!("{members}?tenant={TENANT}"), ADMIN, "").await;
     assert_eq!(code, 200);

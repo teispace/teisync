@@ -13,7 +13,8 @@
 //! **Ordered and idempotent.** An event applies only as the next of its stream (`source` and space), in the same
 //! transaction as the membership it sets. One already applied answers `duplicate` and changes nothing, so the authority
 //! sends again whatever it isn't sure of. One past the next answers `out_of_order` with the `expected` number; the
-//! authority sends from there. Other streams in the batch go on.
+//! authority sends from there. One in its place that can't apply (an unknown subject, a bad role) answers `refused`
+//! and still takes its place, so the stream goes on. Other streams in the batch go on too.
 //!
 //! The answer is 200 with one result per event, in order: `{"id", "status"}` with `status` `applied`, `duplicate`,
 //! `out_of_order` (and `expected`) or `refused` (and `error`). Each change writes `member.changed` with
@@ -148,18 +149,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         if e.source.is_empty() || e.source.len() > 255 {
             return refused("source must be 1 to 255 bytes");
         }
-        let state = match e.data.state.as_str() {
-            "active" => MemberState::Active,
-            "removed" => MemberState::Removed,
-            "banned" => MemberState::Banned,
-            _ => return refused("state must be active, removed or banned"),
-        };
-        if e.data.role == 0 || e.data.expires_ms.is_some() && state != MemberState::Active {
-            return refused("a role from 1, and an end only for an active membership");
-        }
-        let Ok(account) = self.account(tenant, e.data.issuer.as_deref(), &e.data.subject) else {
-            return refused("unknown tenant or issuer");
-        };
         let info = match self.store.space(tenant, space).await {
             Ok(Some(i)) => i,
             Ok(None) => return refused("no such space"),
@@ -169,7 +158,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             return refused("the space's kind doesn't take its members from outside (members = \"external\")");
         }
         tenants.insert(tenant);
-        let member = Member { account, role: e.data.role, state };
+        let step = FeedStep { source: e.source, seq };
+        // An event of the stream that can't apply still takes its place, so the ones after it aren't held up.
+        let member = match self.feed_member(tenant, &e.data) {
+            Ok(m) => m,
+            Err(why) => return self.feed_skip(tenant, space, step, why).await,
+        };
         let events =
             match self.gw.server.events().members(tenant, &SpaceRef::from(&info), EXTERNAL, &[member], now_ms()) {
                 Ok(ev) => ev,
@@ -177,9 +171,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             };
         let update = SpaceUpdate {
             members: vec![member],
-            expiries: vec![(account, e.data.expires_ms)],
+            expiries: vec![(member.account, e.data.expires_ms)],
             events,
-            feed: Some(FeedStep { source: e.source, seq }),
+            feed: Some(step),
             ..SpaceUpdate::default()
         };
         match self.store.update_space(tenant, space, update).await {
@@ -190,6 +184,36 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             Err(StoreError::FeedOrder { expected }) if seq < expected => Outcome::Duplicate,
             Err(StoreError::FeedOrder { expected }) => Outcome::OutOfOrder(expected),
             Err(e) => refused(&CoreError::from(e).to_string()),
+        }
+    }
+
+    /// The membership an event sets, or why it can't.
+    fn feed_member(&self, tenant: TenantId, d: &Data) -> Result<Member, &'static str> {
+        let state = match d.state.as_str() {
+            "active" => MemberState::Active,
+            "removed" => MemberState::Removed,
+            "banned" => MemberState::Banned,
+            _ => return Err("state must be active, removed or banned"),
+        };
+        if !(1..=3).contains(&d.role) {
+            return Err("role must be 1 (admin), 2 (writer) or 3 (reader)");
+        }
+        if d.expires_ms.is_some() && state != MemberState::Active {
+            return Err("only an active membership ends");
+        }
+        let account = self.account(tenant, d.issuer.as_deref(), &d.subject).map_err(|_| "unknown issuer or subject")?;
+        Ok(Member { account, role: d.role, state })
+    }
+
+    /// Takes `step` for an event that can't apply: it is refused with `why`, and the stream moves on.
+    async fn feed_skip(&self, tenant: TenantId, space: SpaceId, step: FeedStep, why: &str) -> Outcome {
+        let seq = step.seq;
+        let update = SpaceUpdate { feed: Some(step), ..SpaceUpdate::default() };
+        match self.store.update_space(tenant, space, update).await {
+            Ok(_) => Outcome::Refused(why.to_owned()),
+            Err(StoreError::FeedOrder { expected }) if seq < expected => Outcome::Duplicate,
+            Err(StoreError::FeedOrder { expected }) => Outcome::OutOfOrder(expected),
+            Err(e) => Outcome::Refused(e.to_string()),
         }
     }
 
