@@ -37,6 +37,19 @@ pub enum NotifyClass {
     Background,
 }
 
+impl NotifyClass {
+    /// Its name, as in the API (`critical`, `time_sensitive`, `normal`, `background`): a fixed word, fit for a
+    /// metric label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::TimeSensitive => "time_sensitive",
+            Self::Normal => "normal",
+            Self::Background => "background",
+        }
+    }
+}
+
 /// How often a device may be woken by a background notification (the platforms throttle more than that).
 pub const BACKGROUND_EVERY_MS: u64 = 15 * 60 * 1000;
 
@@ -147,6 +160,14 @@ mod tests {
             collapse_key: None,
             sealed: vec![1; 64],
             disclosed: None,
+        }
+    }
+
+    #[test]
+    fn class_names_are_the_api_names() {
+        use NotifyClass::{Background, Critical, Normal, TimeSensitive};
+        for c in [Critical, TimeSensitive, Normal, Background] {
+            assert_eq!(serde_json::to_value(c).unwrap(), c.as_str());
         }
     }
 

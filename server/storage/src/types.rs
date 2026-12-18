@@ -650,6 +650,22 @@ pub struct StorageSize {
     pub tables: Vec<TableSize>,
 }
 
+/// The notify worker's backlog, for the notify metrics: queued notifications and armed scheduled ones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NotifyStats {
+    /// Notifications waiting for the notify worker: queued, leased or waiting for a retry.
+    pub jobs: u64,
+    /// When the oldest of them was queued (Unix milliseconds).
+    pub oldest_job_ms: Option<i64>,
+    /// When the earliest of them is due (Unix milliseconds; while one is leased, when its lease ends; a retry is
+    /// due after its backoff).
+    pub next_job_ms: Option<i64>,
+    /// Scheduled notifications armed, across tenants.
+    pub timers: u64,
+    /// When the earliest of them is due (Unix milliseconds; while one is leased, when its lease ends).
+    pub next_timer_ms: Option<i64>,
+}
+
 /// Builds a [`StorageSize`] from `(table, rows, bytes)` rows in any order: every one of the
 /// [`SIZED_TABLES`](crate::SIZED_TABLES) once, in order, zero when no row names it; other tables are ignored.
 pub fn storage_size(database_bytes: u64, rows: impl IntoIterator<Item = (String, u64, u64)>) -> StorageSize {

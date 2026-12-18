@@ -15,10 +15,11 @@ use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -500,6 +501,11 @@ pub trait SyncStore: Send + Sync + 'static {
         notify: Option<Vec<u8>>,
         now_ms: i64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The notify worker's backlog across tenants: how many notifications wait, when the oldest was queued and when
+    /// the earliest is due, how many scheduled notifications are armed and when the earliest is due. For the metrics, every few seconds:
+    /// both tables are small next to the change logs, and the earliest due time comes from an index.
+    fn notify_stats(&self) -> impl Future<Output = Result<NotifyStats, StoreError>> + Send;
 
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(

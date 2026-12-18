@@ -1260,8 +1260,10 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
-  sent to clients by kind, HTTP requests by route template, file transfers, and the database's size (sampled
-  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite). Each connection
+  sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled
+  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite), and push
+  notifications (queued, each push by sender, class and outcome, send and delivery latency, give-ups, and the
+  backlog and scheduled timers sampled through `SyncStore::notify_stats`). Each connection
   logs inside a `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when
   sane, echoed back). Logs are text or JSON lines. What logs and spans may carry goes by field class (security model
   §6.9).
@@ -2331,4 +2333,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
 | 2026-12-18 | §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`) | A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2) |
 | 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
+| 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
