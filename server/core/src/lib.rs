@@ -1436,12 +1436,15 @@ struct Gates<'s> {
 const SERIES_DELETED: &str = "the series was deleted";
 
 /// What each change says about series (design §7.2): from the ops of a plain change, from the authenticated
-/// header of a sealed one. A sealed change whose index doesn't read is refused.
+/// header of a sealed one. A sealed change whose series or kv index (§5) doesn't read is refused.
 fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesIndex> {
     changes
         .iter()
         .zip(verdicts.iter_mut())
         .map(|(e, v)| {
+            if e.kv_index().is_err() && matches!(v, Verdict::Accept(_)) {
+                *v = Verdict::Refuse(ErrorKind::Invalid, "the change's kv index doesn't read".into());
+            }
             e.series_index().unwrap_or_else(|_| {
                 if matches!(v, Verdict::Accept(_)) {
                     *v = Verdict::Refuse(ErrorKind::Invalid, "the change's series index doesn't read".into());
@@ -1505,16 +1508,16 @@ impl Have {
 }
 
 /// What a change that writes one key of a kv collection keeping only its latest entries tells the store (design §5):
-/// the key's digest and when the entry lapses, `ttl_ms` after the change's stamp. Read from the ops of a plain change;
-/// a sealed change of a private space says nothing here, so its space keeps every change.
+/// the key's digest and when the entry lapses, `ttl_ms` after the change's stamp. Read from the ops of a plain change,
+/// and from the authenticated header of a sealed one (the key blinded for its epoch, §7.2), which members check
+/// against the body. A sealed change whose index doesn't read says nothing, so its key keeps every change.
 fn kv_latest(schema: Option<&Schema>, e: &Envelope) -> Option<KvLatest> {
-    let Envelope::Plain(cs) = e else { return None };
-    let (coll, key) = cs.kv_key()?;
+    let (coll, key) = match e {
+        Envelope::Plain(cs) => cs.kv_key().map(|(coll, key)| (coll, kv_digest(coll, key)))?,
+        Envelope::Sealed(_) => e.kv_index().ok().flatten()?,
+    };
     let c = schema?.by_id(coll).filter(|c| c.latest())?;
-    Some(KvLatest {
-        key: KvKey { coll, key: kv_digest(coll, key) },
-        lapses_ms: c.kv_ttl_ms().map(|ttl| cs.hlc.ms().saturating_add(ttl)),
-    })
+    Some(KvLatest { key: KvKey { coll, key }, lapses_ms: c.kv_ttl_ms().map(|ttl| e.hlc().ms().saturating_add(ttl)) })
 }
 
 /// A kv key's digest in readable and server spaces, which the server indexes:
