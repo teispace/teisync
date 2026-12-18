@@ -1,7 +1,8 @@
 //! Scheduled notifications (#181), the dead-man's switch, end to end through the relay: a rider's phone arms an
 //! alert sealed for the family and keeps extending it during the ride; the phone dies (and the server restarts),
 //! and the alert reaches the family's push targets when the silence runs out, not before, once. Timers fire at a
-//! set time too, are cancelled and re-armed, and are refused as notifications are.
+//! set time too, are cancelled and re-armed, and are refused as notifications are. A rider's live location on a
+//! channel the alert names keeps it quiet without heartbeats, from the socket and from the background (#292).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -19,6 +20,18 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" } }
+[channels.location]
+max_bytes = 64
+per_second = 5
+ttl_ms = 60000
+"#;
+
+const SESSIONS: &str = r#"
+[sessions]
+issuer = "https://sync.test"
+key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+access_ttl_secs = 600
+refresh_ttl_secs = 86400
 "#;
 
 const SECRET: &str = "a-relay-secret-for-tests";
@@ -131,6 +144,7 @@ fn relay(url: &str) -> String {
 async fn scheduled_notifications() {
     a_silent_phone_alerts_the_family_on_time().await;
     timers_fire_at_a_time_and_are_cancelled_and_checked().await;
+    live_location_keeps_the_alert_quiet_until_it_stops().await;
 }
 
 async fn a_silent_phone_alerts_the_family_on_time() {
@@ -315,6 +329,114 @@ async fn timers_fire_at_a_time_and_are_cancelled_and_checked() {
     let (_, bo_list) = http(&addr, "GET", "/v1/scheduled", &token(&bo), "").await;
     assert_eq!(serde_json::from_str::<Value>(&bo_list).unwrap()["scheduled"], json!([]));
     assert_eq!(backend.pushes(&space).len(), 2, "nothing else went out");
+    drop(server);
+}
+
+/// A session token bound to `device`, as a phone in the background posts with.
+async fn session(addr: &str, who: &str, device: teisync::DeviceId) -> String {
+    let exchange = json!({ "id_token": token(who), "device": device.to_string() }).to_string();
+    let (status, _, session) = http_full(addr, "POST", "/v1/auth/exchange", &[], &exchange).await;
+    assert_eq!(status, 200, "{session}");
+    serde_json::from_str::<Value>(&session).unwrap()["access_token"].as_str().unwrap().to_owned()
+}
+
+/// Posts one location from the background; the answer's status.
+async fn post_location(addr: &str, access: &str, space: &str) -> String {
+    let body = json!({ "messages": [{ "space": space, "channel": "location", "payload": "0102" }] });
+    let (status, out) = http(addr, "POST", "/v1/ephemeral", access, &body.to_string()).await;
+    assert_eq!(status, 200, "{out}");
+    serde_json::from_str::<Value>(&out).unwrap()["results"][0]["status"].as_str().unwrap().to_owned()
+}
+
+/// Ann's alert names the location channel. Her phone streams its location over the socket while the app is open,
+/// then over HTTP from the background, for longer than the silence: no heartbeats, and no alert. Bo's location on
+/// the same channel doesn't count for her: once hers stops, the alert goes a silence after her last one.
+async fn live_location_keeps_the_alert_quiet_until_it_stops() {
+    let (backend, url) = Backend::start().await;
+    let extra = format!("{}{SESSIONS}", relay(&url));
+    let server = common::start_with(SCHEMA, &common::Options { extra: &extra, ..Default::default() }).await;
+    let addr = server.addr.clone();
+    let (ann, bo) = (subject("ann"), subject("bo"));
+    let members = json!([{ "subject": ann, "role": 1 }, { "subject": bo, "role": 1 }]);
+    let body = json!({ "tenant": TENANT, "kind": "family", "mode": "readable", "members": members });
+    let (status, out) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body.to_string()).await;
+    assert_eq!(status, 201, "{out}");
+    let space = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_owned();
+    let ann_phone = device(&addr, &ann, "ann-phone").await;
+    let bo_phone = device(&addr, &bo, "bo-phone").await;
+    let (ann_bg, bo_bg) = (session(&addr, &ann, ann_phone).await, session(&addr, &bo, bo_phone).await);
+
+    // An undeclared channel, or one on a set time, is refused.
+    let silence = 5_000;
+    let alert = |extend_on: Value| {
+        json!({ "space": space, "to": "members", "class": "critical", "sealed": "5e5e",
+            "silence_ms": silence, "extend_on": extend_on })
+    };
+    let arm = |body: Value| {
+        let (addr, who) = (addr.clone(), token(&ann));
+        async move { http(&addr, "PUT", "/v1/scheduled/ride", &who, &body.to_string()).await }
+    };
+    assert_eq!(arm(alert(json!({ "channel": "typing" }))).await.0, 404);
+    let mut at_a_time = alert(json!({ "channel": "location" }));
+    at_a_time.as_object_mut().unwrap().remove("silence_ms");
+    at_a_time["fire_at_ms"] = json!(now_ms() + 60_000);
+    assert_eq!(arm(at_a_time).await.0, 400);
+
+    let (status, out) = arm(alert(json!({ "channel": "location" }))).await;
+    assert_eq!(status, 200, "{out}");
+    let first_due = serde_json::from_str::<Value>(&out).unwrap()["due_ms"].as_u64().unwrap();
+
+    // The app is open: the location goes over the socket, every second, while Bo's goes too.
+    let schema = Arc::new(teisync::Schema::from_toml(SCHEMA).unwrap());
+    let app = teisync::Client::open(
+        teisync::Config::new(schema).path(server.dir.join("ann.db")).token(token(&ann)),
+        teisync::WsTransport::new(format!("ws://{addr}/v1/sync")),
+    )
+    .unwrap();
+    app.start();
+    app.status().wait_for(|s| *s == teisync::SyncStatus::Live).await.unwrap();
+    let space_id: teisync::SpaceId = space.parse().unwrap();
+    for i in 0..4 {
+        app.send(space_id, "location", teisync::Value::from(format!("27.7{i},85.3")), 0);
+        assert_eq!(post_location(&addr, &bo_bg, &space).await, "sent");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (_, list) = http(&addr, "GET", "/v1/scheduled", &token(&ann), "").await;
+    let listed = serde_json::from_str::<Value>(&list).unwrap()["scheduled"][0].clone();
+    assert_eq!(listed["extend_on"], json!({ "channel": "location" }));
+    assert!(listed["due_ms"].as_u64().unwrap() > first_due, "the messages moved it: {listed}");
+    drop(app);
+
+    // In the pocket: the location goes over HTTP, every second, past the first silence.
+    let mut last_sent = 0;
+    for _ in 0..5 {
+        last_sent = now_ms();
+        assert_eq!(post_location(&addr, &ann_bg, &space).await, "sent");
+        assert_eq!(post_location(&addr, &bo_bg, &space).await, "sent");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(now_ms() > first_due + 3_000);
+    assert_eq!(backend.pushes(&space), vec![], "no alert while her location streams");
+
+    // Her phone goes quiet; Bo's location keeps coming, and doesn't count for her.
+    let until = tokio::time::Instant::now() + Duration::from_millis(u64::try_from(silence).unwrap() + 3_000);
+    while tokio::time::Instant::now() < until && backend.pushes(&space).is_empty() {
+        post_location(&addr, &bo_bg, &space).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(backend.wait_for(&space, 1, Duration::from_secs(2)).await, "the alert went out");
+    let pushes = backend.pushes(&space);
+    assert_eq!(pushes.len(), 1, "once, to Bo: {pushes:#?}");
+    let (at, push) = &pushes[0];
+    assert!(
+        *at >= last_sent + 5_000,
+        "not before a silence after her last location ({} ms early)",
+        last_sent + 5_000 - at
+    );
+    assert!(*at < last_sent + 5_000 + 2_500, "on time: {} ms late", at - last_sent - 5_000);
+    assert_eq!((push["class"].as_str(), push["space"].as_str()), (Some("critical"), Some(space.as_str())));
+    let (_, list) = http(&addr, "GET", "/v1/scheduled", &token(&ann), "").await;
+    assert_eq!(serde_json::from_str::<Value>(&list).unwrap()["scheduled"], json!([]));
     drop(server);
 }
 

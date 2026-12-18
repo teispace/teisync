@@ -9,6 +9,11 @@
 //! again when it fires (the account must still be an active member; recipients who left are passed over), then
 //! queued for the notify worker in the same transaction that removes the timer.
 //!
+//! A silence timer may name an ephemeral channel of its space ([`ScheduleRequest::extend_on`]): the account's
+//! messages there count as extends, so a phone that already streams its location needn't send heartbeats too. The
+//! message path notes them cheaply, without a write per message; a timer that comes due fires only if the account hasn't
+//! been heard there within its silence, and is otherwise moved to its silence after the last message.
+//!
 //! [`Server::fire_scheduled`] fires one leased timer; the timer loop in the server binary leases them as they come
 //! due.
 
@@ -51,6 +56,9 @@ pub struct ScheduleRequest {
     pub when: When,
     /// What it sends, and to whom.
     pub notify: NotifyRequest,
+    /// For a silence timer, an ephemeral channel declared in the schema: the account's messages on it in the
+    /// timer's space, from any of its devices, extend it as [`Server::extend_scheduled`] does.
+    pub extend_on: Option<String>,
 }
 
 /// One of an account's armed notifications, as it lists them (without the payload).
@@ -60,12 +68,14 @@ pub struct Scheduled {
     pub name: String,
     /// The space whose members it notifies.
     pub space: SpaceId,
-    /// When it fires next (Unix milliseconds).
+    /// When it fires next (Unix milliseconds), counting the messages on its channel written so far.
     pub due_ms: u64,
     /// The silence that fires it; `None` for a set time.
     pub silence_ms: Option<u64>,
     /// When it was first armed (Unix milliseconds).
     pub created_ms: u64,
+    /// The channel whose messages extend it, if any.
+    pub extend_on: Option<String>,
 }
 
 /// The stored notification: the request but its space, which has a column of its own.
@@ -136,18 +146,26 @@ impl Scheduled {
         Self {
             name: s.name.clone(),
             space: s.space,
-            due_ms: u64::try_from(s.due_ms).unwrap_or(0),
+            due_ms: u64::try_from(s.due_ms.max(heard_until(s))).unwrap_or(0),
             silence_ms: u64::try_from(s.silence_ms).ok().filter(|&v| v > 0),
             created_ms: u64::try_from(s.created_ms).unwrap_or(0),
+            extend_on: s.channel.clone(),
         }
     }
+}
+
+/// Until when the messages on a timer's channel keep it quiet: its silence after the last one written (0 without a
+/// channel, or not heard since it was armed).
+fn heard_until(s: &ScheduledNotify) -> i64 {
+    if s.channel.is_some() && s.silence_ms > 0 && s.heard_ms > 0 { s.heard_ms.saturating_add(s.silence_ms) } else { 0 }
 }
 
 impl<S: SyncStore> Server<S> {
     /// Arms, or re-arms, the account's scheduled notification `req.name`; returns when it is due (Unix
     /// milliseconds). The notification is checked as [`Server::notify`] checks one from `account` (so `account`
     /// must be an active member of an active space, and so must each recipient). Re-arming replaces what it sends
-    /// and when, and wins over a firing it races. At most [`MAX_PER_ACCOUNT`] per account.
+    /// and when, and wins over a firing it races. At most [`MAX_PER_ACCOUNT`] per account. A channel to extend it
+    /// on needs a silence and must be declared in the schema.
     pub async fn schedule_notify(
         &self,
         tenant: TenantId,
@@ -168,6 +186,14 @@ impl<S: SyncStore> Server<S> {
             }
             When::Silence(s) => (now.saturating_add(s), s),
         };
+        if let Some(channel) = &req.extend_on {
+            if silence == 0 {
+                return Err(refuse(ErrorKind::Invalid, "extend_on needs silence_ms"));
+            }
+            if !self.schema.as_ref().is_some_and(|s| s.channels.contains_key(channel)) {
+                return Err(refuse(ErrorKind::NotFound, &format!("no channel {channel}")));
+            }
+        }
         // The same checks as a notification sent now; the recipients are found again when it fires.
         self.notice(tenant, Some(account), req.notify.clone(), false).await?;
         let timer = ScheduledNotify {
@@ -180,16 +206,23 @@ impl<S: SyncStore> Server<S> {
             generation: 0,
             created_ms: ms(now),
             payload: serde_json::to_vec(&Armed::new(&req.notify)).unwrap_or_default(),
+            channel: req.extend_on,
+            heard_ms: 0,
         };
         if !self.store.scheduled_put(&timer, MAX_PER_ACCOUNT).await? {
             return Err(refuse(ErrorKind::Conflict, "this account has 16 scheduled notifications; cancel one first"));
+        }
+        if timer.channel.is_some() {
+            // This node may have taken the channel for one without timers: its next message is written at once.
+            // (The gateway tells the other nodes over the bus.)
+            self.forget_heard(Some((tenant, account)));
         }
         Ok(due)
     }
 
     /// Extends one of the account's scheduled notifications (a heartbeat): to `fire_at` when given, else, for a
-    /// silence timer, its silence from now. Returns when it is due now. `NotFound` when it already fired or was
-    /// cancelled.
+    /// silence timer, its silence from now. Returns when it is due now (later, when a message on its channel keeps
+    /// it quiet longer). `NotFound` when it already fired or was cancelled.
     pub async fn extend_scheduled(
         &self,
         tenant: TenantId,
@@ -212,7 +245,7 @@ impl<S: SyncStore> Server<S> {
                 (None, silence) => now.saturating_add(silence),
             };
             if self.store.scheduled_extend(tenant, account, name, timer.generation, ms(due)).await? {
-                return Ok(due);
+                return Ok(due.max(u64::try_from(heard_until(&timer)).unwrap_or(0)));
             }
         }
         Err(refuse(ErrorKind::Retry, "the scheduled notification keeps changing; try again"))
@@ -232,11 +265,18 @@ impl<S: SyncStore> Server<S> {
     /// transaction removes it and queues the notification for the notify worker. Named recipients who have left
     /// the space are passed over, and the space's status (read-only, frozen) doesn't stop it: it was armed while
     /// the space took notifications, and the people left should still hear. It is dropped instead when its
-    /// account is no longer an active member, or nobody is left to reach. A storage error
-    /// leaves it to fire when the lease ends.
+    /// account is no longer an active member, or nobody is left to reach. One whose account was heard on its
+    /// channel within its silence doesn't fire: it is moved to its silence after that ([`Fired::Moved`]). A storage
+    /// error leaves it to fire when the lease ends.
     pub async fn fire_scheduled(&self, timer: &ScheduledNotify) -> Result<Fired, CoreError> {
         let (t, a) = (timer.tenant, timer.account);
         let now = ms(self.clock.now_ms());
+        let quiet_until = heard_until(timer);
+        if quiet_until > now {
+            // Against the generation leased: an arm or extend since wins, and the firing is moot either way.
+            self.store.scheduled_extend(t, a, &timer.name, timer.generation, quiet_until).await?;
+            return Ok(Fired::Moved);
+        }
         let request = serde_json::from_slice::<Armed>(&timer.payload).ok().and_then(|armed| armed.request(timer.space));
         let notice = match request {
             Some(req) => match self.notice(t, Some(a), req, true).await {
@@ -266,7 +306,8 @@ pub enum Fired {
     Sent(NotifyClass),
     /// It was dropped: its account is no longer an active member, or none of its recipients is left.
     Dropped,
-    /// It was extended, re-armed or cancelled since the lease: nothing happened.
+    /// It was extended, re-armed or cancelled since the lease, or its account was heard on its channel: nothing
+    /// was sent.
     Moved,
 }
 

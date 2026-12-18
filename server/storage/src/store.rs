@@ -435,7 +435,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Arms or re-arms the account's scheduled notification `s.name` (design §14.2 B6, dead-man alerts) with
-    /// `s`'s space, due time, silence and payload; re-arming keeps `created_ms` and raises the generation. `false`,
+    /// `s`'s space, due time, silence, payload, channel and heard time; re-arming keeps `created_ms` and raises
+    /// the generation. `false`,
     /// storing nothing, when the account already has `max_per_account` other ones. Erasing the account or deleting
     /// the space removes them.
     fn scheduled_put(
@@ -471,6 +472,18 @@ pub trait SyncStore: Send + Sync + 'static {
         due_ms: i64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// The account was heard on `channel` in `space` at `heard_ms`: raises the heard time of each of its silence
+    /// timers that this channel extends to at least that, leaving their due time and generation (the timer loop
+    /// reads it when one comes due). Returns the shortest silence among them, or `None` when there are none.
+    fn scheduled_heard(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> impl Future<Output = Result<Option<i64>, StoreError>> + Send;
+
     /// Cancels a scheduled notification; whether it was there.
     fn scheduled_cancel(
         &self,
@@ -490,8 +503,9 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
 
     /// Fires a leased scheduled notification: in one transaction, removes it if its generation is still
-    /// `generation` (no arm or extend since the lease) and then queues `notify` for the notify worker, due at once
-    /// (nothing when `None`: it is dropped). Whether it fired; `false` leaves it as it is.
+    /// `generation` (no arm or extend since the lease) and it wasn't heard on its channel within its silence of
+    /// `now_ms`, and then queues `notify` for the notify worker, due at once (nothing when `None`: it is dropped).
+    /// Whether it fired; `false` leaves it as it is.
     fn scheduled_fire(
         &self,
         tenant: TenantId,
