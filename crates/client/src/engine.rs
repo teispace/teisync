@@ -652,7 +652,19 @@ impl SyncEngine {
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         store.set_server_time(server_ms);
-        store.set_grants(account, spaces)?;
+        // A space the last list had and this one doesn't: the account lost access (design §8b). The store dropped
+        // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
+        // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
+        for space in store.set_grants(account, spaces)? {
+            self.pulling.remove(&space);
+            self.resnapshot.remove(&space);
+            self.key_pulls.remove(&space);
+            self.key_wanted.remove(&space);
+            self.retry.remove(&space);
+            if store.pending(space, 1)?.is_empty() {
+                self.spaces.remove(&space);
+            }
+        }
         self.keyring.granted(store, spaces)?;
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.

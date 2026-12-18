@@ -1,0 +1,182 @@
+//! Spaces the account lost access to (#304): the handshake's list no longer has them, so the device drops what it
+//! holds of each and reads it from the start if the account is back.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Value};
+use teisync_merge::ChangeSet;
+use teisync_schema::Schema;
+use teisync_store::{ChangeTags, KeyringUpdate, LEFT_MESSAGE, Store};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.task]
+id = 1
+fields = { name = { tag = 1, type = "text" }, cursor = { tag = 2, type = "i64", local = true } }
+[collections.prefs]
+id = 2
+kind = "kv"
+"#;
+
+struct TestClock(AtomicU64);
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+fn device() -> Store {
+    Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), Arc::new(TestClock(AtomicU64::new(1_000))))
+        .unwrap()
+}
+
+fn grant(space: SpaceId, kind: &str, mode: SpaceMode, status: SpaceStatus) -> SpaceGrant {
+    SpaceGrant { space, kind: kind.into(), mode, status, role: 2, parent: None }
+}
+
+fn account() -> AccountId {
+    AccountId::from_bytes([1; 16])
+}
+
+/// What another device wrote in `space`, as the log carries it from seq 1.
+fn log(space: SpaceId, names: &[&str]) -> Vec<(Seq, ChangeSet)> {
+    let mut other = device();
+    for name in names {
+        other.write(space, |w| w.create("task", [("name", (*name).into())])).unwrap();
+    }
+    other.write(space, |w| w.kv_put("prefs", b"units", "km", None)).unwrap();
+    other.pending(space, 100).unwrap().into_iter().enumerate().map(|(i, cs)| (Seq(i as u64 + 1), cs)).collect()
+}
+
+fn names(store: &Store, space: SpaceId) -> Vec<Value> {
+    store.list(space, "task", false).unwrap().into_iter().map(|r| r.get("name")).collect()
+}
+
+#[test]
+fn a_space_the_account_lost_goes_and_comes_back_from_the_start() {
+    let mut d = device();
+    let heard: Arc<Mutex<Vec<ChangeTags>>> = Arc::default();
+    let h = heard.clone();
+    d.on_change(move |t| h.lock().unwrap().push(t.clone()));
+    let (home, club, vault, public) = (SpaceId::new_v7(1), SpaceId::new_v7(2), SpaceId::new_v7(3), SpaceId::new_v7(4));
+    let left = d
+        .set_grants(
+            account(),
+            &[
+                grant(home, "family", SpaceMode::Readable, SpaceStatus::Active),
+                grant(club, "club", SpaceMode::Readable, SpaceStatus::Active),
+                grant(vault, "vault", SpaceMode::Private, SpaceStatus::Active),
+            ],
+        )
+        .unwrap();
+    assert!(left.is_empty(), "the first list drops nothing");
+
+    let home_log = log(home, &["groceries", "bills"]);
+    d.apply_remote(home, &home_log).unwrap();
+    d.apply_remote(club, &log(club, &["ride"])).unwrap();
+    d.apply_remote(vault, &log(vault, &["passwords"])).unwrap();
+    // A server space this account reads without being a member, and a space that lives only here.
+    d.apply_remote(public, &log(public, &["news"])).unwrap();
+    let local = d.create_local_space("drafts").unwrap();
+    d.write(local, |w| w.create("task", [("name", "draft".into())])).unwrap();
+    d.keyring_update(vault, &KeyringUpdate { private: true, cursor: Some(Seq(7)), ..KeyringUpdate::default() })
+        .unwrap();
+    // Made here and not synced yet; and a local field on a synced record.
+    let first = d.list(home, "task", false).unwrap()[0].id;
+    d.write(home, |w| w.set("task", first, "cursor", 3_i64)).unwrap();
+    let (_, mine) = d.write(home, |w| w.create("task", [("name", "mine".into())])).unwrap();
+    let mine = mine.unwrap();
+    assert_eq!(names(&d, home).len(), 3);
+    assert_eq!(d.applied_seq(home).unwrap(), Seq(3));
+
+    // Removed from `home`, and `vault` deleted: the next list lacks both.
+    heard.lock().unwrap().clear();
+    let mut left = d
+        .set_grants(account(), &[grant(club, "club", SpaceMode::Readable, SpaceStatus::ReadOnly)])
+        .unwrap();
+    left.sort();
+    let mut want = vec![home, vault];
+    want.sort();
+    assert_eq!(left, want);
+    for space in [home, vault] {
+        assert!(names(&d, space).is_empty(), "the records went");
+        assert_eq!(d.kv_get(space, "prefs", b"units").unwrap(), None, "the kv entries went");
+        assert_eq!(d.applied_seq(space).unwrap(), Seq(0), "its log is read from the start next time");
+    }
+    // The change made here is in "Couldn't sync"; an empty change keeps its turn in the outbox.
+    let refused = d.couldnt_sync().unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0.change_id, mine);
+    assert_eq!((refused[0].1.as_str(), refused[0].2.as_str()), (ErrorKind::Forbidden.code(), LEFT_MESSAGE));
+    assert!(d.pending_summary().unwrap().is_empty());
+    let turn = d.pending(home, 10).unwrap();
+    assert_eq!(turn.len(), 1);
+    assert_eq!((turn[0].change_id, turn[0].ops.len()), (mine, 0));
+    // The app hears of it now, and can read it later.
+    let tags = heard.lock().unwrap().iter().fold(ChangeTags::default(), |mut all, t| {
+        all.left.extend(t.left.iter().copied());
+        all.records.extend(t.records.clone());
+        all
+    });
+    assert_eq!(tags.left.len(), 2);
+    assert!(tags.left.contains(&home) && tags.left.contains(&vault));
+    assert_eq!(tags.records.keys().filter(|(s, _)| *s == home).count(), 1, "views of its records refresh");
+    let listed = d.left_spaces().unwrap();
+    assert_eq!(listed.len(), 2);
+    let of = |space| listed.iter().find(|l| l.space == space).unwrap();
+    assert_eq!((of(home).kind.as_str(), of(home).couldnt_sync), ("family", 1));
+    assert_eq!((of(vault).kind.as_str(), of(vault).couldnt_sync), ("vault", 0));
+    assert!(of(home).left_ms >= 1_000);
+    // What it still may read stays: a read-only space, a server space read without a grant, a local space. The
+    // keyring of the private space stays too: its key log reads on from its cursor if the account is back.
+    assert_eq!(names(&d, club), vec![Value::from("ride")]);
+    assert_eq!(d.applied_seq(club).unwrap(), Seq(2));
+    assert_eq!(names(&d, public), vec![Value::from("news")]);
+    assert_eq!(names(&d, local), vec![Value::from("draft")]);
+    assert_eq!(d.key_cursor(vault).unwrap(), Seq(7));
+
+    // The server refuses the empty change for good, which takes its turn; "Couldn't sync" keeps the real one.
+    d.reject(mine, ErrorKind::Forbidden.code(), "not a member").unwrap();
+    assert!(d.pending(home, 10).unwrap().is_empty());
+    assert_eq!(d.couldnt_sync().unwrap().len(), 1);
+
+    // Back in `home`: it comes off the list, and its whole log applies again from seq 1.
+    let left = d
+        .set_grants(
+            account(),
+            &[
+                grant(home, "family", SpaceMode::Readable, SpaceStatus::Active),
+                grant(club, "club", SpaceMode::Readable, SpaceStatus::ReadOnly),
+            ],
+        )
+        .unwrap();
+    assert!(left.is_empty(), "`vault` was dropped already, and `home` is back");
+    assert_eq!(d.left_spaces().unwrap().iter().map(|l| l.space).collect::<Vec<_>>(), vec![vault]);
+    d.apply_remote(home, &home_log).unwrap();
+    let mut back = names(&d, home);
+    back.sort_by_key(|v| format!("{v:?}"));
+    assert_eq!(back, vec![Value::from("bills"), Value::from("groceries")]);
+    assert_eq!(d.kv_get(home, "prefs", b"units").unwrap(), Some(Value::from("km")));
+    assert_eq!(d.applied_seq(home).unwrap(), Seq(3));
+    assert_eq!(d.get(home, "task", first).unwrap().unwrap().get("cursor"), Value::Null, "local fields went with it");
+
+    d.dismiss_left_spaces(&[vault, SpaceId::new_v7(9)]).unwrap();
+    assert!(d.left_spaces().unwrap().is_empty());
+}
+
+#[test]
+fn a_status_change_or_the_same_list_drops_nothing() {
+    let mut d = device();
+    let home = SpaceId::new_v7(1);
+    d.set_grants(account(), &[grant(home, "family", SpaceMode::Readable, SpaceStatus::Active)]).unwrap();
+    d.apply_remote(home, &log(home, &["groceries"])).unwrap();
+    for status in [SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived, SpaceStatus::Deleting] {
+        let left = d.set_grants(account(), &[grant(home, "family", SpaceMode::Readable, status)]).unwrap();
+        assert!(left.is_empty(), "{status:?}");
+        assert_eq!(names(&d, home), vec![Value::from("groceries")], "{status:?}");
+    }
+    assert_eq!(d.applied_seq(home).unwrap(), Seq(2));
+    assert!(d.left_spaces().unwrap().is_empty());
+}

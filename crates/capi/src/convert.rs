@@ -243,7 +243,13 @@ pub(crate) fn changes(schema: &Schema, tags: &ChangeTags) -> pb::ChangesItem {
             .map(|(s, c)| pb::Touched { space: s.as_bytes().to_vec(), collection: name(*c), ids: vec![] })
             .collect(),
         lagged: false,
+        left_spaces: tags.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
     }
+}
+
+/// A space this device dropped because the account lost access to it.
+pub(crate) fn left_space(l: teisync::LeftSpace) -> pb::LeftSpace {
+    pb::LeftSpace { space: l.space.as_bytes().to_vec(), kind: l.kind, left_ms: l.left_ms, couldnt_sync: l.couldnt_sync }
 }
 
 /// An ephemeral message for the wire; a "left" has no value.

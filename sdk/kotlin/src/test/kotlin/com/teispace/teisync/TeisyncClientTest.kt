@@ -640,6 +640,9 @@ class TeisyncClientTest {
                 assertTrue(client.pending(newSpace(), limit = 5).isEmpty())
                 assertTrue(client.couldntSync().isEmpty())
                 assertTrue(client.quarantined().isEmpty())
+                assertTrue("no handshake yet: nothing dropped", client.leftSpaces().isEmpty())
+                client.dismissLeftSpaces(listOf(space))
+                assertInvalid { client.dismissLeftSpaces(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
 
                 val clip = ByteArray(120_000) { (it % 249).toByte() }
                 val file = File(dir, "clip.bin").apply { writeBytes(clip) }

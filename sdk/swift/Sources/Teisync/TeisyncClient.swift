@@ -72,6 +72,8 @@ public enum FireWhen: Sendable, Equatable {
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
+/// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
+public typealias LeftSpace = Teisync_Client_V1_LeftSpace
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// An ask to this account as another account's recovery contact.
@@ -1703,6 +1705,24 @@ public final class TeisyncClient: @unchecked Sendable {
         let reply: Teisync_Client_V1_CouldntSyncReply =
             try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
         return reply.changes
+    }
+
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person; `couldntSync` counts the changes made here
+    /// that went to `couldntSync()` with it. `changes()` names them in `leftSpaces` as it happens; this list keeps
+    /// them until `dismissLeftSpaces(_:)`, or until the account is back in the space (which then syncs from the
+    /// start). A space that is only read-only, frozen or archived is still the account's and keeps its data. Local.
+    public func leftSpaces() async throws -> [LeftSpace] {
+        let reply: Teisync_Client_V1_LeftSpacesReply =
+            try await call(.leftSpaces, Teisync_Client_V1_LeftSpacesRequest())
+        return reply.spaces
+    }
+
+    /// Takes `spaces` off `leftSpaces()` once the app has told the person. Local.
+    public func dismissLeftSpaces(_ spaces: [Data]) async throws {
+        var req = Teisync_Client_V1_DismissLeftSpacesRequest()
+        req.spaces = spaces
+        let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
     /// Changes from the server this device couldn't open (a missing key, a bad signature).

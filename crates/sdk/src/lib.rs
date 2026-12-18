@@ -89,7 +89,7 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LocalSpace, PendingChange, PendingTarget,
+    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange, PendingTarget,
     PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
@@ -702,6 +702,21 @@ impl Client {
     /// Refreshed at every handshake: read it again when [`Client::status`] turns live.
     pub fn spaces(&self) -> Result<Vec<SpaceGrant>, Error> {
         self.read(Store::grants)
+    }
+
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person: each with its kind, when, and how many
+    /// changes made here went to "Couldn't sync" with it. [`Client::changes`] names them in [`ChangeTags::left`] as it
+    /// happens; this list keeps them until [`Client::dismiss_left_spaces`], or until the account is back in the space
+    /// (which then syncs from the start). A space that is only read-only, frozen or archived is still the account's
+    /// and keeps its data.
+    pub fn left_spaces(&self) -> Result<Vec<LeftSpace>, Error> {
+        self.read(Store::left_spaces)
+    }
+
+    /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
+    pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
     }
 
     /// The signed-in account, once the server has told it (after the first connection).

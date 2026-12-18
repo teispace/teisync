@@ -37,6 +37,10 @@ const ENGINE_DDL: &[&str] = &[
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \
      status INTEGER NOT NULL, role INTEGER NOT NULL, parent BLOB) WITHOUT ROWID",
+    // Spaces the account lost access to, whose data this device dropped, until the app dismisses them or the account
+    // is back in the space: its kind, when, and how many pending changes went to "Couldn't sync".
+    "CREATE TABLE IF NOT EXISTS _ts_left (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, left_ms INTEGER NOT NULL, \
+     couldnt_sync INTEGER NOT NULL) WITHOUT ROWID",
     // Per space: the device's last device_seq and the highest server seq applied. `cursor` is unused (nothing ever
     // set it; whether a space syncs in full comes from its grant, `Store::syncs_in_full`), kept so the layout stays.
     "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \

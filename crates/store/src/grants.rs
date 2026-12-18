@@ -4,14 +4,32 @@ use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{AccountId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
+use crate::left::drop_left;
 use crate::sql::Cached;
 use crate::store::{meta, set_meta};
-use crate::{Store, StoreError};
+use crate::{ChangeTags, Store, StoreError};
 
 impl Store {
-    /// Replaces the account and its spaces with what the server granted at the handshake.
-    pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<(), StoreError> {
+    /// Replaces the account and its spaces with what the server granted at the handshake (the account's whole list,
+    /// from a `Welcome`). A space the last list had and this one doesn't is one the account lost access to: in the
+    /// same transaction this device drops what it holds of it, its pending changes go to "Couldn't sync", and its
+    /// log position goes back to 0 (see [`Store::left_spaces`], design §8b). A space listed again comes off
+    /// [`Store::left_spaces`]. Spaces that were never listed (local spaces, server spaces read through windows) are
+    /// left alone. Returns the spaces dropped; listeners hear of them in [`ChangeTags::left`].
+    pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<Vec<SpaceId>, StoreError> {
+        let now = self.now_ms();
         let tx = self.conn.transaction()?;
+        let before: Vec<(Vec<u8>, String)> = {
+            let mut st = tx.prepare_cached("SELECT space, kind FROM _ts_grant")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        let mut tags = ChangeTags::default();
+        for (space, kind) in before {
+            let Some(space) = SpaceId::from_slice(&space) else { continue };
+            if !grants.iter().any(|g| g.space == space) {
+                tags.merge(drop_left(&tx, &self.schema, space, &kind, now)?);
+            }
+        }
         set_meta(&tx, "account", account.as_bytes())?;
         tx.exec("DELETE FROM _ts_grant", [])?;
         {
@@ -27,10 +45,12 @@ impl Store {
                     g.role,
                     g.parent.map(|p| p.as_bytes().to_vec()),
                 ])?;
+                tx.exec("DELETE FROM _ts_left WHERE space = ?1", [g.space.as_bytes()])?;
             }
         }
         tx.commit()?;
-        Ok(())
+        self.notify(&tags);
+        Ok(tags.left.into_iter().collect())
     }
 
     /// The signed-in account, once a handshake told it.

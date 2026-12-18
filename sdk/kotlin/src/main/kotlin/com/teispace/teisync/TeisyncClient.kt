@@ -31,6 +31,7 @@ import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
+import com.teispace.teisync.proto.client.v1.LeftSpacesReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
 import com.teispace.teisync.proto.client.v1.LinkCodeReply
 import com.teispace.teisync.proto.client.v1.LinkFinishReply
@@ -80,6 +81,7 @@ import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
 import com.teispace.teisync.proto.client.v1.detachSpaceRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
+import com.teispace.teisync.proto.client.v1.dismissLeftSpacesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
@@ -96,6 +98,7 @@ import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.leaveRequest
+import com.teispace.teisync.proto.client.v1.leftSpacesRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
 import com.teispace.teisync.proto.client.v1.linkCancelRequest
@@ -290,6 +293,8 @@ public sealed class FireWhen {
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
+/** A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`. */
+public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** An ask to this account as another account's recovery contact. */
@@ -1025,6 +1030,21 @@ public class TeisyncClient(
     /** The changes the server refused for good, with its code and reason. */
     public suspend fun couldntSync(): List<CouldntSync> =
         CouldntSyncReply.parseFrom(call(Method.METHOD_COULDNT_SYNC, couldntSyncRequest {})).changesList
+
+    /**
+     * The spaces this device dropped because the account lost access to them (it left, was removed or banned, or the
+     * space was deleted), oldest first, so the app can tell the person; `couldntSync` counts the changes made here that
+     * went to [couldntSync] with it. [changes] names them in `leftSpacesList` as it happens; this list keeps them until
+     * [dismissLeftSpaces], or until the account is back in the space (which then syncs from the start). A space that is
+     * only read-only, frozen or archived is still the account's and keeps its data. Local.
+     */
+    public suspend fun leftSpaces(): List<LeftSpace> =
+        LeftSpacesReply.parseFrom(call(Method.METHOD_LEFT_SPACES, leftSpacesRequest {})).spacesList
+
+    /** Takes [spaces] off [leftSpaces] once the app has told the person. Local. */
+    public suspend fun dismissLeftSpaces(spaces: List<ByteString>) {
+        call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
+    }
 
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
     public suspend fun quarantined(): List<Quarantined> =

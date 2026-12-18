@@ -586,24 +586,31 @@ pub(crate) fn unpend(
         if is_discarded(&cs) {
             return Ok(None);
         }
-        let empty = ChangeSet {
-            change_id: cs.change_id,
-            space_id: cs.space_id,
-            device_id: cs.device_id,
-            device_seq: cs.device_seq,
-            base_seq: cs.base_seq,
-            hlc: cs.hlc,
-            schema: cs.schema,
-            mutation: None,
-            ops: Vec::new(),
-        };
-        conn.exec("UPDATE _ts_outbox SET body = ?2 WHERE change_id = ?1", params![change.as_bytes(), enc(&empty)?])?;
+        conn.exec(
+            "UPDATE _ts_outbox SET body = ?2 WHERE change_id = ?1",
+            params![change.as_bytes(), enc(&emptied(&cs))?],
+        )?;
     } else {
         conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
     }
     let mut tags = rebuild(conn, schema, space, &cs.ops)?;
     series::unwrite(conn, space, &cs.ops, &mut tags)?;
     Ok(Some((cs, tags)))
+}
+
+/// `cs` with nothing in it: it only keeps its turn in the device sequence (see [`is_discarded`]).
+pub(crate) fn emptied(cs: &ChangeSet) -> ChangeSet {
+    ChangeSet {
+        change_id: cs.change_id,
+        space_id: cs.space_id,
+        device_id: cs.device_id,
+        device_seq: cs.device_seq,
+        base_seq: cs.base_seq,
+        hlc: cs.hlc,
+        schema: cs.schema,
+        mutation: None,
+        ops: Vec::new(),
+    }
 }
 
 /// Whether an outbox change is one the person discarded: no ops and no mutation. A write never makes one (it
