@@ -965,6 +965,16 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
         }
         Err(e) => return store_fail(&e),
     };
+    // A private space's children name it in their signed logs: their admins take them out first (`detach_space`).
+    if info.mode == SpaceMode::Private {
+        match a.store.space_children(tenant, space).await {
+            Ok(c) if !c.is_empty() => {
+                return fail(StatusCode::CONFLICT, "the space has children: their admins detach them first");
+            }
+            Ok(_) => {}
+            Err(e) => return store_fail(&e),
+        }
+    }
     let detail = match a.remove_space(tenant, &info, Actor::admin()).await {
         Ok(d) => d,
         Err(r) => return r,

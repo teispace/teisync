@@ -66,6 +66,7 @@ import com.teispace.teisync.proto.client.v1.addMemberRequest
 import com.teispace.teisync.proto.client.v1.appendSeriesRequest
 import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
+import com.teispace.teisync.proto.client.v1.attachSpaceRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createInviteRequest
@@ -74,6 +75,7 @@ import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
+import com.teispace.teisync.proto.client.v1.detachSpaceRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
@@ -1453,6 +1455,31 @@ public class TeisyncClient(
      */
     public suspend fun leave(space: ByteString) {
         call(Method.METHOD_LEAVE, leaveRequest { this.space = space })
+    }
+
+    /**
+     * Puts the private space [space] under [parent], another private space: the parent's members become members of it,
+     * with their role there, and read all of it. Whoever joins the parent later opens every space under it too (a
+     * family and its bikes). Only an admin of [space] who may write in [parent] can; a parent can't have a parent
+     * itself. Fails with CONFLICT when the members changed first. Needs the network.
+     */
+    public suspend fun attachSpace(space: ByteString, parent: ByteString) {
+        call(
+            Method.METHOD_ATTACH_SPACE,
+            attachSpaceRequest {
+                this.space = space
+                this.parent = parent
+            },
+        )
+    }
+
+    /**
+     * Takes the private space [space] out of its parent and starts a new key epoch (a bike is sold): the parent's
+     * members stop receiving it at once and read nothing written after. The space's own members stay. Only an admin of
+     * the space can. Needs the network.
+     */
+    public suspend fun detachSpace(space: ByteString) {
+        call(Method.METHOD_DETACH_SPACE, detachSpaceRequest { this.space = space })
     }
 
     /**
