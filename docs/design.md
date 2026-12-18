@@ -67,7 +67,8 @@ tenant (an app or organisation using one server)
   - `table`: records with typed fields, indexes and queries. Stored as real SQLite tables on devices.
   - `kv`: a key-value map (`key: string|bytes → value`) with last-writer-wins per key, optional TTL, no schema per
     value. Used for settings, flags, preferences, small caches and app state. A kv collection syncs, encrypts and
-    streams like any table.
+    streams like any table. With `log = "latest"` it keeps only each key's latest entry, with a TTL for the
+    collection (§5): last-known values.
   - `append`: high-volume append-only items (GPS points, sensor samples, messages), stored as immutable chunk
     records (up to 1,000 items each), not one record per item. An append collection with a `parent` (a table
     collection) holds **series** instead: each parent record (a ride) owns one series (its track) of numeric points,
@@ -248,6 +249,12 @@ birth    = { tag = 3, type = "text", class = "c3", server_encrypt = "subject_key
 id = 13
 kind = "kv"
 
+[collections.last_position] # a kv collection that keeps only each key's latest write
+id = 15
+kind = "kv"
+log = "latest"              # history (default) | latest
+ttl_ms = 86400000           # latest only: an entry lives this long after its write; absent = until replaced
+
 [spaces.team]               # a space kind; sync = "rules": devices hold only what their streams select (§6.3.1)
 sync = "rules"
 write_roles = [1, 2]        # member roles that write its spaces (default admin and writer); in private spaces the
@@ -264,6 +271,14 @@ max_bytes = 256             # payload limit before sealing; default 1024, at mos
 per_second = 2              # per connection; a burst of twice that; default 5, at most 50
 ttl_ms = 30000              # how long receivers keep a message; default 30000, at most 600000
 ```
+
+**Latest kv collections** (`log = "latest"`) keep only each key's latest entry: last-known values, such as each
+member's position on a family map. A write to one carries one key of it and nothing else (puts and deletes of that
+key, no other ops), and devices and the server refuse one that doesn't (`invalid`), so the server can drop a change
+once a newer one for its key arrives and a device opening the space reads one change per key instead of every put.
+`ttl_ms` (at most ten years) bounds an entry's life: devices hide it `ttl_ms` after its write's stamp, or at its own
+`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. The
+server's side, dropping superseded and expired changes, comes in later parts of #263.
 
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
 type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
@@ -2278,4 +2293,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §7.7: the OpenBao (and Vault) transit backend for field keys, `[field_keys] store = "openbao"`, `TEISYNC_OPENBAO_TOKEN` | Several nodes without a shared volume; keys in the operator's key service (#171, part 5) |
 | 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
 | 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
+| 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

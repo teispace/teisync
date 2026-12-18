@@ -964,6 +964,59 @@ async fn the_server_refuses_ops_on_a_collection_that_does_not_sync() {
     );
 }
 
+/// [`SCHEMA`] plus a kv collection that keeps only each member's last-known position for a day (design §5).
+const LATEST: &str = r#"
+[collections.position]
+id = 5
+kind = "kv"
+log = "latest"
+ttl_ms = 86400000
+"#;
+
+/// A change that writes a kv collection keeping only its latest entries writes one key of it and nothing else
+/// (#263); one that does is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_checks_writes_to_a_latest_kv_collection() {
+    use teisync_merge::Op;
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let session = w.devs[0].session.clone().unwrap();
+    w.devs[0].store.write(space, |x| x.kv_put("position", b"ana", "27.7,85.3", None)).unwrap();
+    let good = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let push = |cs: teisync_merge::ChangeSet| w.server.push(&session, space, vec![Envelope::Plain(cs)]);
+    let outcome = |p: teisync_server_core::Pushed| {
+        let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+        results.into_iter().next().unwrap().1
+    };
+    let mut n = 0;
+    let mut variant = |f: &dyn Fn(&mut teisync_merge::ChangeSet)| {
+        n += 1;
+        let mut cs = good.clone();
+        cs.change_id = teisync_foundation::ChangeId::new_random();
+        cs.device_seq = teisync_foundation::DeviceSeq(n);
+        f(&mut cs);
+        cs
+    };
+    let refused = |o: PushOutcome| {
+        matches!(o, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, ref message }
+            if message.contains("one key per change"))
+    };
+    let two_keys = variant(&|cs| {
+        cs.ops.push(Op::KvPut { coll: CollectionId(5), key: b"bo".to_vec(), value: Value::I64(1), expires_at: None });
+    });
+    assert!(refused(outcome(push(two_keys).await.unwrap())));
+    let with_a_note = variant(&|cs| {
+        let rec = teisync_foundation::RecordId::new_v7(1);
+        cs.ops.push(Op::Create { coll: CollectionId(1), rec, fields: vec![] });
+    });
+    assert!(refused(outcome(push(with_a_note).await.unwrap())));
+    let one_key = variant(&|_| {});
+    assert!(matches!(outcome(push(one_key).await.unwrap()), PushOutcome::Accepted(_)));
+}
+
 /// Notes leave Trash a day after they are deleted (design §6.5).
 const RETAINED: &str = r#"
 version = 1

@@ -21,7 +21,8 @@ pub mod sqlite;
 pub mod visibility;
 
 pub use model::{
-    Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
+    Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
+    UploadMode,
 };
 pub use parse::SchemaError;
 pub use protect::{FieldClass, PrivacyManifest, ServerEncrypt};

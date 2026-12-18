@@ -73,9 +73,9 @@ impl Store {
         rows.map(|b| dec::<Record>(&b?).map(|r| Row::from_record(space, c, &r))).collect()
     }
 
-    /// A kv entry's value (absent when deleted or expired).
+    /// A kv entry's value (absent when deleted or expired, or older than its collection's `ttl_ms`).
     pub fn kv_get(&self, space: SpaceId, coll: &str, key: &[u8]) -> Result<Option<Value>, StoreError> {
-        let c = self.kv_coll(coll)?;
+        let (c, ttl) = self.kv_coll(coll)?;
         let b: Option<Vec<u8>> = self
             .conn
             .row(
@@ -85,12 +85,12 @@ impl Store {
             )
             .optional()?;
         let now = self.now_ms();
-        Ok(b.map(|b| dec::<KvEntry>(&b)).transpose()?.and_then(|e| e.read(now).cloned()))
+        Ok(b.map(|b| dec::<KvEntry>(&b)).transpose()?.and_then(|e| e.read_within(now, ttl).cloned()))
     }
 
     /// Every live entry of a kv collection, by key.
     pub fn kv_entries(&self, space: SpaceId, coll: &str) -> Result<BTreeMap<Vec<u8>, Value>, StoreError> {
-        let c = self.kv_coll(coll)?;
+        let (c, ttl) = self.kv_coll(coll)?;
         let now = self.now_ms();
         let mut st =
             self.conn.prepare_cached("SELECT key, entry FROM _ts_kv WHERE space = ?1 AND coll = ?2 ORDER BY key")?;
@@ -99,18 +99,19 @@ impl Store {
         let mut out = BTreeMap::new();
         for r in rows {
             let (k, e) = r?;
-            if let Some(v) = dec::<KvEntry>(&e)?.read(now) {
+            if let Some(v) = dec::<KvEntry>(&e)?.read_within(now, ttl) {
                 out.insert(k, v.clone());
             }
         }
         Ok(out)
     }
 
-    fn kv_coll(&self, name: &str) -> Result<u32, StoreError> {
+    /// A kv collection's id and how long its entries live after their write.
+    fn kv_coll(&self, name: &str) -> Result<(u32, Option<u64>), StoreError> {
         self.schema
             .collection(name)
             .filter(|c| c.kind == CollectionKind::Kv)
-            .map(|c| c.id.0)
+            .map(|c| (c.id.0, c.kv_ttl_ms()))
             .ok_or_else(|| StoreError::Unknown { what: "kv collection", name: name.into() })
     }
 
