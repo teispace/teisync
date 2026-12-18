@@ -589,8 +589,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   deletes.
 - **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
   device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
-- **Today** (`[retention]`): readable and server spaces under a schema without key-value collections. The server's
-  materialised records are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
+- **Today** (`[retention]`): readable and server spaces under a schema without series or `log = "history"` kv
+  collections. The server's materialised records, and the change each latest kv key keeps, are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
   changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
   floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
   from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
@@ -612,8 +612,7 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   Private spaces keep their whole log until the member-built sealed snapshot lands. Series chunks (§9b) and kv
   collections that keep their history (`log = "history"`: the log is their history) live only in the log, so a
   schema with either turns retention off; an app that wants a bounded log for a kv collection declares it
-  `log = "latest"` (without `ttl_ms`, an entry lives until replaced). The retention pass itself still skips any
-  schema with a kv collection until #299's last part.
+  `log = "latest"` (without `ttl_ms`, an entry lives until replaced).
 - **Trash expiry** (`retention_days` on a table collection, §5): in readable and server spaces, the same pass (any
   schema, and with `history_days = 0` too) expires the collection's records deleted more than that many days ago, by
   the stamp that deleted them (the deleting device's clock, as Trash counts on devices), at most
@@ -637,8 +636,10 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
   at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
   themselves, so the pass's interval only bounds how long the log holds it. Snapshot pages carry each key's change
-  (above), but the retention pass still turns log retention off for any schema with a kv collection until #299's
-  last part. Metric:
+  (above), so latest kv collections leave log retention on. A collection that was `log = "history"` and becomes
+  `log = "latest"` has no index for the changes written before the switch: once the window passes them, a key whose
+  last write predates the switch (and hasn't lapsed) is gone from bootstraps and exports. Until the server indexes
+  those changes at prune time, write such keys again after the switch, or keep `history_days = 0`. Metric:
   `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
@@ -2358,4 +2359,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
 | 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
 | 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
+| 2026-12-18 | §6.5: the retention pass drops logs under a schema whose kv collections are all `log = "latest"`; series and `log = "history"` kv collections still keep logs whole (a history kv collection's log is its history) | Spaces with latest kv collections (a ride group's last-known positions) keep a bounded log (#299, part 3) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

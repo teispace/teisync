@@ -183,7 +183,9 @@ listen = "0.0.0.0:9464"
 [retention]
 # How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the
 # space's records instead of the log, page by page, keeping and pushing what it wrote offline. Applies to readable
-# and server spaces under a schema without key-value collections; private spaces keep their whole log for now.
+# and server spaces under a schema without series collections or kv collections with log = "history" (a kv
+# collection with log = "latest" is fine: each key's change stays for the snapshot); private spaces keep their whole
+# log for now.
 # Run on every node; passes are idempotent. history_days = 0 keeps every log whole.
 # The same pass expires Trash: in readable and server spaces, a deleted record of a table collection with
 # retention_days = N in the schema leaves the records N days after its delete, and later writes to it are refused.
