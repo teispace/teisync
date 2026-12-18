@@ -211,6 +211,14 @@ async fn a_destroyed_key_is_deleted_marked_and_never_made_again() {
     assert_eq!(keys.open(&name(8, 1), &other.wrapped).await.unwrap(), other.secret);
     keys.create(&name(7, 2)).await.unwrap();
 
+    // A destroy that marked the key and stopped before deleting it: the key is gone already.
+    let half = keys.create(&name(5, 1)).await.unwrap();
+    let stem = format!("teisync-{}-2-{}-1", "01".repeat(16), "05".repeat(16));
+    bao.make(&format!("{stem}-destroyed"));
+    assert_eq!(keys.open(&name(5, 1), &half.wrapped).await, Err(CipherError::Destroyed));
+    keys.destroy(&name(5, 1)).await.unwrap();
+    assert!(!bao.names().contains(&stem));
+
     // Another server's encrypt made the key again just after it was deleted. It is another key: what the first one
     // wrapped stays shut.
     bao.make(live[0].replace(&"08".repeat(16), &"07".repeat(16)).as_str());

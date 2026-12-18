@@ -72,7 +72,9 @@ impl std::fmt::Debug for BaoToken {
 ///
 /// A snapshot of OpenBao's own storage holds the transit keys: how long those are kept bounds a destroy.
 ///
-/// The token needs this policy (for mount `transit` and prefix `teisync-`):
+/// The token needs this policy, written with this database's exact prefix (for mount `transit` and prefix
+/// `teisync-`). Databases sharing an engine take prefixes where neither starts with the other (`teisync-a-`,
+/// `teisync-b-`), so that one's token can't reach the other's keys:
 ///
 /// ```hcl
 /// path "transit/keys/teisync-*"    { capabilities = ["create", "read", "update", "delete"] }
@@ -85,9 +87,12 @@ pub struct OpenBao {
     config: OpenBaoConfig,
 }
 
-/// An engine's answer: its data, or the status of a refusal a caller can act on.
+/// A request body. Wiped when dropped: one carries a field key.
+type Body = Zeroizing<Vec<u8>>;
+
+/// An engine's answer: its bytes (wiped when dropped), or the status of a refusal a caller can act on.
 enum Answer {
-    Ok(Json),
+    Ok(Zeroizing<Vec<u8>>),
     /// 400 or 404: no such key, or input it doesn't take.
     No(StatusCode),
 }
@@ -138,7 +143,7 @@ impl OpenBao {
         }
     }
 
-    async fn call(&self, method: Method, path: &str, body: Option<&Json>) -> Result<Answer, CipherError> {
+    async fn call(&self, method: Method, path: &str, body: Option<Body>) -> Result<Answer, CipherError> {
         let url = format!("{}/v1/{}/{path}", self.config.address, self.config.mount);
         let mut token = reqwest::header::HeaderValue::from_str(&self.token().await?)
             .map_err(|_| CipherError::Refused("the OpenBao token isn't a header value".into()))?;
@@ -148,7 +153,7 @@ impl OpenBao {
             request = request.header("x-vault-namespace", ns);
         }
         if let Some(body) = body {
-            request = request.json(body);
+            request = request.header("content-type", "application/json").body(body.to_vec());
         }
         // The URL names a tenant and a person: keep it out of errors.
         let down = |e: reqwest::Error| CipherError::Unavailable(format!("OpenBao: {}", e.without_url()));
@@ -169,18 +174,15 @@ impl OpenBao {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.is_empty() {
-            return Ok(Answer::Ok(Json::Null));
-        }
-        let parsed: Envelope = serde_json::from_slice(&bytes)
-            .map_err(|_| CipherError::Unavailable("OpenBao sent an answer that isn't its JSON".into()))?;
-        Ok(Answer::Ok(parsed.data))
+        Ok(Answer::Ok(bytes))
     }
 
-    /// A call that has to work.
+    /// A call that has to work; its answer's data, which holds no key.
     async fn must(&self, method: Method, path: &str, body: &Json) -> Result<Json, CipherError> {
+        let body = Zeroizing::new(serde_json::to_vec(body).map_err(|_| CipherError::Refused("a request".into()))?);
         match self.call(method, path, Some(body)).await? {
-            Answer::Ok(data) => Ok(data),
+            Answer::Ok(bytes) if bytes.is_empty() => Ok(Json::Null),
+            Answer::Ok(bytes) => serde_json::from_slice::<Envelope>(&bytes).map(|e| e.data).map_err(|_| not_json()),
             Answer::No(status) => Err(CipherError::Refused(format!("OpenBao answered {status}"))),
         }
     }
@@ -202,9 +204,9 @@ impl OpenBao {
         if !self.exists(key).await? {
             return Ok(());
         }
-        let allow = json!({ "deletion_allowed": true });
+        let allow = Zeroizing::new(br#"{"deletion_allowed":true}"#.to_vec());
         // Either may find that another server was faster; the look afterwards decides.
-        self.call(Method::POST, &format!("keys/{key}/config"), Some(&allow)).await?;
+        self.call(Method::POST, &format!("keys/{key}/config"), Some(allow)).await?;
         self.call(Method::DELETE, &format!("keys/{key}"), None).await?;
         if self.exists(key).await? {
             return Err(CipherError::Unavailable("OpenBao still has the key".into()));
@@ -221,8 +223,14 @@ impl OpenBao {
         self.make(&key).await?;
         let secret = Secret32::random().map_err(|_| CipherError::Unavailable("no randomness".into()))?;
         let plain = Zeroizing::new(STANDARD.encode(secret.expose()));
-        let body = json!({ "plaintext": plain.as_str(), "associated_data": STANDARD.encode(name.to_bytes()) });
-        let data = self.must(Method::POST, &format!("encrypt/{key}"), &body).await?;
+        let aad = STANDARD.encode(name.to_bytes());
+        // By hand, into a buffer that is wiped: base64 needs no escaping.
+        let body = Zeroizing::new(format!(r#"{{"plaintext":"{}","associated_data":"{aad}"}}"#, plain.as_str()));
+        let data =
+            match self.call(Method::POST, &format!("encrypt/{key}"), Some(body.as_bytes().to_vec().into())).await? {
+                Answer::Ok(bytes) => serde_json::from_slice::<Envelope>(&bytes).map_err(|_| not_json())?.data,
+                Answer::No(status) => return Err(CipherError::Refused(format!("OpenBao answered {status}"))),
+            };
         let wrapped = data["ciphertext"]
             .as_str()
             .ok_or_else(|| CipherError::Unavailable("OpenBao sent no ciphertext".into()))?
@@ -238,13 +246,19 @@ impl OpenBao {
 
     async fn open_key(&self, name: &FieldKeyName, wrapped: &[u8]) -> Result<Secret32, CipherError> {
         let (key, mark) = self.names(name);
+        // A destroy that stopped before deleting the key has left its mark: the key is gone.
+        if self.exists(&mark).await? {
+            return Err(CipherError::Destroyed);
+        }
         let ciphertext =
             std::str::from_utf8(wrapped).map_err(|_| CipherError::Refused("not an OpenBao ciphertext".into()))?;
         let body = json!({ "ciphertext": ciphertext, "associated_data": STANDARD.encode(name.to_bytes()) });
-        match self.call(Method::POST, &format!("decrypt/{key}"), Some(&body)).await? {
-            Answer::Ok(data) => {
+        let body = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| CipherError::Refused("a request".into()))?);
+        match self.call(Method::POST, &format!("decrypt/{key}"), Some(body)).await? {
+            Answer::Ok(answer) => {
                 let bad = || CipherError::Unavailable("OpenBao sent no key".into());
-                let plain = data["plaintext"].as_str().ok_or_else(bad)?;
+                // Borrowed from the answer, which is wiped, rather than copied into a value that isn't.
+                let plain = serde_json::from_slice::<Opened<'_>>(&answer).map_err(|_| bad())?.data.plaintext;
                 let bytes = Zeroizing::new(STANDARD.decode(plain).map_err(|_| bad())?);
                 <[u8; 32]>::try_from(bytes.as_slice()).map(Secret32::from_bytes).map_err(|_| bad())
             }
@@ -262,6 +276,22 @@ impl OpenBao {
         self.make(&mark).await?;
         self.delete(&key).await
     }
+}
+
+fn not_json() -> CipherError {
+    CipherError::Unavailable("OpenBao sent an answer that isn't its JSON".into())
+}
+
+/// A decrypt answer, read in place.
+#[derive(Deserialize)]
+struct Opened<'a> {
+    #[serde(borrow)]
+    data: OpenedData<'a>,
+}
+
+#[derive(Deserialize)]
+struct OpenedData<'a> {
+    plaintext: &'a str,
 }
 
 /// The part of an answer that is read.

@@ -260,8 +260,9 @@ destroying one reaches every database backup. Keep it that way:
   starting the nodes: the copy brings back keys destroyed since it was made, and this destroys every key the database
   marks destroyed (it prints how many; running it again is fine). Restoring only the database needs nothing. When both
   are restored, use the newest database you have for this: an older one doesn't know of later erasures.
-- **OpenBao** (`store = "openbao"`): give the token this policy (for mount `transit` and prefix `teisync-`), and keep
-  OpenBao's snapshots only as long as a destroyed key may linger:
+- **OpenBao** (`store = "openbao"`): give the token this policy, with this database's own prefix (here mount `transit`
+  and prefix `teisync-`; databases sharing an engine take prefixes where neither starts with the other, such as
+  `teisync-a-` and `teisync-b-`), and keep OpenBao's snapshots only as long as a destroyed key may linger:
 
   ```hcl
   path "transit/keys/teisync-*"    { capabilities = ["create", "read", "update", "delete"] }
@@ -270,6 +271,8 @@ destroying one reaches every database backup. Keep it that way:
   ```
 
   Every field key is a transit key of its own; a destroyed one leaves an empty `<name>-destroyed` key as its mark.
+  **After restoring OpenBao from a snapshot**, run `teisync-server destroy-field-keys teisync.toml` before starting
+  the nodes, as for a key directory: the snapshot brings back keys destroyed since, without their marks.
 - **A new key directory** is set up only by a server whose database has no field keys yet. Any other start refuses a
   directory without its mark: an empty directory there is a volume that isn't mounted.
 - **Turning `server_encrypt` on** takes two rollouts: first `[field_keys]` on every node, then the schema. A node

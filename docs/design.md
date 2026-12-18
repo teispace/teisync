@@ -1132,7 +1132,8 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
   | `KeyDir` (local) | a file per key in a directory, sealed under a master key the operator holds (`HKDF(master, "teisync/v1/field/wrap")`, the key's name as associated data) | leaves a mark, then deletes the file; the mark stays, so the key is never made again |
   | `OpenBao` (`store = "openbao"`) | the sync database keeps the key wrapped by a transit key of its own (`aes256-gcm96`, the key's name as associated data), which never leaves OpenBao or Vault | makes an empty `<name>-destroyed` transit key as the mark, then deletes the transit key |
 
-- **What bounds a destroy:** a backup of the key directory holds keys. Back it up apart from the database, and keep
+- **What bounds a destroy:** a backup of the key directory (or a snapshot of OpenBao) holds keys; after restoring
+  one, `teisync-server destroy-field-keys` destroys again what the database marks destroyed. Back it up apart from the database, and keep
   those copies only as long as a destroyed key may linger. Losing the directory loses every encrypted field.
 - A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
   directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
