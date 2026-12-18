@@ -248,7 +248,8 @@ async fn a_lifted_restriction_brings_older_records_to_devices_that_read_the_log_
     b.start();
     assert!(eventually(|| held(&b, space, "order") == [order].into()).await, "{:?}", held(&b, space, "order"));
     assert!(eventually(|| ledger(&b) == Some(Value::I64(3))).await, "{:?}", ledger(&b));
+    // The pages come one a request: the last one settles it.
+    assert!(eventually(|| b.read(Store::due_snapshots).unwrap().is_empty()).await, "the snapshot settled it");
     assert_eq!(held(&b, space, "note"), [note].into());
     assert_eq!(lang(&b), Some(Value::from("ne")), "the snapshot leaves what only the log carries");
-    assert!(b.read(Store::due_snapshots).unwrap().is_empty(), "the snapshot settled it");
 }
