@@ -22,11 +22,11 @@ use teisync_foundation::{
 
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
-    Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState,
-    NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey,
-    RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
-    SyncStore,
+    Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, KvKey, KvLatest, Limit, LinkStep,
+    Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState,
+    ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StoreError, StoredFieldKey, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -58,6 +58,7 @@ fn change(device: DeviceId, n: u64, body: Vec<u8>) -> NewChange {
         hlc: Hlc::new(NOW_MS as u64, n as u16),
         body,
         series: None,
+        kv: None,
     }
 }
 
@@ -92,6 +93,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     dropped_and_failed_writes_roll_back(&*store).await;
     changes_after_pages(&*store).await;
     series_index_and_delete(&*store).await;
+    kv_latest_keeps_the_newest_change(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
@@ -112,6 +114,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     notify_jobs_lease_once(store.clone()).await;
     scheduled_notify_fires_once(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
+    notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -412,6 +415,93 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap(), []);
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(w.series_deleted(&[track]).await.unwrap(), []);
+}
+
+/// The seqs of the changes `s` keeps, from its floor.
+async fn log_seqs<S: SyncStore>(store: &S, t: TenantId, s: SpaceId) -> Vec<u64> {
+    let after = Seq(store.space_head(t, s).await.unwrap().floor.0.saturating_sub(1));
+    let p = store.changes_after(t, s, after, Limit::rows(100)).await.unwrap();
+    p.changes.iter().map(|c| c.seq.0).collect()
+}
+
+/// kv collections that keep only their latest entries (design §5): a key keeps the change with the highest stamp and
+/// the others leave the log and the byte count, whatever order they arrive in; a lapsed key's change goes at expiry;
+/// the change at the head always stays, so a device behind always finds the head in the log, and a late one kept
+/// there goes once a change follows; other keys, collections and spaces are left alone.
+pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (a, b) = (DeviceId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
+    let key = |coll: u32, k: u8| KvKey { coll: CollectionId(coll), key: [k; 16] };
+    // A put of `k` stamped at `ms`, lapsing a second later, `size` bytes.
+    let put = |d: DeviceId, n: u64, ms: u64, k: KvKey, size: usize| NewChange {
+        hlc: Hlc::new(ms, 0),
+        kv: Some(KvLatest { key: k, lapses_ms: Some(ms + 1_000) }),
+        ..change(d, n, vec![n as u8; size])
+    };
+    let bytes = |info: Option<SpaceInfo>| info.unwrap().bytes;
+
+    // 1: k1; 2: a plain change; 3: k2; 4: k1 again, newer: 1 goes.
+    let first = put(a, 1, 100, key(5, 1), 10);
+    commit(store, t, s, accepts(&[first.clone(), change(a, 2, vec![0; 7]), put(a, 3, 100, key(5, 2), 10)]))
+        .await
+        .unwrap();
+    commit(store, t, s, accepts(&[put(a, 4, 200, key(5, 1), 11)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 10 + 11);
+    // 5: k1 from a device that was offline, stamped before 4: it loses at once. 6: a plain change.
+    commit(store, t, s, accepts(&[put(b, 1, 150, key(5, 1), 12), change(b, 2, vec![0; 1])])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4, 6]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 10 + 11 + 1);
+    // 7: another late one, at the head: it stays (devices merge it away) until a later change follows.
+    commit(store, t, s, accepts(&[put(b, 3, 160, key(5, 1), 13)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4, 6, 7]);
+    // 8 and 9 in one commit write k2: 9 (same time, a device that sorts higher) wins, and 3 and 8 go, and 7 with
+    // them. 10: the same key digest in another collection stays.
+    let batch = accepts(&[put(a, 5, 300, key(5, 2), 3), put(b, 4, 300, key(5, 2), 4), put(a, 6, 50, key(6, 2), 5)]);
+    let out = commit(store, t, s, batch).await.unwrap();
+    assert_eq!(out.head, Seq(10));
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 9, 10]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 11 + 1 + 4 + 5);
+    // A retry of a dropped change still gets its answer from the dedupe record.
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.known_changes(&[first.change_id]).await.unwrap().len(), 1);
+    drop(w);
+
+    // Expiry: 10 lapsed at 1 050, 4 at 1 200, 9 at 1 300. 10 is the head and stays until a change follows it.
+    assert_eq!(store.kv_expire(t, s, 1_000, 10).await.unwrap(), 0);
+    assert_eq!(store.kv_expire(t, s, 1_100, 10).await.unwrap(), 0);
+    commit(store, t, s, accepts(&[change(a, 7, vec![0; 2])])).await.unwrap();
+    // The limit holds, the soonest first.
+    assert_eq!(store.kv_expire(t, s, 1_250, 1).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 9, 11]);
+    assert_eq!(store.kv_expire(t, s, 1_250, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 9, 11]);
+    // 12: k3, lapsing at 1 400, at the head: 9 goes, 12 stays.
+    commit(store, t, s, accepts(&[put(a, 8, 400, key(5, 3), 2)])).await.unwrap();
+    assert_eq!(store.kv_expire(t, s, 1_500, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12]);
+    // 13: a late k3 at the head stays; 14, a plain change, leaves it; expiry drops it now that it isn't the head.
+    commit(store, t, s, accepts(&[put(b, 5, 390, key(5, 3), 3)])).await.unwrap();
+    commit(store, t, s, accepts(&[change(b, 6, vec![0; 1])])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12, 13, 14]);
+    assert_eq!(store.kv_expire(t, s, 1_300, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12, 14]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 1 + 2 + 2 + 1);
+    assert!(matches!(store.kv_expire(TenantId::new_random(), s, 1_500, 10).await, Err(StoreError::SpaceNotFound)));
+    // 15: k1 again, after its change lapsed, with no TTL: it never lapses, and 12 goes.
+    let never = NewChange { kv: Some(KvLatest { key: key(5, 1), lapses_ms: None }), ..put(a, 9, 120, key(5, 1), 6) };
+    commit(store, t, s, accepts(&[never])).await.unwrap();
+    assert_eq!(store.kv_expire(t, s, u64::MAX >> 2, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 14, 15]);
+
+    // Pruning and deleting the space forget the index: a later write of the key is kept as new.
+    store.prune(t, s, Seq(16)).await.unwrap();
+    commit(store, t, s, accepts(&[put(a, 10, 10, key(5, 1), 2)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![16]);
+    store.space_delete(t, s, vec![]).await.unwrap();
+    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    commit(store, t, s, accepts(&[put(a, 1, 10, key(5, 1), 2)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![1]);
 }
 
 /// Pruning drops old changes, raises the floor, sends old cursors to bootstrap, and still refuses old retries.
@@ -869,6 +959,40 @@ pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
     assert_eq!(again.len(), 1);
     assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
     assert!(store.notify_finish(first).await.unwrap());
+}
+
+/// The notify backlog counts queued notifications and armed timers across tenants, with the oldest queued and the
+/// earliest due; finished and cancelled ones leave it. Other cases leave rows behind, so this one counts from what
+/// was there and stamps its own rows earlier than any other case does.
+pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let before = store.notify_stats().await.unwrap();
+    let job = store.notify_enqueue(t, vec![1], 7).await.unwrap();
+    let timer = ScheduledNotify {
+        tenant: t,
+        account: a,
+        name: "stats".into(),
+        space: s,
+        due_ms: 9,
+        silence_ms: 0,
+        generation: 0,
+        created_ms: 5,
+        payload: vec![2],
+    };
+    assert!(store.scheduled_put(&timer, 16).await.unwrap());
+    let during = store.notify_stats().await.unwrap();
+    assert_eq!(
+        (during.jobs, during.oldest_job_ms, during.next_job_ms),
+        (before.jobs + 1, Some(7), Some(7)),
+        "{during:?}"
+    );
+    assert_eq!((during.timers, during.next_timer_ms), (before.timers + 1, Some(9)), "{during:?}");
+    assert!(store.notify_finish(job).await.unwrap());
+    assert!(store.scheduled_cancel(t, a, "stats").await.unwrap());
+    assert_eq!(store.notify_stats().await.unwrap(), before);
 }
 
 /// Scheduled notifications: armed per account under a cap, re-armed and extended with a new generation, leased

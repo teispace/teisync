@@ -13,7 +13,7 @@ use teisync_crypto::CryptoError;
 use teisync_crypto::franking::Franking;
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
 use teisync_crypto::sealed::{SealInput, SealedChange};
-use teisync_foundation::{ChangeId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceGrant, SpaceId, Value};
+use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceGrant, SpaceId, Value};
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
@@ -76,6 +76,16 @@ impl Envelope {
         match self {
             Self::Plain(c) => Ok(c.series_index()),
             Self::Sealed(s) => teisync_proto::series_from_ext(&s.header.ext),
+        }
+    }
+
+    /// The key the change writes in a kv collection that keeps only its latest entries, as the server indexes it
+    /// (design §5, §7.2): the collection and the key blinded with the epoch's blind subkey, from the header's ext
+    /// slot of a sealed change. `None` for plain changes (the server reads their ops) and when the header names none.
+    pub fn kv_index(&self) -> Result<Option<(CollectionId, [u8; 16])>, ProtoError> {
+        match self {
+            Self::Plain(_) => Ok(None),
+            Self::Sealed(s) => teisync_proto::kv_from_ext(&s.header.ext),
         }
     }
 
@@ -274,7 +284,8 @@ impl Keyring for MemoryKeyring {
 
 /// The envelope a change set travels in: sealed with the space's current epoch key when the space is private.
 ///
-/// The header's blinded collection is the first op's; its ext slot carries the change's series index. The per-device hash chain (`prev_hash`) is not linked yet:
+/// The header's blinded collection is the first op's; its ext slot carries the change's series index, and the
+/// blinded key it writes in a kv collection that keeps only its latest entries. The per-device hash chain (`prev_hash`) is not linked yet:
 /// a retry re-seals with a fresh nonce, so the chain needs the sealed form kept in the outbox first.
 pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelope, SealError> {
     if !keys.is_private(cs.space_id) {
@@ -297,6 +308,13 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
             .map(|b| (teisync_proto::EXT_SERIES, b))
             .into_iter()
             .chain(franking_of(&cs, schema).map(|f| (teisync_proto::EXT_FRANKING, f.to_bytes().to_vec())))
+            // The server keeps one change per key of a kv collection that keeps only its latest entries (§5), by
+            // the key blinded for this epoch.
+            .chain(
+                cs.kv_key()
+                    .filter(|(coll, _)| schema.by_id(*coll).is_some_and(teisync_schema::Collection::latest))
+                    .map(|(coll, k)| (teisync_proto::EXT_KV, teisync_proto::kv_ext(coll, key.blind_kv(coll.0, k)))),
+            )
             .collect(),
         body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
     };
@@ -338,6 +356,12 @@ pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring, write_roles: &[u
     // The server acts on the series index in the clear: it must say what the body does.
     if teisync_proto::series_from_ext(&h.ext)? != cs.series_index() {
         return Err(SealError::Mismatch("the sealed body disagrees with its series index"));
+    }
+    // The server drops the changes a newer one for the same blinded key supersedes: the body must write that key.
+    if let Some((coll, blinded)) = teisync_proto::kv_from_ext(&h.ext)?
+        && cs.kv_key().is_none_or(|(c, k)| c != coll || key.blind_kv(c.0, k) != blinded)
+    {
+        return Err(SealError::Mismatch("the sealed body disagrees with its kv index"));
     }
     // The server tags the franking in the clear: the body must write that commitment to that record.
     if let Some(b) = h.ext.get(&teisync_proto::EXT_FRANKING) {

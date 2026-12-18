@@ -178,6 +178,10 @@ impl Pusher for Apns {
             outcome
         })
     }
+
+    fn sender(&self, _: &str) -> &'static str {
+        "apns"
+    }
 }
 
 #[cfg(test)]

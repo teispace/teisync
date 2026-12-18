@@ -964,6 +964,149 @@ async fn the_server_refuses_ops_on_a_collection_that_does_not_sync() {
     );
 }
 
+/// [`SCHEMA`] plus a kv collection that keeps only each member's last-known position for a day (design §5).
+const LATEST: &str = r#"
+[collections.position]
+id = 5
+kind = "kv"
+log = "latest"
+ttl_ms = 86400000
+"#;
+
+/// A change that writes a kv collection keeping only its latest entries writes one key of it and nothing else
+/// (#263); one that does is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_checks_writes_to_a_latest_kv_collection() {
+    use teisync_merge::Op;
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let session = w.devs[0].session.clone().unwrap();
+    w.devs[0].store.write(space, |x| x.kv_put("position", b"ana", "27.7,85.3", None)).unwrap();
+    let good = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let push = |cs: teisync_merge::ChangeSet| w.server.push(&session, space, vec![Envelope::Plain(cs)]);
+    let outcome = |p: teisync_server_core::Pushed| {
+        let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+        results.into_iter().next().unwrap().1
+    };
+    let mut n = 0;
+    let mut variant = |f: &dyn Fn(&mut teisync_merge::ChangeSet)| {
+        n += 1;
+        let mut cs = good.clone();
+        cs.change_id = teisync_foundation::ChangeId::new_random();
+        cs.device_seq = teisync_foundation::DeviceSeq(n);
+        f(&mut cs);
+        cs
+    };
+    let refused = |o: PushOutcome| {
+        matches!(o, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, ref message }
+            if message.contains("one key per change"))
+    };
+    let two_keys = variant(&|cs| {
+        cs.ops.push(Op::KvPut { coll: CollectionId(5), key: b"bo".to_vec(), value: Value::I64(1), expires_at: None });
+    });
+    assert!(refused(outcome(push(two_keys).await.unwrap())));
+    let with_a_note = variant(&|cs| {
+        let rec = teisync_foundation::RecordId::new_v7(1);
+        cs.ops.push(Op::Create { coll: CollectionId(1), rec, fields: vec![] });
+    });
+    assert!(refused(outcome(push(with_a_note).await.unwrap())));
+    let one_key = variant(&|_| {});
+    assert!(matches!(outcome(push(one_key).await.unwrap()), PushOutcome::Accepted(_)));
+}
+
+/// The server keeps one change per key of a latest kv collection (#263): a device that opens the space later reads
+/// each key's latest value from one change, and the change leaves the log once its `ttl_ms` has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_latest_kv_collection_keeps_one_change_per_key() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account, account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    for at in ["27.70,85.30", "27.71,85.31", "27.72,85.32"] {
+        w.devs[0].store.write(space, |x| x.kv_put("position", b"ana", at, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    w.devs[1].store.write(space, |x| x.kv_put("position", b"bo", "27.60,85.20", None)).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("27.72,85.32")));
+    // Device 1 goes offline before the note.
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, 10_000, Event::Disconnected).unwrap();
+    d.session = None;
+    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.stored_bodies(space).await.len(), 3, "one change per key, and the note");
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    let sizes: u64 = w.stored_bodies(space).await.iter().map(|b| b.len() as u64).sum();
+    assert_eq!(info.bytes, sizes, "dropped changes leave the space's byte count");
+
+    // A device that opens the space now reads the latest of each key.
+    w.act(2, Event::Start).await;
+    let d = &w.devs[2].store;
+    assert_eq!(d.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("27.72,85.32")));
+    assert_eq!(d.kv_get(space, "position", b"bo").unwrap(), Some(Value::from("27.60,85.20")));
+
+    // A day on, the entries lapse: devices hide them and the server drops their changes.
+    w.clock.store(10_000 + 86_400_000, Ordering::Relaxed);
+    assert_eq!(w.devs[2].store.kv_get(space, "position", b"ana").unwrap(), None);
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 2);
+    assert_eq!(w.stored_bodies(space).await.len(), 1, "the note stays");
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 0);
+
+    // Device 1 comes back past the dropped changes and catches up to the head.
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    let d = &w.devs[1].store;
+    assert!(d.get(space, "note", note).unwrap().is_some());
+    assert_eq!(d.applied_seq(space).unwrap(), w.server.store().space_head(w.tenant, space).await.unwrap().seq);
+    assert_eq!(d.kv_get(space, "position", b"bo").unwrap(), None);
+}
+
+/// In a private space the server keeps one sealed change per key too (#263), by the key blinded in the header: it
+/// never sees the key or the value, and a device opening the space reads each key's latest value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_latest_kv_collection_keeps_one_sealed_change_per_key() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account, account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true, true]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    for at in ["SECRET-70", "SECRET-71", "SECRET-72"] {
+        w.devs[0].store.write(space, |x| x.kv_put("position", b"ana-key", at, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    w.devs[1].store.write(space, |x| x.kv_put("position", b"bo-key", "SECRET-60", None)).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    let bodies = w.stored_bodies(space).await;
+    assert_eq!(bodies.len(), 3, "one sealed change per key, and the note");
+    for b in &bodies {
+        assert!(!contains(b, "SECRET") && !contains(b, "ana-key") && !contains(b, "bo-key"));
+    }
+
+    w.act(2, Event::Start).await;
+    let d = &w.devs[2].store;
+    assert_eq!(d.kv_get(space, "position", b"ana-key").unwrap(), Some(Value::from("SECRET-72")));
+    assert_eq!(d.kv_get(space, "position", b"bo-key").unwrap(), Some(Value::from("SECRET-60")));
+    assert_eq!(d.quarantined().unwrap(), vec![]);
+
+    // The entries lapse a day on, there too.
+    w.clock.store(10_000 + 86_400_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 2);
+    assert_eq!(w.stored_bodies(space).await.len(), 1);
+}
+
 /// Notes leave Trash a day after they are deleted (design §6.5).
 const RETAINED: &str = r#"
 version = 1

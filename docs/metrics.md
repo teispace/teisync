@@ -4,8 +4,8 @@ The server serves Prometheus metrics (OpenMetrics text) at `/metrics` on its met
 or `TEISYNC_METRICS_LISTEN`), apart from the public API. The same listener answers `/healthz` (the process is up) and
 `/readyz` (storage answers; drained during shutdown).
 
-Labels are small fixed sets (operations, outcomes, error kinds, route templates, table names, the event feed names
-the operator chose), never ids or values, so the number of series doesn't grow with users or data, and no private
+Labels are small fixed sets (operations, outcomes, error kinds, route templates, table names, push senders and
+notification classes, the event feed names the operator chose), never ids or values, so the number of series doesn't grow with users or data, and no private
 value can reach a metric. What logs and traces may carry is listed by field class in the
 [security model](security-model.md#69-logs-metrics-and-traces-193).
 
@@ -90,6 +90,35 @@ the sizes SQLite serves. Every node samples the same database: take the `max` ac
 | `events_dropped_total` | counter | `feed` | Events a full feed missed |
 | `event_delivery_seconds` | histogram | `feed` | Webhook delivery latency |
 
+### Push notifications
+
+| Metric | Type | Labels | What |
+|---|---|---|---|
+| `notify_queued_total` | counter | `source` (`member`, `backend`, `scheduled`), `class` | Notifications queued for the notify worker |
+| `notify_pushes_total` | counter | `sender`, `class`, `outcome` | Push attempts: one notification to one target |
+| `notify_send_seconds` | histogram | `sender` | How long one send took (0.5 ms to 16 s) |
+| `notify_delivery_seconds` | histogram | `class` | From queued to taken by the platform, retries included (50 ms to 1.8 h) |
+| `notify_given_up_total` | counter | `sender`, `class` | Pushes still failing at a notification's last attempt (`[notify] max_attempts`) |
+| `notify_throttled_total` | counter | | Background pushes held back: a device is woken at most once every 15 minutes |
+| `notify_jobs_pending` | gauge | | Notifications waiting: queued, in flight or due for a retry, as last sampled |
+| `notify_oldest_pending_seconds` | gauge | | Age of the oldest of them, as last sampled; it grows while a push is retried |
+| `notify_jobs_overdue_seconds` | gauge | | How far past its due time (queued, or its retry's backoff over) the earliest of them is, as last sampled (0 when none is late): a healthy worker keeps it near 0 |
+| `notify_scheduled_armed` | gauge | | Scheduled notifications armed (dead-man and check-in timers), as last sampled |
+| `notify_scheduled_overdue_seconds` | gauge | | How far past its due time the earliest timer is, as last sampled (0 when none is late) |
+| `notify_scheduled_fired_total` | counter | `result` | Timers the timer loop handled |
+
+`sender` is who sent the push: `apns`, `fcm`, `relay` (the app's backend), or `none` when nothing is configured for
+the target's platform (such pushes fail at once). `class` is the notification's class: `critical`,
+`time_sensitive`, `normal` or `background`. `outcome` is `sent` (the platform took it), `retry` (it will be tried
+again: 429, 5xx, a timeout, a refused provider token), `failed` (it never will be, as it is) or `gone` (the platform
+says the target no longer exists, and it is forgotten). `result` is `sent` (the notification was queued),
+`dropped` (its account is no longer an active member, or nobody is left to reach), `moved` (extended, re-armed or
+cancelled since the loop leased it) or `error` (a storage error: it fires when its lease ends, 30 s later).
+
+The gauges are sampled every 15 s while the metrics listener and `[notify]` are on. Every node samples the same
+database: take the `max` across nodes. Labels never carry push tokens, ids, payloads or what a platform answered
+(see [§6.9](security-model.md#69-logs-metrics-and-traces-193)).
+
 ### Bus
 
 | Metric | Type | Labels | What |
@@ -108,6 +137,11 @@ sum(teisync_connections_open)
 sum(rate(teisync_requests_total{outcome="error"}[5m])) / sum(rate(teisync_requests_total[5m]))
 # Storage p95, by operation
 histogram_quantile(0.95, sum by (le, op) (rate(teisync_storage_seconds_bucket[5m])))
+# Share of push attempts that failed or will be retried, by sender
+sum by (sender) (rate(teisync_notify_pushes_total{outcome=~"failed|retry"}[15m]))
+  / sum by (sender) (rate(teisync_notify_pushes_total[15m]))
+# Notification delivery p95 (queued to taken by the platform), by class
+histogram_quantile(0.95, sum by (le, class) (rate(teisync_notify_delivery_seconds_bucket[5m])))
 # Database growth per day, and the change log's share of the database
 deriv(max(teisync_storage_database_bytes)[1d:5m]) * 86400
 max(teisync_storage_table_bytes{table="changes"}) / max(teisync_storage_database_bytes)

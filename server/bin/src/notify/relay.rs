@@ -59,4 +59,8 @@ impl Pusher for Relay {
             }
         })
     }
+
+    fn sender(&self, _: &str) -> &'static str {
+        "relay"
+    }
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use teisync_foundation::ErrorKind;
-use teisync_telemetry::FeedBacklog;
+use teisync_telemetry::{FeedBacklog, NotifyBacklog};
 
 /// The metric families the server exports, from the `# TYPE` lines of its OpenMetrics output. A labelled family
 /// shows up only once it has a value, so one of each is recorded first.
@@ -16,6 +16,7 @@ fn families() -> BTreeSet<String> {
     let t = Duration::from_millis(3);
     m.snapshot_page(1);
     m.retention_pass(1, 1, false, t);
+    m.retention_kv_expired(1);
     m.connection_opened();
     m.connection_closed("test");
     m.frame("in", 1);
@@ -37,6 +38,13 @@ fn families() -> BTreeSet<String> {
     m.events_dead_lettered("test", 1);
     m.events_dropped("test", 1);
     m.storage_size(&teisync_storage::storage_size(1, [("changes".to_owned(), 1, 1)]));
+    m.notify_queued("test", "test");
+    m.notify_push("test", "test", "test", t);
+    m.notify_delivered("test", t);
+    m.notify_given_up("test", "test", 1);
+    m.notify_throttled(1);
+    m.notify_scheduled_fired("test");
+    m.notify_backlog(NotifyBacklog::default());
     m.encode()
         .lines()
         .filter_map(|l| l.strip_prefix("# TYPE "))
