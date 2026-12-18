@@ -822,6 +822,15 @@ public enum Method
   METHOD_WATCHERS(223),
   /**
    * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  METHOD_ASK_TO_JOIN(232),
+  /**
+   * <pre>
    * 83 to 86: account key rotation (#151).
    * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
    * OpenRequest.account_root and api_url.
@@ -1735,6 +1744,15 @@ public enum Method
   public static final int METHOD_WATCHERS_VALUE = 223;
   /**
    * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
+  /**
+   * <pre>
    * 83 to 86: account key rotation (#151).
    * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
    * OpenRequest.account_root and api_url.
@@ -1960,6 +1978,7 @@ public enum Method
       case 221: return METHOD_WATCH;
       case 222: return METHOD_UNWATCH;
       case 223: return METHOD_WATCHERS;
+      case 232: return METHOD_ASK_TO_JOIN;
       case 87: return METHOD_SAVE_RECOVERY_CONTACTS;
       case 88: return METHOD_RECOVERY_CONTACTS;
       case 89: return METHOD_DELETE_RECOVERY_CONTACTS;

@@ -11,6 +11,7 @@ mod config;
 mod events;
 mod export;
 mod export_zip;
+mod member_expiry;
 mod notify;
 #[cfg(feature = "otel")]
 mod otel;
@@ -32,8 +33,8 @@ use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
     Files, Gateway, IdleListener, SessionApi, TlsListener, contacts_router, devices_router, ephemeral_router,
-    files_router, keys_router, links_router, observe, ops_router, push_router, records_router, request_timeout,
-    sessions_router, shares_router,
+    files_router, keys_router, links_router, members_router, observe, ops_router, push_router, records_router,
+    request_timeout, sessions_router, shares_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -308,6 +309,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let gw = Arc::new(
         Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),
     );
+    member_expiry::start(gw.clone());
     let mut app = sync_routes(&gw);
     if let Some(sessions) = sessions {
         info!(issuer = sessions.issuer(), "sessions on");
@@ -418,6 +420,7 @@ fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Ga
         .merge(shares_router(gw.clone()))
         .merge(records_router(gw.clone()))
         .merge(contacts_router(gw.clone()))
+        .merge(members_router(gw.clone()))
 }
 
 /// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers

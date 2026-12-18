@@ -193,6 +193,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
     }
 
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        timed("expired_members", self.0.expired_members(now_ms, limit)).await
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        timed("member_expiries", self.0.member_expiries(t, s)).await
+    }
+
     async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         timed("own_membership", self.0.own_membership(t, s, a)).await
     }

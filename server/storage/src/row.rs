@@ -105,12 +105,14 @@ pub fn member_at<B>(r: &impl Columns<B>, at: usize) -> Result<Member, StoreError
 }
 
 /// A space's members with the ones it inherits: `own` rows, and the `parent`'s active members. An account's own active
-/// row wins (it may give another role); a row that isn't active doesn't keep out a member of the parent.
+/// row wins (it may give another role); a row that isn't active doesn't keep out a member of the parent, unless it is a
+/// ban.
 pub fn with_inherited(own: Vec<Member>, parent: Vec<Member>) -> Vec<Member> {
     let mut all: BTreeMap<AccountId, Member> = own.into_iter().map(|m| (m.account, m)).collect();
     for p in parent {
         let m = all.entry(p.account).or_insert(p);
-        if m.state != MemberState::Active {
+        // A ban keeps the parent's member out too.
+        if !matches!(m.state, MemberState::Active | MemberState::Banned) {
             *m = p;
         }
     }

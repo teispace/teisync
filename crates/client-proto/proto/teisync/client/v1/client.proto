@@ -227,6 +227,9 @@ enum Method {
   METHOD_UNWATCH = 222;
   // WatchersRequest -> WatchersReply. How many other devices watch a channel this device sends on. Local.
   METHOD_WATCHERS = 223;
+  // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+  // network and OpenRequest.api_url.
+  METHOD_ASK_TO_JOIN = 232;
   // 83 to 86: account key rotation (#151).
   // SaveRecoveryContactsRequest -> SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
   // OpenRequest.account_root and api_url.
@@ -1651,6 +1654,20 @@ message LeaveRequest {
 
 // The account left.
 message LeaveReply {}
+
+// Asks to join a readable or server space (a club, a team): the app's backend decides through the admin API, and the
+// space syncs once the membership is active. Fails with FORBIDDEN for an account the space banned, and INVALID for a
+// private space (those take invitations).
+message AskToJoinRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// What asking did.
+message AskToJoinReply {
+  // True when the request is stored; false when this account is in the space already.
+  bool requested = 1;
+}
 
 // Gives a member a new role: hands the admin role over, or changes a writer to a reader. Only an admin can, and the
 // space must keep an admin.

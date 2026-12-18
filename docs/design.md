@@ -1163,6 +1163,18 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
   server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
   any status.
+- **Member states and expiry** (§14.1 G9). A membership is `invited` (private spaces), `requested`, `active`, `left`,
+  `removed` or `banned`.
+  - **Asking to join.** A signed-in account asks to join a readable or server space with
+    `POST /v1/spaces/{space}/requests` (`Client::ask_to_join`; 202, or 200 when it is in already). That stores a
+    `requested` membership without a role: it reads and writes nothing, and the backend hears of it as `member.changed`
+    and decides through `PUT …/members`. A private space takes invitations and invite codes instead.
+  - **Banned** is removed and kept out: the account can't ask again, and a ban in a child keeps a member of the parent
+    out of it. The admin API sets `"state"` on a member: `active`, `removed`, `requested` or `banned`.
+  - **Expiry.** `"expires_ms"` on an active member in `PUT …/members` ends the membership then (a support grant, a trip
+    circle); `null` takes it off, and a change of state drops it. Every node checks every 2 s and removes what has
+    passed, with a `member.changed` event whose `cause` is `expired`, and the account's connections leave the space.
+    `GET …/members` shows it. Private spaces have no expiry: their members are in a signed log the server can't write.
 - **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
   `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
   a `space.parent` event carrying the new `parent`).
@@ -1408,7 +1420,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
-  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it, `"expired"` when its expiry did), `space.created`, `space.status`
   (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
@@ -1968,7 +1980,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per day, one-to-one chat spaces) |
 | G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
 | G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, username uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
-| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, requested, active, left, removed, banned, with an expiry) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
 | G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
 | G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
 | Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
@@ -2139,4 +2151,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
 | 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |
+| 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

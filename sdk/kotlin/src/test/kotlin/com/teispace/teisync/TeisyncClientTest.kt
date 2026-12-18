@@ -505,6 +505,7 @@ class TeisyncClientTest {
         // Over HTTP it needs apiUrl.
         val here = EphemeralMessage(space, "location", Values.text("27.7,85.3"))
         assertInvalid { client.sendEphemeralHttp(listOf(here)) }
+        assertInvalid { client.askToJoin(space) }
         // Watching works offline; no count before the server tells one.
         client.watch(space, "location")
         client.unwatch(space, "location")

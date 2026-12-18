@@ -1463,6 +1463,17 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_LeaveReply = try await call(.leave, req)
     }
 
+    /// Asks to join the readable or server space `space` (a club, a team): the app's backend decides, and the space
+    /// syncs once the membership is active. True when the request is stored, false when this account is in the space
+    /// already. Throws `.forbidden` for an account the space banned, `.invalid` for a private space. Needs `apiUrl` and
+    /// the network.
+    public func askToJoin(_ space: Data) async throws -> Bool {
+        var req = Teisync_Client_V1_AskToJoinRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_AskToJoinReply = try await call(.askToJoin, req)
+        return reply.requested
+    }
+
     /// Gives a member (by identity key) a new role: hands the admin role over, or makes a writer a reader. Only an
     /// admin can, and the space must keep an admin. Needs the network.
     public func setRole(space: Data, identity: Data, role: Role) async throws {

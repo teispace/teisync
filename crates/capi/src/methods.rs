@@ -87,6 +87,7 @@ macro_rules! remote_methods {
             | Method::RevokeShare
             | Method::ReadShare
             | Method::SendEphemeralHttp
+            | Method::AskToJoin
             | Method::Watch
             | Method::Unwatch
     };
@@ -201,6 +202,10 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             };
             drop(guard);
             pb::UnwatchReply {}.encode_to_vec()
+        }
+        Method::AskToJoin => {
+            let space = convert::space(&decode::<pb::AskToJoinRequest>(req)?.space)?;
+            pb::AskToJoinReply { requested: client.ask_to_join(space).await.map_err(sdk)? }.encode_to_vec()
         }
         Method::SendEphemeralHttp => {
             let r: pb::SendEphemeralHttpRequest = decode(req)?;

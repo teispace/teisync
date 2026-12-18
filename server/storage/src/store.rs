@@ -119,8 +119,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<SnapshotPage, StoreError>> + Send;
 
-    /// One account's membership of a space: its own active row, else the one it inherits from the space's parent (as an
-    /// active member there, with its role there), else its own row in another state.
+    /// One account's membership of a space: its own active (or banned) row, else the one it inherits from the space's
+    /// parent (as an active member there, with its role there), else its own row in another state.
     fn membership(
         &self,
         tenant: TenantId,
@@ -136,6 +136,20 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
         async move { Ok(self.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i.id, m)).collect()) }
     }
+
+    /// Active memberships whose expiry is at or before `now_ms`, across tenants, soonest first: the server removes them.
+    fn expired_members(
+        &self,
+        now_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(TenantId, SpaceId, Member)>, StoreError>> + Send;
+
+    /// The expiries set on a space's own members, by account id.
+    fn member_expiries(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<(AccountId, i64)>, StoreError>> + Send;
 
     /// One account's own row in a space, without what it inherits from the space's parent.
     fn own_membership(

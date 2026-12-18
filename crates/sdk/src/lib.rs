@@ -751,6 +751,16 @@ impl Client {
         self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq });
     }
 
+    /// Asks to join `space`, a readable or server space (a club, a team): the app's backend decides, through the admin
+    /// API, and the space syncs once the membership is active. `true` when the request is stored, `false` when this
+    /// account is in the space already. Fails with `forbidden` for an account the space banned and `invalid` for a
+    /// private space (those take invitations). Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn ask_to_join(&self, space: SpaceId) -> Result<bool, Error> {
+        let http = self.http.clone().ok_or(Error::NotConfigured("asking to join needs Config::server"))?;
+        http.ask_to_join(space).await
+    }
+
     /// Sends a batch of ephemeral messages over HTTP (`POST /v1/ephemeral`), for an app the system keeps in the
     /// background, where it can't hold the connection open (live location from a phone in a pocket). Needs
     /// [`Config::server`] and a token bound to this device (a server-issued session's). Messages in a private space

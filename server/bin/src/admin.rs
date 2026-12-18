@@ -175,8 +175,23 @@ pub(crate) struct MemberIn {
     issuer: Option<String>,
     /// 1 admin, 2 writer, 3 reader.
     role: u16,
+    /// The same as `"state": "removed"` (kept for callers from before `state`).
     #[serde(default)]
     removed: bool,
+    /// `active` (the default), `removed`, `requested` or `banned`.
+    #[serde(default)]
+    state: Option<String>,
+    /// When the membership ends (Unix milliseconds); `null` takes an end off, and leaving it out keeps what there
+    /// is. Readable and server spaces only.
+    #[serde(default, deserialize_with = "present")]
+    #[allow(clippy::option_option)] // left out, null, or a time
+    expires_ms: Option<Option<i64>>,
+}
+
+/// A field that may be `null`: `Some(None)` then, and `None` only when it is left out.
+#[allow(clippy::option_option)] // left out, null, or a time
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -438,6 +453,14 @@ impl<S, A, B> Admin<S, A, B> {
         }
     }
 
+    /// The ends `list` sets, by account: only for the entries that name `expires_ms`.
+    fn expiries(&self, tenant: TenantId, list: &[MemberIn]) -> Result<Vec<(AccountId, Option<i64>)>, Response> {
+        list.iter()
+            .filter_map(|m| m.expires_ms.map(|at| (m, at)))
+            .map(|(m, at)| Ok((self.account(tenant, m.issuer.as_deref(), &m.subject)?, at)))
+            .collect()
+    }
+
     fn members(&self, tenant: TenantId, list: &[MemberIn]) -> Result<Vec<Member>, Response> {
         list.iter()
             .map(|m| {
@@ -445,7 +468,21 @@ impl<S, A, B> Admin<S, A, B> {
                     return Err(fail(StatusCode::BAD_REQUEST, "role must be 1 (admin), 2 (writer) or 3 (reader)"));
                 }
                 let account = self.account(tenant, m.issuer.as_deref(), &m.subject)?;
-                let state = if m.removed { MemberState::Removed } else { MemberState::Active };
+                let state = match (m.removed, m.state.as_deref()) {
+                    (true, None | Some("removed")) | (false, Some("removed")) => MemberState::Removed,
+                    (false, None | Some("active")) => MemberState::Active,
+                    (false, Some("requested")) => MemberState::Requested,
+                    (false, Some("banned")) => MemberState::Banned,
+                    _ => {
+                        return Err(fail(
+                            StatusCode::BAD_REQUEST,
+                            "state must be active, removed, requested or banned",
+                        ));
+                    }
+                };
+                if m.expires_ms.flatten().is_some() && state != MemberState::Active {
+                    return Err(fail(StatusCode::BAD_REQUEST, "only an active membership ends"));
+                }
                 Ok(Member { account, role: m.role, state })
             })
             .collect()
@@ -496,11 +533,29 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         members: &[Member],
         actor: Actor,
     ) -> Result<(), CoreError> {
+        self.write_members_until(tenant, space, members, Vec::new(), actor).await
+    }
+
+    /// [`Admin::write_members`], and when some of the memberships end (`expiries`).
+    pub(crate) async fn write_members_until(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        members: &[Member],
+        expiries: Vec<(AccountId, Option<i64>)>,
+        actor: Actor,
+    ) -> Result<(), CoreError> {
         // Not a write to the space's data: an archived space's members can still be removed.
         let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        if info.mode == SpaceMode::Private && expiries.iter().any(|(_, at)| at.is_some()) {
+            return Err(CoreError::Refused(
+                teisync_foundation::ErrorKind::Invalid,
+                "a private space's members are in its signed log: they don't expire".into(),
+            ));
+        }
         let space_ref = teisync_server_core::events::SpaceRef::from(&info);
         let events = self.gw.server.events().members(tenant, &space_ref, actor, members, now_ms())?;
-        let update = SpaceUpdate { members: members.to_vec(), events, ..SpaceUpdate::default() };
+        let update = SpaceUpdate { members: members.to_vec(), expiries, events, ..SpaceUpdate::default() };
         self.store.update_space(tenant, space, update).await?;
         self.gw.publish_members(tenant, space, members).await;
         Ok(())
@@ -648,6 +703,9 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         let tenant: TenantId = parse("tenant", &body.tenant)?;
         let id = body.id.as_deref().map(|i| parse("id", i)).transpose()?.unwrap_or_else(|| SpaceId::new_v7(now_ms()));
         let parent = body.parent.as_deref().map(|p| parse("parent", p)).transpose()?;
+        if body.members.iter().any(|m| m.expires_ms.is_some()) {
+            return Err(fail(StatusCode::BAD_REQUEST, "set when memberships end through PUT …/members"));
+        }
         Ok::<_, Response>((tenant, id, parent, a.members(tenant, &body.members)?))
     })();
     let (tenant, id, parent, members) = match parsed {
@@ -790,13 +848,13 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     let parsed = (|| {
         let tenant: TenantId = parse("tenant", &body.tenant)?;
         let space: SpaceId = parse("space", &space)?;
-        Ok::<_, Response>((tenant, space, a.members(tenant, &body.members)?))
+        Ok::<_, Response>((tenant, space, a.members(tenant, &body.members)?, a.expiries(tenant, &body.members)?))
     })();
-    let (tenant, space, members) = match parsed {
+    let (tenant, space, members, expiries) = match parsed {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(e) = a.write_members(tenant, space, &members, Actor::admin()).await {
+    if let Err(e) = a.write_members_until(tenant, space, &members, expiries, Actor::admin()).await {
         return core_fail(&e);
     }
     let changed: Vec<_> = members
@@ -830,6 +888,8 @@ pub(crate) const fn state_name(s: MemberState) -> &'static str {
         MemberState::Active => "active",
         MemberState::Left => "left",
         MemberState::Removed => "removed",
+        MemberState::Requested => "requested",
+        MemberState::Banned => "banned",
         _ => "other",
     }
 }
@@ -899,10 +959,23 @@ async fn list_members<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
         Err(e) => return store_fail(&e),
     }
+    let ends: HashMap<AccountId, i64> = match a.store.member_expiries(tenant, space).await {
+        Ok(e) => e.into_iter().collect(),
+        Err(e) => return store_fail(&e),
+    };
     match a.store.members_page(tenant, space, after, q.limit()).await {
         Ok(page) => {
             let next = (page.len() == q.limit() as usize).then(|| page.last().map(|m| m.account.to_string())).flatten();
-            let members: Vec<_> = page.iter().map(member_json).collect();
+            let members: Vec<_> = page
+                .iter()
+                .map(|m| {
+                    let mut j = member_json(m);
+                    if let Some(at) = ends.get(&m.account) {
+                        j["expires_ms"] = (*at).into();
+                    }
+                    j
+                })
+                .collect();
             Json(serde_json::json!({ "members": members, "next": next })).into_response()
         }
         Err(e) => store_fail(&e),

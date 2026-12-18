@@ -63,6 +63,10 @@ pub enum MemberState {
     Left,
     /// Removed by an admin.
     Removed,
+    /// Asked to join; an admin decides. Reads and writes nothing until then.
+    Requested,
+    /// Removed and kept out: it may not ask to join, and doesn't come in through the space's parent.
+    Banned,
 }
 
 impl MemberState {
@@ -73,6 +77,8 @@ impl MemberState {
             Self::Active => 1,
             Self::Left => 2,
             Self::Removed => 3,
+            Self::Requested => 4,
+            Self::Banned => 5,
         }
     }
 
@@ -83,6 +89,8 @@ impl MemberState {
             1 => Some(Self::Active),
             2 => Some(Self::Left),
             3 => Some(Self::Removed),
+            4 => Some(Self::Requested),
+            5 => Some(Self::Banned),
             _ => None,
         }
     }
@@ -136,8 +144,10 @@ pub struct SpaceUpdate {
     pub status: Option<SpaceStatus>,
     /// What happens to its parent. Parents are one level deep: a space with a parent can't be one.
     pub parent: ParentUpdate,
-    /// Members to add or change.
+    /// Members to add or change. A member whose state changes loses the expiry it had.
     pub members: Vec<Member>,
+    /// When memberships end, applied after `members`: an active member is removed then ([`SyncStore::expired_members`](crate::SyncStore::expired_members)). `None` takes an expiry off.
+    pub expiries: Vec<(AccountId, Option<i64>)>,
     /// Outbox events to write with it (each carries the space's head).
     pub events: Vec<NewOutboxEvent>,
 }

@@ -63,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0024_contact_asks.sql"),
     include_str!("migrations/0025_scheduled_notify.sql"),
     include_str!("migrations/0026_space_parents.sql"),
+    include_str!("migrations/0027_member_expiry.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -356,7 +357,8 @@ async fn upsert_members<C: GenericClient>(
         .prepare_cached(
             "INSERT INTO members (tenant_id, space_id, account_id, role, state)
              SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::integer[], $5::smallint[])
-             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state",
+             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+               expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END",
         )
         .await
         .pg()?;
@@ -523,6 +525,10 @@ impl SyncStore for PgStore {
         }
         set_parent(&tx, t, s, u.parent).await?;
         upsert_members(&tx, t, s, &u.members).await?;
+        for (a, at) in &u.expiries {
+            let sql = "UPDATE members SET expires_ms = $4 WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3";
+            tx.execute(sql, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&a.as_bytes()[..], at]).await.pg()?;
+        }
         insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
         tx.commit().await.pg()?;
         Ok(info)
@@ -638,6 +644,42 @@ impl SyncStore for PgStore {
         Ok(SnapshotPage { as_of: info.seq, records, next })
     }
 
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT tenant_id, space_id, account_id, role, state FROM members
+                 WHERE state = $1 AND expires_ms IS NOT NULL AND expires_ms <= $2 ORDER BY expires_ms LIMIT $3",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&MemberState::Active.code(), &now_ms, &i64::from(limit)]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    Columns::id(r, 0, TenantId::from_slice, "tenant id")?,
+                    Columns::id(r, 1, SpaceId::from_slice, "space id")?,
+                    row::member_at(r, 2)?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT account_id, expires_ms FROM members
+                 WHERE tenant_id = $1 AND space_id = $2 AND expires_ms IS NOT NULL ORDER BY account_id",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
+        rows.iter()
+            .map(|r| Ok((Columns::id(r, 0, AccountId::from_slice, "account id")?, Columns::int(r, 1)?)))
+            .collect()
+    }
+
     async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let client = self.client().await?;
         let stmt = client
@@ -658,7 +700,7 @@ impl SyncStore for PgStore {
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let own = self.own_membership(t, s, a).await?;
-        if own.is_some_and(|m| m.state == MemberState::Active) {
+        if own.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Banned)) {
             return Ok(own);
         }
         Ok(parent_members(&self.client().await?, t, s, Some(a)).await?.pop().or(own))
@@ -698,7 +740,9 @@ impl SyncStore for PgStore {
             "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
              m.account_id, m.role, m.state
              FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
-             WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3";
+             WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3
+               AND NOT EXISTS (SELECT 1 FROM members b WHERE b.tenant_id = c.tenant_id AND b.space_id = c.space_id
+                 AND b.account_id = m.account_id AND b.state = 5)";
         let client = self.client().await?;
         let mut read = Vec::with_capacity(2);
         for sql in [OWN, CHILDREN] {
