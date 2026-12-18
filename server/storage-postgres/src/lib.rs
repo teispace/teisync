@@ -9,7 +9,7 @@
 //! [`PgStore::connect`] makes a plain-TCP pool; for TLS, build a pool with your connector and use
 //! [`PgStore::from_pool`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use deadpool_postgres::{GenericClient, ManagerConfig, Object, Pool, RecyclingMethod};
@@ -32,7 +32,7 @@ use teisync_storage::{
     ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
     SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
     StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv,
-    storage_size,
+    reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -3806,6 +3806,32 @@ impl SyncStore for PgStore {
         }
         Ok(KvPage { as_of: info.seq, changes, next: None })
     }
+
+    async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let seqs: Vec<i64> = found.iter().map(|(_, r)| r.change.0 as i64).collect();
+        let rows = tx
+            .query(
+                "SELECT seq FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &seqs],
+            )
+            .await
+            .pg()?;
+        let mut there = BTreeSet::new();
+        for r in &rows {
+            there.insert(r.seq(0)?);
+        }
+        let present: Vec<(KvKey, KvLatestRow)> =
+            found.iter().filter(|(_, r)| there.contains(&r.change)).copied().collect();
+        let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
+        let plan =
+            reindex_plan(&read_kv(&tx, t, s, &keys).await?, &present, &read_stale(&tx, t, s, Seq(u64::MAX)).await?);
+        write_kv(&tx, t, s, &plan).await?;
+        tx.commit().await.pg()?;
+        Ok(plan.rows.len() as u64)
+    }
 }
 
 /// The changes a prune below `$3` drops: all of them but the ones latest kv keys keep.
@@ -4024,8 +4050,8 @@ impl PgWrite {
 }
 
 /// The changes kept for `keys` of kv collections that keep only their latest entries.
-async fn read_kv(
-    c: &Object,
+async fn read_kv<C: GenericClient>(
+    c: &C,
     t: TenantId,
     s: SpaceId,
     keys: &[KvKey],

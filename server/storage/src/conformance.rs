@@ -17,16 +17,16 @@ use std::sync::Arc;
 
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
-    SpaceId, TenantId,
+    SpaceId, Stamp, TenantId,
 };
 
 use crate::{
     AccountLimits, AccountUsage, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch,
     CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, KvKey,
-    KvLatest, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
-    NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
-    ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
+    KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
+    NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
+    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -97,6 +97,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     series_index_and_delete(&*store).await;
     kv_latest_keeps_the_newest_change(&*store).await;
     prune_keeps_the_latest_kv_changes(&*store).await;
+    kv_reindex_indexes_older_changes(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
@@ -589,6 +590,54 @@ pub async fn prune_keeps_the_latest_kv_changes<S: SyncStore>(store: &S) {
         .await
         .unwrap();
     assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), Vec::<u64>::new());
+}
+
+/// A kv collection that became `log = "latest"` (#309): changes written before carry no index, and `kv_reindex`
+/// gives each key the newest of them unless the indexed change is newer; a prune then keeps them. Changes no longer
+/// in the log, and losing heads, aren't indexed.
+pub async fn kv_reindex_indexes_older_changes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (a, b) = (DeviceId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
+    let key = |k: u8| KvKey { coll: CollectionId(5), key: [k; 16] };
+    let at = |d: DeviceId, n: u64, ms: u64, size: usize| NewChange {
+        hlc: Hlc::new(ms, 0),
+        ..change(d, n, vec![n as u8; size])
+    };
+    let row = |seq: u64, d: DeviceId, ms: u64, bytes: u64| KvLatestRow {
+        change: Seq(seq),
+        stamp: Stamp::new(Hlc::new(ms, 0), d),
+        bytes,
+        lapses_ms: None,
+    };
+    let seqs = |p: &KvPage| p.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>();
+    // Before the switch: 1 and 2 write k1 (2 newer), 3 writes k2. After it: 4 writes k2 with an older stamp,
+    // indexed by its commit; 5 is plain.
+    let before = [at(a, 1, 100, 10), at(a, 2, 200, 11), at(a, 3, 100, 12)];
+    commit(store, t, s, accepts(&before)).await.unwrap();
+    let late = NewChange { kv: Some(KvLatest { key: key(2), lapses_ms: None }), ..at(b, 1, 50, 13) };
+    commit(store, t, s, accepts(&[late, at(b, 2, 300, 1)])).await.unwrap();
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![4]);
+
+    let found = [
+        (key(1), row(1, a, 100, 10)),
+        (key(1), row(2, a, 200, 11)),
+        (key(2), row(3, a, 100, 12)),
+        (key(3), row(99, a, 500, 1)),
+    ];
+    assert_eq!(store.kv_reindex(t, s, &found).await.unwrap(), 2, "k1 and k2; 99 isn't in the log");
+    assert_eq!(store.kv_reindex(t, s, &found).await.unwrap(), 0, "done once");
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![2, 3]);
+    // The prune keeps the indexed ones and drops the rest, 4 (which lost k2) included.
+    assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 3);
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().bytes, 11 + 12);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![2, 3]);
+    // A newer write of k1 replaces the reindexed change as usual.
+    let newer = NewChange { kv: Some(KvLatest { key: key(1), lapses_ms: None }), ..at(b, 3, 400, 2) };
+    commit(store, t, s, accepts(&[newer])).await.unwrap();
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6, 3]);
+
+    let other = store.kv_reindex(TenantId::new_random(), s, &found).await;
+    assert!(matches!(other, Err(StoreError::SpaceNotFound)), "{other:?}");
 }
 
 /// Pruning drops old changes, raises the floor, sends old cursors to bootstrap, and still refuses old retries.
