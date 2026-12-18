@@ -37,6 +37,35 @@ pub enum CopyFilter {
     Space(SpaceId),
 }
 
+/// Deletes every record of `space` from the collection tables, and its kv entries, and says what went. The merge
+/// state, series chunks and bookkeeping are the caller's to delete.
+pub(crate) fn drop_visible(tx: &Connection, schema: &Schema, space: SpaceId) -> Result<ChangeTags, StoreError> {
+    let s = space.as_bytes().as_slice();
+    let mut tags = ChangeTags::default();
+    for c in schema.collections.values() {
+        if c.kind == CollectionKind::Kv {
+            if tx.exec("DELETE FROM _ts_kv WHERE space = ?1 AND coll = ?2", params![s, c.id.0])? > 0 {
+                tags.kv.insert((space, c.id));
+            }
+            continue;
+        }
+        if c.log_only() {
+            continue; // series: no table, its chunks are in `_ts_series`
+        }
+        let ids: Vec<Vec<u8>> = {
+            let mut st = tx.prepare(&format!("SELECT id FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
+            st.query_map([s], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        tx.exec(&format!("DELETE FROM {} WHERE _space = ?1", sqlite::table_name(c)), [s])?;
+        for id in ids.iter().filter_map(|b| RecordId::from_slice(b)) {
+            tags.record(space, c.id, id);
+        }
+    }
+    // A kv collection the schema no longer has.
+    tx.exec("DELETE FROM _ts_kv WHERE space = ?1", [s])?;
+    Ok(tags)
+}
+
 /// Whether `space` lives only on this device.
 pub(crate) fn is_local_space(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
     Ok(conn.row("SELECT 1 FROM _ts_local_space WHERE space = ?1", [space.as_bytes()], |_| Ok(())).optional()?.is_some())
@@ -144,27 +173,8 @@ impl Store {
             return Err(StoreError::Invalid("not a local space".into()));
         }
         let s = space.as_bytes().as_slice();
-        let mut tags = ChangeTags::default();
-        for c in self.schema.collections.values() {
-            if c.kind == CollectionKind::Kv {
-                if tx.exec("DELETE FROM _ts_kv WHERE space = ?1 AND coll = ?2", params![s, c.id.0])? > 0 {
-                    tags.kv.insert((space, c.id));
-                }
-                continue;
-            }
-            if c.log_only() {
-                continue; // series: no table, its chunks go with `_ts_series` below
-            }
-            let ids: Vec<Vec<u8>> = {
-                let mut st = tx.prepare(&format!("SELECT id FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
-                st.query_map([s], |r| r.get(0))?.collect::<Result<_, _>>()?
-            };
-            tx.exec(&format!("DELETE FROM {} WHERE _space = ?1", sqlite::table_name(c)), [s])?;
-            for id in ids.iter().filter_map(|b| RecordId::from_slice(b)) {
-                tags.record(space, c.id, id);
-            }
-        }
-        for t in ["_ts_kv", "_ts_base", "_ts_series", "_ts_series_deleted", "_ts_local_field", "_ts_local_space"] {
+        let tags = drop_visible(&tx, &self.schema, space)?;
+        for t in ["_ts_base", "_ts_series", "_ts_series_deleted", "_ts_local_field", "_ts_local_space"] {
             tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
         }
         tx.commit()?;

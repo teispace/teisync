@@ -11,12 +11,15 @@ pub struct ChangeTags {
     pub records: BTreeMap<(SpaceId, CollectionId), BTreeSet<RecordId>>,
     /// kv collections with changed entries, by space.
     pub kv: BTreeSet<(SpaceId, CollectionId)>,
+    /// Spaces the account lost access to, whose data this device just dropped ([`crate::Store::left_spaces`]). Their
+    /// records are in `records` and `kv` too, so views showing them refresh.
+    pub left: BTreeSet<SpaceId>,
 }
 
 impl ChangeTags {
     /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.kv.is_empty()
+        self.records.is_empty() && self.kv.is_empty() && self.left.is_empty()
     }
 
     /// Whether a collection of a space changed (a watched list re-runs when this is true).
@@ -33,5 +36,6 @@ impl ChangeTags {
             self.records.entry(k).or_default().extend(v);
         }
         self.kv.extend(other.kv);
+        self.left.extend(other.left);
     }
 }

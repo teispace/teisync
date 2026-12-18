@@ -689,7 +689,8 @@ fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_
     assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::LocalWrite(space)).unwrap()), none);
 
     // The last page settles it; the log goes on after the snapshot, and the write goes up.
-    let page = Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], more: false };
+    let page =
+        Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], kv: vec![], more: false };
     let acts = engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
     let acts = sent(&acts);
     assert_eq!(acts[0], &Outgoing::Pull { space, after: Seq(2) });
@@ -722,10 +723,222 @@ fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_
     let mut engine = SyncEngine::new(1);
     connect(&mut engine, &mut store, space);
     let other = teisync_client::SnapshotPos { coll: teisync_foundation::CollectionId(1), after: None };
-    let stale = Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], more: true };
+    let stale =
+        Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], kv: vec![], more: true };
     let acts = engine.handle(&mut store, 1_000, Event::Received(stale)).unwrap();
     assert_eq!(sent(&acts), Vec::<&Outgoing>::new());
     assert_eq!(store.due_snapshots().unwrap(), vec![space]);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A record with one text field, as the server sends it in a window or a bucket page.
+fn record(coll: u32, id: teisync_foundation::RecordId, tag: u32, text: &str) -> teisync_merge::Record {
+    use teisync_foundation::{ChangeId, CollectionId, DeviceId, FieldTag, Hlc, Stamp};
+    let coll = CollectionId(coll);
+    let mut r = teisync_merge::Record::new(coll, id);
+    let op = teisync_merge::Op::Create { coll, rec: id, fields: vec![(FieldTag(tag), Value::from(text))] };
+    let stamp = Stamp::new(Hlc::new(1, 0), DeviceId::new_random());
+    r.apply(&op, stamp, ChangeId::new_random(), &|_| None, teisync_merge::DeletePolicy::DeleteWins).unwrap();
+    r
+}
+
+/// A window's records in a space this device syncs in full stay past the window TTL: its log has moved past them
+/// and wouldn't bring them back (#301). In a space read only through a window (no grant), they go.
+#[test]
+fn window_records_stay_past_the_ttl_in_a_space_synced_in_full() {
+    use teisync_foundation::{AccountId, CollectionId, RecordId};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 6);
+    let (home, public) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let (a, b) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    let home_feed = store.subscribe("home_feed", &BTreeMap::new()).unwrap();
+    let public_feed = store.subscribe("public_feed", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    // The account is a member of `home` only; `public` is a server space it reads through a feed.
+    let welcome =
+        Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: vec![grant(home)] };
+    engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    assert!(store.syncs_in_full(home).unwrap() && !store.syncs_in_full(public).unwrap());
+    let window = |id, space, list_version, listed: &[RecordId]| Incoming::Window {
+        id,
+        space,
+        list_version,
+        ids: listed.iter().map(|&r| (CollectionId(1), r)).collect(),
+        records: listed.iter().map(|&r| record(1, r, 1, "hi")).collect(),
+        checksum: 0,
+    };
+    engine.handle(&mut store, 1_000, Event::Received(window(home_feed, home, 1, &[a]))).unwrap();
+    engine.handle(&mut store, 1_000, Event::Received(window(public_feed, public, 1, &[b]))).unwrap();
+
+    // A week on, both feeds have moved on.
+    let later = 1_000 + teisync_store::WINDOW_TTL_MS + 1;
+    clock.store(later, Ordering::Relaxed);
+    engine.handle(&mut store, later, Event::Received(window(home_feed, home, 2, &[]))).unwrap();
+    engine.handle(&mut store, later, Event::Received(window(public_feed, public, 2, &[]))).unwrap();
+    assert!(store.get(home, "note", a).unwrap().is_some(), "the space syncs in full: the record stays");
+    assert!(store.get(public, "note", b).unwrap().is_none(), "read only through a window: it went");
+}
+
+/// What a sync-rule subscription lets go of leaves a space that syncs by rules, but stays in one this device syncs in
+/// full (#301), whether a stream status drops the bucket or the subscription ends and its TTL runs out.
+#[test]
+fn records_a_subscription_lets_go_of_stay_in_a_space_synced_in_full() {
+    use teisync_foundation::{AccountId, BucketId, BucketPos, RecordId};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(RULES).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock.clone()))).unwrap();
+    let mut engine = SyncEngine::new(7);
+    // `notes` (the kind of `grant`) syncs in full; `team` by rules. The stream reads both.
+    let (team, notes) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let grants = vec![teisync_foundation::SpaceGrant { kind: "team".into(), ..grant(team) }, grant(notes)];
+    let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: grants };
+    engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    assert!(store.syncs_in_full(notes).unwrap() && !store.syncs_in_full(team).unwrap());
+
+    let (tb, nb) = (BucketId([1; 16]), BucketId([2; 16]));
+    let page = |space, bucket, rec, after: u64| Incoming::Rows {
+        id,
+        space,
+        bucket,
+        after: if after == 0 { BucketPos::START } else { BucketPos::at(Seq(after)) },
+        upto: BucketPos::at(Seq(after + 1)),
+        records: vec![record(1, rec, 2, "task")],
+        removed: vec![],
+        reset: false,
+        more: false,
+    };
+    let has = |s: &Store, space, rec| s.get(space, "task", rec).unwrap().is_some();
+    let (t1, n1) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    engine.handle(&mut store, 1_001, Event::Received(page(team, tb, t1, 0))).unwrap();
+    engine.handle(&mut store, 1_001, Event::Received(page(notes, nb, n1, 0))).unwrap();
+    assert!(has(&store, team, t1) && has(&store, notes, n1));
+
+    // The stream no longer reads either space (a bucket removal): the subscription lets go of both.
+    let status = Incoming::StreamStatus { id, buckets: vec![], since: None };
+    engine.handle(&mut store, 1_002, Event::Received(status)).unwrap();
+    assert!(!has(&store, team, t1), "a space that syncs by rules keeps only what a subscription holds");
+    assert!(has(&store, notes, n1), "a space synced in full keeps it");
+
+    // Read again, then unsubscribed: once the TTL has passed, the same.
+    let (t2, n2) = (RecordId::new_v7(3), RecordId::new_v7(4));
+    engine.handle(&mut store, 1_003, Event::Received(page(team, tb, t2, 0))).unwrap();
+    engine.handle(&mut store, 1_003, Event::Received(page(notes, nb, n2, 0))).unwrap();
+    store.unsubscribe(id).unwrap();
+    engine.handle(&mut store, 1_003, Event::Unsubscribed(id)).unwrap();
+    let later = 1_003 + teisync_store::WINDOW_TTL_MS + 1;
+    clock.store(later, Ordering::Relaxed);
+    store.evict_windows().unwrap();
+    assert!(!has(&store, team, t2));
+    assert!(has(&store, notes, n2) && has(&store, notes, n1));
+}
+
+/// A space the account lost access to (#304): the `Welcome` that no longer lists it drops what the device holds of
+/// it, reports the change still pending as "Couldn't sync" and sends an empty change in its turn. A space that is
+/// only read-only keeps its data, and a dropped connection drops nothing. Back in the space, the device reads its log
+/// from the start, so nothing it had is missing.
+#[test]
+fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
+    use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 9);
+    let Device { store: mut other, .. } = device(&clock, 10);
+    let (home, club) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let welcome = |spaces: Vec<SpaceGrant>| {
+        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+    };
+    let notes = |s: &Store, space| s.list(space, "note", false).unwrap().len();
+    // What another member wrote in each space, as their logs carry it.
+    let mut logs = BTreeMap::new();
+    for (space, n) in [(home, 2), (club, 1)] {
+        for i in 0..n {
+            other.write(space, |w| w.create("note", [("body", format!("note {i}").into())])).unwrap();
+        }
+        let log: Vec<(Seq, Envelope)> = other
+            .pending(space, 10)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, cs)| (Seq(i as u64 + 1), Envelope::Plain(cs)))
+            .collect();
+        logs.insert(space, log);
+    }
+    let changes = |space, after: u64| {
+        let changes = logs[&space].iter().filter(|(s, _)| s.0 > after).cloned().collect();
+        Event::Received(Incoming::Changes { space, after: Seq(after), changes })
+    };
+
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, welcome(vec![grant(home), grant(club)])).unwrap();
+    for space in [home, club] {
+        engine.handle(&mut store, 1_001, changes(space, 0)).unwrap();
+    }
+    assert_eq!((notes(&store, home), notes(&store, club)), (2, 1));
+    // Written here and on its way when the account is removed.
+    let (_, mine) = store.write(home, |w| w.create("note", [("body", "mine".into())])).unwrap();
+    let mine = mine.unwrap();
+    let acts = engine.handle(&mut store, 1_002, Event::LocalWrite(home)).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Push { space, .. }] if *space == home));
+    let refused =
+        PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "not a member".into(), retryable: false };
+
+    // A dropped connection and a server error say nothing about access: everything stays.
+    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    assert_eq!(notes(&store, home), 3);
+    engine.handle(&mut store, 3_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 3_000, Event::Connected).unwrap();
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "busy".into(), about: None, retry_after_ms: 0 };
+    engine.handle(&mut store, 3_001, Event::Received(busy)).unwrap();
+    assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (3, Seq(2)));
+    engine.handle(&mut store, 9_000, Event::Tick).unwrap();
+    let acts = engine.handle(&mut store, 9_000, Event::Connected).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Hello { cursors, .. }] if cursors.contains(&(home, Seq(2)))));
+
+    engine.handle(&mut store, 9_001, welcome(vec![grant(home), grant(club)])).unwrap();
+    let feed = store.subscribe("feed", &BTreeMap::new()).unwrap();
+    // The write went up and is to be tried again later (the server's clock is behind).
+    let later = PushOutcome::Rejected { kind: ErrorKind::ClockAhead, message: "later".into(), retryable: true };
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, later)] };
+    engine.handle(&mut store, 9_001, Event::Received(answer)).unwrap();
+
+    // On the open connection, the server lists the spaces again: the account was removed from `home`, and `club`
+    // became read-only.
+    let readonly = SpaceGrant { status: SpaceStatus::ReadOnly, ..grant(club) };
+    let acts = engine.handle(&mut store, 9_001, welcome(vec![readonly.clone()])).unwrap();
+    assert_eq!(notes(&store, home), 0, "the records went");
+    assert_eq!(store.applied_seq(home).unwrap(), Seq(0));
+    assert_eq!(store.left_spaces().unwrap().iter().map(|l| (l.space, l.couldnt_sync)).collect::<Vec<_>>(), [(home, 1)]);
+    let couldnt = store.couldnt_sync().unwrap();
+    assert_eq!(
+        couldnt.iter().map(|(cs, code, _)| (cs.change_id, code.as_str())).collect::<Vec<_>>(),
+        [(mine, "forbidden")]
+    );
+    assert_eq!(store.pending_summary().unwrap(), vec![]);
+    // Its turn goes up empty, so the server's device sequence for the space has no gap; and subscriptions are asked
+    // for again, since the server counts what they held there as still on the device.
+    match &sent(&acts)[..] {
+        [Outgoing::Push { space, changes }, Outgoing::Subscribe { id, .. }] => {
+            assert_eq!((*space, *id), (home, feed));
+            assert!(matches!(&changes[..], [Envelope::Plain(cs)] if cs.change_id == mine && cs.ops.is_empty()));
+        }
+        other => panic!("{other:?}"),
+    }
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, refused)] };
+    engine.handle(&mut store, 9_002, Event::Received(answer)).unwrap();
+    assert_eq!(store.pending(home, 10).unwrap(), vec![]);
+    assert_eq!(store.couldnt_sync().unwrap().len(), 1, "the refused empty turn adds nothing");
+    assert_eq!((notes(&store, club), store.applied_seq(club).unwrap()), (1, Seq(1)), "read-only keeps its data");
+
+    // Back in `home` on the same connection: the server pokes the space and the device reads it from the start.
+    engine.handle(&mut store, 9_003, welcome(vec![grant(home), readonly])).unwrap();
+    assert_eq!(store.left_spaces().unwrap(), vec![]);
+    let acts = engine.handle(&mut store, 9_003, Event::Received(Incoming::Poke { space: home, seq: Seq(2) })).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Pull { space, after }] if *space == home && *after == Seq(0)));
+    engine.handle(&mut store, 9_004, changes(home, 0)).unwrap();
+    assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (2, Seq(2)));
 }

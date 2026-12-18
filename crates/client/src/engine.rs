@@ -602,7 +602,8 @@ impl SyncEngine {
     }
 
     /// Takes a page of a space's bootstrap snapshot: the log below this device's position is gone, so the space's
-    /// records come instead (design §6.5).
+    /// records come instead, and the change each key of a latest kv collection keeps, opened like pulled changes
+    /// (design §6.5).
     #[allow(clippy::too_many_arguments)]
     fn snapshot(
         &mut self,
@@ -612,10 +613,20 @@ impl SyncEngine {
         after: SnapshotPos,
         next: SnapshotPos,
         records: &[Record],
+        kv: Vec<(Seq, Envelope)>,
         more: bool,
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
-        match store.apply_snapshot(space, upto, after.is_start(), &after.encode(), &next.encode(), records, more)? {
+        let (opened, held) = if kv.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let writers = store.write_roles(space)?;
+            let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
+            store.put_franking(space, &franked)?;
+            (opened, held)
+        };
+        let (a, n) = (after.encode(), next.encode());
+        match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
             SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
             SnapshotTook::Done => {
                 let held = self.resnapshot.remove(&space);
@@ -652,7 +663,20 @@ impl SyncEngine {
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         store.set_server_time(server_ms);
-        store.set_grants(account, spaces)?;
+        // A space the last list had and this one doesn't: the account lost access (design §8b). The store dropped
+        // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
+        // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
+        let dropped = store.set_grants(account, spaces)?;
+        for &space in &dropped {
+            self.pulling.remove(&space);
+            self.resnapshot.remove(&space);
+            self.key_pulls.remove(&space);
+            self.key_wanted.remove(&space);
+            self.retry.remove(&space);
+            if store.pending(space, 1)?.is_empty() {
+                self.spaces.remove(&space);
+            }
+        }
         self.keyring.granted(store, spaces)?;
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.
@@ -673,6 +697,14 @@ impl SyncEngine {
             self.push_next(store, s, out)?;
         }
         if !opened {
+            // A space was dropped with what windows and subscriptions held there, which the server still counts as
+            // held on this connection: they are asked for again, so what the account may still read (a server
+            // space's window) comes back, and a space it is back in reads from the start.
+            if !dropped.is_empty() {
+                for sub in store.subscriptions()? {
+                    out.push(Action::Send(self.subscribe_msg(sub)));
+                }
+            }
             return Ok(());
         }
         // A schema update lifted a visibility restriction (design §6.3.2): the log this device read left that
@@ -734,8 +766,8 @@ impl SyncEngine {
                     self.resubscribe.insert(id);
                 }
             }
-            Incoming::Snapshot { space, upto, after, next, records, more } => {
-                self.snapshot(store, space, upto, after, next, &records, more, out)?;
+            Incoming::Snapshot { space, upto, after, next, records, kv, more } => {
+                self.snapshot(store, space, upto, after, next, &records, kv, more, out)?;
             }
             Incoming::StreamStatus { id, buckets, since } => {
                 store.set_stream_buckets(id, &buckets, since)?;

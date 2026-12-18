@@ -953,6 +953,57 @@ public enum Method
    * <code>METHOD_ASK_TO_JOIN = 232;</code>
    */
   METHOD_ASK_TO_JOIN(232),
+  /**
+   * <pre>
+   * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+   * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+   * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULE_NOTIFY = 260;</code>
+   */
+  METHOD_SCHEDULE_NOTIFY(260),
+  /**
+   * <pre>
+   * ExtendScheduledRequest -&gt; ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_EXTEND_SCHEDULED = 261;</code>
+   */
+  METHOD_EXTEND_SCHEDULED(261),
+  /**
+   * <pre>
+   * CancelScheduledRequest -&gt; CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CANCEL_SCHEDULED = 262;</code>
+   */
+  METHOD_CANCEL_SCHEDULED(262),
+  /**
+   * <pre>
+   * ScheduledRequest -&gt; ScheduledReply. The account's armed scheduled notifications. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULED = 263;</code>
+   */
+  METHOD_SCHEDULED(263),
+  /**
+   * <pre>
+   * LeftSpacesRequest -&gt; LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LEFT_SPACES = 280;</code>
+   */
+  METHOD_LEFT_SPACES(280),
+  /**
+   * <pre>
+   * DismissLeftSpacesRequest -&gt; DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
+   */
+  METHOD_DISMISS_LEFT_SPACES(281),
   UNRECOGNIZED(-1),
   ;
 
@@ -1893,6 +1944,57 @@ public enum Method
    * <code>METHOD_ASK_TO_JOIN = 232;</code>
    */
   public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
+  /**
+   * <pre>
+   * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+   * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+   * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULE_NOTIFY = 260;</code>
+   */
+  public static final int METHOD_SCHEDULE_NOTIFY_VALUE = 260;
+  /**
+   * <pre>
+   * ExtendScheduledRequest -&gt; ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_EXTEND_SCHEDULED = 261;</code>
+   */
+  public static final int METHOD_EXTEND_SCHEDULED_VALUE = 261;
+  /**
+   * <pre>
+   * CancelScheduledRequest -&gt; CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CANCEL_SCHEDULED = 262;</code>
+   */
+  public static final int METHOD_CANCEL_SCHEDULED_VALUE = 262;
+  /**
+   * <pre>
+   * ScheduledRequest -&gt; ScheduledReply. The account's armed scheduled notifications. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULED = 263;</code>
+   */
+  public static final int METHOD_SCHEDULED_VALUE = 263;
+  /**
+   * <pre>
+   * LeftSpacesRequest -&gt; LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LEFT_SPACES = 280;</code>
+   */
+  public static final int METHOD_LEFT_SPACES_VALUE = 280;
+  /**
+   * <pre>
+   * DismissLeftSpacesRequest -&gt; DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
+   */
+  public static final int METHOD_DISMISS_LEFT_SPACES_VALUE = 281;
 
 
   @java.lang.Override
@@ -2030,6 +2132,12 @@ public enum Method
       case 230: return METHOD_ATTACH_SPACE;
       case 231: return METHOD_DETACH_SPACE;
       case 232: return METHOD_ASK_TO_JOIN;
+      case 260: return METHOD_SCHEDULE_NOTIFY;
+      case 261: return METHOD_EXTEND_SCHEDULED;
+      case 262: return METHOD_CANCEL_SCHEDULED;
+      case 263: return METHOD_SCHEDULED;
+      case 280: return METHOD_LEFT_SPACES;
+      case 281: return METHOD_DISMISS_LEFT_SPACES;
       default: return null;
     }
   }

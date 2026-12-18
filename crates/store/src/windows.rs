@@ -112,9 +112,11 @@ impl Store {
         self.window_ttl_ms = ttl_ms;
     }
 
-    /// Evicts window records nobody needs any more: not in any window for longer than the window TTL, in a space
-    /// this device doesn't sync in full (it never pulled it), and with no local change waiting. Runs after every
-    /// window; returns what went, so views showing one of them refresh.
+    /// Evicts window records nobody needs any more: not in any window for longer than the window TTL, held by no
+    /// subscription, in a space this device doesn't sync in full ([`Store::syncs_in_full`]; or of a restricted
+    /// collection, design §6.3.2, which the log never carries), and with no local change waiting. A record whose
+    /// space syncs in full stays, and only its listing goes. Runs after every window; returns what went, so views
+    /// showing one of them refresh.
     pub fn evict_windows(&mut self) -> Result<ChangeTags, StoreError> {
         let cutoff = self.now_ms().saturating_sub(self.window_ttl_ms);
         let own = self.evict_own(cutoff)?;
@@ -122,7 +124,6 @@ impl Store {
         let expired: Vec<(Vec<u8>, u32, Vec<u8>)> = {
             let mut st = tx.prepare_cached(
                 "SELECT l.space, l.coll, l.id FROM _ts_listed l WHERE l.at_ms < ?1 AND NOT EXISTS \
-                 (SELECT 1 FROM _ts_space s WHERE s.space = l.space AND s.cursor IS NOT NULL) AND NOT EXISTS \
                  (SELECT 1 FROM _ts_held h WHERE h.space = l.space AND h.coll = l.coll AND h.id = l.id)",
             )?;
             st.query_map(params![i64::try_from(cutoff).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -145,6 +146,7 @@ impl Store {
             }
         }
         let mut tags = own;
+        let mut full: BTreeMap<SpaceId, bool> = BTreeMap::new();
         let mut pending: BTreeMap<Vec<u8>, BTreeSet<(u32, RecordId)>> = BTreeMap::new();
         for (space_b, coll, id_b) in expired {
             let (Some(space), Some(id)) = (SpaceId::from_slice(&space_b), RecordId::from_slice(&id_b)) else {
@@ -153,7 +155,22 @@ impl Store {
             if listed.contains(&(space_b.clone(), coll, id_b.clone())) {
                 continue;
             }
-
+            if !self.schema.restricted(CollectionId(coll)) {
+                let in_full = match full.entry(space) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        *e.insert(crate::rules::syncs_in_full(&tx, &self.schema, space)?)
+                    }
+                };
+                if in_full {
+                    // The log keeps it; the listing has run its course.
+                    tx.exec(
+                        "DELETE FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                        params![space_b, coll, id_b],
+                    )?;
+                    continue;
+                }
+            }
             if !pending.contains_key(&space_b) {
                 let touched = pending_of(&tx, space)?
                     .iter()

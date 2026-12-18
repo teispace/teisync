@@ -53,6 +53,8 @@ mod link;
 mod mailbox;
 #[cfg(feature = "private")]
 mod private;
+#[cfg(feature = "http")]
+mod scheduled;
 #[cfg(feature = "share")]
 mod share;
 mod signout;
@@ -74,6 +76,8 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
 pub use private::{AccountDevice, CreatedInvite, OpenInvite, PrivateState, RedeemedInvite};
+#[cfg(feature = "http")]
+pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo, Scheduled};
 #[cfg(feature = "share")]
 pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
 pub use signout::Unsynced;
@@ -85,8 +89,9 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LocalSpace, PendingChange, PendingTarget,
-    PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
+    PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window,
+    Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -700,6 +705,21 @@ impl Client {
         self.read(Store::grants)
     }
 
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person: each with its kind, when, and how many
+    /// changes made here went to "Couldn't sync" with it. [`Client::changes`] names them in [`ChangeTags::left`] as it
+    /// happens; this list keeps them until [`Client::dismiss_left_spaces`], or until the account is back in the space
+    /// (which then syncs from the start). A space that is only read-only, frozen or archived is still the account's
+    /// and keeps its data.
+    pub fn left_spaces(&self) -> Result<Vec<LeftSpace>, Error> {
+        self.read(Store::left_spaces)
+    }
+
+    /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
+    pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
+    }
+
     /// The signed-in account, once the server has told it (after the first connection).
     pub fn account(&self) -> Result<Option<AccountId>, Error> {
         self.read(Store::account)
@@ -807,6 +827,80 @@ impl Client {
             }
         }
         Ok(results)
+    }
+
+    /// Arms, or re-arms, the account's scheduled notification `name` (1 to 64 letters, digits, `-`, `_` or `.`,
+    /// chosen by the app) for the members of `space`: the server sends `notice` at a set time, or once the account's
+    /// devices stop calling [`Client::extend_scheduled`] for the given silence (a dead-man's switch), even when this
+    /// device has died. Arming the same name again replaces it, so a call whose answer was lost can be repeated.
+    /// Answers when it is due (Unix milliseconds, the server's clock). Needs [`Config::server`] and the network.
+    ///
+    /// The payload is sealed here in a private space ([`Notice::payload`]): fails with [`ErrorKind::NotFound`]
+    /// while this device holds no key for it, or doesn't know the space yet (before it first synced). The server
+    /// checks the notification as one sent at once: the sender and recipients are active members, the payload and
+    /// disclosed fields fit, the account's notify rate. At most 16 armed per account ([`ErrorKind::Conflict`] past
+    /// that); [`ErrorKind::Unsupported`] when the server sends no notifications.
+    #[cfg(feature = "http")]
+    pub async fn schedule_notify(
+        &self,
+        name: &str,
+        space: SpaceId,
+        when: FireWhen,
+        notice: &Notice,
+    ) -> Result<u64, Error> {
+        let api = self.scheduled_api()?;
+        scheduled::check_name(name)?;
+        let payload = if notice.payload.is_empty() || !self.space_is_private(space)? {
+            notice.payload.clone()
+        } else {
+            let purpose = keys::SealPurpose::new(&notice.label);
+            let purpose = if notice.sign_label.is_empty() { purpose } else { purpose.signed_as(&notice.sign_label) };
+            self.seal_for_space(space, &purpose, &notice.context, &notice.payload)?
+        };
+        api.arm(name, &scheduled::arm_body(space, when, notice, &payload)?).await
+    }
+
+    /// Whether a payload for `space` must be sealed: the keyring or the space's grant says it is private. Fails when
+    /// this device knows neither yet, so nothing goes plain by mistake.
+    #[cfg(feature = "http")]
+    fn space_is_private(&self, space: SpaceId) -> Result<bool, Error> {
+        use teisync_client::Keyring as _;
+        if self.ring.as_deref().is_some_and(|r| r.is_private(space)) {
+            return Ok(true);
+        }
+        match self.spaces()?.into_iter().find(|g| g.space == space) {
+            Some(g) => Ok(g.mode == SpaceMode::Private),
+            None => Err(Error::Keys(KeysError::NoKey)),
+        }
+    }
+
+    /// The heartbeat of the account's scheduled notification `name`: a silence timer becomes due its silence from
+    /// now, or either kind moves to `fire_at_ms` when given (a set time needs one). Answers when it is due. Fails
+    /// with [`ErrorKind::NotFound`] once it fired or was cancelled: the alert went, or never will. Any of the
+    /// account's devices may extend it. Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn extend_scheduled(&self, name: &str, fire_at_ms: Option<u64>) -> Result<u64, Error> {
+        self.scheduled_api()?.extend(name, fire_at_ms).await
+    }
+
+    /// Cancels the account's scheduled notification `name`, so it never goes out. Answers whether it was still
+    /// armed (`false`: it already fired, or was cancelled). Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn cancel_scheduled(&self, name: &str) -> Result<bool, Error> {
+        self.scheduled_api()?.cancel(name).await
+    }
+
+    /// The account's armed scheduled notifications, whichever of its devices armed them, without what they send.
+    /// Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn scheduled(&self) -> Result<Vec<Scheduled>, Error> {
+        self.scheduled_api()?.list().await
+    }
+
+    #[cfg(feature = "http")]
+    fn scheduled_api(&self) -> Result<scheduled::Api, Error> {
+        let http = self.http.as_deref().ok_or(Error::NotConfigured("scheduled notifications need Config::server"))?;
+        Ok(http.api())
     }
 
     /// Watches an ephemeral channel while the guard is held (a map that is open): the devices sending on it learn
@@ -1031,7 +1125,8 @@ impl Client {
     }
 
     /// Removes a member (by its identity key) and moves the space to a new key epoch that only the remaining
-    /// members receive. The removed account keeps what it could already read, and can't read anything new.
+    /// members receive. The removed account can't read anything new, and its devices drop the space
+    /// ([`Client::left_spaces`]).
     #[cfg(feature = "private")]
     pub async fn remove_member(&self, space: SpaceId, member: keys::SignPublic) -> Result<(), Error> {
         let ring = self.ring()?;
@@ -1315,7 +1410,8 @@ impl Client {
         self.remove_member(space, card.identity()).await
     }
 
-    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+    /// ([`Client::left_spaces`]); a
     /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
     /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
     /// member deletes it instead ([`Client::delete_private_space`]). Needs the network.

@@ -55,9 +55,25 @@ public typealias CreatedShare = Teisync_Client_V1_CreateShareReply
 public typealias ShareLinkInfo = Teisync_Client_V1_ShareLinkInfo
 /// What a share link shows: `contentType`, `title`, `body`.
 public typealias SharedContent = Teisync_Client_V1_ReadShareReply
+/// How urgent a notification is: `.critical`, `.timeSensitive`, `.normal` or `.background`.
+public typealias NotifyClass = Teisync_Client_V1_NotifyClass
+/// One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
+/// `createdMs`.
+public typealias ScheduledNotify = Teisync_Client_V1_ScheduledNotify
+
+/// When a scheduled notification fires.
+public enum FireWhen: Sendable, Equatable {
+    /// At this time (Unix milliseconds, at most 30 days ahead); one already past fires at once.
+    case at(UInt64)
+    /// Once the account's devices have been silent this many milliseconds (5 seconds to 7 days): arming and every
+    /// `extendScheduled(name:)` make it due that long from then.
+    case silence(UInt64)
+}
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
+/// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
+public typealias LeftSpace = Teisync_Client_V1_LeftSpace
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// An ask to this account as another account's recovery contact.
@@ -1453,8 +1469,8 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DeclineReply = try await call(.decline, req)
     }
 
-    /// Leaves the private space `space`. This account stops receiving it at once and keeps what it could already
-    /// read; a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
+    /// Leaves the private space `space`. This account stops receiving it at once, and its devices drop the space
+    /// (`leftSpaces()`); a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
     /// space keeps an admin: its last admin hands the role over first (`setRole`), and its last member deletes it
     /// instead (`deletePrivateSpace`). Fails with `.conflict` when the members changed first. Needs the network.
     public func leave(space: Data) async throws {
@@ -1599,6 +1615,69 @@ public final class TeisyncClient: @unchecked Sendable {
         return try await call(.readShare, req)
     }
 
+    // MARK: Scheduled notifications
+
+    /// Arms, or re-arms, the account's scheduled notification `name` (1 to 64 letters, digits, `-`, `_` or `.`)
+    /// for the members of `space` (`to`: these account ids instead, 16 bytes each): the server sends it at a set time,
+    /// or once the account's devices stop calling `extendScheduled(name:)` (a dead-man's switch), even when this
+    /// device has died. Arming the same name again replaces it. In a private space `payload` is sealed here for the
+    /// space's members with `label`, `context` and `signLabel`, as `sealForSpace` seals, and the recipients open it
+    /// with `openSealed`; in any other space it goes as given. `disclosed` holds plaintext fields the push itself
+    /// shows (text, numbers or booleans). Returns when it is due (Unix milliseconds). Throws `.notFound` while this
+    /// device holds no key for a private space or doesn't know the space yet, `.conflict` past 16 armed per account
+    /// and `.unsupported` when the server sends no notifications. Needs `apiURL`.
+    public func scheduleNotify(
+        name: String, space: Data, when fire: FireWhen, to: [Data] = [], notifyClass: NotifyClass = .normal,
+        collapseKey: String = "", payload: Data = Data(), label: String = "", context: Data = Data(),
+        disclosed: [String: Value] = [:], signLabel: String = ""
+    ) async throws -> UInt64 {
+        var req = Teisync_Client_V1_ScheduleNotifyRequest()
+        req.name = name
+        req.space = space
+        req.to = to
+        req.notifyClass = notifyClass
+        req.collapseKey = collapseKey
+        req.payload = payload
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.disclosed = disclosed
+        switch fire {
+        case .at(let ms): req.fireAtMs = ms
+        case .silence(let ms): req.silenceMs = ms
+        }
+        let reply: Teisync_Client_V1_ScheduleNotifyReply = try await call(.scheduleNotify, req)
+        return reply.dueMs
+    }
+
+    /// The heartbeat of the account's scheduled notification `name`: a silence timer becomes due its silence from
+    /// now, or either kind moves to `fireAtMs` when given (a set time needs one). Returns when it is due. Throws
+    /// `.notFound` once it fired or was cancelled. Needs `apiURL`.
+    public func extendScheduled(name: String, fireAtMs: UInt64? = nil) async throws -> UInt64 {
+        var req = Teisync_Client_V1_ExtendScheduledRequest()
+        req.name = name
+        req.fireAtMs = fireAtMs ?? 0
+        let reply: Teisync_Client_V1_ExtendScheduledReply = try await call(.extendScheduled, req)
+        return reply.dueMs
+    }
+
+    /// Cancels the account's scheduled notification `name`, so it never goes out. Returns whether it was still armed
+    /// (`false`: it already fired, or was cancelled). Needs `apiURL`.
+    @discardableResult
+    public func cancelScheduled(name: String) async throws -> Bool {
+        var req = Teisync_Client_V1_CancelScheduledRequest()
+        req.name = name
+        let reply: Teisync_Client_V1_CancelScheduledReply = try await call(.cancelScheduled, req)
+        return reply.cancelled
+    }
+
+    /// The account's armed scheduled notifications, whichever of its devices armed them, without what they send.
+    /// Needs `apiURL`.
+    public func scheduled() async throws -> [ScheduledNotify] {
+        let reply: Teisync_Client_V1_ScheduledReply = try await call(.scheduled, Teisync_Client_V1_ScheduledRequest())
+        return reply.scheduled
+    }
+
     /// Redeems an invite code (case, spaces and dashes don't matter): claims it for this account, once, and says
     /// what it offers. An admin device of the space invites the account as soon as it is online; the invitation
     /// then shows in `invitations()` and `accept(space:)` joins. Fails with `.notFound` when the code is wrong,
@@ -1626,6 +1705,24 @@ public final class TeisyncClient: @unchecked Sendable {
         let reply: Teisync_Client_V1_CouldntSyncReply =
             try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
         return reply.changes
+    }
+
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person; `couldntSync` counts the changes made here
+    /// that went to `couldntSync()` with it. `changes()` names them in `leftSpaces` as it happens; this list keeps
+    /// them until `dismissLeftSpaces(_:)`, or until the account is back in the space (which then syncs from the
+    /// start). A space that is only read-only, frozen or archived is still the account's and keeps its data. Local.
+    public func leftSpaces() async throws -> [LeftSpace] {
+        let reply: Teisync_Client_V1_LeftSpacesReply =
+            try await call(.leftSpaces, Teisync_Client_V1_LeftSpacesRequest())
+        return reply.spaces
+    }
+
+    /// Takes `spaces` off `leftSpaces()` once the app has told the person. Local.
+    public func dismissLeftSpaces(_ spaces: [Data]) async throws {
+        var req = Teisync_Client_V1_DismissLeftSpacesRequest()
+        req.spaces = spaces
+        let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
     /// Changes from the server this device couldn't open (a missing key, a bad signature).

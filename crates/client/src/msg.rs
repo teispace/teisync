@@ -11,12 +11,13 @@ use teisync_merge::{Op, Record};
 use crate::seal::Envelope;
 
 /// A place in a space's bootstrap snapshot, which runs collection by collection in id order and by record id
-/// within each: the next record is after `after` in `coll` (`None`: the collection's first).
+/// within each (by key digest in a kv collection that keeps only its latest entries): the next record or key is
+/// after `after` in `coll` (`None`: the collection's first).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SnapshotPos {
     /// The collection.
     pub coll: CollectionId,
-    /// The last record sent in it.
+    /// The last record sent in it (in a latest kv collection, the last key's 16-byte digest).
     pub after: Option<RecordId>,
 }
 
@@ -341,7 +342,9 @@ pub enum Incoming {
     /// A page of a space's bootstrap snapshot (design §6.5): the answer to a pull from below the space's floor,
     /// whose changes were dropped past the history window. Records are their merged state (tombstones included)
     /// at `upto` or later. The device applies them under its outbox (nothing pending is lost), and after the last
-    /// page drops the records it holds that the snapshot didn't name, then pulls the log after `upto`.
+    /// page drops the records it holds that the snapshot didn't name, then pulls the log after `upto`. kv entries of
+    /// collections that keep only their latest entries come as the change each key keeps (`kv`), merged the same way;
+    /// after the last page the device drops the entries of those collections that no page named.
     Snapshot {
         /// The space.
         space: SpaceId,
@@ -353,6 +356,8 @@ pub enum Incoming {
         next: SnapshotPos,
         /// The records.
         records: Vec<Record>,
+        /// The change each key of a latest kv collection keeps, with its seq (sealed in private spaces).
+        kv: Vec<(Seq, Envelope)>,
         /// More pages follow: ask with [`Outgoing::PullSnapshot`].
         more: bool,
     },

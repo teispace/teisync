@@ -322,6 +322,10 @@ message SnapshotPage {
   repeated RecordKey removed = 9;
   // The device's position was too old: drop what it holds of the bucket and read it again from this page.
   bool reset = 10;
+  // For a whole space: the change each key of a kv collection that keeps only its latest entries keeps (sealed in
+  // private spaces), with its seq. The device merges them like pulled changes, and after the last page drops the
+  // entries of those collections that no page named.
+  repeated SequencedChange kv_changes = 11;
 }
 
 // S to C: a scope is consistent up to seq.

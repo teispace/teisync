@@ -277,6 +277,11 @@ destroying one reaches every database backup. Keep it that way:
   Every field key is a transit key of its own; a destroyed one leaves an empty `<name>-destroyed` key as its mark.
   **After restoring OpenBao from a snapshot**, run `teisync-server destroy-field-keys teisync.toml` before starting
   the nodes, as for a key directory: the snapshot brings back keys destroyed since, without their marks.
+- **AWS KMS** (`store = "aws_kms"`): a key directory as with `store = "local"`, its files sealed by a symmetric KMS key
+  instead of a master key. The server's credentials need `kms:Encrypt` and `kms:Decrypt` on that key. The directory,
+  not KMS, is what a destroy removes (one KMS key seals every field key), so its rules apply: one per database, not
+  in the database's backups, and `destroy-field-keys` after restoring a copy. Disabling or deleting the KMS key makes
+  every encrypted field unreadable.
 - **A new key directory** is set up only by a server whose database has no field keys yet. Any other start refuses a
   directory without its mark: an empty directory there is a volume that isn't mounted.
 - **Turning `server_encrypt` on** takes two rollouts: first `[field_keys]` on every node, then the schema. A node
