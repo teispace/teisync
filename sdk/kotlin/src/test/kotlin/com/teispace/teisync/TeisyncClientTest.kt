@@ -474,6 +474,12 @@ class TeisyncClientTest {
             }
             assertNotEquals(FireWhen.SilenceOn(60_000, "location"), FireWhen.Silence(60_000))
             try {
+                client.scheduleNotify("ride", space, FireWhen.SilenceOn(60_000, ""))
+                fail("a channel is needed")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
                 client.extendScheduled("a/b")
                 fail("not a timer's name")
             } catch (e: TeisyncException) {

@@ -340,6 +340,12 @@ final class TeisyncTests: XCTestCase {
         }
         XCTAssertNotEqual(FireWhen.silenceOn(60_000, channel: "location"), .silence(60_000))
         do {
+            _ = try await client.scheduleNotify(name: "ride", space: space, when: .silenceOn(60_000, channel: ""))
+            XCTFail("a channel is needed")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
             _ = try await client.extendScheduled(name: "a/b")
             XCTFail("not a timer's name")
         } catch let e as TeisyncError {

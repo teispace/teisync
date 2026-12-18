@@ -1651,6 +1651,8 @@ public final class TeisyncClient: @unchecked Sendable {
         case .at(let ms): req.fireAtMs = ms
         case .silence(let ms): req.silenceMs = ms
         case .silenceOn(let ms, let channel):
+            // An empty channel would arm a plain silence timer that the messages never extend.
+            guard !channel.isEmpty else { throw TeisyncError(.invalid, "silenceOn needs a channel") }
             req.silenceMs = ms
             req.extendOn = channel
         }

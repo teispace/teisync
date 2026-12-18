@@ -186,6 +186,9 @@ pub(crate) fn arm_body(space: SpaceId, when: FireWhen, notice: &Notice, payload:
     match when {
         FireWhen::At(ms) => body["fire_at_ms"] = json!(ms),
         FireWhen::Silence(d) => body["silence_ms"] = json!(millis(d)),
+        FireWhen::SilenceOn { channel, .. } if channel.is_empty() => {
+            return Err(bad("FireWhen::SilenceOn needs a channel"));
+        }
         FireWhen::SilenceOn { silence, channel } => {
             body["silence_ms"] = json!(millis(silence));
             body["extend_on"] = json!({ "channel": channel });
@@ -310,6 +313,8 @@ mod tests {
             (on["silence_ms"].as_u64(), on["extend_on"].clone()),
             (Some(120_000), json!({ "channel": "location" }))
         );
+        let none = FireWhen::SilenceOn { silence: Duration::from_secs(120), channel: String::new() };
+        assert_eq!(arm_body(space(), none, &Notice::default(), &[]).unwrap_err().kind(), crate::ErrorKind::Invalid);
         let at = arm_body(space(), FireWhen::At(42), &Notice::default(), &[]).unwrap();
         assert_eq!(
             at,

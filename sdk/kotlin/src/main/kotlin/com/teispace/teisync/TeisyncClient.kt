@@ -1717,6 +1717,10 @@ public class TeisyncClient(
                 is FireWhen.At -> this.fireAtMs = fire.ms
                 is FireWhen.Silence -> this.silenceMs = fire.ms
                 is FireWhen.SilenceOn -> {
+                    // An empty channel would arm a plain silence timer that the messages never extend.
+                    if (fire.channel.isEmpty()) {
+                        throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "SilenceOn needs a channel")
+                    }
                     this.silenceMs = fire.ms
                     this.extendOn = fire.channel
                 }
