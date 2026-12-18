@@ -7,11 +7,15 @@
 //! Sync rules ([`rules`]) say which records of a collection a subscribing device holds, and visibility
 //! ([`visibility`]) which records and fields each member may read.
 //!
+//! Field classes and server-side encryption ([`protect`]) say how sensitive a value is and whether the server's
+//! database holds it sealed.
+//!
 //! Evolution is additive: new collections, new tags, new mutation versions. A field is retired, never reused.
 
 pub mod json;
 mod model;
 mod parse;
+pub mod protect;
 pub mod rules;
 pub mod sqlite;
 pub mod visibility;
@@ -20,5 +24,6 @@ pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
 };
 pub use parse::SchemaError;
+pub use protect::{FieldClass, PrivacyManifest, ServerEncrypt};
 pub use rules::{BucketId, DEFAULT_WRITE_ROLES, RuleId, SpaceKind, Stream, SyncMode, Who};
 pub use visibility::{Reader, Visibility, Visible};

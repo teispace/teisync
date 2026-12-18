@@ -18,18 +18,19 @@ use teisync_foundation::{
     SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
-    session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
+    SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
+    SyncStore, feed_stats, outbox_error, plan_commit, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -60,11 +61,22 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_identity_changes_by_old.sql"),
     include_str!("migrations/0022_records_expired.sql"),
     include_str!("migrations/0023_share_links.sql"),
+    include_str!("migrations/0024_contact_asks.sql"),
+    include_str!("migrations/0025_scheduled_notify.sql"),
     include_str!("migrations/0027_field_keys.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
 const MIGRATE_LOCK: i64 = 0x0074_6569_7379_6e63;
+
+/// The first half of the two-key advisory lock that serialises an account's scheduled-notification puts ("sn").
+const SCHEDULED_LOCK: i32 = 0x736e;
+
+/// The second half: from the account id. Two accounts that share it only wait for each other.
+fn account_lock_key(a: AccountId) -> i32 {
+    let b = a.as_bytes();
+    i32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
 
 /// A Postgres server store.
 pub struct PgStore {
@@ -212,6 +224,37 @@ async fn gc_schedule<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16], due_m
         .pg()?;
     c.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &due_ms]).await.pg()?;
     Ok(())
+}
+
+/// The stored outcomes of `ids`, unknown ones left out.
+async fn known_changes<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    ids: &[ChangeId],
+) -> Result<Vec<KnownChange>, StoreError> {
+    let ids: Vec<&[u8]> = ids.iter().map(|i| &i.as_bytes()[..]).collect();
+    let stmt = c
+        .prepare_cached(
+            "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+             WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)",
+        )
+        .await
+        .pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
+    rows.iter()
+        .map(|r| {
+            Ok(KnownChange {
+                change_id: r.id(0, ChangeId::from_slice, "change id")?,
+                device_id: r.id(1, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
+                outcome: match get::<Option<String>>(r, 4)? {
+                    Some(code) => KnownOutcome::Rejected(code),
+                    None => KnownOutcome::Accepted(r.seq(3)?),
+                },
+            })
+        })
+        .collect()
 }
 
 async fn read_space<C: GenericClient>(
@@ -411,16 +454,21 @@ impl SyncStore for PgStore {
         read_space(&self.client().await?, t, s, false).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(status) = u.status {
+            tx.execute(
                 "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
                 &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
             )
             .await
             .pg()?;
-        if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+        }
+        upsert_members(&tx, t, s, &u.members).await?;
+        insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
+        tx.commit().await.pg()
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<PgWrite, StoreError> {
@@ -574,6 +622,30 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                 m.account_id, m.role, m.state
+                 FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3 ORDER BY s.space_id",
+            )
+            .await
+            .pg()?;
+        let active = MemberState::Active.code();
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &active]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok((row::space_at(r, Columns::id(r, 0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
+            })
+            .collect()
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        known_changes(&self.client().await?, t, s, ids).await
     }
 
     async fn account_spaces_in(
@@ -1168,6 +1240,116 @@ impl SyncStore for PgStore {
                 "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3",
                 &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..]],
             )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ob) = (&t.as_bytes()[..], &ask.owner.as_bytes()[..]);
+        // The owner's row in account_identities orders concurrent asks of one account.
+        tx.execute("SELECT 1 FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE", &[&tb, &ob])
+            .await
+            .pg()?;
+        tx.execute(
+            "DELETE FROM contact_asks WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
+            &[&tb, &ob, &now_ms],
+        )
+        .await
+        .pg()?;
+        let open: i64 = tx
+            .query_one("SELECT COUNT(*) FROM contact_asks WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ob])
+            .await
+            .pg()?
+            .get(0);
+        if open >= i64::from(max_open) {
+            return Ok(false);
+        }
+        let l = &ask.link;
+        let n = tx
+            .execute(
+                "INSERT INTO contact_asks
+                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                &[
+                    &tb,
+                    &&l.id[..],
+                    &ob,
+                    &&ask.contact.as_bytes()[..],
+                    &&l.public[..],
+                    &&l.commitment[..],
+                    &l.created_ms,
+                    &l.expires_ms,
+                ],
+            )
+            .await
+            .pg()?;
+        tx.commit().await.pg()?;
+        Ok(n == 1)
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks
+                     WHERE tenant_id = $1 AND (account_id = $2 OR contact_id = $2) AND expires_ms > $3
+                     ORDER BY created_ms, link_id"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::contact_ask).collect()
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3"
+                ),
+                &[&&t.as_bytes()[..], &&id[..], &now_ms],
+            )
+            .await
+            .pg()?
+            .as_ref()
+            .map(row::contact_ask)
+            .transpose()
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                &format!(
+                    "UPDATE contact_asks SET {col} = $4
+                     WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3 AND {col} IS NULL{after}"
+                ),
+                &[&&t.as_bytes()[..], &&id[..], &now_ms, &value],
+            )
+            .await
+            .pg()?;
+        Ok(n == 1)
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute("DELETE FROM contact_asks WHERE tenant_id = $1 AND link_id = $2", &[&&t.as_bytes()[..], &&id[..]])
             .await
             .pg()?;
         Ok(n == 1)
@@ -2050,6 +2232,164 @@ impl SyncStore for PgStore {
         Ok(n > 0)
     }
 
+    async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let (tb, ab, sb) = (&s.tenant.as_bytes()[..], &s.account.as_bytes()[..], &s.space.as_bytes()[..]);
+        // One put per account at a time (a lock for the transaction), so two can't both pass the cap.
+        tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&SCHEDULED_LOCK, &account_lock_key(s.account)])
+            .await
+            .pg()?;
+        let others: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name <> $3",
+                &[&tb, &ab, &s.name],
+            )
+            .await
+            .pg()?
+            .get(0);
+        if others >= i64::from(max_per_account) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
+                                           created_ms, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+             ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = EXCLUDED.space_id,
+                 due_ms = EXCLUDED.due_ms, silence_ms = EXCLUDED.silence_ms,
+                 generation = scheduled_notify.generation + 1, payload = EXCLUDED.payload",
+            &[&tb, &ab, &s.name, &sb, &s.due_ms, &s.silence_ms, &s.created_ms, &s.payload],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
+    async fn scheduled_get(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+    ) -> Result<Option<ScheduledNotify>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                &format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify
+                     WHERE tenant_id = $1 AND account_id = $2 AND name = $3"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name],
+            )
+            .await
+            .pg()?;
+        row.as_ref().map(row::scheduled).transpose()
+    }
+
+    async fn scheduled_list(&self, t: TenantId, a: AccountId) -> Result<Vec<ScheduledNotify>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2
+                     ORDER BY name"
+                ),
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::scheduled).collect()
+    }
+
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "UPDATE scheduled_notify SET due_ms = $4, generation = generation + 1
+                 WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $5",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name, &due_ms, &generation],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name],
+            )
+            .await
+            .pg()?;
+        Ok(n > 0)
+    }
+
+    async fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<ScheduledNotify>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "UPDATE scheduled_notify SET due_ms = $2
+                     WHERE (tenant_id, account_id, name) IN (
+                         SELECT tenant_id, account_id, name FROM scheduled_notify WHERE due_ms <= $1 ORDER BY due_ms
+                         LIMIT $3 FOR UPDATE SKIP LOCKED)
+                     RETURNING {SCHEDULED_COLUMNS}"
+                ),
+                &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::scheduled).collect()
+    }
+
+    async fn scheduled_fire(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let tb = &t.as_bytes()[..];
+        let n = tx
+            .execute(
+                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $4",
+                &[&tb, &&a.as_bytes()[..], &name, &generation],
+            )
+            .await
+            .pg()?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some(payload) = notify {
+            tx.execute(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)",
+                &[&tb, &now_ms, &payload],
+            )
+            .await
+            .pg()?;
+        }
+        tx.commit().await.pg()?;
+        Ok(true)
+    }
+
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
         let client = self.client().await?;
         let row = client
@@ -2572,6 +2912,25 @@ impl SyncStore for PgStore {
             .map(|r| Ok((get::<String>(r, 0)?, get::<i16>(r, 1)?, get::<i64>(r, 2)? as u64, get(r, 3)?)))
             .collect::<Result<Vec<_>, StoreError>>()?;
         Ok(feed_stats(rows))
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        let client = self.client().await?;
+        // From the statistics and the files' sizes: nothing here reads a table.
+        let db: i64 = get(&client.query_one("SELECT pg_database_size(current_database())", &[]).await.pg()?, 0)?;
+        let rows = client
+            .query(
+                "SELECT relname::text, n_live_tup, pg_total_relation_size(relid) FROM pg_stat_user_tables \
+                 WHERE schemaname = current_schema() AND relname::text = ANY($1)",
+                &[&SIZED_TABLES.as_slice()],
+            )
+            .await
+            .pg()?;
+        let rows = rows
+            .iter()
+            .map(|r| Ok((get::<String>(r, 0)?, get::<i64>(r, 1)?.max(0) as u64, get::<i64>(r, 2)?.max(0) as u64)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(storage_size(db.max(0) as u64, rows))
     }
 
     async fn bucket_page(
@@ -3142,30 +3501,7 @@ impl SpaceWrite for PgWrite {
     }
 
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
-        let c = self.tx.conn()?;
-        let (t, s) = self.key();
-        let ids: Vec<&[u8]> = ids.iter().map(|i| &i.as_bytes()[..]).collect();
-        let stmt = c
-            .prepare_cached(
-                "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
-                 WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)",
-            )
-            .await
-            .pg()?;
-        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
-        rows.iter()
-            .map(|r| {
-                Ok(KnownChange {
-                    change_id: r.id(0, ChangeId::from_slice, "change id")?,
-                    device_id: r.id(1, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
-                    outcome: match get::<Option<String>>(r, 4)? {
-                        Some(code) => KnownOutcome::Rejected(code),
-                        None => KnownOutcome::Accepted(r.seq(3)?),
-                    },
-                })
-            })
-            .collect()
+        known_changes(self.tx.conn()?, self.tenant, self.info.id, ids).await
     }
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {

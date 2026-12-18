@@ -81,6 +81,7 @@ enum SpaceStatus {
   SPACE_STATUS_READ_ONLY = 2;
   SPACE_STATUS_FROZEN = 3;
   SPACE_STATUS_ARCHIVED = 4;
+  SPACE_STATUS_DELETING = 5;
 }
 
 // What a log position or a page refers to: a whole space, or one shared bucket of a space.
@@ -155,7 +156,8 @@ message SpaceGrant {
   uint64 epoch = 8;
 }
 
-// S to C: accepts a session.
+// S to C: accepts a session. Sent again on an open session when the account's spaces, roles or a space's status
+// change: it replaces the list.
 message Welcome {
   // The protocol version chosen for this session.
   uint32 proto_version = 1;
@@ -422,6 +424,10 @@ message Ephemeral {
   // less often while nobody does. Such a message carries the receiving device's own id and no payload, so a device
   // that doesn't know this field drops it as its own.
   optional uint32 watchers = 8;
+  // Both ways: chosen by the sending device, rising per device and channel (its clock in milliseconds, or one more
+  // than the last when that is ahead), so a receiver drops a message older than the last it kept from that device;
+  // batches over HTTP can arrive out of order. 0: no order (a device that predates it, or the server's "left").
+  uint64 seq = 9;
 }
 
 // C to S: this device shows the channel (a map that is open), so devices sending on it learn someone watches. Held

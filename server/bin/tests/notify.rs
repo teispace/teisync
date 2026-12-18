@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{ADMIN, TENANT, http, subject, token};
+use common::{ADMIN, TENANT, hex, http, subject, token};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -111,24 +111,9 @@ fn verify(headers: &HashMap<String, String>, body: &str) {
     assert_eq!(v1, want);
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut h, b| {
-        use std::fmt::Write;
-        let _ = write!(h, "{b:02x}");
-        h
-    })
-}
-
-/// Registers a device for `user` with one push target whose token is `token`; returns the device.
+/// A device of `user` with one FCM push target whose token is `token_value`.
 async fn device(addr: &str, user: &str, token_value: &str) -> teisync::DeviceId {
-    let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
-    let device = teisync::DeviceId::new_random();
-    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
-    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
-    assert_eq!(http(addr, "POST", "/v1/devices", &token(user), &cert).await.0, 204);
-    let target = json!({ "device": device.to_string(), "platform": "fcm", "token": token_value });
-    assert_eq!(http(addr, "PUT", "/v1/push/targets/app", &token(user), &target.to_string()).await.0, 204);
-    device
+    common::push_device(addr, user, json!({ "platform": "fcm", "token": token_value })).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -187,7 +172,7 @@ async fn members_notify_each_other_through_the_relay() {
     let p = to_bo[1];
     assert_eq!(p["notice"], notice.as_str());
     assert_eq!((p["class"].as_str(), p["collapse_key"].as_str()), (Some("critical"), Some("sos")));
-    assert_eq!(p["sealed"], hex(&[7; 48]));
+    assert_eq!(p["sealed"], base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7; 48]));
     assert_eq!(p["account"], account(&bo).to_string());
     assert_eq!(p["from"], account(&ann).to_string());
     assert_eq!(p["target"]["platform"], "fcm");

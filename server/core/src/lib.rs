@@ -21,9 +21,11 @@
 //! Not yet: re-running named mutations on the server, quotas and rates.
 
 mod access;
+mod contacts;
 mod devices;
 mod error;
 pub mod events;
+mod export;
 mod franking;
 mod intents;
 mod invites;
@@ -37,6 +39,7 @@ mod read;
 mod record_limits;
 use record_limits::RecordLimits;
 pub mod rules;
+pub mod scheduled;
 mod series;
 mod shares;
 mod snapshot;
@@ -47,9 +50,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
+pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
+pub use export::{ExportCounts, ExportLines};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
@@ -65,6 +70,7 @@ pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
+pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
 pub use shares::{
     MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
@@ -211,6 +217,9 @@ enum Verdict {
 
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
+    ///
+    /// It doesn't seal `server_encrypt` fields yet (design §5.1): don't serve a schema that has any
+    /// ([`Schema::server_encrypts`]), or their values are stored in clear.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
@@ -328,16 +337,8 @@ impl<S: SyncStore> Server<S> {
             if self.syncs_by_rules(&info) {
                 by_rules.insert(space);
             }
-            let role =
-                memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
-            grants.push(SpaceGrant {
-                space,
-                kind: info.kind,
-                mode: info.mode,
-                status: info.status,
-                role,
-                parent: info.parent,
-            });
+            let role = memberships.iter().find(|(s, _)| *s == space).map_or(ROLE_ADMIN, |(_, m)| m.role);
+            grants.push(grant(info, role));
         }
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
@@ -359,6 +360,14 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok((session, out))
+    }
+
+    /// The account's spaces as they are now, as the `Welcome` that replaces the list a device holds: for an open
+    /// connection whose account's spaces, roles or space statuses changed.
+    pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
+        let infos = self.store.account_space_infos(session.tenant, session.account).await?;
+        let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
+        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -391,18 +400,18 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Checks an ephemeral message (design §6.6) and stamps who sent it: the channel must be declared, the sender an
-    /// active member, the payload within the channel's size (sealed in private spaces). Returns the message to fan
+    /// active member, the payload within the channel's size (sealed in private spaces). The message is `(payload,
+    /// ttl_ms, seq)`; the sender's `seq` passes through. Returns the message to fan
     /// out to the space and the channel, whose rate the transport enforces. Nothing is stored.
     pub async fn ephemeral(
         &self,
         session: &Session,
         space: SpaceId,
         channel: &str,
-        payload: Vec<u8>,
-        ttl_ms: u32,
+        (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
     ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
         let sender = Sender { tenant: session.tenant, account: session.account, device: session.device };
-        self.ephemeral_from(sender, space, channel, payload, ttl_ms).await
+        self.ephemeral_from(sender, space, channel, (payload, ttl_ms, seq)).await
     }
 
     /// [`Server::ephemeral`] for a sender without a connection: a device posting over HTTP (`POST /v1/ephemeral`),
@@ -412,8 +421,7 @@ impl<S: SyncStore> Server<S> {
         sender: Sender,
         space: SpaceId,
         channel: &str,
-        payload: Vec<u8>,
-        ttl_ms: u32,
+        (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
     ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
         let declared = self
             .schema
@@ -443,6 +451,7 @@ impl<S: SyncStore> Server<S> {
             account: sender.account,
             payload,
             ttl_ms,
+            seq,
         };
         Ok((msg, declared))
     }
@@ -661,7 +670,14 @@ impl<S: SyncStore> Server<S> {
         };
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
-        let mut w = self.store.begin_write(t, space).await?;
+        let mut w = match self.store.begin_write(t, space).await {
+            Ok(w) => w,
+            // The space takes no writes now. Its status can change back, so the changes wait on the device.
+            Err(e @ StoreError::NotWritable(_)) if crate::access::active(member.as_ref()) => {
+                return self.not_writable(t, space, &changes, &e).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let info = w.space().clone();
 
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
@@ -747,6 +763,37 @@ impl<S: SyncStore> Server<S> {
         let rules = self.syncs_by_rules(&info);
         let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
         Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
+    }
+
+    /// The answer to a push into a space that takes no writes: every change it doesn't know is refused for now.
+    async fn not_writable(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        changes: &[Envelope],
+        why: &StoreError,
+    ) -> Result<Pushed, CoreError> {
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        // A change stored before its answer was lost is done, whatever the space's status is now.
+        let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
+        let known: HashMap<ChangeId, KnownOutcome> = self
+            .store
+            .known_changes(tenant, space, &ids)
+            .await?
+            .into_iter()
+            .map(|k| (k.change_id, k.outcome))
+            .collect();
+        let refused = PushOutcome::Rejected { kind: why.kind(), message: why.to_string(), retryable: true };
+        let results =
+            ids.into_iter().map(|id| (id, known.get(&id).map_or_else(|| refused.clone(), known_outcome))).collect();
+        Ok(Pushed {
+            reply: Incoming::PushResult { space, results },
+            space,
+            accepted: Vec::new(),
+            head: info.seq,
+            buckets: Vec::new(),
+            rules: self.syncs_by_rules(&info),
+        })
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
@@ -878,6 +925,27 @@ impl<S: SyncStore> Server<S> {
         from: Option<AccountId>,
         req: NotifyRequest,
     ) -> Result<(String, usize), CoreError> {
+        let notice = self.notice(tenant, from, req, false).await?;
+        let n = notice.accounts.len();
+        if n > 0 {
+            let now = i64::try_from(notice.created_ms).unwrap_or(i64::MAX);
+            self.store.notify_enqueue(tenant, notice.to_bytes(), now).await?;
+        }
+        Ok((notice.id, n))
+    }
+
+    /// Checks a notification request as [`Server::notify`] does and builds the notice it queues; one with no
+    /// recipients queues nothing. Scheduled notifications go through it when armed and again when they fire.
+    /// `firing` is a scheduled one firing, armed when all of this held: the sender must still be an active member,
+    /// but the space's status doesn't stop it, and named recipients who have left are passed over, so an alert
+    /// still reaches whoever is left.
+    pub(crate) async fn notice(
+        &self,
+        tenant: TenantId,
+        from: Option<AccountId>,
+        req: NotifyRequest,
+        firing: bool,
+    ) -> Result<Notice, CoreError> {
         let refuse = |kind, why: &str| CoreError::Refused(kind, why.to_owned());
         if !self.config.notify {
             return Err(refuse(ErrorKind::Unsupported, "this server sends no notifications"));
@@ -885,7 +953,7 @@ impl<S: SyncStore> Server<S> {
         notify::check(&req)?;
         let info =
             self.store.space(tenant, req.space).await?.ok_or_else(|| refuse(ErrorKind::NotFound, "no such space"))?;
-        if from.is_some() && info.status != teisync_foundation::SpaceStatus::Active {
+        if from.is_some() && !firing && info.status != teisync_foundation::SpaceStatus::Active {
             return Err(refuse(ErrorKind::Forbidden, "the space takes no notifications now"));
         }
         let active: HashSet<AccountId> = self
@@ -901,6 +969,7 @@ impl<S: SyncStore> Server<S> {
         }
         let mut accounts: Vec<AccountId> = match req.to {
             Recipients::Members => active.iter().copied().filter(|a| Some(*a) != from).collect(),
+            Recipients::Accounts(list) if firing => list.into_iter().filter(|a| active.contains(a)).collect(),
             Recipients::Accounts(list) => {
                 if let Some(a) = list.iter().find(|a| !active.contains(a)) {
                     return Err(refuse(ErrorKind::Forbidden, &format!("{a} is not a member of this space")));
@@ -914,25 +983,19 @@ impl<S: SyncStore> Server<S> {
             return Err(refuse(ErrorKind::Invalid, "a notification reaches at most 1000 members"));
         }
         let id = uuid::Uuid::now_v7().hyphenated().to_string();
-        if accounts.is_empty() {
-            return Ok((id, 0));
-        }
         let now_ms = self.clock.now_ms();
-        let notice = Notice {
-            id: id.clone(),
+        Ok(Notice {
+            id,
             space: req.space,
             from,
             accounts,
             class: req.class,
             collapse_key: req.collapse_key,
-            sealed: json::hex(&req.sealed),
+            sealed: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &req.sealed),
             disclosed: req.disclosed,
             created_ms: now_ms,
             done: Vec::new(),
-        };
-        let n = notice.accounts.len();
-        self.store.notify_enqueue(tenant, notice.to_bytes(), i64::try_from(now_ms).unwrap_or(i64::MAX)).await?;
-        Ok((id, n))
+        })
     }
 
     /// The schema, when the server has one.
@@ -960,12 +1023,7 @@ impl<S: SyncStore> Server<S> {
             let v = if let Some((kind, why)) = &stopped {
                 Verdict::Later(*kind, format!("waiting for an earlier change: {why}"))
             } else if let Some(k) = known.get(&e.change_id()) {
-                Verdict::Known(match k {
-                    KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
-                    KnownOutcome::Rejected(code) => {
-                        rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
-                    }
-                })
+                Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
                 if device_seq <= prev {
@@ -1350,6 +1408,28 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         Some(Envelope::Sealed(s))
     } else {
         postcard::from_bytes(body).ok().map(Envelope::Plain)
+    }
+}
+
+/// A space as its members' devices are told of it.
+fn grant(info: SpaceInfo, role: u16) -> SpaceGrant {
+    SpaceGrant {
+        space: info.id,
+        kind: info.kind,
+        mode: info.mode,
+        status: info.status,
+        role: u32::from(role),
+        parent: info.parent,
+    }
+}
+
+/// The answer to a change pushed again.
+fn known_outcome(k: &KnownOutcome) -> PushOutcome {
+    match k {
+        KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
+        KnownOutcome::Rejected(code) => {
+            rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
+        }
     }
 }
 

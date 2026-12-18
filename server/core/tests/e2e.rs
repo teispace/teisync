@@ -1041,3 +1041,41 @@ async fn deleted_records_expire_from_trash() {
     let delete = teisync_merge::Op::Delete { coll: CollectionId(1), rec: gone };
     w.server.write_as_server(w.tenant, space, vec![delete]).await.unwrap();
 }
+
+/// A `local = true` field stays on devices too: an op on one, or a create that carries one, is refused.
+#[tokio::test]
+async fn the_server_refuses_local_fields() {
+    let account = AccountId::new_random();
+    let memo = "[collections.memo]\nid = 9\nfields = { text = { tag = 1, type = \"text\" }, \
+                cursor = { tag = 2, type = \"i64\", local = true } }\n";
+    let mut w = World::with_schema(&[account], &format!("{SCHEMA}{memo}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let session = w.devs[0].session.clone().unwrap();
+    let (rec, _) = w.devs[0].store.write(space, |x| x.create("memo", [("text", "a".into())])).unwrap();
+    let good = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let coll = teisync_foundation::CollectionId(9);
+    let cursor = teisync_foundation::FieldTag(2);
+    for (n, ops) in [
+        vec![teisync_merge::Op::Set { coll, rec, tag: cursor, value: Value::I64(3) }],
+        vec![teisync_merge::Op::Create { coll, rec, fields: vec![(cursor, Value::I64(3))] }],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cs = teisync_merge::ChangeSet {
+            change_id: teisync_foundation::ChangeId::new_random(),
+            device_seq: teisync_foundation::DeviceSeq(n as u64 + 1),
+            ops,
+            ..good.clone()
+        };
+        let p = w.server.push(&session, space, vec![Envelope::Plain(cs)]).await.unwrap();
+        let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+        assert!(
+            matches!(&results[0].1, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, message }
+                if message.contains("local = true")),
+            "{results:?}"
+        );
+    }
+}

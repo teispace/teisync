@@ -16,7 +16,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::{BlobStore, BlobStoreError, Presigned, check_key, now_ms};
+use crate::{BlobStore, BlobStoreError, ObjectStream, Presigned, check_key, now_ms};
 
 /// The route [`fs_routes`] serves; presigned URLs point here.
 const ROUTE: &str = "/v1/fs";
@@ -116,6 +116,17 @@ impl BlobStore for FsBlobStore {
         std::future::ready(self.sign("GET", key, 0, ttl))
     }
 
+    async fn get(&self, key: &str) -> Result<Option<ObjectStream>, BlobStoreError> {
+        check_key(key)?;
+        let file = match tokio::fs::File::open(self.path(key)).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(&e)),
+        };
+        let len = file.metadata().await.map_err(|e| io(&e))?.len();
+        Ok(Some(pieces(file, len).map(|r| r.map(bytes::Bytes::from).map_err(|e| io(&e))).boxed()))
+    }
+
     async fn head(&self, key: &str) -> Result<Option<u64>, BlobStoreError> {
         check_key(key)?;
         match tokio::fs::metadata(self.path(key)).await {
@@ -159,6 +170,28 @@ impl BlobStore for FsBlobStore {
     }
 }
 
+/// `left` bytes of `file` from where it stands, a piece at a time: an object of any size costs one piece of memory,
+/// and a slow reader holds no more.
+fn pieces(
+    file: tokio::fs::File,
+    left: u64,
+) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
+    futures_util::stream::unfold((file, left), |(mut file, left)| async move {
+        if left == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; DOWNLOAD_PIECE.min(usize::try_from(left).unwrap_or(DOWNLOAD_PIECE))];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(buf), (file, left - n as u64)))
+            }
+            Err(e) => Some((Err(e), (file, 0))),
+        }
+    })
+}
+
 /// The routes the store's URLs point at: `GET` and `PUT /v1/fs/{key}`.
 pub fn fs_routes(store: Arc<FsBlobStore>) -> Router {
     Router::new().route(&format!("{ROUTE}/{{*key}}"), get(download).put(upload)).with_state(store)
@@ -194,22 +227,7 @@ async fn download(
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    // Streamed a piece at a time: an object of any size costs one piece of memory, and a slow reader holds no more.
-    let pieces = futures_util::stream::unfold((file, end - start), |(mut file, left)| async move {
-        if left == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; DOWNLOAD_PIECE.min(usize::try_from(left).unwrap_or(DOWNLOAD_PIECE))];
-        match file.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok(buf), (file, left - n as u64)))
-            }
-            Err(e) => Some((Err(e), (file, 0))),
-        }
-    });
-    let body = Body::from_stream(pieces);
+    let body = Body::from_stream(pieces(file, end - start));
     let mut res = ([(header::CONTENT_LENGTH, end - start)], body).into_response();
     res.headers_mut().insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
     if range.is_some() {

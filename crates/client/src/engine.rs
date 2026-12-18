@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -59,6 +59,8 @@ pub enum Event {
         payload: Vec<u8>,
         /// How long receivers keep it; 0 for the channel's own.
         ttl_ms: u32,
+        /// Rising per channel on this device, so receivers drop late messages.
+        seq: u64,
     },
     /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
     /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
@@ -105,6 +107,8 @@ pub enum Action {
         payload: Vec<u8>,
         /// When to forget it (device clock, Unix milliseconds).
         expires_at_ms: u64,
+        /// The sender's order (0: none): the host drops a message not above the last it kept from that device.
+        seq: u64,
     },
     /// How many other devices watch a channel this device sends on.
     Watchers {
@@ -168,6 +172,9 @@ pub struct SyncEngine {
     resubscribe: BTreeSet<u64>,
     /// The ephemeral channels this device shows, told to the server on every connection.
     watching: BTreeSet<(SpaceId, String)>,
+    /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
+    /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
+    closed: BTreeSet<SpaceId>,
 }
 
 impl SyncEngine {
@@ -192,6 +199,7 @@ impl SyncEngine {
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
             watching: BTreeSet::new(),
+            closed: BTreeSet::new(),
         }
     }
 
@@ -293,19 +301,20 @@ impl SyncEngine {
                 }
             }
             Event::KeysChanged => self.keys_changed(store, &mut out)?,
-            Event::Ephemeral { space, channel, payload, ttl_ms } => {
+            Event::Ephemeral { space, channel, payload, ttl_ms, seq } => {
                 if self.conn == Conn::Live {
                     let payload = if self.keyring.is_private(space) {
                         // No key yet: nothing to say to members we can't reach.
                         let Some(key) = self.keyring.current(space) else { return Ok(out) };
-                        match teisync_crypto::ephemeral::seal_ephemeral(&key, &channel, store.device_id(), &payload) {
+                        let me = store.device_id();
+                        match teisync_crypto::ephemeral::seal_ephemeral_at(&key, &channel, me, seq, &payload) {
                             Ok(p) => p,
                             Err(_) => return Ok(out),
                         }
                     } else {
                         payload
                     };
-                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms }));
+                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq }));
                 }
             }
             Event::Watch { space, channel } => {
@@ -481,28 +490,36 @@ impl SyncEngine {
     }
 
     /// Another device's ephemeral message: opened (in a private space) and handed to the host. One we can't open
-    /// (no key yet, or forged) is dropped; it's short-lived anyway.
-    #[allow(clippy::too_many_arguments)]
+    /// (no key yet, or forged) is dropped; it's short-lived anyway. In a private space a `seq` counts only when the
+    /// seal binds it: one sealed without (an older device) is opened as unordered, so nobody can raise a replayed
+    /// message's order.
     fn heard(
         &self,
         space: SpaceId,
         channel: String,
-        device: DeviceId,
-        account: AccountId,
+        (device, account): (DeviceId, AccountId),
         payload: Vec<u8>,
-        ttl_ms: u32,
+        (ttl_ms, seq): (u32, u64),
         out: &mut Vec<Action>,
     ) {
+        let mut seq = seq;
         let opened = if payload.is_empty() || !self.keyring.is_private(space) {
             Some(payload)
         } else {
-            teisync_crypto::ephemeral::ephemeral_epoch(&payload)
-                .and_then(|e| self.keyring.epoch(space, e))
-                .and_then(|k| teisync_crypto::ephemeral::open_ephemeral(&k, &channel, device, &payload).ok())
+            teisync_crypto::ephemeral::ephemeral_epoch(&payload).and_then(|e| self.keyring.epoch(space, e)).and_then(
+                |k| {
+                    use teisync_crypto::ephemeral::open_ephemeral_at as open;
+                    open(&k, &channel, device, seq, &payload).ok().or_else(|| {
+                        let unordered = open(&k, &channel, device, 0, &payload).ok();
+                        seq = 0;
+                        unordered
+                    })
+                },
+            )
         };
         if let Some(payload) = opened {
             let expires_at_ms = self.now_ms.saturating_add(u64::from(ttl_ms));
-            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms });
+            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms, seq });
         }
     }
 
@@ -549,12 +566,16 @@ impl SyncEngine {
             self.retry.remove(&space);
             self.push_next(store, space, out)?;
         }
-        // A space synced by rules: once its queue has drained, read the subscriptions again. The answer holds
-        // every own write a stream selects, and its StreamStatus is the checkpoint that lets go of the rest
-        // (design §6.3).
-        if progress && !self.in_flight.contains_key(&space) && store.syncs_by_rules(space)? {
+        // A space synced by rules, or own writes to a restricted collection (design §6.3.2): once its queue has
+        // drained, read the subscriptions again. The answer holds every own write a stream selects, and its
+        // StreamStatus is the checkpoint that lets go of the rest (design §6.3).
+        let by_rules = progress && store.syncs_by_rules(space)?;
+        let own = progress && !by_rules && store.holds_own(space)?;
+        if (by_rules || own) && !self.in_flight.contains_key(&space) {
             for sub in store.subscriptions()? {
-                if sub.positions.iter().any(|(s, _, _)| *s == space) {
+                // A visibility stream may hold no position in the space yet (nothing was in its bucket there).
+                let visible = own && sub.stream.starts_with(teisync_schema::visibility::VISIBLE_PREFIX);
+                if visible || sub.positions.iter().any(|(s, _, _)| *s == space) {
                     out.push(Action::Send(self.subscribe_msg(sub)));
                 }
             }
@@ -592,7 +613,8 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// The handshake's answer: the account's spaces, then pushes and subscriptions go out.
+    /// The account's spaces, then pushes and subscriptions go out: the handshake's answer, or the list again on an
+    /// open connection because something about the spaces changed.
     fn welcome(
         &mut self,
         store: &mut Store,
@@ -607,12 +629,22 @@ impl SyncEngine {
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.
         self.reopen_quarantined(store)?;
-        self.conn = Conn::Live;
+        // On an open connection the server has the subscriptions already, and follows the account's spaces itself.
+        let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
+        let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
+        // Open again: its changes don't sit out the rest of a pause it got for being closed.
+        for open in self.closed.difference(&closed) {
+            self.retry.remove(open);
+        }
+        self.closed = closed;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         for s in spaces {
             self.push_next(store, s, out)?;
+        }
+        if !opened {
+            return Ok(());
         }
         for sub in store.subscriptions()? {
             out.push(Action::Send(self.subscribe_msg(sub)));
@@ -629,9 +661,9 @@ impl SyncEngine {
                 self.welcome(store, server_ms, account, &spaces, out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
-            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
                 if device != store.device_id() {
-                    self.heard(space, channel, device, account, payload, ttl_ms, out);
+                    self.heard(space, channel, (device, account), payload, (ttl_ms, seq), out);
                 }
             }
             Incoming::Watchers { space, channel, device, watchers, .. } => {

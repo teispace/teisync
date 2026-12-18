@@ -94,13 +94,10 @@ impl FrankingConfig {
     /// The core's setting, with the secret read from the environment when named there.
     pub(crate) fn core(&self) -> Result<teisync_server_core::FrankingConfig, ConfigError> {
         let bad = |why: String| ConfigError::Invalid(format!("franking: {why}"));
-        let secret = match (&self.secret, &self.secret_env) {
-            (Some(_), Some(_)) => return Err(bad("give secret or secret_env, not both".into())),
-            (Some(s), None) => s.clone(),
-            (None, var) => {
-                let var = var.as_deref().unwrap_or("TEISYNC_FRANKING_SECRET");
-                std::env::var(var).map_err(|_| bad(format!("{var} is not set")))?
-            }
+        let secret = match inline_or_env("secret", self.secret.as_ref(), self.secret_env.as_ref()).map_err(bad)? {
+            Some(s) => s,
+            None => std::env::var("TEISYNC_FRANKING_SECRET")
+                .map_err(|_| bad("TEISYNC_FRANKING_SECRET is not set".into()))?,
         };
         teisync_server_core::FrankingConfig::new(secret.into_bytes(), self.space_kinds.clone()).map_err(bad)
     }
@@ -238,11 +235,7 @@ impl FeedConfig {
         if !teisync_server_core::events::valid_feed_name(&self.name) {
             return Err(bad("the name is 1 to 64 letters, digits, '-', '_' or '.'".into()));
         }
-        let secret = match (&self.secret, &self.secret_env) {
-            (Some(_), Some(_)) => return Err(bad("give secret or secret_env, not both".into())),
-            (_, Some(var)) => Some(std::env::var(var).map_err(|_| bad(format!("{var} is not set")))?),
-            (s, None) => s.clone(),
-        };
+        let secret = inline_or_env("secret", self.secret.as_ref(), self.secret_env.as_ref()).map_err(bad)?;
         let spec = teisync_server_core::FeedSpec {
             kind: self.kind,
             url: self.url.clone(),
@@ -748,11 +741,34 @@ impl Shutdown {
 }
 
 /// The metrics listener: `/metrics`, `/healthz` and `/readyz` on their own address, away from the public API.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Metrics {
     /// Such as `127.0.0.1:9464`; absent turns the listener off. `TEISYNC_METRICS_LISTEN` overrides it.
     pub listen: Option<SocketAddr>,
+    /// How often the database's size is sampled for the storage-growth metrics, in seconds (10 to 86400; 0 turns
+    /// sampling off). Only while the listener is on.
+    #[serde(default = "default_storage_size_secs")]
+    pub storage_size_secs: u64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self { listen: None, storage_size_secs: default_storage_size_secs() }
+    }
+}
+
+const fn default_storage_size_secs() -> u64 {
+    300
+}
+
+impl Metrics {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.storage_size_secs != 0 && !(10..=86_400).contains(&self.storage_size_secs) {
+            return Err(ConfigError::Invalid("metrics.storage_size_secs: 0 (off) or 10 to 86400".into()));
+        }
+        Ok(())
+    }
 }
 
 /// OpenTelemetry: traces of requests and sync work, exported over OTLP/HTTP to a collector. Span fields are the
@@ -806,12 +822,40 @@ impl Otel {
     }
 }
 
+/// A secret given inline or, better, in the environment variable named by `env` (not both); `None` when neither.
+fn inline_or_env(field: &str, inline: Option<&String>, env: Option<&String>) -> Result<Option<String>, String> {
+    match (inline, env) {
+        (Some(_), Some(_)) => Err(format!("give {field} or {field}_env, not both")),
+        (_, Some(var)) => std::env::var(var).map(Some).map_err(|_| format!("{var} is not set")),
+        (s, None) => Ok(s.cloned()),
+    }
+}
+
+/// A credential from a file or from the environment variable named by `env`: exactly one of them.
+fn file_or_env(field: &str, file: Option<&PathBuf>, env: Option<&String>) -> Result<String, String> {
+    match (file, env) {
+        (Some(_), Some(_)) => Err(format!("give {field}_file or {field}_env, not both")),
+        (Some(path), None) => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display())),
+        (None, Some(var)) => std::env::var(var).map_err(|_| format!("{var} is not set")),
+        (None, None) => Err(format!("give {field}_file or {field}_env")),
+    }
+}
+
 /// Push notifications: how the notify worker sends them and how hard it tries.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NotifyConfig {
-    /// Every push is posted to the app's backend, which sends it with its own push credentials.
+    /// Apple Push Notification service, for `apns` and `apns_sandbox` targets.
+    pub apns: Option<ApnsConfig>,
+    /// Firebase Cloud Messaging (HTTP v1), for `fcm` targets.
+    pub fcm: Option<FcmConfig>,
+    /// The app's backend, which sends pushes with its own credentials: every target no adapter above takes
+    /// (`webpush`, and all of them when it is the only one).
     pub relay: Option<RelayConfig>,
+    /// The alert text of an APNs notification that discloses no `body`, shown if the app's notification service
+    /// extension can't open the sealed payload in time.
+    #[serde(default = "default_placeholder")]
+    pub placeholder: String,
     /// How often each node looks for notifications to send, in milliseconds.
     #[serde(default = "default_notify_poll_ms")]
     pub poll_ms: u64,
@@ -834,6 +878,69 @@ pub(crate) struct RelayConfig {
     pub secret_env: Option<String>,
 }
 
+/// APNs, with a token-based (`.p8`) provider key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApnsConfig {
+    /// The Apple Developer team id.
+    pub team_id: String,
+    /// The key's id.
+    pub key_id: String,
+    /// The `.p8` key (PEM): a file, or the environment variable holding it.
+    pub key_file: Option<PathBuf>,
+    pub key_env: Option<String>,
+    /// Where `apns` targets go; Apple's production service unless set.
+    #[serde(default = "default_apns_url")]
+    pub url: String,
+    /// Where `apns_sandbox` targets go; Apple's development service unless set.
+    #[serde(default = "default_apns_sandbox_url")]
+    pub sandbox_url: String,
+}
+
+/// FCM, with a service account allowed to send messages.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FcmConfig {
+    /// The service account's JSON key: a file, or the environment variable holding it.
+    pub credentials_file: Option<PathBuf>,
+    pub credentials_env: Option<String>,
+    /// FCM's address; Google's unless set.
+    #[serde(default = "default_fcm_url")]
+    pub url: String,
+}
+
+impl ApnsConfig {
+    /// The provider key (PEM).
+    pub(crate) fn key(&self) -> Result<String, ConfigError> {
+        file_or_env("key", self.key_file.as_ref(), self.key_env.as_ref())
+            .map_err(|why| ConfigError::Invalid(format!("notify.apns: {why}")))
+    }
+}
+
+impl FcmConfig {
+    /// The service account's JSON key.
+    pub(crate) fn credentials(&self) -> Result<String, ConfigError> {
+        file_or_env("credentials", self.credentials_file.as_ref(), self.credentials_env.as_ref())
+            .map_err(|why| ConfigError::Invalid(format!("notify.fcm: {why}")))
+    }
+}
+
+fn default_placeholder() -> String {
+    "New notification".to_owned()
+}
+
+fn default_apns_url() -> String {
+    "https://api.push.apple.com".to_owned()
+}
+
+fn default_apns_sandbox_url() -> String {
+    "https://api.sandbox.push.apple.com".to_owned()
+}
+
+fn default_fcm_url() -> String {
+    "https://fcm.googleapis.com".to_owned()
+}
+
 const fn default_notify_poll_ms() -> u64 {
     500
 }
@@ -849,12 +956,34 @@ const fn default_notify_attempts() -> u32 {
 impl NotifyConfig {
     fn check(&self) -> Result<(), ConfigError> {
         let bad = |why: &str| Err(ConfigError::Invalid(format!("notify: {why}")));
-        let Some(relay) = &self.relay else {
-            return bad("give a way to send: [notify.relay]");
-        };
-        relay.secret()?;
-        if !(relay.url.starts_with("https://") || relay.url.starts_with("http://")) {
-            return bad("relay.url must be an http(s) URL");
+        if self.apns.is_none() && self.fcm.is_none() && self.relay.is_none() {
+            return bad("give a way to send: [notify.apns], [notify.fcm] or [notify.relay]");
+        }
+        let http = |u: &str| u.starts_with("https://") || u.starts_with("http://");
+        if let Some(relay) = &self.relay {
+            relay.secret()?;
+            if !http(&relay.url) {
+                return bad("relay.url must be an http(s) URL");
+            }
+        }
+        if let Some(apns) = &self.apns {
+            apns.key()?;
+            let id = |s: &str| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+            if !id(&apns.team_id) || !id(&apns.key_id) {
+                return bad("apns.team_id and apns.key_id are Apple's 10-character ids");
+            }
+            if !http(&apns.url) || !http(&apns.sandbox_url) {
+                return bad("apns.url and apns.sandbox_url must be http(s) URLs");
+            }
+        }
+        if let Some(fcm) = &self.fcm {
+            fcm.credentials()?;
+            if !http(&fcm.url) {
+                return bad("fcm.url must be an http(s) URL");
+            }
+        }
+        if self.placeholder.is_empty() || self.placeholder.len() > 256 {
+            return bad("placeholder: 1 to 256 bytes");
         }
         if !(50..=60_000).contains(&self.poll_ms) {
             return bad("poll_ms: 50 to 60000");
@@ -873,12 +1002,9 @@ impl RelayConfig {
     /// The signing key, read from the environment when named there.
     pub(crate) fn secret(&self) -> Result<String, ConfigError> {
         let bad = |why: String| ConfigError::Invalid(format!("notify.relay: {why}"));
-        let secret = match (&self.secret, &self.secret_env) {
-            (Some(_), Some(_)) => return Err(bad("give secret or secret_env, not both".into())),
-            (_, Some(var)) => std::env::var(var).map_err(|_| bad(format!("{var} is not set")))?,
-            (Some(s), None) => s.clone(),
-            (None, None) => return Err(bad("a secret is required".into())),
-        };
+        let secret = inline_or_env("secret", self.secret.as_ref(), self.secret_env.as_ref())
+            .map_err(bad)?
+            .ok_or_else(|| bad("a secret is required".into()))?;
         if !(16..=256).contains(&secret.len()) {
             return Err(bad("the secret is 16 to 256 bytes".into()));
         }
@@ -1056,6 +1182,7 @@ impl Config {
         if let Some(n) = &c.notify {
             n.check()?;
         }
+        c.metrics.check()?;
         if c.metrics.listen.is_some_and(|m| m == c.listen) {
             return Err(ConfigError::Invalid("metrics.listen must differ from listen".into()));
         }
@@ -1273,6 +1400,17 @@ mod tests {
         assert!(r("max_changes_per_space = 1").is_err());
         let c: Config = toml::from_str(include_str!("../../../deploy/teisync.example.toml")).unwrap();
         assert_eq!((c.retention.history_days, c.retention.interval_secs), (90, 3600));
+    }
+
+    #[test]
+    fn storage_size_sampling_is_checked() {
+        let m = |t: &str| toml::from_str::<Metrics>(t).unwrap();
+        assert_eq!(m("").storage_size_secs, 300);
+        assert_eq!(Metrics::default().storage_size_secs, 300);
+        assert!(m("storage_size_secs = 0").check().is_ok(), "off");
+        assert!(m("storage_size_secs = 60").check().is_ok());
+        assert!(m("storage_size_secs = 1").check().is_err());
+        assert!(m("storage_size_secs = 100000").check().is_err());
     }
 
     #[test]

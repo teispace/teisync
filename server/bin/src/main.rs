@@ -10,12 +10,15 @@ mod admin_shares;
 mod config;
 mod events;
 mod export;
+mod export_zip;
 mod notify;
 #[cfg(feature = "otel")]
 mod otel;
 mod repair;
 mod retention;
+mod scheduled;
 mod share_sweep;
+mod storage_size;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,8 +31,9 @@ use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
-    Files, Gateway, IdleListener, SessionApi, TlsListener, devices_router, ephemeral_router, files_router, keys_router,
-    links_router, observe, ops_router, push_router, records_router, request_timeout, sessions_router, shares_router,
+    Files, Gateway, IdleListener, SessionApi, TlsListener, contacts_router, devices_router, ephemeral_router,
+    files_router, keys_router, links_router, observe, ops_router, push_router, records_router, request_timeout,
+    sessions_router, shares_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::Server;
@@ -162,6 +166,10 @@ async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
             } else {
                 Schema::from_toml(&text)?
             };
+            // Never store in clear what the schema says is encrypted (design §5.1).
+            if s.server_encrypts() {
+                return Err("the schema has server_encrypt fields, which this server can't encrypt yet".into());
+            }
             Some(Arc::new(s))
         }
         None => None,
@@ -286,11 +294,15 @@ async fn serve<S: SyncStore, B: Bus>(
     let server = Arc::new(Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds));
     if let Some(n) = &config.notify {
         notify::start(store.clone(), clock.clone(), n)?;
+        scheduled::start(server.clone(), clock.clone(), std::time::Duration::from_millis(n.poll_ms));
         info!("notifications on");
     }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);
+    if config.metrics.listen.is_some() {
+        storage_size::start(store.clone(), std::time::Duration::from_secs(config.metrics.storage_size_secs));
+    }
     share_sweep::start(server.clone(), config.tenant_ids()?);
     let timeouts = config.timeouts.core();
     let gw = Arc::new(
@@ -405,6 +417,7 @@ fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Ga
         .merge(links_router(gw.clone()))
         .merge(shares_router(gw.clone()))
         .merge(records_router(gw.clone()))
+        .merge(contacts_router(gw.clone()))
 }
 
 /// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers

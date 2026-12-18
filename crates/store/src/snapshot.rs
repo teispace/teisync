@@ -86,7 +86,8 @@ impl Store {
     }
 }
 
-/// Drops the space's confirmed records that no page of the snapshot named, unless the outbox changes them.
+/// Drops the space's confirmed records that no page of the snapshot named, unless the outbox changes them (records
+/// of restricted collections aside: snapshots never carry them).
 fn drop_unseen(
     conn: &rusqlite::Connection,
     schema: &teisync_schema::Schema,
@@ -103,7 +104,10 @@ fn drop_unseen(
             let id = RecordId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("record id".into()))?;
             Ok((space, teisync_foundation::CollectionId(coll), id))
         })
-        .collect::<Result<_, StoreError>>()?
+        .collect::<Result<Vec<Key>, StoreError>>()?
     };
+    // Snapshots never carry a restricted collection (design §6.3.2): its records stay while a subscription holds
+    // them.
+    let gone = gone.into_iter().filter(|(_, c, _)| !schema.restricted(*c));
     drop_unless_pending(conn, schema, gone)
 }

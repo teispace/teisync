@@ -1,0 +1,269 @@
+//! Importing a local space into a synced one (design §8b): guest data before sign-in becomes the account's.
+//!
+//! Each record merges by id and stamp: a record the target lacks is created; one it has takes only the fields this
+//! device wrote later than the target's (registers and map keys by stamp; set elements and counters it lacks). The
+//! writes go up as ordinary changes named `space.import@1`, at most [`IMPORT_BATCH`] records each, and series
+//! chunks one per change (they go alone). Importing again writes nothing new: the target already has every value,
+//! with a newer stamp. Records the target holds under another id with the same values come back as likely
+//! duplicates, for the app to merge or keep.
+
+use std::collections::{BTreeMap, HashMap};
+
+use rusqlite::params;
+use teisync_foundation::{FieldTag, RecordId, SpaceId, Value};
+use teisync_merge::{FieldState, KvEntry, Op, Record};
+use teisync_schema::{Collection, CollectionKind, sqlite};
+
+use crate::codec::{dec, enc};
+use crate::local::is_local_space;
+use crate::store::load_visible;
+use crate::{SeriesRange, Store, StoreError};
+
+/// The mutation an import's changes carry.
+pub const IMPORT_MUTATION: &str = "space.import";
+
+/// The most records one import change carries.
+pub const IMPORT_BATCH: usize = 100;
+
+/// What [`Store::import_local`] did.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct Imported {
+    /// Records created or updated in the target.
+    pub records: usize,
+    /// kv entries written in the target.
+    pub entries: usize,
+    /// Series chunks appended in the target.
+    pub chunks: usize,
+    /// Records of the target that hold the same values as an imported record under another id: likely the same
+    /// thing made twice (a guest list and the account's list of the same name).
+    pub duplicates: Vec<Duplicate>,
+}
+
+/// A likely duplicate found by an import.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct Duplicate {
+    /// The collection.
+    pub collection: String,
+    /// The record imported from the local space.
+    pub imported: RecordId,
+    /// The record the target already had.
+    pub existing: RecordId,
+}
+
+/// The writes one record needs in the target.
+struct RecordWrites {
+    ops: Vec<Op>,
+}
+
+impl Store {
+    /// Imports the local space `from` into the synced space `into`, merging by record id and stamp (see the module
+    /// docs), and reports likely duplicates. Idempotent: run it again after a crash or to check, and nothing new is
+    /// written. A batch move is this followed by [`Store::delete_local_space`]. Fails with [`StoreError::Invalid`]
+    /// unless `from` is a local space and `into` isn't.
+    pub fn import_local(&mut self, from: SpaceId, into: SpaceId) -> Result<Imported, StoreError> {
+        if !is_local_space(&self.conn, from)? || is_local_space(&self.conn, into)? {
+            return Err(StoreError::Invalid("an import goes from a local space to a space that syncs".into()));
+        }
+        let schema = self.schema.clone();
+        let mut out = Imported::default();
+        let mut writes: Vec<RecordWrites> = Vec::new();
+        for c in schema.collections.values().filter(|c| c.sync) {
+            match c.kind {
+                CollectionKind::Kv => self.import_kv(c, from, into, &mut out)?,
+                CollectionKind::Append if c.parent.is_some() => self.import_series(c, from, into, &mut out)?,
+                _ => {
+                    let theirs = self.records(c, into)?;
+                    let mut by_values: HashMap<Vec<u8>, Vec<RecordId>> = HashMap::new();
+                    for r in theirs.values().filter(|r| !r.is_deleted()) {
+                        if let Some(k) = values_key(c, r)? {
+                            by_values.entry(k).or_default().push(r.id);
+                        }
+                    }
+                    for mine in self.records(c, from)?.values().filter(|r| !r.is_deleted()) {
+                        if let Some(k) = values_key(c, mine)? {
+                            for &existing in by_values.get(&k).into_iter().flatten().filter(|id| **id != mine.id) {
+                                out.duplicates.push(Duplicate {
+                                    collection: c.name.clone(),
+                                    imported: mine.id,
+                                    existing,
+                                });
+                            }
+                        }
+                        let ops = merge_ops(c, mine, theirs.get(&mine.id));
+                        if !ops.is_empty() {
+                            writes.push(RecordWrites { ops });
+                        }
+                    }
+                }
+            }
+        }
+        out.records = writes.len();
+        for batch in writes.chunks(IMPORT_BATCH) {
+            self.write(into, |w| {
+                w.mutation(IMPORT_MUTATION, 1, Value::Null);
+                for op in batch.iter().flat_map(|r| r.ops.iter()) {
+                    w.push_op(op.clone())?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// The records of a table or plain append collection in a space, by id.
+    fn records(&self, c: &Collection, space: SpaceId) -> Result<BTreeMap<RecordId, Record>, StoreError> {
+        let mut st =
+            self.conn.prepare_cached(&format!("SELECT id FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
+        let ids: Vec<Vec<u8>> = st.query_map([space.as_bytes()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut out = BTreeMap::new();
+        for id in ids.iter().filter_map(|b| RecordId::from_slice(b)) {
+            if let Some(r) = load_visible(&self.conn, &self.schema, space, c.id, id)? {
+                out.insert(id, r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// kv entries this device wrote later than the target's, written as puts and deletes.
+    fn import_kv(
+        &mut self,
+        c: &Collection,
+        from: SpaceId,
+        into: SpaceId,
+        out: &mut Imported,
+    ) -> Result<(), StoreError> {
+        let entries = |s: &Self, space: SpaceId| -> Result<BTreeMap<Vec<u8>, KvEntry>, StoreError> {
+            let mut st = s.conn.prepare_cached("SELECT key, entry FROM _ts_kv WHERE space = ?1 AND coll = ?2")?;
+            let rows = st.query_map(params![space.as_bytes(), c.id.0], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            rows.map(|r| {
+                let (k, e) = r?;
+                Ok((k, dec::<KvEntry>(&e)?))
+            })
+            .collect()
+        };
+        let (mine, theirs) = (entries(self, from)?, entries(self, into)?);
+        let ops: Vec<Op> = mine
+            .into_iter()
+            .filter(|(k, e)| theirs.get(k).is_none_or(|t| e.stamp > t.stamp))
+            .filter(|(k, e)| e.value.is_some() || theirs.contains_key(k))
+            .map(|(key, e)| match e.value {
+                Some(value) => Op::KvPut { coll: c.id, key, value, expires_at: e.expires_at },
+                None => Op::KvDel { coll: c.id, key },
+            })
+            .collect();
+        out.entries += ops.len();
+        for batch in ops.chunks(IMPORT_BATCH) {
+            self.write(into, |w| {
+                w.mutation(IMPORT_MUTATION, 1, Value::Null);
+                batch.iter().try_for_each(|op| w.push_op(op.clone()))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The chunks of each series the target doesn't have yet, appended in order: a series of a guest ride goes
+    /// with the ride. Chunks are appended in series order, so the first ones the target has are the ones an earlier
+    /// import already took.
+    fn import_series(
+        &mut self,
+        c: &Collection,
+        from: SpaceId,
+        into: SpaceId,
+        out: &mut Imported,
+    ) -> Result<(), StoreError> {
+        let parents: Vec<RecordId> = {
+            let mut st =
+                self.conn.prepare_cached("SELECT DISTINCT parent FROM _ts_series WHERE space = ?1 AND coll = ?2")?;
+            let rows = st.query_map(params![from.as_bytes(), c.id.0], |r| r.get::<_, Vec<u8>>(0))?;
+            rows.filter_map(|r| r.map(|b| RecordId::from_slice(&b)).transpose()).collect::<Result<_, _>>()?
+        };
+        for parent in parents {
+            let all = SeriesRange { from: None, to: None, limit: 0 };
+            let have = self.read_series(into, &c.name, parent, all)?.parts.len();
+            let parts = self.read_series(from, &c.name, parent, all)?.parts;
+            for part in parts.into_iter().skip(have) {
+                self.write(into, |w| w.append_series(&c.name, parent, &part.points))?;
+                out.chunks += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The ops that bring the target's record (if any) up to date with ours: a create (or append) when it has none;
+/// otherwise the fields we wrote later than it did.
+fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
+    let (coll, rec) = (c.id, mine.id);
+    let Some(theirs) = theirs else {
+        if c.kind == CollectionKind::Append {
+            let items = match mine.get(FieldTag(0)) {
+                Some(Value::List(items)) => items,
+                _ => Vec::new(),
+            };
+            return vec![Op::Append { coll, rec, items, series: None }];
+        }
+        let fields = mine.fields.iter().map(|(t, s)| (*t, s.value())).collect();
+        return vec![Op::Create { coll, rec, fields }];
+    };
+    if theirs.is_deleted() || c.kind != CollectionKind::Table {
+        return Vec::new();
+    }
+    let mut ops = Vec::new();
+    for (&tag, state) in &mine.fields {
+        let have = theirs.fields.get(&tag);
+        match state {
+            FieldState::Register { value, stamp } | FieldState::Review { value, stamp, .. } => {
+                let newer = match have {
+                    Some(FieldState::Register { stamp: t, .. } | FieldState::Review { stamp: t, .. }) => stamp > t,
+                    _ => true,
+                };
+                if newer {
+                    ops.push(Op::Set { coll, rec, tag, value: value.clone() });
+                }
+            }
+            FieldState::Counter(t) if have.is_none() => {
+                ops.push(Op::Add { coll, rec, tag, delta: t.value() });
+            }
+            FieldState::Counter(_) => {}
+            FieldState::Set(elems) => {
+                let present = |v: &Value| match have {
+                    Some(FieldState::Set(t)) => t.values().any(|e| e.present() && e.value == *v),
+                    _ => false,
+                };
+                for e in elems.values().filter(|e| e.present() && !present(&e.value)) {
+                    ops.push(Op::SetAdd { coll, rec, tag, elem: e.value.clone() });
+                }
+            }
+            FieldState::Map(keys) => {
+                for (key, (stamp, value)) in keys {
+                    let newer = match have {
+                        Some(FieldState::Map(t)) => t.get(key).is_none_or(|(s, _)| stamp > s),
+                        _ => true,
+                    };
+                    match (newer, value) {
+                        (true, Some(v)) => ops.push(Op::Put { coll, rec, tag, key: key.clone(), value: v.clone() }),
+                        (true, None) if have.is_some() => ops.push(Op::Del { coll, rec, tag, key: key.clone() }),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    ops
+}
+
+/// What makes two records look like the same thing: the values of their synced fields. `None` for a record with
+/// none set.
+fn values_key(c: &Collection, r: &Record) -> Result<Option<Vec<u8>>, StoreError> {
+    let values: Vec<(FieldTag, Value)> = c
+        .live_fields()
+        .into_iter()
+        .filter(|f| !f.local)
+        .filter_map(|f| r.get(f.tag).filter(|v| *v != Value::Null).map(|v| (f.tag, v)))
+        .collect();
+    if values.is_empty() { Ok(None) } else { Ok(Some(enc(&(r.coll, values))?)) }
+}

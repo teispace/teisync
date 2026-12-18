@@ -39,6 +39,13 @@ impl Store {
         }))
     }
 
+    /// Whether this device holds its own acknowledged writes in `space` that only a subscription can keep: in a space
+    /// that syncs by rules, or of a restricted collection (design §6.3.2). The next stream status lets go of those
+    /// no subscription holds.
+    pub fn holds_own(&self, space: SpaceId) -> Result<bool, StoreError> {
+        Ok(self.conn.row("SELECT EXISTS (SELECT 1 FROM _ts_own WHERE space = ?1)", [space.as_bytes()], |r| r.get(0))?)
+    }
+
     /// How far subscription `id` has read each of its buckets, to send when subscribing again.
     pub fn rule_positions(&self, id: u64) -> Result<Vec<(SpaceId, BucketId, BucketPos)>, StoreError> {
         positions(&self.conn, id)

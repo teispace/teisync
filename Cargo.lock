@@ -3713,6 +3713,7 @@ name = "teisync-blobstore"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "futures-util",
  "hmac",
  "object_store",
@@ -3793,6 +3794,7 @@ dependencies = [
 name = "teisync-codegen"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "teisync-merge",
  "teisync-schema",
  "thiserror",
@@ -3862,6 +3864,7 @@ dependencies = [
  "teisync-bus",
  "teisync-client",
  "teisync-foundation",
+ "teisync-merge",
  "teisync-proto",
  "teisync-schema",
  "teisync-server-core",
@@ -3931,6 +3934,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
@@ -3974,12 +3978,14 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]
 name = "teisync-server-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "postcard",
  "serde",
  "serde_json",

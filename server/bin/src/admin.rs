@@ -20,17 +20,17 @@ use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use teisync_auth::{Authenticator, account_id};
 use teisync_blobs::{BlobId, blob_prefix};
-use teisync_blobstore::BlobStore;
+use teisync_blobstore::{BlobStore, ObjectStream};
 use teisync_bus::Bus;
 use teisync_foundation::{
     AccountId, CollectionId, ErrorKind, Hlc, Points, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
 };
 use teisync_gateway::{Gateway, RequestId};
 use teisync_schema::CollectionKind;
+use teisync_server_core::events::status_name;
 use teisync_server_core::{Actor, CoreError, SeriesRange, account_key, ops_from_json};
 use teisync_storage::{
-    AuditEntry, CommitBatch, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceWrite, StoreError,
-    SyncStore,
+    AuditEntry, Member, MemberState, NewSpace, RecordKey, SpaceInfo, SpaceMode, SpaceUpdate, StoreError, SyncStore,
 };
 
 pub(crate) struct Admin<S, A, B> {
@@ -53,14 +53,26 @@ pub(crate) struct Issuer {
     pub subject_is_account: bool,
 }
 
-/// Object storage as the admin API needs it: deleting a file's objects.
+/// Object storage as the admin API needs it: deleting a file's objects, and reading them for an export.
 pub(crate) trait Objects: Send + Sync {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>>;
+    /// The object's bytes, a piece at a time (`None`: not stored).
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>>;
 }
 
 impl<T: BlobStore> Objects for T {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>> {
         Box::pin(async move { BlobStore::delete_prefix(self, prefix).await.map_err(|e| e.to_string()) })
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, String>> + Send + 'a>> {
+        Box::pin(async move { BlobStore::get(self, key).await.map_err(|e| e.to_string()) })
     }
 }
 
@@ -90,6 +102,15 @@ impl PageQuery {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TenantQuery {
     tenant: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportQuery {
+    tenant: String,
+    /// `jsonl` (the default): the lossless backup of [`crate::export`]; `zip`: the person's readable copy, the
+    /// export format of design §8b ([`crate::export_zip`]).
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +210,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
     axum::Router::new()
         .route("/v1/admin/spaces", post(create_space::<S, A, B>).get(list_spaces::<S, A, B>))
         .route("/v1/admin/spaces/{space}", delete(delete_space::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/status", put(set_status::<S, A, B>))
         .route("/v1/admin/spaces/{space}/members", put(set_members::<S, A, B>).get(list_members::<S, A, B>))
         .route("/v1/admin/spaces/{space}/changes", post(write_changes::<S, A, B>))
         .route("/v1/admin/spaces/{space}/export", get(export_space::<S, A, B>))
@@ -472,10 +494,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         members: &[Member],
         actor: Actor,
     ) -> Result<(), CoreError> {
-        let w = self.store.begin_write(tenant, space).await?;
-        let space_ref = teisync_server_core::events::SpaceRef::from(w.space());
-        let outbox = self.gw.server.events().members(tenant, &space_ref, actor, members, now_ms())?;
-        w.commit(CommitBatch { members: members.to_vec(), outbox, ..CommitBatch::default() }).await?;
+        // Not a write to the space's data: an archived space's members can still be removed.
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let space_ref = teisync_server_core::events::SpaceRef::from(&info);
+        let events = self.gw.server.events().members(tenant, &space_ref, actor, members, now_ms())?;
+        let update = SpaceUpdate { members: members.to_vec(), events, ..SpaceUpdate::default() };
+        self.store.update_space(tenant, space, update).await?;
         self.gw.publish_members(tenant, space, members).await;
         Ok(())
     }
@@ -579,6 +603,58 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatusIn {
+    tenant: String,
+    /// `active`, `read_only`, `frozen`, `archived` or `deleting`.
+    status: String,
+}
+
+/// `PUT /v1/admin/spaces/{space}/status`: only an active space takes writes to its data. Members' open connections
+/// hear of it at once.
+async fn set_status<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(space): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(body): Json<StatusIn>,
+) -> Response {
+    if !a.allowed(&headers) {
+        return fail(StatusCode::UNAUTHORIZED, "admin token required");
+    }
+    let parsed = (|| {
+        let status = STATUSES.into_iter().find(|s| status_name(*s) == body.status).ok_or_else(|| {
+            fail(StatusCode::BAD_REQUEST, "status must be active, read_only, frozen, archived or deleting")
+        })?;
+        Ok::<_, Response>((parse("tenant", &body.tenant)?, parse("space", &space)?, status))
+    })();
+    let (tenant, space, status): (TenantId, SpaceId, SpaceStatus) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let info = match a.store.space(tenant, space).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return store_fail(&StoreError::SpaceNotFound),
+        Err(e) => return store_fail(&e),
+    };
+    if info.status == status {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let events = match a.gw.server.events().space_status(tenant, &info, status, Actor::admin(), now_ms()) {
+        Ok(e) => e,
+        Err(e) => return core_fail(&e),
+    };
+    let update = SpaceUpdate { status: Some(status), events, ..SpaceUpdate::default() };
+    if let Err(e) = a.store.update_space(tenant, space, update).await {
+        return store_fail(&e);
+    }
+    a.gw.publish_space(tenant, space).await;
+    let detail = serde_json::json!({ "status": status_name(status), "before": status_name(info.status) });
+    a.audit(rid, Some(tenant), "space.status", space, detail).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -613,7 +689,7 @@ pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn mode_name(m: SpaceMode) -> &'static str {
+pub(crate) fn mode_name(m: SpaceMode) -> &'static str {
     match m {
         SpaceMode::Private => "private",
         SpaceMode::Readable => "readable",
@@ -622,15 +698,9 @@ fn mode_name(m: SpaceMode) -> &'static str {
     }
 }
 
-fn status_name(s: SpaceStatus) -> &'static str {
-    match s {
-        SpaceStatus::Active => "active",
-        SpaceStatus::ReadOnly => "read_only",
-        SpaceStatus::Frozen => "frozen",
-        SpaceStatus::Archived => "archived",
-        _ => "other",
-    }
-}
+/// Every status a space can be given.
+const STATUSES: [SpaceStatus; 5] =
+    [SpaceStatus::Active, SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived, SpaceStatus::Deleting];
 
 pub(crate) const fn state_name(s: MemberState) -> &'static str {
     match s {
@@ -1244,19 +1314,26 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
     }
 }
 
-/// `GET /v1/admin/spaces/{space}/export?tenant=…`: the space as JSON lines (see [`crate::export`]).
+/// `GET /v1/admin/spaces/{space}/export?tenant=…[&format=jsonl|zip]`: the space as JSON lines (see
+/// [`crate::export`]), or with `format=zip` as the export format's zip (see [`crate::export_zip`]; 409 for a
+/// private space).
 async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
-    Query(q): Query<TenantQuery>,
+    Query(q): Query<ExportQuery>,
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
         a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?))
+        let zip = match q.format.as_deref() {
+            None | Some("jsonl") => false,
+            Some("zip") => true,
+            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "format must be jsonl or zip")),
+        };
+        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?, zip))
     })();
-    let (tenant, space) = match parsed {
+    let (tenant, space, zip) = match parsed {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1265,8 +1342,16 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "no such space"),
         Err(e) => return store_fail(&e),
     };
-    let detail = serde_json::json!({ "head": info.seq.0, "mode": mode_name(info.mode) });
+    // A private space is sealed, and without a schema nothing can be named: refused before the audit.
+    if zip && let Err(e) = a.gw.server.export_lines(tenant, info.clone()) {
+        return fail(StatusCode::CONFLICT, e.to_string());
+    }
+    let format = if zip { "zip" } else { "jsonl" };
+    let detail = serde_json::json!({ "head": info.seq.0, "mode": mode_name(info.mode), "format": format });
     a.audit(rid, Some(tenant), "space.export", space, detail).await;
+    if zip {
+        return crate::export_zip::response(a.clone(), tenant, info);
+    }
     let collections = crate::export::collections(a.gw.server.schema().map(|s| &**s));
     let body = crate::export::body(a.store.clone(), tenant, info, collections);
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
