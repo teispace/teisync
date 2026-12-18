@@ -11,9 +11,10 @@ use teisync_storage::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize,
-    StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore,
 };
 
 use crate::metrics;
@@ -487,6 +488,59 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
         timed("notify_retry", self.0.notify_retry(id, due_ms, payload)).await
+    }
+
+    async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
+        timed("scheduled_put", self.0.scheduled_put(s, max_per_account)).await
+    }
+
+    async fn scheduled_get(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+    ) -> Result<Option<ScheduledNotify>, StoreError> {
+        timed("scheduled_get", self.0.scheduled_get(t, a, name)).await
+    }
+
+    async fn scheduled_list(&self, t: TenantId, a: AccountId) -> Result<Vec<ScheduledNotify>, StoreError> {
+        timed("scheduled_list", self.0.scheduled_list(t, a)).await
+    }
+
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("scheduled_extend", self.0.scheduled_extend(t, a, name, generation, due_ms)).await
+    }
+
+    async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
+        timed("scheduled_cancel", self.0.scheduled_cancel(t, a, name)).await
+    }
+
+    async fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<ScheduledNotify>, StoreError> {
+        timed("scheduled_lease", self.0.scheduled_lease(now_ms, lease_ms, limit)).await
+    }
+
+    async fn scheduled_fire(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("scheduled_fire", self.0.scheduled_fire(t, a, name, generation, notify, now_ms)).await
     }
 
     async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
