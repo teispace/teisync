@@ -23,8 +23,8 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
     StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit,
@@ -3237,6 +3237,28 @@ impl SyncStore for SqliteStore {
             Ok(n as u64)
         })
         .await
+    }
+
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        type Row = (i64, Option<i64>, Option<i64>, i64, Option<i64>);
+        let (jobs, oldest_job_ms, next_job_ms, timers, next_timer_ms): Row = call(&self.reader, |conn| {
+            conn.prepare_cached(
+                "SELECT (SELECT count(*) FROM notify_jobs), (SELECT min(created_ms) FROM notify_jobs), \
+                 (SELECT min(due_ms) FROM notify_jobs), (SELECT count(*) FROM scheduled_notify), \
+                 (SELECT min(due_ms) FROM scheduled_notify)",
+            )
+            .db()?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .db()
+        })
+        .await?;
+        Ok(NotifyStats {
+            jobs: jobs.max(0) as u64,
+            oldest_job_ms,
+            next_job_ms,
+            timers: timers.max(0) as u64,
+            next_timer_ms,
+        })
     }
 
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {

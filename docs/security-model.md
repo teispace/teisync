@@ -258,7 +258,7 @@ one of these classes, and the class decides where it may go.
 | Class | Examples | Logs and spans | Metric labels |
 |---|---|---|---|
 | Ids | tenant, space, account, device, change, connection and request ids; notification and job ids | Yes, as fields | Never (a series per id) |
-| Words the server chose | operations, outcomes, error kinds and codes, close reasons, route templates (`/v1/spaces/{space}/notify`), table names, push platforms | Yes | Yes |
+| Words the server chose | operations, outcomes, error kinds and codes, close reasons, route templates (`/v1/spaces/{space}/notify`), table names, push platforms and senders, notification classes | Yes | Yes |
 | Counts, sizes and times | rows, bytes, attempts, durations, sequence numbers | Yes | As values, never labels |
 | Operator settings | listen addresses, issuer URLs, the files directory or bucket, event feed names | Yes (startup lines, feed names) | Feed names only |
 | Error messages | storage, protocol and auth errors | Yes: they name ids and kinds, never values | The kind only |

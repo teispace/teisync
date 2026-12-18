@@ -11,11 +11,11 @@ use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow, SyncStore,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -847,6 +847,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         limit: u32,
     ) -> Result<u64, StoreError> {
         timed("outbox_purge", self.0.outbox_purge(feed, delivered_before_ms, dead_before_ms, limit)).await
+    }
+
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        timed("notify_stats", self.0.notify_stats()).await
     }
 
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {

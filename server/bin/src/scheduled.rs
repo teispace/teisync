@@ -11,6 +11,7 @@ use std::time::Duration;
 use teisync_foundation::Clock;
 use teisync_server_core::{Fired, Server};
 use teisync_storage::SyncStore;
+use teisync_telemetry::metrics;
 use tracing::{debug, warn};
 
 /// Timers leased at once.
@@ -41,14 +42,23 @@ async fn run<S: SyncStore>(server: Arc<Server<S>>, clock: Arc<dyn Clock>, poll: 
         };
         let more = due.len() >= BATCH as usize;
         for timer in &due {
-            match server.fire_scheduled(timer).await {
-                Ok(Fired::Sent) => debug!(space = %timer.space, "scheduled: a notification fired"),
+            let result = match server.fire_scheduled(timer).await {
+                Ok(Fired::Sent(class)) => {
+                    debug!(space = %timer.space, "scheduled: a notification fired");
+                    metrics().notify_queued("scheduled", class.as_str());
+                    "sent"
+                }
                 Ok(Fired::Dropped) => {
                     warn!(space = %timer.space, "scheduled: dropped a notification its account may no longer send");
+                    "dropped"
                 }
-                Ok(_) => {}
-                Err(e) => warn!(space = %timer.space, "scheduled: couldn't fire; it fires when its lease ends: {e}"),
-            }
+                Ok(_) => "moved",
+                Err(e) => {
+                    warn!(space = %timer.space, "scheduled: couldn't fire; it fires when its lease ends: {e}");
+                    "error"
+                }
+            };
+            metrics().notify_scheduled_fired(result);
         }
         if !more {
             tokio::time::sleep(poll).await;
