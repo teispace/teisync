@@ -123,7 +123,13 @@ follow the unit's comments for the key and for ports below 1024.
 7. **Events** for your backend: one `[[events.feeds]]` per consumer; verify the `teisync-signature` header, reject
    stale timestamps and de-duplicate by event `id`.
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
-   push its edits through the log (90 by default). Devices offline longer catch up from records. The same pass, every
+   push its edits through the log (90 by default). Devices offline longer catch up from records and, for kv
+   collections with `log = "latest"`, the change each key keeps. A schema with a series collection or a kv
+   collection with `log = "history"` keeps logs whole (the server logs a warning); declare a kv collection
+   `log = "latest"` to let its space's log be dropped. Switching an existing kv collection from `history` to
+   `latest` doesn't index the changes written before: write its keys again after the switch, or keep
+   `history_days = 0`, or a key whose last write predates the switch is lost from bootstraps once the window
+   passes it (design §6.5). The same pass, every
    `interval_secs`, drops entries of kv collections with `log = "latest"` once their `ttl_ms` has passed, and late
    writes to them it had to keep for a while (`teisync_retention_expired_kv_entries_total`), also with
    `history_days = 0`.
