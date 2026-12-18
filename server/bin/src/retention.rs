@@ -2,7 +2,10 @@
 //! log older than the history window, a bounded number of changes per space and pass, so one pass never holds a
 //! long transaction. Devices behind the new floor bootstrap from the space's records. In the same pass, records of
 //! table collections with `retention_days` that have been in Trash that long expire for good (the log is left
-//! alone), and entries of kv collections with `log = "latest"` whose `ttl_ms` has passed leave the log. Every node
+//! alone), and entries of kv collections with `log = "latest"` whose `ttl_ms` has passed leave the log. Those
+//! collections don't stop the log from being dropped: each key's change stays below the floor and snapshots carry
+//! it. Series and kv collections that keep their history (`log = "history"`) live only in the log, so a schema with
+//! one keeps logs whole. Every node
 //! may run it: a prune is one transaction that only ever raises the floor, and an expiry only removes tombstones
 //! nothing wrote since or entries still lapsed under the space's lock, so two nodes at once do the work once.
 
@@ -68,17 +71,12 @@ pub(crate) fn start<S: SyncStore>(
         info!("retention off: without a schema the server keeps no records to bootstrap devices from");
         return;
     };
-    let expire = schema.collections.values().any(teisync_schema::Collection::expires_trash);
-    let lapse = schema.collections.values().any(teisync_schema::Collection::latest);
-    let prune = if config.history_days == 0 {
+    let Jobs { prune, expire, lapse } = jobs(schema, config);
+    if config.history_days == 0 {
         info!("log retention off: logs are kept whole");
-        false
-    } else if schema.collections.values().any(teisync_schema::Collection::log_only) {
-        warn!("log retention off: key-value and series collections live only in the log");
-        false
-    } else {
-        true
-    };
+    } else if !prune {
+        warn!("log retention off: series and key-value collections with log = \"history\" live only in the log");
+    }
     if !prune && !expire && !lapse {
         return;
     }
@@ -116,6 +114,27 @@ pub(crate) fn start<S: SyncStore>(
             }
         }
     });
+}
+
+/// Which jobs the worker has under a schema.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Jobs {
+    /// Drop logs past the history window: retention is on, and no collection lives only in the log (series, and kv
+    /// collections that keep their history; a latest kv collection's entries stay as each key's change).
+    prune: bool,
+    /// Expire Trash: a table collection has `retention_days`.
+    expire: bool,
+    /// Drop lapsed kv entries: a kv collection has `log = "latest"`.
+    lapse: bool,
+}
+
+fn jobs(schema: &teisync_schema::Schema, config: &Retention) -> Jobs {
+    let colls = || schema.collections.values();
+    Jobs {
+        prune: config.history_days > 0 && !colls().any(|c| c.log_only() && !c.latest()),
+        expire: colls().any(teisync_schema::Collection::expires_trash),
+        lapse: colls().any(teisync_schema::Collection::latest),
+    }
 }
 
 /// What a pass does to each space.
@@ -164,5 +183,86 @@ async fn pass<S: SyncStore>(
             Some(last) if page.len() == SPACES_PAGE as usize => after = Some(last.id),
             _ => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, Seq, SystemClock};
+    use teisync_schema::Schema;
+    use teisync_storage::{
+        BatchEntry, CommitBatch, KvKey, KvLatest, Limit, NewChange, NewSpace, SpaceMode, SpaceWrite as _,
+    };
+    use teisync_storage_sqlite::SqliteStore;
+
+    use super::*;
+
+    const NOTE: &str = "version = 1\n[collections.note]\nid = 1\nfields = { body = { tag = 1, type = \"text\" } }\n";
+    const LATEST: &str = "[collections.position]\nid = 5\nkind = \"kv\"\nlog = \"latest\"\n";
+
+    fn jobs_of(extra: &str, history_days: u64) -> Jobs {
+        let schema = Schema::from_toml(&format!("{NOTE}{extra}")).unwrap();
+        jobs(&schema, &Retention { history_days, ..Retention::default() })
+    }
+
+    /// Latest kv collections no longer keep logs whole; series and history kv collections still do.
+    #[test]
+    fn latest_kv_collections_let_logs_be_dropped() {
+        let on = |prune, lapse| Jobs { prune, expire: false, lapse };
+        assert_eq!(jobs_of("", 90), on(true, false));
+        assert_eq!(jobs_of(LATEST, 90), on(true, true));
+        assert_eq!(jobs_of(LATEST, 0), on(false, true));
+        let history = "[collections.prefs]\nid = 6\nkind = \"kv\"\n";
+        assert_eq!(jobs_of(&format!("{LATEST}{history}"), 90), on(false, true));
+        let series = "[collections.ride]\nid = 2\n[collections.track]\nid = 3\nkind = \"append\"\nparent = \"ride\"\n";
+        assert_eq!(jobs_of(&format!("{LATEST}{series}"), 90), on(false, true));
+    }
+
+    /// A pass over a space with a latest kv collection drops its log past the window and raises the floor, and
+    /// each key's change stays for snapshots.
+    #[tokio::test]
+    async fn a_pass_drops_the_log_and_keeps_each_keys_change() {
+        let path = std::env::temp_dir().join(format!("teisync-retention-{}.db", uuid::Uuid::new_v4()));
+        let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+        store.migrate().await.unwrap();
+        let schema = Arc::new(Schema::from_toml(&format!("{NOTE}{LATEST}")).unwrap());
+        let server = Server::new(store.clone(), Some(schema), Arc::new(SystemClock));
+        let (t, s) = (TenantId::new_random(), SpaceId::new_v7(1));
+        let space = NewSpace {
+            id: s,
+            kind: "t".into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members: vec![],
+        };
+        store.create_space(t, space).await.unwrap();
+        let device = DeviceId::new_random();
+        let change = |n: u64, kv: Option<KvLatest>| NewChange {
+            change_id: ChangeId::new_random(),
+            device_id: device,
+            device_seq: DeviceSeq(n),
+            hlc: Hlc::new(1_000, n as u16),
+            body: vec![n as u8],
+            series: None,
+            kv,
+        };
+        let key = |k: u8| Some(KvLatest { key: KvKey { coll: CollectionId(5), key: [k; 16] }, lapses_ms: None });
+        let entries = vec![change(1, key(1)), change(2, None), change(3, key(2)), change(4, None)];
+        let batch =
+            CommitBatch { entries: entries.into_iter().map(BatchEntry::Accept).collect(), ..CommitBatch::default() };
+        store.begin_write(t, s).await.unwrap().commit(batch).await.unwrap();
+
+        let work = Work { prune_before_ms: Some(2_000), expire_at_ms: None, lapse_at_ms: Some(2_000), max: 1_000 };
+        let mut done = Done::default();
+        pass(&server, t, &work, &mut done).await.unwrap();
+        assert_eq!((done.pruned, done.lapsed), (2, 0));
+        let head = store.space_head(t, s).await.unwrap();
+        assert_eq!((head.seq, head.floor), (Seq(4), Seq(5)));
+        let kept = store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap();
+        assert_eq!(kept.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>(), vec![1, 3]);
+        drop(server);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

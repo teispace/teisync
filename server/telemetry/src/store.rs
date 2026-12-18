@@ -10,12 +10,12 @@ use teisync_foundation::{
 use teisync_storage::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
-    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow, SyncStore,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep,
+    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore,
 };
 
 use crate::metrics;
@@ -919,5 +919,9 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         limit: Limit,
     ) -> Result<KvPage, StoreError> {
         timed("kv_page", self.0.kv_page(t, s, coll, after, limit)).await
+    }
+
+    async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
+        timed("kv_reindex", self.0.kv_reindex(t, s, found)).await
     }
 }
