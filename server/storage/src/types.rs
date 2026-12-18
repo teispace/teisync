@@ -971,6 +971,8 @@ pub struct KeyBatch {
     pub events: Vec<NewKeyEvent>,
     /// Membership changes, applied in the same transaction.
     pub members: Vec<Member>,
+    /// What happens to the space's parent, in the same transaction.
+    pub parent: ParentUpdate,
     /// Outbox events, written in the same transaction when the events are appended.
     pub outbox: Vec<NewOutboxEvent>,
 }

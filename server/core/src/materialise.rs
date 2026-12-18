@@ -9,7 +9,6 @@ use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
 
 use crate::CoreError;
 
-/// The field an op touches, if it names one.
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
 /// series and nothing more, and their points must read back.
