@@ -10,7 +10,7 @@
 //! Upserts use the row alias (`INSERT … AS new ON DUPLICATE KEY UPDATE`), which needs MySQL 8.0.19; MariaDB is not
 //! supported. [`MyStore::connect`] takes a `mysql://user:pass@host:port/db` URL; TLS options go in the URL's query.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use mysql_async::prelude::{FromValue, Queryable};
@@ -35,7 +35,7 @@ use teisync_storage::{
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
     StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
-    plan_commit, plan_kv, storage_size,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -3536,6 +3536,38 @@ impl SyncStore for MyStore {
             });
         }
         Ok(KvPage { as_of: info.seq, changes, next: None })
+    }
+
+    async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
+        let mut tx = self.write_tx().await?;
+        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        let mut there = BTreeSet::new();
+        for chunk in found.chunks(CHUNK) {
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            p.extend(chunk.iter().map(|(_, r)| u(r.change.0)));
+            let rows: Vec<Row> = tx
+                .exec(
+                    format!(
+                        "SELECT seq FROM changes WHERE tenant_id = ? AND space_id = ? AND seq IN ({})",
+                        vec!["?"; chunk.len()].join(",")
+                    ),
+                    p,
+                )
+                .await
+                .my()?;
+            for r in &rows {
+                there.insert(Columns::seq(r, 0)?);
+            }
+        }
+        let present: Vec<(KvKey, KvLatestRow)> =
+            found.iter().filter(|(_, r)| there.contains(&r.change)).copied().collect();
+        let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
+        let current = read_kv(&mut tx, t, s, &keys).await?;
+        let stale = read_stale(&mut tx, t, s, Seq(u64::MAX)).await?;
+        let plan = reindex_plan(&current, &present, &stale);
+        write_kv(&mut tx, t, s, &plan).await?;
+        tx.commit().await.my()?;
+        Ok(plan.rows.len() as u64)
     }
 }
 

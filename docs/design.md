@@ -642,9 +642,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
   themselves, so the pass's interval only bounds how long the log holds it. Snapshot pages carry each key's change
   (above), so latest kv collections leave log retention on. A collection that was `log = "history"` and becomes
-  `log = "latest"` has no index for the changes written before the switch: once the window passes them, a key whose
-  last write predates the switch (and hasn't lapsed) is gone from bootstraps and exports. Until the server indexes
-  those changes at prune time, write such keys again after the switch, or keep `history_days = 0`. Metric:
+  `log = "latest"` has no index for the changes written before the switch, so before each prune the pass reads the
+  changes it is about to drop and indexes those that write one key of a latest collection and are its newest, not
+  lapsed (`SyncStore::kv_reindex`, highest stamp wins as in a commit); the prune then keeps them, and older ones go
+  (#309). Only a change that writes one key and nothing else can be a key's (a newer write of the key drops it from
+  the log): a key last written before the switch in a change that wrote several keys, or other ops too, is gone from
+  bootstraps and exports once the window passes it, so write such keys again after the switch. In private spaces a sealed change written before the switch carries no `ext[3]`, so the server can't
+  index it; private spaces have no floor, so it stays in the log and devices merge it by stamp; a member-built
+  sealed snapshot will have to carry such keys itself. Metric:
   `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
@@ -1490,7 +1495,9 @@ drops lapsed keys' changes and stale ones below the head under the space's lock,
 each key's kept change and its index row, below the floor too, with its bytes (a bootstrap snapshot sends them,
 §6.5; a newer write of the key or its lapse still drops them), finding them by an index on the change;
 `kv_page` reads a collection's kept changes by key
-digest, a page at a time. Deleting a space empties it.
+digest, a page at a time. `kv_reindex` indexes changes already in the log (a collection switched to `latest`):
+under the space's lock, each becomes its key's kept change when it is still there, isn't a losing head, and its
+stamp beats the indexed one (`reindex_plan`). Deleting a space empties it.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
@@ -2404,4 +2411,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
 | 2026-12-18 | §6.3.1, §7.3, §8.1, §8b: a device drops a space the account lost access to (left, removed, banned, deleted): at the `Welcome` that no longer lists it, its pending changes go to "Couldn't sync" (each keeping its turn as an empty change), its data and bookkeeping go, and its applied seq returns to 0; private spaces keep their keyring; `ChangeTags::left` and `left_spaces`/`dismiss_left_spaces` (C ABI 280, 281; `ChangesItem.left_spaces = 4`) tell the app | A removed member kept reading the space on the device, and dropping only part of it left a hole if the account came back (#304) |
 | 2026-12-18 | §6.5: the retention pass drops logs under a schema whose kv collections are all `log = "latest"`; series and `log = "history"` kv collections still keep logs whole (a history kv collection's log is its history) | Spaces with latest kv collections (a ride group's last-known positions) keep a bounded log (#299, part 3) |
+| 2026-12-18 | §6.5, §8.2: before a prune, the retention pass indexes the changes it would drop that write one key of a `log = "latest"` kv collection and are its newest (`SyncStore::kv_reindex`, `reindex_plan`); private spaces can't index sealed changes without `ext[3]` and keep them in the log | A kv collection switched from `history` to `latest` keeps keys last written before the switch past the floor (#309) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

@@ -14,12 +14,12 @@ use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
-    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep,
+    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -1174,6 +1174,18 @@ pub trait SyncStore: Send + Sync + 'static {
         after: Option<[u8; 16]>,
         limit: Limit,
     ) -> impl Future<Output = Result<KvPage, StoreError>> + Send;
+
+    /// Indexes changes already in the log as the change their key keeps (design §6.5), for a kv collection that
+    /// became `log = "latest"` after they were written: under the space's lock, each `(key, row)` whose change is
+    /// still in the log becomes the key's kept change when its stamp beats the one indexed, or none is
+    /// ([`crate::reindex_plan`]). A prune then keeps it below the floor. Nothing leaves the log. Returns how many keys
+    /// it indexed. [`StoreError::SpaceNotFound`] when absent.
+    fn kv_reindex(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        found: &[(KvKey, KvLatestRow)],
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Remembers a field key just made (design §5.1), unless its scope already has that generation (then `false`, and
     /// the one there stands: another server made it, or it was destroyed).
