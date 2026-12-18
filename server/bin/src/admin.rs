@@ -1003,8 +1003,14 @@ async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let class = req.class.as_str();
     match a.gw.server.notify(tenant, None, req).await {
-        Ok((id, n)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response(),
+        Ok((id, n)) => {
+            if n > 0 {
+                teisync_telemetry::metrics().notify_queued("backend", class);
+            }
+            (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response()
+        }
         Err(e) => teisync_gateway::notify_refusal(&e),
     }
 }

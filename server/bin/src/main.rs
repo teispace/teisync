@@ -329,6 +329,9 @@ async fn serve<S: SyncStore, B: Bus>(
     if let Some(n) = &config.notify {
         notify::start(store.clone(), clock.clone(), n)?;
         scheduled::start(server.clone(), clock.clone(), std::time::Duration::from_millis(n.poll_ms));
+        if config.metrics.listen.is_some() {
+            notify::sample(store.clone(), clock.clone());
+        }
         info!("notifications on");
     }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).

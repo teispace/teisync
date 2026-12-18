@@ -173,7 +173,8 @@ idempotent. Files must use `store = "s3"` once there is more than one node.
   `/readyz` and the orchestrator's liveness check at `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
   does the same check.
 - Scrape `/metrics` on every node and load `deploy/observability/alerts.yml`; see [metrics](metrics.md) for each
-  metric and the dashboard. An OpenTelemetry collector takes the same metrics through its `prometheus` receiver,
+  metric and the dashboard. With `[notify]` on, the push alerts watch give-ups, failing senders, a stuck queue and
+  scheduled alerts going out late ([metrics § Push notifications](metrics.md#push-notifications)). An OpenTelemetry collector takes the same metrics through its `prometheus` receiver,
   and traces over OTLP from a server built with `otel` ([metrics § OpenTelemetry](metrics.md#opentelemetry)).
 
 ## Shutdown and rolling restarts

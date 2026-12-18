@@ -110,6 +110,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     notify_jobs_lease_once(store.clone()).await;
     scheduled_notify_fires_once(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
+    notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -867,6 +868,40 @@ pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
     assert_eq!(again.len(), 1);
     assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
     assert!(store.notify_finish(first).await.unwrap());
+}
+
+/// The notify backlog counts queued notifications and armed timers across tenants, with the oldest queued and the
+/// earliest due; finished and cancelled ones leave it. Other cases leave rows behind, so this one counts from what
+/// was there and stamps its own rows earlier than any other case does.
+pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let before = store.notify_stats().await.unwrap();
+    let job = store.notify_enqueue(t, vec![1], 7).await.unwrap();
+    let timer = ScheduledNotify {
+        tenant: t,
+        account: a,
+        name: "stats".into(),
+        space: s,
+        due_ms: 9,
+        silence_ms: 0,
+        generation: 0,
+        created_ms: 5,
+        payload: vec![2],
+    };
+    assert!(store.scheduled_put(&timer, 16).await.unwrap());
+    let during = store.notify_stats().await.unwrap();
+    assert_eq!(
+        (during.jobs, during.oldest_job_ms, during.next_job_ms),
+        (before.jobs + 1, Some(7), Some(7)),
+        "{during:?}"
+    );
+    assert_eq!((during.timers, during.next_timer_ms), (before.timers + 1, Some(9)), "{during:?}");
+    assert!(store.notify_finish(job).await.unwrap());
+    assert!(store.scheduled_cancel(t, a, "stats").await.unwrap());
+    assert_eq!(store.notify_stats().await.unwrap(), before);
 }
 
 /// Scheduled notifications: armed per account under a cap, re-armed and extended with a new generation, leased

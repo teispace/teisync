@@ -1,6 +1,7 @@
 //! Native push senders (#180) end to end against stand-ins for APNs (HTTP/2) and FCM: each target goes to its
 //! platform's sender with a provider token Apple or Google would accept, alerts carry the sealed payload for the
-//! app to open, a token the service calls bad is forgotten, and a platform with no sender is given up on.
+//! app to open, a token the service calls bad is forgotten, and a platform with no sender is given up on. The notify
+//! metrics count each of those by sender, class and outcome, with no token in a label.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
-use common::{ADMIN, TENANT, http, push_device, subject, token};
+use common::{ADMIN, TENANT, http, http_full, push_device, subject, token};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Value, json};
 
@@ -72,6 +73,7 @@ async fn services() -> (Seen, String) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: every sender, its answers, then the metrics
 async fn apns_and_fcm_get_their_own_pushes() {
     let (seen, url) = services().await;
     let creds = json!({
@@ -166,6 +168,35 @@ async fn apns_and_fcm_get_their_own_pushes() {
         })
         .await
     );
+
+    // The metrics count each push by sender, class and outcome; the backlog is sampled at start.
+    let metrics = server.metrics.clone();
+    let scrape = || async { http_full(&metrics, "GET", "/metrics", &[], "").await.2 };
+    let want = [
+        "teisync_notify_queued_total{source=\"member\",class=\"critical\"} 1",
+        "teisync_notify_pushes_total{sender=\"apns\",class=\"critical\",outcome=\"sent\"} 1",
+        "teisync_notify_pushes_total{sender=\"apns\",class=\"critical\",outcome=\"gone\"} 1",
+        "teisync_notify_pushes_total{sender=\"fcm\",class=\"critical\",outcome=\"sent\"} 1",
+        "teisync_notify_pushes_total{sender=\"none\",class=\"critical\",outcome=\"failed\"} 1",
+        "teisync_notify_send_seconds_count{sender=\"apns\"} 2",
+        "teisync_notify_delivery_seconds_count{class=\"critical\"} 2",
+        "teisync_notify_jobs_pending ",
+        "teisync_notify_jobs_overdue_seconds ",
+        "teisync_notify_scheduled_armed ",
+    ];
+    assert!(
+        common::eventually_async(|| async {
+            let text = scrape().await;
+            want.iter().all(|w| text.contains(w))
+        })
+        .await,
+        "{}",
+        scrape().await
+    );
+    let text = scrape().await;
+    for secret in ["aa11", "cy-token", "0bad", "push.example", ACCESS, &ann, &space] {
+        assert!(!text.contains(secret), "{secret} in the metrics");
+    }
     let _ = std::fs::remove_file(creds_file);
     drop(server);
 }

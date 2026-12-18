@@ -1215,8 +1215,10 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
-  sent to clients by kind, HTTP requests by route template, file transfers, and the database's size (sampled
-  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite). Each connection
+  sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled
+  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite), and push
+  notifications (queued, each push by sender, class and outcome, send and delivery latency, give-ups, and the
+  backlog and scheduled timers sampled through `SyncStore::notify_stats`). Each connection
   logs inside a `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when
   sane, echoed back). Logs are text or JSON lines. What logs and spans may carry goes by field class (security model
   §6.9).
@@ -2245,4 +2247,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.1, §7.3: private spaces under a parent: log entries `Attach`, `Detach`, `Follow` and `HandOut`, the key event `ChildWrap` and the HKDF purpose `child` (all additive); `Client::attach_space` and `Client::detach_space`, C ABI 230 and 231 | Joining a family opens every family bike without a wrap for each, and a sold bike gets a new key (#165) |
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
+| 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
