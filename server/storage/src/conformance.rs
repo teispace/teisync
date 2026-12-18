@@ -16,7 +16,8 @@
 use std::sync::Arc;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
+    SpaceId, TenantId,
 };
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
     Expect, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
     RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -133,6 +134,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     space_limits_and_live_records(&*store).await;
     audit_log_appends_and_pages(&*store).await;
     storage_size_names_every_sized_table(&*store).await;
+    field_keys_are_made_once_and_stay_destroyed(&*store).await;
+    field_keys_race_to_one_outcome(store.clone()).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -2550,6 +2553,94 @@ pub async fn space_limits_and_live_records<S: SyncStore>(store: &S) {
     store.space_delete(t, s, vec![]).await.unwrap();
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
     assert_eq!(store.space_limits(t, s).await.unwrap(), SpaceLimits::default(), "deleted with the space");
+}
+
+/// A field key is remembered once per generation, and a destroyed scope stays destroyed, also one that had no key.
+pub async fn field_keys_are_made_once_and_stay_destroyed<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let id = [7; 16];
+    let (person, space) = (FieldKeyScope::Subject(id), FieldKeyScope::Space(SpaceId::from_bytes(id)));
+    let name = |scope, generation| FieldKeyName { tenant: t, scope, generation };
+    let made = |generation, wrapped: &[u8]| StoredFieldKey {
+        generation,
+        wrapped: wrapped.into(),
+        created_ms: 5,
+        shredded_ms: None,
+    };
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![]);
+    assert!(store.field_key_put(name(person, 1), vec![1, 2], 5).await.unwrap());
+    assert!(!store.field_key_put(name(person, 1), vec![9], 6).await.unwrap(), "made once");
+    assert!(store.field_key_put(name(space, 1), vec![], 5).await.unwrap(), "a space with the same id");
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![made(1, &[1, 2])]);
+    assert_eq!(store.field_keys(TenantId::new_random(), person).await.unwrap(), vec![], "another tenant");
+
+    assert_eq!(store.field_keys_shred(t, person, 10).await.unwrap(), vec![1]);
+    let gone = StoredFieldKey { wrapped: vec![], shredded_ms: Some(10), ..made(1, &[]) };
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![gone.clone()]);
+    assert_eq!(store.field_keys(t, space).await.unwrap(), vec![made(1, &[])], "the space's stays");
+    assert!(!store.field_key_put(name(person, 1), vec![3], 11).await.unwrap());
+
+    // A new generation after it, then both are destroyed; the first time stands.
+    assert!(store.field_key_put(name(person, 2), vec![4], 5).await.unwrap());
+    assert_eq!(store.field_keys_shred(t, person, 20).await.unwrap(), vec![1, 2]);
+    let second = StoredFieldKey { wrapped: vec![], shredded_ms: Some(20), ..made(2, &[]) };
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![gone, second]);
+
+    // Every destroyed key, a page at a time, whatever else the database holds.
+    let (mut after, mut mine) = (None, Vec::new());
+    loop {
+        let page = store.field_keys_shredded(after, 1).await.unwrap();
+        mine.extend(page.iter().copied().filter(|n| n.tenant == t));
+        match page.last() {
+            Some(last) => {
+                assert!(after.is_none_or(|a: FieldKeyName| a.to_bytes() < last.to_bytes()), "in order");
+                after = Some(*last);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(mine, vec![name(person, 1), name(person, 2)], "not the space's, which is in use");
+
+    let never = FieldKeyScope::Subject([8; 16]);
+    assert_eq!(store.field_keys_shred(t, never, 30).await.unwrap(), vec![1]);
+    assert!(!store.field_key_put(name(never, 1), vec![5], 31).await.unwrap(), "destroyed before it was made");
+    let left = store.field_keys(t, never).await.unwrap();
+    assert_eq!((left[0].generation, left[0].shredded_ms), (1, Some(30)));
+}
+
+/// Servers making and destroying one scope's first key at once agree: one key is kept, and once a shred returned the
+/// scope has no key in use.
+pub async fn field_keys_race_to_one_outcome<S: SyncStore>(store: Arc<S>) {
+    for round in 0..10u8 {
+        let t = TenantId::new_random();
+        let scope = FieldKeyScope::Subject([round; 16]);
+        let name = FieldKeyName { tenant: t, scope, generation: 1 };
+        let puts: Vec<_> = (0..4u8)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move { store.field_key_put(name, vec![i], 1).await.unwrap() })
+            })
+            .collect();
+        let shred = (round % 2 == 1).then(|| {
+            let store = store.clone();
+            tokio::spawn(async move { store.field_keys_shred(t, scope, 2).await.unwrap() })
+        });
+        let mut won = 0;
+        for p in puts {
+            won += usize::from(p.await.unwrap());
+        }
+        let shredded = match shred {
+            Some(s) => {
+                assert_eq!(s.await.unwrap(), vec![1]);
+                true
+            }
+            None => false,
+        };
+        let keys = store.field_keys(t, scope).await.unwrap();
+        assert_eq!(keys.len(), 1, "round {round}");
+        assert_eq!(keys[0].shredded_ms.is_some(), shredded, "round {round}");
+        assert!(won == 1 || (shredded && won == 0), "round {round}: {won} made it");
+    }
 }
 
 /// The audit log keeps entries in order, per tenant or all together.

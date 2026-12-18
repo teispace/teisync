@@ -1299,6 +1299,14 @@ the floor; deleting a space empties both. Trash expiry (§6.5) adds `records_exp
 record): `trash_page` reads a collection's tombstones, `trash_expire` deletes the ones nothing wrote since and
 records them, and `SpaceWrite::expired` says which records a push writes have expired.
 
+Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
+the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
+scope's, and `field_keys_shred` marks them destroyed and forgets what opened them; a scope that had no key gets a
+destroyed first generation, so a server about to make one loses. Rows are never deleted, not with the space or the
+account either: they are the record that a key is gone. A restored backup may say a destroyed key is in use; the key
+service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
+the one that was restored.
+
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
 
@@ -2153,5 +2161,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
 | 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |
+| 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

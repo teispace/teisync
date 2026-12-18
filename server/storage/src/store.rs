@@ -6,7 +6,8 @@
 use std::future::Future;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId,
+    TenantId,
 };
 
 use crate::error::StoreError;
@@ -17,7 +18,7 @@ use crate::types::{
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
     RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -1138,6 +1139,40 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
         records: &[(RecordKey, Seq)],
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Remembers a field key just made (design §5.1), unless its scope already has that generation (then `false`, and
+    /// the one there stands: another server made it, or it was destroyed).
+    fn field_key_put(
+        &self,
+        name: FieldKeyName,
+        wrapped: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// A scope's field keys, destroyed ones too, by generation.
+    fn field_keys(
+        &self,
+        tenant: TenantId,
+        scope: FieldKeyScope,
+    ) -> impl Future<Output = Result<Vec<StoredFieldKey>, StoreError>> + Send;
+
+    /// Marks every field key of a scope destroyed and forgets what opened them, in one transaction. A scope with none
+    /// gets a destroyed first generation, so a server about to make one loses to it. Returns every generation, for
+    /// the caller to destroy at the key service. Doing it again is fine: the first time stands.
+    fn field_keys_shred(
+        &self,
+        tenant: TenantId,
+        scope: FieldKeyScope,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<u32>, StoreError>> + Send;
+
+    /// A page of the field keys marked destroyed, every tenant's, in (tenant, scope code, scope id, generation) order
+    /// after `after`: what to destroy again once the key service itself was restored from a copy.
+    fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<FieldKeyName>, StoreError>> + Send;
 }
 
 /// An open write to one space (design §4.5). Reads see the state under the lock. Dropping it without
