@@ -119,7 +119,16 @@ fn a_space_synced_in_full_keeps_its_records() {
     let bucket = BucketId([2; 16]);
     let r = RecordId::new_v7(1);
     s.apply_rows(id, space, bucket, BucketPos::START, BucketPos::at(Seq(1)), &[task(r, "kept")], &[], false).unwrap();
-    s.set_cursor(space, &[1]).unwrap();
+    assert!(s.syncs_in_full(space).unwrap(), "granted, and its kind doesn't sync by rules");
     s.apply_rows(id, space, bucket, BucketPos::at(Seq(1)), BucketPos::at(Seq(2)), &[], &[(TASK, r)], false).unwrap();
+    assert_eq!(ids(&s, space), vec![r]);
+
+    // Once the account left the space, the log no longer keeps it: what nothing holds goes.
+    let r2 = RecordId::new_v7(2);
+    s.apply_rows(id, space, bucket, BucketPos::at(Seq(2)), BucketPos::at(Seq(3)), &[task(r2, "two")], &[], false)
+        .unwrap();
+    s.set_grants(AccountId::new_random(), &[]).unwrap();
+    assert!(!s.syncs_in_full(space).unwrap());
+    s.apply_rows(id, space, bucket, BucketPos::at(Seq(3)), BucketPos::at(Seq(4)), &[], &[(TASK, r2)], false).unwrap();
     assert_eq!(ids(&s, space), vec![r]);
 }
