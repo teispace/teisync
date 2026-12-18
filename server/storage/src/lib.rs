@@ -21,7 +21,7 @@ mod store;
 mod types;
 
 pub use error::StoreError;
-pub use plan::{CommitPlan, plan_commit};
+pub use plan::{CommitPlan, KvPlan, plan_commit, plan_kv};
 pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
@@ -43,10 +43,11 @@ pub const ACCOUNT_TABLES: [&str; 13] = [
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 18] = [
+pub const SPACE_TABLES: [&str; 19] = [
     "changes",
     "series",
     "series_deleted",
+    "kv_latest",
     "records_expired",
     "dedupe",
     "device_seqs",
@@ -70,11 +71,11 @@ pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
     BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
-    KnownOutcome, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize, feed_stats, outbox_error,
-    storage_size, window_ids, window_ids_from,
+    KnownOutcome, KvKey, KvLatest, KvLatestRow, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange,
+    NewIdentity, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState,
+    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord,
+    ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
+    StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    TableSize, feed_stats, outbox_error, storage_size, window_ids, window_ids_from,
 };

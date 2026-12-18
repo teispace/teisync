@@ -5,7 +5,7 @@
 //! a writer. Every SQLite call runs on Tokio's blocking pool. The database file must not be written by another
 //! process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -15,19 +15,20 @@ use teisync_foundation::{
     SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
-    SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS,
+    PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
-    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow, SyncStore, outbox_error, plan_commit, storage_size,
+    KvKey, KvLatestRow, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit, plan_kv,
+    storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -60,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0025_scheduled_notify.sql"),
     include_str!("0026_space_parents.sql"),
     include_str!("0027_field_keys.sql"),
+    include_str!("0030_kv_latest.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -3249,6 +3251,7 @@ impl SyncStore for SqliteStore {
             let n = tx.execute("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
+            tx.execute("DELETE FROM kv_latest WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
             tx.execute(
                 "DELETE FROM bucket_rows WHERE tenant_id = ?1 AND space_id = ?2 AND present = 0 AND seq < ?3",
                 key,
@@ -3325,6 +3328,48 @@ impl SyncStore for SqliteStore {
             }
             tx.commit().db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let head = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?.seq;
+            let (tb, sb) = (t.as_bytes(), s.as_bytes());
+            let lapsed = {
+                let mut stmt = tx
+                    .prepare_cached(&format!(
+                        "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
+                         WHERE tenant_id = ?1 AND space_id = ?2 AND lapses_ms > 0 AND lapses_ms <= ?3
+                           AND change_seq < ?5
+                         ORDER BY lapses_ms LIMIT ?4"
+                    ))
+                    .db()?;
+                let p = params![tb, sb, sql_u64(now_ms), i64::from(limit), head.0 as i64];
+                all(&mut stmt, p, |r| kv_latest(r))?
+            };
+            let mut freed = 0i64;
+            for (k, r) in &lapsed {
+                tx.prepare_cached("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq = ?3")
+                    .db()?
+                    .execute(params![tb, sb, r.change.0 as i64])
+                    .db()?;
+                tx.prepare_cached(
+                    "DELETE FROM kv_latest WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND kv_key = ?4",
+                )
+                .db()?
+                .execute(params![tb, sb, k.coll.0, k.key])
+                .db()?;
+                freed = freed.saturating_add(sql_u64(r.bytes));
+            }
+            tx.execute(
+                "UPDATE spaces SET bytes = MAX(bytes - ?3, 0) WHERE tenant_id = ?1 AND space_id = ?2",
+                params![tb, sb, freed],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(lapsed.len() as u64)
         })
         .await
     }
@@ -3457,6 +3502,7 @@ fn commit_batch(
             return Err(StoreError::DuplicateChange(e.change_id()));
         }
     }
+    let kv = plan_kv(batch, &plan.seqs, read_kv(&tx, t, s, &batch.kv_keys())?);
 
     let (tb, sb) = (t.as_bytes(), s.as_bytes());
     let mut at = head;
@@ -3534,6 +3580,7 @@ fn commit_batch(
     for key in &batch.series_deleted {
         freed += delete_series(&tx, t, s, *key, plan.head)?;
     }
+    freed += write_kv(&tx, t, s, &kv)?;
     tx.execute(
         "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0) WHERE tenant_id = ?1 AND space_id = ?2",
         params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64, freed],
@@ -3541,6 +3588,60 @@ fn commit_batch(
     .db()?;
     tx.commit().db()?;
     Ok(CommitOutcome { head: plan.head, seqs: plan.seqs })
+}
+
+/// The changes kept for `keys` of kv collections that keep only their latest entries.
+fn read_kv(
+    tx: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    keys: &[KvKey],
+) -> Result<BTreeMap<KvKey, KvLatestRow>, StoreError> {
+    let mut stmt = tx
+        .prepare_cached(&format!(
+            "SELECT {KV_LATEST_COLUMNS} FROM kv_latest WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND kv_key = ?4"
+        ))
+        .db()?;
+    let mut out = BTreeMap::new();
+    for k in keys {
+        if let Some((key, row)) =
+            one(&mut stmt, params![t.as_bytes(), s.as_bytes(), k.coll.0, k.key], |r| kv_latest(r))?
+        {
+            out.insert(key, row);
+        }
+    }
+    Ok(out)
+}
+
+/// Drops the changes `kv` supersedes from the log and keeps the winners. Returns the bytes freed.
+fn write_kv(tx: &Connection, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<i64, StoreError> {
+    let mut drop = tx.prepare_cached("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq = ?3").db()?;
+    for seq in &kv.dropped {
+        drop.execute(params![t.as_bytes(), s.as_bytes(), seq.0 as i64]).db()?;
+    }
+    let mut keep = tx
+        .prepare_cached(
+            "INSERT INTO kv_latest (tenant_id, space_id, coll, kv_key, change_seq, hlc, device_id, bytes, lapses_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (tenant_id, space_id, coll, kv_key) DO UPDATE SET change_seq = excluded.change_seq,
+               hlc = excluded.hlc, device_id = excluded.device_id, bytes = excluded.bytes, lapses_ms = excluded.lapses_ms",
+        )
+        .db()?;
+    for (k, r) in &kv.rows {
+        keep.execute(params![
+            t.as_bytes(),
+            s.as_bytes(),
+            k.coll.0,
+            k.key,
+            r.change.0 as i64,
+            r.stamp.hlc.as_u64() as i64,
+            r.stamp.device.as_bytes(),
+            sql_u64(r.bytes),
+            r.lapses_ms.map_or(0, sql_u64)
+        ])
+        .db()?;
+    }
+    Ok(i64::try_from(kv.freed).unwrap_or(i64::MAX))
 }
 
 /// Indexes a change that holds only chunks of series `key`, from chunk number `first`.

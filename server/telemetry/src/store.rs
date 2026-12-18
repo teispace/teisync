@@ -882,4 +882,8 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
     async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
         timed("trash_expire", self.0.trash_expire(t, s, records)).await
     }
+
+    async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        timed("kv_expire", self.0.kv_expire(t, s, now_ms, limit)).await
+    }
 }

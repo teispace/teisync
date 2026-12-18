@@ -1,13 +1,13 @@
 //! The backend-neutral part of a commit: limits, device sequence checks and seq assignment. Every backend runs it
 //! inside its transaction, so the rules are the same everywhere.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 
-use teisync_foundation::{DeviceId, DeviceSeq, Seq};
+use teisync_foundation::{DeviceId, DeviceSeq, Seq, Stamp};
 
 use crate::error::StoreError;
-use crate::types::{BatchEntry, CommitBatch, NewOutboxEvent, StoreCaps};
+use crate::types::{BatchEntry, CommitBatch, KvKey, KvLatestRow, NewOutboxEvent, StoreCaps};
 
 /// What a commit will write, worked out before writing.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -105,6 +105,66 @@ impl CommitBatch {
         d.dedup();
         d
     }
+
+    /// The distinct keys of kv collections keeping only their latest entries that accepted changes write, sorted
+    /// (to read the changes the store keeps for them).
+    pub fn kv_keys(&self) -> Vec<KvKey> {
+        let keys: BTreeSet<KvKey> = self
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                BatchEntry::Accept(c) => c.kv.map(|kv| kv.key),
+                BatchEntry::Reject(_) => None,
+            })
+            .collect();
+        keys.into_iter().collect()
+    }
+}
+
+/// What a commit does to the keys of kv collections that keep only their latest entries (design §5).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct KvPlan {
+    /// The change each key the batch moved keeps now, to write over the stored one.
+    pub rows: Vec<(KvKey, KvLatestRow)>,
+    /// The changes that leave the log: a key's older change, or a new one older than the change kept.
+    pub dropped: Vec<Seq>,
+    /// Their bytes, which leave the space's count.
+    pub freed: u64,
+}
+
+/// Works out which change each key keeps after a commit: of the stored one (`current`, read for
+/// [`CommitBatch::kv_keys`]) and the batch's accepted changes for it (at their `seqs` from [`plan_commit`]), the one
+/// with the highest stamp, the order devices merge entries in. The rest are dropped, so a late write from a device
+/// that was offline never replaces a newer value. The commit's last change stays even when it loses: a device
+/// moves its place in the log by the changes it gets, so the head is never a gap (devices merge it away).
+pub fn plan_kv(batch: &CommitBatch, seqs: &[Option<Seq>], mut current: BTreeMap<KvKey, KvLatestRow>) -> KvPlan {
+    let head = seqs.iter().flatten().max().copied();
+    let (mut moved, mut dropped, mut freed) = (BTreeSet::new(), Vec::new(), 0u64);
+    for (e, seq) in batch.entries.iter().zip(seqs) {
+        let (BatchEntry::Accept(c), Some(seq)) = (e, seq) else { continue };
+        let Some(kv) = c.kv else { continue };
+        let new = KvLatestRow {
+            change: *seq,
+            stamp: Stamp::new(c.hlc, c.device_id),
+            bytes: c.body.len() as u64,
+            lapses_ms: kv.lapses_ms,
+        };
+        let gone = match current.get(&kv.key) {
+            Some(kept) if kept.stamp >= new.stamp && head == Some(new.change) => continue,
+            Some(kept) if kept.stamp >= new.stamp => new,
+            kept => {
+                let kept = kept.copied();
+                current.insert(kv.key, new);
+                moved.insert(kv.key);
+                let Some(kept) = kept else { continue };
+                kept
+            }
+        };
+        dropped.push(gone.change);
+        freed = freed.saturating_add(gone.bytes);
+    }
+    let rows = moved.into_iter().filter_map(|k| current.get(&k).map(|r| (k, *r))).collect();
+    KvPlan { rows, dropped, freed }
 }
 
 #[cfg(test)]
@@ -122,7 +182,46 @@ mod tests {
             hlc: Hlc::new(1, 0),
             body: vec![1, 2, 3],
             series: None,
+            kv: None,
         })
+    }
+
+    #[test]
+    fn a_key_keeps_its_newest_change() {
+        use crate::types::{KvLatest, NewChange};
+        use teisync_foundation::{ChangeId, CollectionId, Hlc};
+        let (a, b) = (DeviceId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
+        let key = |k: u8| KvKey { coll: CollectionId(5), key: [k; 16] };
+        let put = |device, n: u64, ms: u64, k: u8| {
+            BatchEntry::Accept(NewChange {
+                change_id: ChangeId::new_random(),
+                device_id: device,
+                device_seq: DeviceSeq(n),
+                hlc: Hlc::new(ms, 0),
+                body: vec![0; n as usize],
+                series: None,
+                kv: Some(KvLatest { key: key(k), lapses_ms: Some(ms + 100) }),
+            })
+        };
+        let stored = KvLatestRow { change: Seq(3), stamp: Stamp::new(Hlc::new(20, 0), a), bytes: 9, lapses_ms: None };
+        // seq 11 replaces the stored change; 12, older, loses at once; 13 and 14 write another key, 14 wins; 15 ties
+        // 14's time from a device that sorts higher, and wins.
+        let batch = CommitBatch {
+            entries: vec![put(a, 1, 30, 1), put(b, 2, 25, 1), put(a, 3, 40, 2), put(a, 4, 50, 2), put(b, 5, 50, 2)],
+            ..CommitBatch::default()
+        };
+        assert_eq!(batch.kv_keys(), vec![key(1), key(2)]);
+        let seqs: Vec<_> = (11..=15).map(|n| Some(Seq(n))).collect();
+        let p = plan_kv(&batch, &seqs, BTreeMap::from([(key(1), stored)]));
+        assert_eq!(p.dropped, vec![Seq(3), Seq(12), Seq(13), Seq(14)]);
+        assert_eq!(p.freed, 9 + 2 + 3 + 4);
+        let kept: Vec<_> = p.rows.iter().map(|(k, r)| (*k, r.change, r.bytes, r.lapses_ms)).collect();
+        assert_eq!(kept, vec![(key(1), Seq(11), 1, Some(130)), (key(2), Seq(15), 5, Some(150))]);
+
+        // A change that loses at the head stays, and the key keeps its change.
+        let late = CommitBatch { entries: vec![put(b, 6, 10, 1)], ..CommitBatch::default() };
+        let p = plan_kv(&late, &[Some(Seq(16))], BTreeMap::from([(key(1), stored)]));
+        assert_eq!(p, KvPlan::default());
     }
 
     #[test]

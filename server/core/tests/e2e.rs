@@ -1017,6 +1017,58 @@ async fn the_server_checks_writes_to_a_latest_kv_collection() {
     assert!(matches!(outcome(push(one_key).await.unwrap()), PushOutcome::Accepted(_)));
 }
 
+/// The server keeps one change per key of a latest kv collection (#263): a device that opens the space later reads
+/// each key's latest value from one change, and the change leaves the log once its `ttl_ms` has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_latest_kv_collection_keeps_one_change_per_key() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account, account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    for at in ["27.70,85.30", "27.71,85.31", "27.72,85.32"] {
+        w.devs[0].store.write(space, |x| x.kv_put("position", b"ana", at, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    w.devs[1].store.write(space, |x| x.kv_put("position", b"bo", "27.60,85.20", None)).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("27.72,85.32")));
+    // Device 1 goes offline before the note.
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, 10_000, Event::Disconnected).unwrap();
+    d.session = None;
+    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.stored_bodies(space).await.len(), 3, "one change per key, and the note");
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    let sizes: u64 = w.stored_bodies(space).await.iter().map(|b| b.len() as u64).sum();
+    assert_eq!(info.bytes, sizes, "dropped changes leave the space's byte count");
+
+    // A device that opens the space now reads the latest of each key.
+    w.act(2, Event::Start).await;
+    let d = &w.devs[2].store;
+    assert_eq!(d.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("27.72,85.32")));
+    assert_eq!(d.kv_get(space, "position", b"bo").unwrap(), Some(Value::from("27.60,85.20")));
+
+    // A day on, the entries lapse: devices hide them and the server drops their changes.
+    w.clock.store(10_000 + 86_400_000, Ordering::Relaxed);
+    assert_eq!(w.devs[2].store.kv_get(space, "position", b"ana").unwrap(), None);
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 2);
+    assert_eq!(w.stored_bodies(space).await.len(), 1, "the note stays");
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 0);
+
+    // Device 1 comes back past the dropped changes and catches up to the head.
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    let d = &w.devs[1].store;
+    assert!(d.get(space, "note", note).unwrap().is_some());
+    assert_eq!(d.applied_seq(space).unwrap(), w.server.store().space_head(w.tenant, space).await.unwrap().seq);
+    assert_eq!(d.kv_get(space, "position", b"bo").unwrap(), None);
+}
+
 /// Notes leave Trash a day after they are deleted (design §6.5).
 const RETAINED: &str = r#"
 version = 1
