@@ -10,7 +10,8 @@
 //! ```
 //!
 //! The change each key of a kv collection with `log = "latest"` keeps stays below the floor (design §6.5): those come
-//! first, by collection and key, so their seqs are below the floor's.
+//! first, by collection and key, so their seqs are below the floor's (or past the head, when a write replaced one
+//! while the export ran).
 //!
 //! Bodies are the stored bytes in base64 (sealed in private spaces), so an export is lossless. Changes stop at the
 //! head read first; records are read after, so a record may be newer than the last change (its `seq` says so). A
@@ -107,8 +108,10 @@ impl<S: SyncStore> Export<S> {
                     return Ok(Some(Bytes::new()));
                 };
                 let page = self.store.kv_page(t, s, coll, after, Limit { rows: PAGE, bytes: LOG_BYTES }).await?;
-                // Those at or above the floor come with the log.
-                for c in page.changes.iter().filter(|c| c.seq < self.space.floor) {
+                // Those from the floor to the head come with the log. One past the head replaced a kept change
+                // since the export began (the log stops at the head): it goes here, or the key would be missing.
+                let (floor, head) = (self.space.floor, self.space.seq);
+                for c in page.changes.iter().filter(|c| c.seq < floor || c.seq > head) {
                     change_line(&mut out, c);
                     self.counts[1] += 1;
                 }
@@ -221,7 +224,8 @@ mod tests {
 
     use super::*;
 
-    /// The change a latest kv key keeps below the floor is exported, once; the log from the floor follows.
+    /// The change a latest kv key keeps below the floor is exported, once, and so is one that replaced it after the
+    /// export began; the log from the floor to the head follows.
     #[tokio::test]
     async fn kept_kv_changes_below_the_floor_are_exported() {
         let path = std::env::temp_dir().join(format!("teisync-export-{}.db", uuid::Uuid::new_v4()));
@@ -256,6 +260,9 @@ mod tests {
         assert_eq!(store.prune(t, s, Seq(4)).await.unwrap(), 1);
 
         let info = store.space(t, s).await.unwrap().unwrap();
+        // Once the export has read the space, key 2 is written again: its kept change moves past the head.
+        let batch = CommitBatch { entries: vec![BatchEntry::Accept(change(5, key(2)))], ..CommitBatch::default() };
+        store.begin_write(t, s).await.unwrap().commit(batch).await.unwrap();
         let mut export = Export {
             store: store.clone(),
             tenant: t,
@@ -274,7 +281,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seqs, vec![1, 3, 4], "the kept ones below the floor, then the log from it");
+        assert_eq!(seqs, vec![1, 5, 4], "the kept ones below the floor or past the head, then the log to the head");
         assert_eq!(export.counts[1], 3);
         drop(export);
         drop(store);
