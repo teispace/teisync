@@ -26,7 +26,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 11] = [
+pub const ACCOUNT_TABLES: [&str; 13] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -38,10 +38,12 @@ pub const ACCOUNT_TABLES: [&str; 11] = [
     "identity_changes",
     "push_targets",
     "share_links",
+    "contact_asks",
+    "scheduled_notify",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 17] = [
+pub const SPACE_TABLES: [&str; 18] = [
     "changes",
     "series",
     "series_deleted",
@@ -58,16 +60,21 @@ pub const SPACE_TABLES: [&str; 17] = [
     "space_invites",
     "share_links",
     "space_limits",
+    "scheduled_notify",
     "spaces",
 ];
+/// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
+/// records, series chunks, sync-rule buckets, the key logs and the event outbox.
+pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
 pub use types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange,
     KnownOutcome, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange,
-    StoredKeyEvent, StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify, SeriesChunkRow,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize, feed_stats, outbox_error, storage_size, window_ids,
+    window_ids_from,
 };

@@ -14,7 +14,7 @@ conformance = ["dep:tokio"]
 [dependencies]
 teisync-foundation.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, optional = true, features = ["rt"] }
+tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 
 [lints]
 workspace = true

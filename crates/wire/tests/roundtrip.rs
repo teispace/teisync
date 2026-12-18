@@ -384,17 +384,29 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
 }
 
 #[test]
-fn watches_and_watcher_counts_survive_the_wire() {
+fn watches_watcher_counts_and_seqs_survive_the_wire() {
     let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
     let space = SpaceId::new_v7(3);
-    for m in
-        [Outgoing::Watch { space, channel: "location".into() }, Outgoing::Unwatch { space, channel: "location".into() }]
-    {
+    for m in [
+        Outgoing::Watch { space, channel: "location".into() },
+        Outgoing::Unwatch { space, channel: "location".into() },
+        Outgoing::Ephemeral { space, channel: "location".into(), payload: vec![1], ttl_ms: 9, seq: 1_700_000_000_123 },
+    ] {
         assert_eq!(to_server(&mut c, &mut s, m.clone()), ClientFrame::Msg(m));
     }
     let (device, account) = (DeviceId::new_random(), AccountId::new_random());
     let count = Incoming::Watchers { space, channel: "location".into(), device, account, watchers: 0 };
     assert_eq!(to_client(&mut c, &mut s, count.clone()), count, "zero is a count, not an ordinary message");
+    let heard = Incoming::Ephemeral {
+        space,
+        channel: "location".into(),
+        device,
+        account,
+        payload: vec![2],
+        ttl_ms: 9,
+        seq: 1_700_000_000_124,
+    };
+    assert_eq!(to_client(&mut c, &mut s, heard.clone()), heard, "the sender's seq reaches receivers");
     // A device that doesn't know the count reads an empty message from itself, which it drops.
     let frame =
         s.encode(Incoming::Watchers { space, channel: "location".into(), device, account, watchers: 2 }, [0; 16]);

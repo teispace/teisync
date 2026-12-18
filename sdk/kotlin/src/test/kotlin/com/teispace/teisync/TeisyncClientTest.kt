@@ -531,6 +531,19 @@ class TeisyncClientTest {
         assertInvalid { client.adoptAccountChange() }
         assertInvalid { client.resetAccount("token") }
         assertInvalid { client.identityChanges(ByteString.copyFrom(ByteArray(16) { 1 })) }
+        // Recovery contacts: starting needs a url; a session or ask this engine never began isn't found.
+        assertInvalid { client.contactRecoveryStart("token") }
+        for (block in listOf<suspend () -> Unit>(
+            { client.contactRecoveryFinish("nope") },
+            { client.recoveryAskApprove("nope") },
+        )) {
+            try {
+                block()
+                fail("expected ERROR_CODE_NOT_FOUND")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
+        }
 
         // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
         val k1 = client.frankingOpeningKey()

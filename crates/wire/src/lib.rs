@@ -200,8 +200,7 @@ fn ephemeral_to_pb(
     space: SpaceId,
     channel: String,
     (device, account): (DeviceId, AccountId),
-    payload: Vec<u8>,
-    ttl_ms: u32,
+    (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
     watchers: Option<u32>,
 ) -> pb::Ephemeral {
     pb::Ephemeral {
@@ -213,6 +212,7 @@ fn ephemeral_to_pb(
         account_id: account.as_bytes().to_vec(),
         request_id: 0,
         watchers,
+        seq,
     }
 }
 
@@ -417,7 +417,7 @@ impl ClientCodec {
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
-            Outgoing::Ephemeral { space, channel, payload, ttl_ms } => Body::Ephemeral(pb::Ephemeral {
+            Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq } => Body::Ephemeral(pb::Ephemeral {
                 request_id: self.request(About::Ephemeral(space)),
                 space_id: space.as_bytes().to_vec(),
                 channel,
@@ -426,6 +426,7 @@ impl ClientCodec {
                 ttl_ms,
                 account_id: Vec::new(),
                 watchers: None,
+                seq,
             }),
             Outgoing::Watch { space, channel } => {
                 Body::Watch(pb::Watch { space_id: space.as_bytes().to_vec(), channel })
@@ -512,6 +513,7 @@ impl ClientCodec {
                 account: AccountId::from_bytes(id16(&e.account_id, "ephemeral.account_id")?),
                 payload: e.payload,
                 ttl_ms: e.ttl_ms,
+                seq: e.seq,
             },
             Body::Error(e) => Incoming::Error {
                 kind: error_kind(e.code),
@@ -643,6 +645,7 @@ impl ServerCodec {
                     channel: e.channel,
                     payload: e.payload,
                     ttl_ms: e.ttl_ms,
+                    seq: e.seq,
                 })
             }
             Body::Watch(w) => ClientFrame::Msg(Outgoing::Watch {
@@ -712,12 +715,12 @@ impl ServerCodec {
                 payload,
                 prev_seq: prev.0,
             }),
-            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
-                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), payload, ttl_ms, None))
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
+                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), (payload, ttl_ms, seq), None))
             }
             // The receiving device's own id and no payload: a device that doesn't know `watchers` drops it as its own.
             Incoming::Watchers { space, channel, device, account, watchers } => {
-                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), Vec::new(), 0, Some(watchers)))
+                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), (Vec::new(), 0, 0), Some(watchers)))
             }
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })

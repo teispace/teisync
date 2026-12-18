@@ -822,6 +822,112 @@ public enum Method
   METHOD_WATCHERS(223),
   /**
    * <pre>
+   * 83 to 86: account key rotation (#151).
+   * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_RECOVERY_CONTACTS = 87;</code>
+   */
+  METHOD_SAVE_RECOVERY_CONTACTS(87),
+  /**
+   * <pre>
+   * RecoveryContactsRequest -&gt; RecoveryContactsReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_CONTACTS = 88;</code>
+   */
+  METHOD_RECOVERY_CONTACTS(88),
+  /**
+   * <pre>
+   * DeleteRecoveryContactsRequest -&gt; DeleteRecoveryContactsReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_RECOVERY_CONTACTS = 89;</code>
+   */
+  METHOD_DELETE_RECOVERY_CONTACTS(89),
+  /**
+   * <pre>
+   * RecoveryAsksRequest -&gt; RecoveryAsksReply. Asks to this account as a recovery contact. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASKS = 90;</code>
+   */
+  METHOD_RECOVERY_ASKS(90),
+  /**
+   * <pre>
+   * RecoveryAskBeginRequest -&gt; RecoveryAskBeginReply. As a contact: waits for the asking device; the code to compare.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_BEGIN = 91;</code>
+   */
+  METHOD_RECOVERY_ASK_BEGIN(91),
+  /**
+   * <pre>
+   * RecoveryAskApproveRequest -&gt; RecoveryAskApproveReply. As a contact, after the owner read the same code.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_APPROVE = 92;</code>
+   */
+  METHOD_RECOVERY_ASK_APPROVE(92),
+  /**
+   * <pre>
+   * RecoveryAskDenyRequest -&gt; RecoveryAskDenyReply. As a contact.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_DENY = 93;</code>
+   */
+  METHOD_RECOVERY_ASK_DENY(93),
+  /**
+   * <pre>
+   * ContactRecoveryStartRequest -&gt; ContactRecoveryStartReply. On a new device with no key. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_START = 94;</code>
+   */
+  METHOD_CONTACT_RECOVERY_START(94),
+  /**
+   * <pre>
+   * ContactRecoveryAskRequest -&gt; ContactRecoveryAskReply. Asks one contact for its share.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_ASK = 95;</code>
+   */
+  METHOD_CONTACT_RECOVERY_ASK(95),
+  /**
+   * <pre>
+   * ContactRecoveryCodeRequest -&gt; ContactRecoveryCodeReply. Waits for the contact; the code to read to it.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CODE = 96;</code>
+   */
+  METHOD_CONTACT_RECOVERY_CODE(96),
+  /**
+   * <pre>
+   * ContactRecoveryCollectRequest -&gt; ContactRecoveryCollectReply. Waits for the contact's approval.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_COLLECT = 97;</code>
+   */
+  METHOD_CONTACT_RECOVERY_COLLECT(97),
+  /**
+   * <pre>
+   * ContactRecoveryFinishRequest -&gt; RecoverReply. The account root key, from the threshold of shares.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_FINISH = 98;</code>
+   */
+  METHOD_CONTACT_RECOVERY_FINISH(98),
+  /**
+   * <pre>
+   * ContactRecoveryCancelRequest -&gt; ContactRecoveryCancelReply. Ends the asks still open.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
+   */
+  METHOD_CONTACT_RECOVERY_CANCEL(99),
+  /**
+   * <pre>
    * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
    * of it. Needs the network and OpenRequest.api_url.
    * </pre>
@@ -1647,6 +1753,112 @@ public enum Method
   public static final int METHOD_WATCHERS_VALUE = 223;
   /**
    * <pre>
+   * 83 to 86: account key rotation (#151).
+   * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_RECOVERY_CONTACTS = 87;</code>
+   */
+  public static final int METHOD_SAVE_RECOVERY_CONTACTS_VALUE = 87;
+  /**
+   * <pre>
+   * RecoveryContactsRequest -&gt; RecoveryContactsReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_CONTACTS = 88;</code>
+   */
+  public static final int METHOD_RECOVERY_CONTACTS_VALUE = 88;
+  /**
+   * <pre>
+   * DeleteRecoveryContactsRequest -&gt; DeleteRecoveryContactsReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_RECOVERY_CONTACTS = 89;</code>
+   */
+  public static final int METHOD_DELETE_RECOVERY_CONTACTS_VALUE = 89;
+  /**
+   * <pre>
+   * RecoveryAsksRequest -&gt; RecoveryAsksReply. Asks to this account as a recovery contact. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASKS = 90;</code>
+   */
+  public static final int METHOD_RECOVERY_ASKS_VALUE = 90;
+  /**
+   * <pre>
+   * RecoveryAskBeginRequest -&gt; RecoveryAskBeginReply. As a contact: waits for the asking device; the code to compare.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_BEGIN = 91;</code>
+   */
+  public static final int METHOD_RECOVERY_ASK_BEGIN_VALUE = 91;
+  /**
+   * <pre>
+   * RecoveryAskApproveRequest -&gt; RecoveryAskApproveReply. As a contact, after the owner read the same code.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_APPROVE = 92;</code>
+   */
+  public static final int METHOD_RECOVERY_ASK_APPROVE_VALUE = 92;
+  /**
+   * <pre>
+   * RecoveryAskDenyRequest -&gt; RecoveryAskDenyReply. As a contact.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_DENY = 93;</code>
+   */
+  public static final int METHOD_RECOVERY_ASK_DENY_VALUE = 93;
+  /**
+   * <pre>
+   * ContactRecoveryStartRequest -&gt; ContactRecoveryStartReply. On a new device with no key. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_START = 94;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_START_VALUE = 94;
+  /**
+   * <pre>
+   * ContactRecoveryAskRequest -&gt; ContactRecoveryAskReply. Asks one contact for its share.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_ASK = 95;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_ASK_VALUE = 95;
+  /**
+   * <pre>
+   * ContactRecoveryCodeRequest -&gt; ContactRecoveryCodeReply. Waits for the contact; the code to read to it.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CODE = 96;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_CODE_VALUE = 96;
+  /**
+   * <pre>
+   * ContactRecoveryCollectRequest -&gt; ContactRecoveryCollectReply. Waits for the contact's approval.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_COLLECT = 97;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_COLLECT_VALUE = 97;
+  /**
+   * <pre>
+   * ContactRecoveryFinishRequest -&gt; RecoverReply. The account root key, from the threshold of shares.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_FINISH = 98;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_FINISH_VALUE = 98;
+  /**
+   * <pre>
+   * ContactRecoveryCancelRequest -&gt; ContactRecoveryCancelReply. Ends the asks still open.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_CANCEL_VALUE = 99;
+  /**
+   * <pre>
    * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
    * of it. Needs the network and OpenRequest.api_url.
    * </pre>
@@ -1784,6 +1996,19 @@ public enum Method
       case 221: return METHOD_WATCH;
       case 222: return METHOD_UNWATCH;
       case 223: return METHOD_WATCHERS;
+      case 87: return METHOD_SAVE_RECOVERY_CONTACTS;
+      case 88: return METHOD_RECOVERY_CONTACTS;
+      case 89: return METHOD_DELETE_RECOVERY_CONTACTS;
+      case 90: return METHOD_RECOVERY_ASKS;
+      case 91: return METHOD_RECOVERY_ASK_BEGIN;
+      case 92: return METHOD_RECOVERY_ASK_APPROVE;
+      case 93: return METHOD_RECOVERY_ASK_DENY;
+      case 94: return METHOD_CONTACT_RECOVERY_START;
+      case 95: return METHOD_CONTACT_RECOVERY_ASK;
+      case 96: return METHOD_CONTACT_RECOVERY_CODE;
+      case 97: return METHOD_CONTACT_RECOVERY_COLLECT;
+      case 98: return METHOD_CONTACT_RECOVERY_FINISH;
+      case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
       case 230: return METHOD_ATTACH_SPACE;
       case 231: return METHOD_DETACH_SPACE;
       default: return null;

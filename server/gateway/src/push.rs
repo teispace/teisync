@@ -138,13 +138,14 @@ pub fn notify_refusal(e: &CoreError) -> Response {
     }
 }
 
-/// The routes, on the gateway's state.
+/// The routes, on the gateway's state, with the scheduled notifications' (`/v1/scheduled`, see `scheduled.rs`).
 pub fn push_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>) -> axum::Router {
     axum::Router::new()
         .route("/v1/spaces/{space}/notify", axum::routing::post(notify::<S, A, B>))
         .route("/v1/push/targets", get(list::<S, A, B>))
         .route("/v1/push/targets/{id}", put(put_target::<S, A, B>).delete(delete_target::<S, A, B>))
-        .with_state(gw)
+        .with_state(gw.clone())
+        .merge(crate::scheduled::routes(gw))
 }
 
 /// Checks a target: its id, platform, token shape, topic and kind.

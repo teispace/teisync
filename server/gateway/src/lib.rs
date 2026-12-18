@@ -20,6 +20,7 @@
 //! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
 //! live subscriptions. A device that reads too slowly is closed for `slow` instead of growing the queue.
 
+mod contacts;
 mod devices;
 mod ephemeral;
 mod ephemeral_http;
@@ -34,6 +35,7 @@ mod push;
 mod queue;
 mod records;
 mod rest;
+mod scheduled;
 mod sessions;
 mod shares;
 mod signal;
@@ -43,6 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+pub use contacts::contacts_router;
 pub use devices::devices_router;
 pub use ephemeral_http::{MAX_BATCH as MAX_EPHEMERAL_BATCH, ephemeral_router};
 pub use files::{
@@ -691,13 +694,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
+                    // Another device of the account was removed: reconnecting has this device check the account's
+                    // devices and move its keys on if the removed one still holds them (design §7.3).
+                    Some(signal::Signal::DeviceRemoved(_)) => {
+                        conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await
+                    }
                     // After `Regranted` the list of spaces goes out again soon ([`REGRANT_AFTER`]).
-                    Some(
-                        signal::Signal::Regranted(_)
-                        | signal::Signal::DeviceRemoved(_)
-                        | signal::Signal::AccountErased(_),
-                    )
-                    | None => true,
+                    Some(signal::Signal::Regranted(_) | signal::Signal::AccountErased(_)) | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
@@ -873,8 +876,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let op = op_name(&msg);
         let start = Instant::now();
-        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
-            let result = self.server.ephemeral(session, space, &channel, payload, ttl_ms).await;
+        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq } = msg {
+            let result = self.server.ephemeral(session, space, &channel, (payload, ttl_ms, seq)).await;
             metrics().request(op, result.is_ok(), start.elapsed());
             return match result {
                 Ok((out, declared)) => {
@@ -966,7 +969,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let Some(live) = rules.0.get(&id) else { return true };
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
         match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
-            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            Ok(Some(mut answer)) => {
+                if only.is_some() {
+                    // A page that says nothing new is noise to the device.
+                    let news = |m: &Incoming| match m {
+                        Incoming::Rows { after, upto, records, removed, reset, .. } => {
+                            *reset || after != upto || !records.is_empty() || !removed.is_empty()
+                        }
+                        _ => true,
+                    };
+                    answer.msgs.retain(news);
+                }
+                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+            }
             // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
             Ok(None) | Err(_) => true,
         }
@@ -1009,8 +1024,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 };
                 let tx = rule_tx.clone();
                 let h = tokio::spawn(async move {
-                    // The pages were read before this followed the bucket: what was committed in between reached
-                    // neither, so the bucket is read on from there once.
+                    // The bucket was read before it was followed: a commit in between told nobody here.
                     if tx.send((id, space, bucket)).await.is_err() {
                         return;
                     }

@@ -1322,6 +1322,11 @@ impl StoreKeyring {
         store.set_key_hold(space, held)
     }
 
+    /// Whether this account is in any private space on this device.
+    pub fn in_private_space(&self) -> bool {
+        self.read(|s| !s.private.is_empty()).unwrap_or(false)
+    }
+
     /// Whether this device posted key events to `space` that it hasn't applied yet ([`Self::hold`]): until they
     /// arrive, its copy of the space's keys is behind its own change (a rotation's new epoch, say).
     pub fn holding(&self, space: SpaceId) -> bool {

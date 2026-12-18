@@ -227,6 +227,34 @@ enum Method {
   METHOD_UNWATCH = 222;
   // WatchersRequest -> WatchersReply. How many other devices watch a channel this device sends on. Local.
   METHOD_WATCHERS = 223;
+  // 83 to 86: account key rotation (#151).
+  // SaveRecoveryContactsRequest -> SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
+  // OpenRequest.account_root and api_url.
+  METHOD_SAVE_RECOVERY_CONTACTS = 87;
+  // RecoveryContactsRequest -> RecoveryContactsReply. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_RECOVERY_CONTACTS = 88;
+  // DeleteRecoveryContactsRequest -> DeleteRecoveryContactsReply. Needs the network.
+  METHOD_DELETE_RECOVERY_CONTACTS = 89;
+  // RecoveryAsksRequest -> RecoveryAsksReply. Asks to this account as a recovery contact. Needs the network.
+  METHOD_RECOVERY_ASKS = 90;
+  // RecoveryAskBeginRequest -> RecoveryAskBeginReply. As a contact: waits for the asking device; the code to compare.
+  METHOD_RECOVERY_ASK_BEGIN = 91;
+  // RecoveryAskApproveRequest -> RecoveryAskApproveReply. As a contact, after the owner read the same code.
+  METHOD_RECOVERY_ASK_APPROVE = 92;
+  // RecoveryAskDenyRequest -> RecoveryAskDenyReply. As a contact.
+  METHOD_RECOVERY_ASK_DENY = 93;
+  // ContactRecoveryStartRequest -> ContactRecoveryStartReply. On a new device with no key. Needs the network.
+  METHOD_CONTACT_RECOVERY_START = 94;
+  // ContactRecoveryAskRequest -> ContactRecoveryAskReply. Asks one contact for its share.
+  METHOD_CONTACT_RECOVERY_ASK = 95;
+  // ContactRecoveryCodeRequest -> ContactRecoveryCodeReply. Waits for the contact; the code to read to it.
+  METHOD_CONTACT_RECOVERY_CODE = 96;
+  // ContactRecoveryCollectRequest -> ContactRecoveryCollectReply. Waits for the contact's approval.
+  METHOD_CONTACT_RECOVERY_COLLECT = 97;
+  // ContactRecoveryFinishRequest -> RecoverReply. The account root key, from the threshold of shares.
+  METHOD_CONTACT_RECOVERY_FINISH = 98;
+  // ContactRecoveryCancelRequest -> ContactRecoveryCancelReply. Ends the asks still open.
+  METHOD_CONTACT_RECOVERY_CANCEL = 99;
   // AttachSpaceRequest -> AttachSpaceReply. Puts a private space under a parent space, whose members become members
   // of it. Needs the network and OpenRequest.api_url.
   METHOD_ATTACH_SPACE = 230;
@@ -988,6 +1016,9 @@ message SendRequest {
   teisync.sync.v1.ValueMsg value = 3;
   // How long receivers keep it (ms); 0 for the channel's own.
   uint32 ttl_ms = 4;
+  // METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+  // message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+  uint64 at_ms = 5;
 }
 
 // The message was queued (the server enforces the channel's size and rate).
@@ -1218,6 +1249,99 @@ message ResetAccountRequest {
   string url = 2;
 }
 
+// Splits this account's root key among recovery contacts: any `threshold` of them (at least 2) give it back to a
+// new device when every device and the recovery code are lost; fewer learn nothing. Replaces the contacts saved
+// before.
+message SaveRecoveryContactsRequest {
+  // The contacts' cards (AccountCardReply.card), 2 to 8.
+  repeated bytes cards = 1;
+  // How many contacts give the key back.
+  uint32 threshold = 2;
+}
+
+message SaveRecoveryContactsReply {}
+
+// This account's recovery contacts, as saved.
+message RecoveryContactsRequest {}
+
+message RecoveryContactsReply {
+  // False when the account keeps none.
+  bool present = 1;
+  // How many contacts give the key back.
+  uint32 threshold = 2;
+  // The contacts' identity keys (32 bytes each), in the order saved.
+  repeated bytes contacts = 3;
+  // When they were saved (Unix milliseconds).
+  uint64 created_ms = 4;
+}
+
+message DeleteRecoveryContactsRequest {}
+
+message DeleteRecoveryContactsReply {
+  // Whether there were any.
+  bool existed = 1;
+}
+
+// The open asks to this account as another account's recovery contact.
+message RecoveryAsksRequest {}
+
+message RecoveryAsksReply {
+  repeated RecoveryAsk asks = 1;
+}
+
+// An ask to this account as a recovery contact.
+message RecoveryAsk {
+  // Its id.
+  string id = 1;
+  // The account asking for its key back (16 bytes).
+  bytes owner = 2;
+  // When its new device made it (Unix milliseconds, the server's clock).
+  int64 created_ms = 3;
+  // When it lapses.
+  int64 expires_ms = 4;
+  // Whether this account has begun answering it.
+  bool challenged = 5;
+}
+
+// Begins answering an ask and waits for the asking device; returns the code to compare. Approve only when the
+// account's owner, on a call with this user (never through the app), reads the same digits; else deny.
+message RecoveryAskBeginRequest {
+  // RecoveryAsk.id.
+  string id = 1;
+}
+
+message RecoveryAskBeginReply {
+  // Its id, for RECOVERY_ASK_APPROVE and RECOVERY_ASK_DENY.
+  string id = 1;
+  // The six digits the owner's new device shows.
+  string code = 2;
+  // The identity key asking (32 bytes).
+  bytes owner_identity = 3;
+}
+
+// Hands this account's share to the asking device, sealed to it and signed by this account.
+message RecoveryAskApproveRequest {
+  string id = 1;
+}
+
+message RecoveryAskApproveReply {}
+
+// Turns an ask down.
+message RecoveryAskDenyRequest {
+  string id = 1;
+}
+
+message RecoveryAskDenyReply {}
+
+// Starts getting the signed-in account's keys back from its recovery contacts, on a new device with no key. Fails
+// with NOT_FOUND when the account keeps none.
+message ContactRecoveryStartRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
 // Takes the account's new root key after another of its devices locked everything and kept this one (or finishes a
 // move this device started).
 message AdoptAccountChangeRequest {}
@@ -1252,6 +1376,60 @@ message IdentityChange {
   // The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
   bytes card = 4;
 }
+
+message ContactRecoveryStartReply {
+  // The recovery's handle in this engine, for the CONTACT_RECOVERY_* methods.
+  string session = 1;
+  // How many contacts must answer.
+  uint32 threshold = 2;
+  // The contacts' identity keys (32 bytes each).
+  repeated bytes contacts = 3;
+}
+
+// Asks one contact for its share. Call the contact, then CONTACT_RECOVERY_CODE.
+message ContactRecoveryAskRequest {
+  string session = 1;
+  // The contact's identity key (32 bytes), from ContactRecoveryStartReply.contacts.
+  bytes contact = 2;
+}
+
+message ContactRecoveryAskReply {
+  // The ask's id.
+  string id = 1;
+}
+
+// Waits for the contact to begin answering; returns the six digits to read to it.
+message ContactRecoveryCodeRequest {
+  string session = 1;
+  string id = 2;
+}
+
+message ContactRecoveryCodeReply {
+  string code = 1;
+}
+
+// Waits for the contact's approval and keeps its share.
+message ContactRecoveryCollectRequest {
+  string session = 1;
+  string id = 2;
+}
+
+message ContactRecoveryCollectReply {
+  // How many shares this device holds now.
+  uint32 collected = 1;
+}
+
+// The account keys, rebuilt from the shares collected (at least the threshold). Answers RecoverReply.
+message ContactRecoveryFinishRequest {
+  string session = 1;
+}
+
+// Ends the asks still open and forgets the recovery.
+message ContactRecoveryCancelRequest {
+  string session = 1;
+}
+
+message ContactRecoveryCancelReply {}
 
 // The account's keys.
 message RecoverReply {

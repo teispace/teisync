@@ -12,12 +12,12 @@ use teisync_foundation::{
 use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StoreCaps,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -418,6 +418,74 @@ pub trait SyncStore: Send + Sync + 'static {
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Arms or re-arms the account's scheduled notification `s.name` (design §14.2 B6, dead-man alerts) with
+    /// `s`'s space, due time, silence and payload; re-arming keeps `created_ms` and raises the generation. `false`,
+    /// storing nothing, when the account already has `max_per_account` other ones. Erasing the account or deleting
+    /// the space removes them.
+    fn scheduled_put(
+        &self,
+        s: &ScheduledNotify,
+        max_per_account: u32,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// One of the account's scheduled notifications.
+    fn scheduled_get(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<ScheduledNotify>, StoreError>> + Send;
+
+    /// The account's scheduled notifications, by name.
+    fn scheduled_list(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
+
+    /// Makes a scheduled notification due at `due_ms` and raises its generation, if its generation is still
+    /// `generation` (the one the caller read). `false` when it isn't there (it fired or was cancelled) or was armed
+    /// again since.
+    fn scheduled_extend(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Cancels a scheduled notification; whether it was there.
+    fn scheduled_cancel(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Leases up to `limit` due scheduled notifications, earliest first, across tenants: each one is not due again
+    /// for `lease_ms` (its generation stays), so concurrent nodes never fire the same one at once, and one whose
+    /// node died fires once the lease ends.
+    fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
+
+    /// Fires a leased scheduled notification: in one transaction, removes it if its generation is still
+    /// `generation` (no arm or extend since the lease) and then queues `notify` for the notify worker, due at once
+    /// (nothing when `None`: it is dropped). Whether it fired; `false` leaves it as it is.
+    fn scheduled_fire(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(
         &self,
@@ -690,6 +758,46 @@ pub trait SyncStore: Send + Sync + 'static {
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Stores a recovery contact's ask unless `owner` already has `max_open` asks that haven't lapsed, or the id is
+    /// taken (then `false`). Lapsed asks of the owner go first.
+    fn ask_create(
+        &self,
+        tenant: TenantId,
+        ask: ContactAsk,
+        max_open: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The asks that haven't lapsed where `account` is the owner or the contact, oldest first.
+    fn asks(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<ContactAsk>, StoreError>> + Send;
+
+    /// One ask, if it hasn't lapsed.
+    fn ask(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ContactAsk>, StoreError>> + Send;
+
+    /// Writes one step of an ask: only once, only after the step before it, and only while it hasn't lapsed.
+    /// `false` when it couldn't.
+    fn ask_step(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Deletes an ask; `false` when there was none.
+    fn ask_delete(&self, tenant: TenantId, id: [u8; 16]) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// Stores a new invitation unless its space already has `max_open` that haven't lapsed, or the id is taken
     /// (then `false`). Lapsed invitations of the space go first.
     fn invite_create(
@@ -917,6 +1025,11 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// How many events each feed holds, by state (feeds that hold none are left out).
     fn outbox_stats(&self) -> impl Future<Output = Result<Vec<FeedStats>, StoreError>> + Send;
+
+    /// How big the database is: its bytes on disk and each of the [`SIZED_TABLES`](crate::SIZED_TABLES)' rows and
+    /// bytes, for the storage-growth metrics. Cheap enough to ask for every few minutes: Postgres and MySQL answer
+    /// from their catalogs and statistics (row counts are estimates there), SQLite counts.
+    fn storage_size(&self) -> impl Future<Output = Result<StorageSize, StoreError>> + Send;
 
     /// One page of a sync rule's bucket (design §6.3): its rows after `read.after` in `(seq, coll, rec)` order, each
     /// with the record's state while it is in the bucket. The head and floor are read before the rows, in the

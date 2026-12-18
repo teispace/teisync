@@ -21,18 +21,19 @@ use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS, SHARE_COLUMNS, corrupt,
-    session_owner, sql_u64,
+    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
+    SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
-    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
+    BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
-    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SPACE_TABLES, ScannedRecord,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
+    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
+    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore, feed_stats, outbox_error, plan_commit, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -56,7 +57,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0017_identity_changes_by_old.sql"),
     include_str!("migrations/0018_records_expired.sql"),
     include_str!("migrations/0019_share_links.sql"),
-    include_str!("migrations/0020_space_parents.sql"),
+    include_str!("migrations/0020_contact_asks.sql"),
+    include_str!("migrations/0021_scheduled_notify.sql"),
+    include_str!("migrations/0022_space_parents.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1651,6 +1654,117 @@ impl SyncStore for MyStore {
         Ok(c.affected_rows() == 1)
     }
 
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let (tb, ob) = (b(t.as_bytes()), b(ask.owner.as_bytes()));
+        // The owner's row in account_identities orders concurrent asks of one account.
+        tx.exec_drop(
+            "SELECT 1 FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+            (tb.clone(), ob.clone()),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            "DELETE FROM contact_asks WHERE tenant_id = ? AND account_id = ? AND expires_ms <= ?",
+            (tb.clone(), ob.clone(), int(now_ms)),
+        )
+        .await
+        .my()?;
+        let open: Option<i64> = tx
+            .exec_first(
+                "SELECT COUNT(*) FROM contact_asks WHERE tenant_id = ? AND account_id = ?",
+                (tb.clone(), ob.clone()),
+            )
+            .await
+            .my()?;
+        if open.unwrap_or(0) >= i64::from(max_open) {
+            tx.rollback().await.my()?;
+            return Ok(false);
+        }
+        let l = &ask.link;
+        tx.exec_drop(
+            "INSERT IGNORE INTO contact_asks
+             (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                tb,
+                b(&l.id),
+                ob,
+                b(ask.contact.as_bytes()),
+                b(&l.public),
+                b(&l.commitment),
+                int(l.created_ms),
+                int(l.expires_ms),
+            ),
+        )
+        .await
+        .my()?;
+        let n = tx.affected_rows();
+        tx.commit().await.my()?;
+        Ok(n == 1)
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks
+                     WHERE tenant_id = ? AND (account_id = ? OR contact_id = ?) AND expires_ms > ?
+                     ORDER BY created_ms, link_id"
+                ),
+                (b(t.as_bytes()), b(a.as_bytes()), b(a.as_bytes()), int(now_ms)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::contact_ask).collect()
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(
+                format!(
+                    "SELECT {ASK_COLUMNS} FROM contact_asks WHERE tenant_id = ? AND link_id = ? AND expires_ms > ?"
+                ),
+                (b(t.as_bytes()), b(&id), int(now_ms)),
+            )
+            .await
+            .my()?;
+        row.as_ref().map(row::contact_ask).transpose()
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let (col, after) = step.columns();
+        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            format!(
+                "UPDATE contact_asks SET {col} = ?
+                 WHERE tenant_id = ? AND link_id = ? AND expires_ms > ? AND {col} IS NULL{after}"
+            ),
+            (b(&value), b(t.as_bytes()), b(&id), int(now_ms)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() == 1)
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop("DELETE FROM contact_asks WHERE tenant_id = ? AND link_id = ?", (b(t.as_bytes()), b(&id)))
+            .await
+            .my()?;
+        Ok(c.affected_rows() == 1)
+    }
+
     async fn recovery_put_capped(
         &self,
         t: TenantId,
@@ -2240,6 +2354,180 @@ impl SyncStore for MyStore {
         Ok(c.affected_rows() > 0)
     }
 
+    async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
+        // Repeatable read, not the usual read committed: only then does the locking read below take the gap where
+        // the account's rows go too (next-key locks), so two puts, even to an account with none yet, can't both
+        // pass the cap. Two at once may deadlock instead; the loser is refused as a retry.
+        let mut o = TxOpts::default();
+        o.with_isolation_level(IsolationLevel::RepeatableRead);
+        let mut tx = self.tx(o).await?;
+        let (tb, ab) = (b(s.tenant.as_bytes()), b(s.account.as_bytes()));
+        let _: Vec<String> = tx
+            .exec(
+                "SELECT name FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+                (tb.clone(), ab.clone()),
+            )
+            .await
+            .my()?;
+        let others: Option<i64> = tx
+            .exec_first(
+                "SELECT COUNT(*) FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name <> ?",
+                (tb.clone(), ab.clone(), Value::from(s.name.as_str())),
+            )
+            .await
+            .my()?;
+        if others.unwrap_or(0) >= i64::from(max_per_account) {
+            return Ok(false);
+        }
+        tx.exec_drop(
+            "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
+                                           created_ms, payload)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) AS new
+             ON DUPLICATE KEY UPDATE space_id = new.space_id, due_ms = new.due_ms, silence_ms = new.silence_ms,
+                 generation = scheduled_notify.generation + 1, payload = new.payload",
+            (
+                tb,
+                ab,
+                Value::from(s.name.as_str()),
+                b(s.space.as_bytes()),
+                int(s.due_ms),
+                int(s.silence_ms),
+                int(s.created_ms),
+                b(&s.payload),
+            ),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
+    async fn scheduled_get(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+    ) -> Result<Option<ScheduledNotify>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(
+                format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ?"
+                ),
+                (b(t.as_bytes()), b(a.as_bytes()), Value::from(name)),
+            )
+            .await
+            .my()?;
+        row.as_ref().map(row::scheduled).transpose()
+    }
+
+    async fn scheduled_list(&self, t: TenantId, a: AccountId) -> Result<Vec<ScheduledNotify>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? ORDER BY name"
+                ),
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::scheduled).collect()
+    }
+
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "UPDATE scheduled_notify SET due_ms = ?, generation = generation + 1
+             WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?",
+            (int(due_ms), b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() > 0)
+    }
+
+    async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), Value::from(name)),
+        )
+        .await
+        .my()?;
+        Ok(c.affected_rows() > 0)
+    }
+
+    async fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<ScheduledNotify>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let rows: Vec<Row> = tx
+            .exec(
+                format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE due_ms <= ? ORDER BY due_ms LIMIT ?
+                     FOR UPDATE SKIP LOCKED"
+                ),
+                (int(now_ms), int(limit)),
+            )
+            .await
+            .my()?;
+        let mut due = rows.iter().map(row::scheduled).collect::<Result<Vec<_>, _>>()?;
+        let until = now_ms.saturating_add(lease_ms);
+        for s in &mut due {
+            tx.exec_drop(
+                "UPDATE scheduled_notify SET due_ms = ? WHERE tenant_id = ? AND account_id = ? AND name = ?",
+                (int(until), b(s.tenant.as_bytes()), b(s.account.as_bytes()), Value::from(s.name.as_str())),
+            )
+            .await
+            .my()?;
+            s.due_ms = until;
+        }
+        tx.commit().await.my()?;
+        Ok(due)
+    }
+
+    async fn scheduled_fire(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.write_tx().await?;
+        tx.exec_drop(
+            "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?",
+            (b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation)),
+        )
+        .await
+        .my()?;
+        if tx.affected_rows() == 0 {
+            return Ok(false);
+        }
+        if let Some(payload) = notify {
+            tx.exec_drop(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?, ?, ?, ?)",
+                (b(t.as_bytes()), int(now_ms), int(now_ms), b(&payload)),
+            )
+            .await
+            .my()?;
+        }
+        tx.commit().await.my()?;
+        Ok(true)
+    }
+
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
         let mut c = self.conn().await?;
         let key: Option<Vec<u8>> = c
@@ -2667,6 +2955,32 @@ impl SyncStore for MyStore {
             .map(|r| Ok((get::<String>(r, 0)?, get::<i16>(r, 1)?, get::<i64>(r, 2)? as u64, get(r, 3)?)))
             .collect::<Result<Vec<_>, StoreError>>()?;
         Ok(feed_stats(rows))
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        let mut c = self.conn().await?;
+        // MySQL caches these figures for a day by default; this connection asks InnoDB for fresh ones. They are
+        // estimates from its statistics: nothing here reads a table.
+        c.query_drop("SET SESSION information_schema_stats_expiry = 0").await.my()?;
+        let tables: Vec<Row> = c
+            .query(
+                "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = DATABASE()",
+            )
+            .await
+            .my()?;
+        let _ = c.query_drop("SET SESSION information_schema_stats_expiry = DEFAULT").await;
+        let mut db = 0u64;
+        let mut rows = Vec::with_capacity(SIZED_TABLES.len());
+        for r in &tables {
+            let name: String = get(r, 0)?;
+            let n: Option<u64> = get(r, 1)?;
+            let bytes: Option<u64> = get(r, 2)?;
+            let bytes = bytes.unwrap_or(0);
+            db = db.saturating_add(bytes);
+            rows.push((name, n.unwrap_or(0), bytes));
+        }
+        Ok(storage_size(db, rows))
     }
 
     async fn bucket_page(

@@ -23,8 +23,8 @@ use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, Rejection, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
+    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -107,6 +107,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
+    scheduled_notify_fires_once(&*store).await;
+    scheduled_notify_cap_holds_under_races(store.clone()).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
@@ -115,6 +117,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     identity_repin_moves_the_account(&*store).await;
     identity_repin_races(store.clone()).await;
     device_links_step_once_and_lapse(&*store).await;
+    contact_asks_step_once_and_lapse(&*store).await;
     space_invites_claim_once_and_lapse(&*store).await;
     share_links_open_count_and_lapse(&*store).await;
     share_links_open_once_under_races(store.clone()).await;
@@ -128,6 +131,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     trash_expiry_drops_tombstones_still_unchanged(&*store).await;
     space_limits_and_live_records(&*store).await;
     audit_log_appends_and_pages(&*store).await;
+    storage_size_names_every_sized_table(&*store).await;
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -446,6 +450,58 @@ pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     assert_eq!(p.changes, vec![]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 0);
     assert_eq!(store.spaces_page(t, None, 10).await.unwrap()[0].bytes, 0);
+}
+
+/// A recovery contact's ask: capped per owner, listed for the owner and the contact, each step once and in order,
+/// gone once it lapses or is deleted.
+pub async fn contact_asks_step_once_and_lapse<S: SyncStore>(store: &S) {
+    use crate::ContactAsk;
+    let (t, owner, contact, other) =
+        (TenantId::new_random(), AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let ask = |n: u8, to: AccountId, expires_ms: i64| ContactAsk {
+        owner,
+        contact: to,
+        link: DeviceLink {
+            id: [n; 16],
+            public: [n; 32],
+            commitment: [n.wrapping_add(1); 32],
+            created_ms: now + i64::from(n),
+            expires_ms,
+            challenge: None,
+            reveal: None,
+            answer: None,
+        },
+    };
+    assert!(store.ask_create(t, ask(1, contact, now + 1000), 2, now).await.unwrap());
+    assert!(store.ask_create(t, ask(2, other, now + 10), 2, now).await.unwrap());
+    assert!(!store.ask_create(t, ask(3, contact, now + 1000), 2, now).await.unwrap(), "two open at most");
+    assert!(!store.ask_create(t, ask(1, other, now + 1000), 5, now).await.unwrap(), "an id is used once");
+    let ids = |v: Vec<ContactAsk>| v.into_iter().map(|a| a.link.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.asks(t, owner, now).await.unwrap()), vec![1, 2], "the owner sees its asks");
+    assert_eq!(ids(store.asks(t, contact, now).await.unwrap()), vec![1], "a contact sees the ones to it");
+    assert_eq!(ids(store.asks(TenantId::new_random(), owner, now).await.unwrap()), Vec::<u8>::new());
+    let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!((got.owner, got.contact), (owner, contact));
+
+    // Steps: once each, in order.
+    assert!(!store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap(), "not before the challenge");
+    assert!(store.ask_step(t, [1; 16], LinkStep::Challenge, vec![4; 32], now).await.unwrap());
+    assert!(!store.ask_step(t, [1; 16], LinkStep::Challenge, vec![6; 32], now).await.unwrap(), "once");
+    assert!(store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap());
+    assert!(store.ask_step(t, [1; 16], LinkStep::Answer, vec![7, 7], now).await.unwrap());
+    let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!(
+        (got.link.challenge, got.link.reveal, got.link.answer),
+        (Some([4; 32]), Some([5; 32]), Some(vec![7, 7]))
+    );
+
+    // A lapsed ask is neither listed nor stepped, and makes room for a new one.
+    assert_eq!(store.ask(t, [2; 16], now + 10).await.unwrap(), None);
+    assert!(!store.ask_step(t, [2; 16], LinkStep::Challenge, vec![1; 32], now + 10).await.unwrap());
+    assert!(store.ask_create(t, ask(3, contact, now + 1000), 2, now + 10).await.unwrap());
+    assert!(store.ask_delete(t, [3; 16]).await.unwrap());
+    assert!(!store.ask_delete(t, [3; 16]).await.unwrap());
 }
 
 /// Device links: at most `max_open` per account, each step written once and in order, gone once lapsed.
@@ -808,6 +864,137 @@ pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
     assert_eq!(again.len(), 1);
     assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
     assert!(store.notify_finish(first).await.unwrap());
+}
+
+/// Scheduled notifications: armed per account under a cap, re-armed and extended with a new generation, leased
+/// once when due, fired at most once and never past an extend that raced the lease (firing queues the
+/// notification in the same transaction), cancelled, and removed with their space or their account.
+pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (doomed, kept) = (new_space(SpaceMode::Readable, vec![]), new_space(SpaceMode::Readable, vec![]));
+    let (s, k) = (doomed.id, kept.id);
+    store.create_space(t, doomed).await.unwrap();
+    store.create_space(t, kept).await.unwrap();
+    let now = NOW_MS + 20_000_000;
+    // Timers other cases (or runs) left behind are long due: lease them past everything below.
+    while !store.scheduled_lease(now + 1_000_000, 1, 1000).await.unwrap().is_empty() {}
+    let mine = |v: Vec<ScheduledNotify>| -> Vec<ScheduledNotify> { v.into_iter().filter(|x| x.tenant == t).collect() };
+    let timer = |account: AccountId, name: &str, space: SpaceId, due_ms: i64| ScheduledNotify {
+        tenant: t,
+        account,
+        name: name.into(),
+        space,
+        due_ms,
+        silence_ms: 0,
+        generation: 0,
+        created_ms: now,
+        payload: vec![1, 2],
+    };
+
+    // At most three per account; re-arming one isn't one more.
+    for name in ["a", "b", "c"] {
+        assert!(store.scheduled_put(&timer(a, name, s, now + 1_000), 3).await.unwrap());
+    }
+    assert!(!store.scheduled_put(&timer(a, "d", s, now + 1_000), 3).await.unwrap(), "past the cap");
+    assert_eq!(store.scheduled_get(t, a, "d").await.unwrap(), None);
+    assert!(store.scheduled_put(&timer(b, "a", k, now + 1_000), 3).await.unwrap(), "the cap is per account");
+    let rearmed = ScheduledNotify {
+        space: k,
+        silence_ms: 30_000,
+        created_ms: now + 1,
+        payload: vec![3],
+        ..timer(a, "a", k, now + 100_000)
+    };
+    assert!(store.scheduled_put(&rearmed, 3).await.unwrap(), "re-arming replaces");
+    let got = store.scheduled_get(t, a, "a").await.unwrap().unwrap();
+    assert_eq!(
+        (got.space, got.due_ms, got.silence_ms, got.generation, got.created_ms, got.payload),
+        (k, now + 100_000, 30_000, 2, now, vec![3]),
+        "the first arming's time stays; the generation goes up"
+    );
+    let names = |v: Vec<ScheduledNotify>| v.into_iter().map(|x| x.name).collect::<Vec<_>>();
+    assert_eq!(names(store.scheduled_list(t, a).await.unwrap()), ["a", "b", "c"]);
+    assert_eq!(names(store.scheduled_list(t, b).await.unwrap()), ["a"]);
+    assert_eq!(store.scheduled_get(t, b, "b").await.unwrap(), None, "names are per account");
+
+    // Leased once when due, and held for the lease.
+    assert_eq!(mine(store.scheduled_lease(now + 999, 60_000, 100).await.unwrap()), vec![], "not due yet");
+    let leased = mine(store.scheduled_lease(now + 1_000, 60_000, 100).await.unwrap());
+    let mut got: Vec<_> = leased.iter().map(|x| (x.account == a, x.name.as_str(), x.due_ms, x.generation)).collect();
+    got.sort_unstable();
+    assert_eq!(got, [(false, "a", now + 61_000, 1), (true, "b", now + 61_000, 1), (true, "c", now + 61_000, 1)]);
+    assert_eq!(mine(store.scheduled_lease(now + 60_999, 60_000, 100).await.unwrap()), vec![], "held for the lease");
+
+    // An extend after the lease wins over the firing it raced.
+    assert!(!store.scheduled_extend(t, a, "b", 2, now + 90_000).await.unwrap(), "not the generation read");
+    assert!(store.scheduled_extend(t, a, "b", 1, now + 90_000).await.unwrap());
+    assert!(!store.scheduled_fire(t, a, "b", 1, Some(vec![7]), now + 1_000).await.unwrap(), "extended since");
+    let b_timer = store.scheduled_get(t, a, "b").await.unwrap().unwrap();
+    assert_eq!((b_timer.due_ms, b_timer.generation), (now + 90_000, 2));
+    // Firing removes it and queues its notification together, once; a fired one can't be extended.
+    assert!(store.scheduled_fire(t, a, "c", 1, Some(vec![8, 8]), now + 1_000).await.unwrap());
+    assert!(!store.scheduled_fire(t, a, "c", 1, Some(vec![8, 8]), now + 1_000).await.unwrap(), "only once");
+    assert_eq!(store.scheduled_get(t, a, "c").await.unwrap(), None);
+    assert!(!store.scheduled_extend(t, a, "c", 1, now + 2_000).await.unwrap(), "already fired");
+    // Dropped without a notification.
+    assert!(store.scheduled_fire(t, b, "a", 1, None, now + 1_000).await.unwrap());
+    let jobs: Vec<_> =
+        store.notify_lease(now + 1_000, 60_000, 1000).await.unwrap().into_iter().filter(|j| j.tenant == t).collect();
+    assert_eq!(jobs.iter().map(|j| (j.payload.clone(), j.created_ms)).collect::<Vec<_>>(), [(vec![8, 8], now + 1_000)]);
+    assert!(store.notify_finish(jobs[0].id).await.unwrap());
+
+    // Cancelled once.
+    assert!(store.scheduled_put(&timer(a, "c", k, now + 1_000), 3).await.unwrap());
+    assert!(store.scheduled_cancel(t, a, "c").await.unwrap());
+    assert!(!store.scheduled_cancel(t, a, "c").await.unwrap(), "already cancelled");
+    assert!(!store.scheduled_extend(t, a, "c", 1, now).await.unwrap());
+
+    // Deleting a space takes its timers; erasing an account takes the rest of its own.
+    assert!(store.scheduled_put(&timer(b, "kept", k, now + 1_000), 3).await.unwrap());
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(names(store.scheduled_list(t, a).await.unwrap()), ["a"], "b was in the deleted space");
+    store.account_erase(t, a, "scheduled".into(), true, vec![]).await.unwrap();
+    assert_eq!(store.scheduled_list(t, a).await.unwrap(), vec![]);
+    assert_eq!(names(store.scheduled_list(t, b).await.unwrap()), ["kept"]);
+}
+
+/// Racing arms of an account that has no timers yet never pass its cap (a backend may refuse some as a retry).
+pub async fn scheduled_notify_cap_holds_under_races<S: SyncStore>(store: Arc<S>) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let timer = ScheduledNotify {
+                    tenant: t,
+                    account: a,
+                    name: format!("race-{i}"),
+                    space: s,
+                    due_ms: NOW_MS + 3_600_000,
+                    silence_ms: 0,
+                    generation: 0,
+                    created_ms: NOW_MS,
+                    payload: vec![i],
+                };
+                store.scheduled_put(&timer, 3).await
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(true) => stored += 1,
+            Ok(false) => {}
+            Err(e) => assert_eq!(e.kind(), ErrorKind::Retry, "{e}"),
+        }
+    }
+    let armed = store.scheduled_list(t, a).await.unwrap().len();
+    assert_eq!(armed, stored);
+    assert!(armed <= 3, "{armed} armed past a cap of 3");
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.
@@ -2331,4 +2518,26 @@ pub async fn audit_log_appends_and_pages<S: SyncStore>(store: &S) {
     let last = store.audit_page(None, third, 10).await.unwrap();
     assert_eq!(last[0].id, fourth);
     assert_eq!((last[0].entry.tenant, last[0].entry.request_id.as_ref()), (None, None));
+}
+
+/// The storage size names each sized table once, in order, with bytes on disk that fit in the database's; the
+/// change log's rows show up once written (at once on SQLite, within the statistics' delay elsewhere).
+pub async fn storage_size_names_every_sized_table<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    fill(store, t, s, 20, 512).await;
+    let mut size = store.storage_size().await.unwrap();
+    // Up to 30 s: Postgres flushes its statistics when a connection goes idle, MySQL recounts in the background.
+    for _ in 0..150 {
+        if size.tables.iter().any(|x| x.table == "changes" && x.rows > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        size = store.storage_size().await.unwrap();
+    }
+    let names: Vec<&str> = size.tables.iter().map(|x| x.table).collect();
+    assert_eq!(names, crate::SIZED_TABLES, "{size:?}");
+    assert!(size.tables.iter().all(|x| x.bytes > 0), "every table takes some room: {size:?}");
+    let sum: u64 = size.tables.iter().map(|x| x.bytes).sum();
+    assert!(size.database_bytes >= sum, "the database holds the tables: {size:?}");
+    assert!(size.tables[0].rows > 0, "the change log's rows are counted: {size:?}");
 }

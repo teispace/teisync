@@ -549,6 +549,41 @@ pub struct FeedStats {
     pub oldest_pending_ms: Option<i64>,
 }
 
+/// How big one of the [`SIZED_TABLES`](crate::SIZED_TABLES) is.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TableSize {
+    /// The table.
+    pub table: &'static str,
+    /// Its rows: counted on SQLite, the statistics' estimate on Postgres and MySQL.
+    pub rows: u64,
+    /// Its bytes on disk, indexes included.
+    pub bytes: u64,
+}
+
+/// How big the database is, for the storage-growth metrics: what the backend can tell cheaply, from its catalog
+/// and statistics rather than by reading the tables.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct StorageSize {
+    /// The whole database on disk: every table and index (on SQLite, the main file).
+    pub database_bytes: u64,
+    /// Each of the [`SIZED_TABLES`](crate::SIZED_TABLES), in that order.
+    pub tables: Vec<TableSize>,
+}
+
+/// Builds a [`StorageSize`] from `(table, rows, bytes)` rows in any order: every one of the
+/// [`SIZED_TABLES`](crate::SIZED_TABLES) once, in order, zero when no row names it; other tables are ignored.
+pub fn storage_size(database_bytes: u64, rows: impl IntoIterator<Item = (String, u64, u64)>) -> StorageSize {
+    let mut tables: Vec<TableSize> =
+        crate::SIZED_TABLES.iter().map(|&table| TableSize { table, ..TableSize::default() }).collect();
+    for (name, n, bytes) in rows {
+        if let Some(t) = tables.iter_mut().find(|t| t.table == name) {
+            t.rows = n;
+            t.bytes = bytes;
+        }
+    }
+    StorageSize { database_bytes, tables }
+}
+
 /// Everything one space write commits, in one transaction.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct CommitBatch {
@@ -760,6 +795,31 @@ pub struct NotifyJob {
     pub payload: Vec<u8>,
 }
 
+/// A notification an account armed to go out later (design §14.2 B6, dead-man alerts): at a set time, or once the
+/// account has been silent for a while. Storage keeps its payload opaque, like a [`NotifyJob`]'s.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScheduledNotify {
+    /// The tenant it belongs to.
+    pub tenant: TenantId,
+    /// The account that armed it, which alone extends or cancels it.
+    pub account: AccountId,
+    /// Its name, chosen by the account (1 to 64 bytes), unique per account.
+    pub name: String,
+    /// The space whose members it notifies.
+    pub space: SpaceId,
+    /// When it fires (Unix milliseconds); while leased, when the lease ends.
+    pub due_ms: i64,
+    /// How long a silence fires it, in milliseconds: every extend makes it due that long from then. 0 for a timer
+    /// that fires at a set time.
+    pub silence_ms: i64,
+    /// Goes up with every arm and extend, so a firing that raced one of them doesn't go through.
+    pub generation: i64,
+    /// When it was first armed (Unix milliseconds).
+    pub created_ms: i64,
+    /// What to send, for the server.
+    pub payload: Vec<u8>,
+}
+
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the
 /// devices it keeps).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -965,6 +1025,18 @@ pub struct DeviceLink {
     pub reveal: Option<[u8; 32]>,
     /// The trusted device's signed answer (the root key sealed to the new device).
     pub answer: Option<Vec<u8>>,
+}
+
+/// A recovery contact's ask (design §7.4): a new device of `owner` asks `contact` for its share, through the
+/// steps of a device link (the new device's key and commitment, the contact's nonce, the reveal, the answer).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ContactAsk {
+    /// The account getting its key back.
+    pub owner: AccountId,
+    /// The contact asked.
+    pub contact: AccountId,
+    /// The exchange.
+    pub link: DeviceLink,
 }
 
 /// An invitation to a private space by code (#127), filed under an id derived from the code. The server keeps what

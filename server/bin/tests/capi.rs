@@ -370,6 +370,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         channel: "location".into(),
         value: Some(Value::from("27.70,85.32").into()),
         ttl_ms: 0,
+        at_ms: 0,
     };
     let _: pb::SendReply = alice.ok(Method::Send, &send);
     let (status, bytes) = heard.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -603,6 +604,87 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     let revoked: Vec<_> = devices.iter().filter(|d| d.revoked_ms.is_some()).map(|d| d.device.clone()).collect();
     assert_eq!(revoked, vec![c2.1.clone()]);
     assert!(devices.iter().all(|d| d.created_ms > 0));
+}
+
+#[test]
+fn the_c_abi_gets_an_account_back_from_two_recovery_contacts() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(common::start(SCHEMA));
+    let addr = server.addr.clone();
+    let open = |name: &str, who: &str, root: Option<u8>| {
+        Engine::open(&pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: server.dir.join(format!("{name}.db")).display().to_string(),
+            token: token(who),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            account_root: root.map(|r| vec![r; 32]).unwrap_or_default(),
+            ..Default::default()
+        })
+    };
+    let owner = open("dora", "dora", Some(0xd0));
+    let (erin, finn) = (open("erin", "erin", Some(0xe0)), open("finn", "finn", Some(0xf0)));
+    for e in [&owner, &erin, &finn] {
+        let _: pb::StartReply = e.ok(Method::Start, &pb::StartRequest {});
+    }
+    let own_card = |e: &Engine| {
+        let mut card = Vec::new();
+        eventually("a card registered", || {
+            match e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default()) {
+                Ok(c) => card = c.card,
+                Err(_) => return false,
+            }
+            true
+        });
+        card
+    };
+    let cards = vec![own_card(&erin), own_card(&finn)];
+    let _: pb::SaveRecoveryContactsReply =
+        owner.ok(Method::SaveRecoveryContacts, &pb::SaveRecoveryContactsRequest { cards: cards.clone(), threshold: 2 });
+    let saved = owner.ok::<pb::RecoveryContactsReply>(Method::RecoveryContacts, &pb::RecoveryContactsRequest {});
+    assert!(saved.present);
+    assert_eq!((saved.threshold, saved.contacts.len()), (2, 2));
+
+    // Every device is lost: a new one, with no keys, asks Erin and Finn in turn.
+    let new = open("dora-new", "dora", None);
+    let start = pb::ContactRecoveryStartRequest { token: token("dora"), url: String::new() };
+    let started = new.ok::<pb::ContactRecoveryStartReply>(Method::ContactRecoveryStart, &start);
+    assert_eq!(started.threshold, 2);
+    assert_eq!(started.contacts, saved.contacts);
+    for (contact, identity) in [&erin, &finn].into_iter().zip(&started.contacts) {
+        let ask = pb::ContactRecoveryAskRequest { session: started.session.clone(), contact: identity.clone() };
+        let id = new.ok::<pb::ContactRecoveryAskReply>(Method::ContactRecoveryAsk, &ask).id;
+        let mut asks = Vec::new();
+        eventually("the contact sees the ask", || {
+            asks = contact.ok::<pb::RecoveryAsksReply>(Method::RecoveryAsks, &pb::RecoveryAsksRequest {}).asks;
+            !asks.is_empty()
+        });
+        assert_eq!(asks[0].id, id);
+        let code_req = pb::ContactRecoveryCodeRequest { session: started.session.clone(), id: id.clone() };
+        let shown = new.begin(Method::ContactRecoveryCode, &code_req);
+        let begun = contact
+            .ok::<pb::RecoveryAskBeginReply>(Method::RecoveryAskBegin, &pb::RecoveryAskBeginRequest { id: id.clone() });
+        let (status, out) = shown.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(status, TsyncStatus::Ok);
+        assert_eq!(pb::ContactRecoveryCodeReply::decode(out.as_slice()).unwrap().code, begun.code, "the codes match");
+        let collect = pb::ContactRecoveryCollectRequest { session: started.session.clone(), id };
+        let collected = new.begin(Method::ContactRecoveryCollect, &collect);
+        let _: pb::RecoveryAskApproveReply =
+            contact.ok(Method::RecoveryAskApprove, &pb::RecoveryAskApproveRequest { id: begun.id });
+        let (status, _) = collected.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(status, TsyncStatus::Ok);
+    }
+    let finish = pb::ContactRecoveryFinishRequest { session: started.session.clone() };
+    let keys = new.ok::<pb::RecoverReply>(Method::ContactRecoveryFinish, &finish);
+    assert_eq!(keys.account_root, vec![0xd0; 32]);
+    let again = new.call::<pb::RecoverReply>(Method::ContactRecoveryFinish, &finish);
+    assert_eq!(again.unwrap_err().code(), ErrorCode::NotFound, "the engine forgot the finished recovery");
+
+    let gone = owner
+        .ok::<pb::DeleteRecoveryContactsReply>(Method::DeleteRecoveryContacts, &pb::DeleteRecoveryContactsRequest {});
+    assert!(gone.existed);
+    let none = owner.ok::<pb::RecoveryContactsReply>(Method::RecoveryContacts, &pb::RecoveryContactsRequest {});
+    assert!(!none.present);
 }
 
 const FRANKED: &str = r#"
