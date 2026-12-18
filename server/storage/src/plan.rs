@@ -200,12 +200,59 @@ pub fn plan_kv(
     KvPlan { rows, dropped, freed, stale: at_head }
 }
 
+/// What [`SyncStore::kv_reindex`](crate::SyncStore::kv_reindex) indexes: of `found` (changes still in the log that
+/// write one key of a latest kv collection, read from the log), for each key the one with the highest stamp, when it
+/// beats the change `current` keeps for the key or none is kept. A change kept as a losing head (`stale`) never
+/// becomes a key's. Nothing leaves the log here: a prune drops what stays unindexed.
+pub fn reindex_plan(
+    current: &BTreeMap<KvKey, KvLatestRow>,
+    found: &[(KvKey, KvLatestRow)],
+    stale: &[(Seq, u64)],
+) -> KvPlan {
+    let stale: BTreeSet<Seq> = stale.iter().map(|(s, _)| *s).collect();
+    let mut best: BTreeMap<KvKey, KvLatestRow> = BTreeMap::new();
+    for (k, row) in found.iter().filter(|(_, r)| !stale.contains(&r.change)) {
+        let beats = |o: &KvLatestRow| row.stamp > o.stamp && row.change != o.change;
+        if current.get(k).is_none_or(beats) && best.get(k).is_none_or(beats) {
+            best.insert(*k, *row);
+        }
+    }
+    KvPlan { rows: best.into_iter().collect(), ..KvPlan::default() }
+}
+
 #[cfg(test)]
 mod tests {
     use teisync_foundation::{ChangeId, Hlc};
 
     use super::*;
     use crate::types::{NewChange, Rejection};
+
+    #[test]
+    fn a_reindex_keeps_the_newest_found_change_over_the_stored_one() {
+        use teisync_foundation::CollectionId;
+        let a = DeviceId::from_bytes([1; 16]);
+        let key = |k: u8| KvKey { coll: CollectionId(5), key: [k; 16] };
+        let row = |seq: u64, ms: u64| KvLatestRow {
+            change: Seq(seq),
+            stamp: Stamp::new(Hlc::new(ms, 0), a),
+            bytes: 1,
+            lapses_ms: None,
+        };
+        let current = BTreeMap::from([(key(1), row(9, 50))]);
+        // k1: 2 is older than the stored 9, 3 newer; k2: 4 and 5, 5 newer; k3: only 6, kept as a losing head.
+        let found = [
+            (key(1), row(2, 10)),
+            (key(1), row(3, 60)),
+            (key(2), row(5, 30)),
+            (key(2), row(4, 20)),
+            (key(3), row(6, 70)),
+            (key(1), row(9, 50)),
+        ];
+        let plan = reindex_plan(&current, &found, &[(Seq(6), 1)]);
+        assert_eq!(plan.rows, vec![(key(1), row(3, 60)), (key(2), row(5, 30))]);
+        assert!(plan.dropped.is_empty() && plan.stale.is_empty() && plan.freed == 0);
+        assert!(reindex_plan(&current, &[(key(1), row(9, 50))], &[]).rows.is_empty(), "the stored one stays");
+    }
 
     fn accept(device: DeviceId, n: u64) -> BatchEntry {
         BatchEntry::Accept(NewChange {

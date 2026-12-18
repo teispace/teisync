@@ -21,7 +21,7 @@ mod store;
 mod types;
 
 pub use error::StoreError;
-pub use plan::{CommitPlan, KvPlan, expired_plan, plan_commit, plan_kv};
+pub use plan::{CommitPlan, KvPlan, expired_plan, plan_commit, plan_kv, reindex_plan};
 pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]

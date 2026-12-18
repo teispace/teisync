@@ -28,7 +28,7 @@ use teisync_storage::{
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
     StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit,
-    plan_kv, storage_size,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -3528,6 +3528,32 @@ impl SyncStore for SqliteStore {
                 });
             }
             Ok(KvPage { as_of: info.seq, changes, next: None })
+        })
+        .await
+    }
+
+    async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
+        let found = found.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            let present = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT 1 FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq = ?3")
+                    .db()?;
+                let mut out = Vec::with_capacity(found.len());
+                for f in &found {
+                    if one(&mut stmt, params![t.as_bytes(), s.as_bytes(), f.1.change.0 as i64], |_| Ok(()))?.is_some() {
+                        out.push(*f);
+                    }
+                }
+                out
+            };
+            let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
+            let plan = reindex_plan(&read_kv(&tx, t, s, &keys)?, &present, &read_stale(&tx, t, s, Seq(u64::MAX))?);
+            write_kv(&tx, t, s, &plan)?;
+            tx.commit().db()?;
+            Ok(plan.rows.len() as u64)
         })
         .await
     }

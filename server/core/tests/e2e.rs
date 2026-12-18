@@ -1203,6 +1203,63 @@ async fn devices_behind_the_floor_read_the_same_latest_kv_entries() {
     assert!(!server.keeps_records(&info));
 }
 
+/// A kv collection that kept its history and becomes `log = "latest"` (#309): the changes written before the switch
+/// have no index, so the retention pass indexes them before it drops the log. A device that falls behind the floor
+/// and a new one read every key, the ones last written before the switch too, as the devices that stayed do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kv_collection_switched_to_latest_keeps_its_older_keys_past_the_floor() {
+    let account = AccountId::new_random();
+    let history = "[collections.position]\nid = 5\nkind = \"kv\"\n";
+    let mut w = World::with_schema(&[account, account, account], &format!("{SCHEMA}{history}")).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    // Before the switch: ana twice, bo once.
+    for (key, v) in [("ana", "a1"), ("ana", "a2"), ("bo", "b1")] {
+        w.devs[0].store.write(space, |x| x.kv_put("position", key.as_bytes(), v, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, 10_000, Event::Disconnected).unwrap();
+    d.session = None;
+
+    // The server now has the collection as latest (no TTL); cy is written after the switch.
+    let latest = Arc::new(
+        Schema::from_toml(&format!("{SCHEMA}{}", "[collections.position]\nid = 5\nkind = \"kv\"\nlog = \"latest\"\n"))
+            .unwrap(),
+    );
+    w.server = Server::new(w.server.store().clone(), Some(latest), Arc::new(Wall(w.clock.clone())));
+    w.clock.store(20_000, Ordering::Relaxed);
+    w.devs[0].store.write(space, |x| x.kv_put("position", b"cy", "c1", None)).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+
+    // The window passes everything: the pass indexes ana's newest change and bo's, and keeps them.
+    w.clock.store(100_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap(), 2, "ana's older change and the note");
+    let head = w.server.store().space_head(w.tenant, space).await.unwrap();
+    assert_eq!(head.floor, head.seq.next());
+
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    w.act(2, Event::Start).await;
+    for (i, d) in w.devs.iter().enumerate() {
+        let read = |key: &str| d.store.kv_get(space, "position", key.as_bytes()).unwrap();
+        assert_eq!(read("ana"), Some(Value::from("a2")), "device {i}");
+        assert_eq!(read("bo"), Some(Value::from("b1")), "device {i}: last written before the switch");
+        assert_eq!(read("cy"), Some(Value::from("c1")), "device {i}");
+    }
+    // Devices 1 and 2 came through the snapshot.
+    for i in [1, 2] {
+        assert_eq!(w.devs[i].store.applied_seq(space).unwrap(), head.seq, "device {i}");
+    }
+}
+
 /// Private spaces have no floor yet (their member-built sealed snapshot comes later), but their snapshot pages
 /// carry latest kv entries the same way (#299): as the sealed change each key keeps, which the device opens like a
 /// pulled change. Here a device that was offline takes such a page: it reads the newest value, drops the entry no
