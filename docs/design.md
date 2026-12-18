@@ -915,11 +915,17 @@ signed.
     keys only as direct wraps from an admin of the bike, as before. When a member of the family started the epoch, an
     admin's device posts `HandOut { epoch }` with those wraps, on its own; until then the workshop's writes wait. If
     every admin of the bike has left the family, they detach it.
-  - **Certificates.** A device is known in a child by the certificate its account posted in the parent. It posts one in
-    the child only when the child has members outside the parent.
+  - **Certificates.** Members of the parent check each other's devices by the certificates posted in the parent. Each
+    device also posts its certificate once in every child it is in, so members from outside the parent, and whoever
+    the child goes to later (a buyer), can check what it wrote there. That is one certificate per device per child,
+    posted by the background task; keys still cost nothing per child.
+  - **A member who left the parent** but is in the child's own log keeps the child, as a member from outside the
+    parent: its copy of the parent's log stops where it left, so it no longer counts.
   - **The server** mirrors `Attach` and `Detach` into the space's `parent`. It takes an entry that puts a space under
     the parent only at the parent's newest epoch (else 409), and only with the new key sealed for the parent's
-    members. A parent with children can't be deleted by its members.
+    members. A private parent with children can't be deleted by its members or the admin API (409): the children's
+    admins detach them first. Erasing the parent's only account deletes it anyway, with the children nobody else is
+    in; an admin of a child left behind detaches it before its members change.
 
   *Threat model.* The adversary is an account that left the parent, with every key it held, and the server helping.
   Data sealed in a child after it follows the parent is safe from it, and in the parent's own devices that is all

@@ -723,7 +723,11 @@ impl Keys {
         }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
-            self.post(space, vec![event]).await?;
+            match self.post(space, vec![event]).await {
+                // Out of the space by now (out of its parent, say), and this device hasn't heard yet.
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.resume_starts().await
     }
