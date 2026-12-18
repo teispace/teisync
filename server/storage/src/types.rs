@@ -1049,6 +1049,12 @@ pub struct ScheduledNotify {
     pub created_ms: i64,
     /// What to send, for the server.
     pub payload: Vec<u8>,
+    /// For a silence timer, the ephemeral channel of its space whose messages from the account count as extends
+    /// (design §14.2 B6); `None` when only extends do.
+    pub channel: Option<String>,
+    /// When the account was last heard on [`ScheduledNotify::channel`] (Unix milliseconds; 0 when not since it was
+    /// armed): the timer doesn't fire before this plus its silence.
+    pub heard_ms: i64,
 }
 
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the

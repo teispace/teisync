@@ -71,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0029_membership_feeds.sql"),
     include_str!("migrations/0030_kv_latest.sql"),
     include_str!("migrations/0031_kv_latest_by_change.sql"),
+    include_str!("migrations/0032_scheduled_channel.sql"),
     include_str!("migrations/0033_account_limits.sql"),
 ];
 
@@ -2689,12 +2690,13 @@ impl SyncStore for PgStore {
         }
         tx.execute(
             "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
-                                           created_ms, payload)
-             VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+                                           created_ms, payload, channel, heard_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9, $10)
              ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = EXCLUDED.space_id,
                  due_ms = EXCLUDED.due_ms, silence_ms = EXCLUDED.silence_ms,
-                 generation = scheduled_notify.generation + 1, payload = EXCLUDED.payload",
-            &[&tb, &ab, &s.name, &sb, &s.due_ms, &s.silence_ms, &s.created_ms, &s.payload],
+                 generation = scheduled_notify.generation + 1, payload = EXCLUDED.payload,
+                 channel = EXCLUDED.channel, heard_ms = EXCLUDED.heard_ms",
+            &[&tb, &ab, &s.name, &sb, &s.due_ms, &s.silence_ms, &s.created_ms, &s.payload, &s.channel, &s.heard_ms],
         )
         .await
         .pg()?;
@@ -2757,6 +2759,31 @@ impl SyncStore for PgStore {
         Ok(n > 0)
     }
 
+    async fn scheduled_heard(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let client = self.client().await?;
+        // The select sees the rows as they were before the update, which changes nothing it reads.
+        let row = client
+            .query_one(
+                "WITH heard AS (
+                     UPDATE scheduled_notify SET heard_ms = $5
+                     WHERE tenant_id = $1 AND account_id = $2 AND space_id = $3 AND channel = $4 AND silence_ms > 0
+                       AND heard_ms < $5)
+                 SELECT min(silence_ms) FROM scheduled_notify
+                 WHERE tenant_id = $1 AND account_id = $2 AND space_id = $3 AND channel = $4 AND silence_ms > 0",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&space.as_bytes()[..], &channel, &heard_ms],
+            )
+            .await
+            .pg()?;
+        Ok(row.get(0))
+    }
+
     async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
         let client = self.client().await?;
         let n = client
@@ -2806,8 +2833,9 @@ impl SyncStore for PgStore {
         let tb = &t.as_bytes()[..];
         let n = tx
             .execute(
-                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $4",
-                &[&tb, &&a.as_bytes()[..], &name, &generation],
+                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $4
+                   AND heard_ms + silence_ms <= $5",
+                &[&tb, &&a.as_bytes()[..], &name, &generation, &now_ms],
             )
             .await
             .pg()?;

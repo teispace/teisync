@@ -117,6 +117,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
     scheduled_notify_fires_once(&*store).await;
+    scheduled_notify_hears_its_channel(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
     notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
@@ -1117,6 +1118,8 @@ pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
         generation: 0,
         created_ms: 5,
         payload: vec![2],
+        channel: None,
+        heard_ms: 0,
     };
     assert!(store.scheduled_put(&timer, 16).await.unwrap());
     let during = store.notify_stats().await.unwrap();
@@ -1155,6 +1158,8 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
         generation: 0,
         created_ms: now,
         payload: vec![1, 2],
+        channel: None,
+        heard_ms: 0,
     };
 
     // At most three per account; re-arming one isn't one more.
@@ -1224,6 +1229,75 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
     assert_eq!(names(store.scheduled_list(t, b).await.unwrap()), ["kept"]);
 }
 
+/// Silence timers that name a channel: a message heard there raises the heard time of the account's timers on
+/// that space and channel (never lowers it, never touches the due time or the generation) and answers with the
+/// shortest silence among them; other accounts, channels and spaces, and timers without a channel, are left alone.
+/// A timer heard within its silence of now doesn't fire; re-arming sets the channel and heard time anew.
+pub async fn scheduled_notify_hears_its_channel<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (one, two) = (new_space(SpaceMode::Readable, vec![]), new_space(SpaceMode::Private, vec![]));
+    let (s, k) = (one.id, two.id);
+    store.create_space(t, one).await.unwrap();
+    store.create_space(t, two).await.unwrap();
+    // Far ahead of the other cases' times, so no lease of theirs takes these.
+    let now = NOW_MS + 90_000_000_000;
+    let timer = |name: &str, space: SpaceId, silence_ms: i64, channel: Option<&str>| ScheduledNotify {
+        tenant: t,
+        account: a,
+        name: name.into(),
+        space,
+        due_ms: now + silence_ms.max(1),
+        silence_ms,
+        generation: 0,
+        created_ms: now,
+        payload: vec![1],
+        channel: channel.map(str::to_owned),
+        heard_ms: 0,
+    };
+    for x in [
+        timer("ride", s, 60_000, Some("location")),
+        timer("short", s, 30_000, Some("location")),
+        timer("elsewhere", k, 90_000, Some("location")),
+        timer("plain", s, 60_000, None),
+        timer("at", s, 0, None),
+    ] {
+        assert!(store.scheduled_put(&x, 16).await.unwrap());
+    }
+    let ride = store.scheduled_get(t, a, "ride").await.unwrap().unwrap();
+    assert_eq!((ride.channel.as_deref(), ride.heard_ms), (Some("location"), 0));
+
+    assert_eq!(store.scheduled_heard(t, a, s, "location", now + 5).await.unwrap(), Some(30_000), "the shortest");
+    let heard = |name: &'static str| async move {
+        let x = store.scheduled_get(t, a, name).await.unwrap().unwrap();
+        (x.heard_ms, x.due_ms, x.generation)
+    };
+    assert_eq!(heard("ride").await, (now + 5, now + 60_000, ride.generation), "due and generation stay");
+    assert_eq!(heard("short").await.0, now + 5);
+    assert_eq!(store.scheduled_heard(t, a, s, "location", now + 1).await.unwrap(), Some(30_000), "late, still there");
+    assert_eq!(heard("ride").await.0, now + 5, "never lowered");
+    assert_eq!(store.scheduled_heard(t, a, s, "typing", now + 9).await.unwrap(), None, "another channel");
+    assert_eq!(store.scheduled_heard(t, b, s, "location", now + 9).await.unwrap(), None, "another account");
+    assert_eq!(store.scheduled_heard(t, a, k, "location", now + 7).await.unwrap(), Some(90_000));
+    assert_eq!((heard("ride").await.0, heard("elsewhere").await.0, heard("plain").await.0), (now + 5, now + 7, 0));
+
+    // Due, but heard within its silence: it doesn't fire; once the silence has passed since, it does.
+    assert!(!store.scheduled_fire(t, a, "ride", ride.generation, None, now + 60_004).await.unwrap(), "heard since");
+    assert!(store.scheduled_get(t, a, "ride").await.unwrap().is_some());
+    assert!(store.scheduled_fire(t, a, "ride", ride.generation, None, now + 60_005).await.unwrap());
+    let plain = store.scheduled_get(t, a, "plain").await.unwrap().unwrap();
+    assert!(store.scheduled_fire(t, a, "plain", plain.generation, None, now + 60_000).await.unwrap(), "no channel");
+
+    // Re-arming sets the channel and heard time it is given.
+    assert!(store.scheduled_put(&timer("short", s, 30_000, None), 16).await.unwrap());
+    let short = store.scheduled_get(t, a, "short").await.unwrap().unwrap();
+    assert_eq!((short.channel, short.heard_ms), (None, 0));
+    assert_eq!(store.scheduled_heard(t, a, s, "location", now + 20).await.unwrap(), None, "none left there");
+    for name in ["short", "elsewhere", "at"] {
+        assert!(store.scheduled_cancel(t, a, name).await.unwrap());
+    }
+}
+
 /// Racing arms of an account that has no timers yet never pass its cap (a backend may refuse some as a retry).
 pub async fn scheduled_notify_cap_holds_under_races<S: SyncStore>(store: Arc<S>) {
     let (t, a) = (TenantId::new_random(), AccountId::new_random());
@@ -1244,6 +1318,8 @@ pub async fn scheduled_notify_cap_holds_under_races<S: SyncStore>(store: Arc<S>)
                     generation: 0,
                     created_ms: NOW_MS,
                     payload: vec![i],
+                    channel: None,
+                    heard_ms: 0,
                 };
                 store.scheduled_put(&timer, 3).await
             })
