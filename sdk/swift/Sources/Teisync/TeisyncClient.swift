@@ -1474,6 +1474,26 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.requested
     }
 
+    /// Puts the private space `space` under `parent`, another private space: the parent's members become members of it,
+    /// with their role there, and read all of it. Whoever joins the parent later opens every space under it too (a
+    /// family and its bikes). Only an admin of `space` who may write in `parent` can; a parent can't have a parent
+    /// itself. Fails with `.conflict` when the members changed first. Needs the network.
+    public func attachSpace(_ space: Data, to parent: Data) async throws {
+        var req = Teisync_Client_V1_AttachSpaceRequest()
+        req.space = space
+        req.parent = parent
+        let _: Teisync_Client_V1_AttachSpaceReply = try await call(.attachSpace, req)
+    }
+
+    /// Takes the private space `space` out of its parent and starts a new key epoch (a bike is sold): the parent's
+    /// members stop receiving it at once and read nothing written after. The space's own members stay. Only an admin
+    /// of the space can. Needs the network.
+    public func detachSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_DetachSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DetachSpaceReply = try await call(.detachSpace, req)
+    }
+
     /// Gives a member (by identity key) a new role: hands the admin role over, or makes a writer a reader. Only an
     /// admin can, and the space must keep an admin. Needs the network.
     public func setRole(space: Data, identity: Data, role: Role) async throws {

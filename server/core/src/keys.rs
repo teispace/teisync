@@ -39,9 +39,10 @@ use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
+use teisync_schema::DEFAULT_WRITE_ROLES;
 use teisync_storage::{
     AuditEntry, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewIdentity, NewKeyEvent,
-    NewSpace, RecoveryPut, SpaceMode, StoreError, SyncStore,
+    NewSpace, ParentUpdate, RecoveryPut, SpaceMode, StoreError, SyncStore,
 };
 
 use crate::{CoreError, ROLE_ADMIN, Server, Session};
@@ -62,6 +63,8 @@ pub struct KeyPosted {
     pub deliveries: Vec<(AccountId, Vec<Incoming>)>,
     /// The membership changes the post made (accounts added, re-roled or removed), for open connections.
     pub members: Vec<Member>,
+    /// The post gave the space a parent or took it out of one: the parent it had before. Its members changed with it.
+    pub moved: Option<Option<SpaceId>>,
 }
 
 /// What a fresh start did ([`Server::reset_identity`]).
@@ -473,7 +476,7 @@ impl<S: SyncStore> Server<S> {
                 (m.account, key_run(space, first, mine, last, false))
             })
             .collect();
-        Ok(KeyPosted { space, seqs, deliveries, members: vec![] })
+        Ok(KeyPosted { space, seqs, deliveries, members: vec![], moved: None })
     }
 
     /// `account`'s devices, active and revoked, oldest first (each with the certificate it registered).
@@ -612,6 +615,55 @@ impl<S: SyncStore> Server<S> {
         Ok(a)
     }
 
+    /// The membership log of `space`, as stored.
+    async fn log_of(&self, tenant: TenantId, space: SpaceId) -> Result<Log, CoreError> {
+        let mut entries = Vec::new();
+        for p in self.store.membership_log(tenant, space).await? {
+            match KeyPayload::from_bytes(&p) {
+                Ok(KeyPayload::Member(e)) => entries.push(e),
+                _ => return Err(CoreError::Refused(ErrorKind::Corrupt, "a stored membership entry".into())),
+            }
+        }
+        Log::replay(space, entries)
+            .map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "the stored membership log".into()))
+    }
+
+    /// Checks an entry that puts a space under epoch `at` of `parent`: the parent is at that epoch, with none due, and
+    /// `identity` is in it. A device that hasn't heard of the parent's newest epoch gets a conflict, and tries again.
+    async fn check_under(
+        &self,
+        tenant: TenantId,
+        parent: SpaceId,
+        at: u32,
+        identity: &SignPublic,
+    ) -> Result<(), CoreError> {
+        let log = self.log_of(tenant, parent).await?;
+        if log.member(identity).is_none() {
+            return Err(refused(ErrorKind::Forbidden, "not a member of the parent space"));
+        }
+        if log.epoch() != at || log.pending_rotation() {
+            return Err(refused(ErrorKind::Conflict, "the parent space moved on: sync its keys and try again"));
+        }
+        Ok(())
+    }
+
+    /// Checks that `account` may put a space under `parent`: a private space it may write in.
+    async fn check_parent(&self, tenant: TenantId, parent: SpaceId, account: AccountId) -> Result<(), CoreError> {
+        let info = self.store.space(tenant, parent).await?.ok_or_else(|| invalid("no such parent space"))?;
+        if info.mode != SpaceMode::Private {
+            return Err(invalid("a private space's parent is private too"));
+        }
+        let role = self.store.membership(tenant, parent, account).await?.filter(|m| m.state == MemberState::Active);
+        let writers = self.schema().map_or(DEFAULT_WRITE_ROLES, |s| s.write_roles(&info.kind));
+        if role.is_none_or(|m| !writers.contains(&m.role)) {
+            return Err(refused(
+                ErrorKind::Forbidden,
+                "only a member who may write the parent space adds children to it",
+            ));
+        }
+        Ok(())
+    }
+
     /// Stores a batch of key events from `account` in `space` (postcard `KeyPayload`s), in one transaction.
     #[allow(clippy::too_many_lines)] // one check per event kind, then the deliveries
     pub async fn post_keys(
@@ -644,20 +696,14 @@ impl<S: SyncStore> Server<S> {
         let card = AccountCard::from_bytes(&card).map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "card".into()))?;
         let identity = card.identity();
 
-        let mut entries = Vec::new();
-        for p in self.store.membership_log(tenant, space).await? {
-            match KeyPayload::from_bytes(&p) {
-                Ok(KeyPayload::Member(e)) => entries.push(e),
-                _ => return Err(CoreError::Refused(ErrorKind::Corrupt, "a stored membership entry".into())),
-            }
-        }
-        let mut log = Log::replay(space, entries)
-            .map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "the stored membership log".into()))?;
+        let mut log = self.log_of(tenant, space).await?;
 
         let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
         let mut accounts = HashMap::from([(identity.0, account)]);
         let mut batch = KeyBatch::default();
         let mut removed = Vec::new();
+        // Epochs whose key the parent's members wait for: the batch that starts them brings it.
+        let mut unsealed = std::collections::BTreeSet::new();
         for payload in payloads {
             let p = KeyPayload::from_bytes(&payload).map_err(|_| invalid("a key event can't be read"))?;
             let mut ev = NewKeyEvent {
@@ -713,6 +759,16 @@ impl<S: SyncStore> Server<S> {
                     {
                         return Err(refused(ErrorKind::Forbidden, "an ML-KEM key the account didn't publish"));
                     }
+                    match (e.action(), log.parent()) {
+                        (Action::Attach { parent, parent_epoch }, _) => {
+                            self.check_parent(tenant, *parent, account).await?;
+                            self.check_under(tenant, *parent, *parent_epoch, &identity).await?;
+                        }
+                        (Action::Follow { parent_epoch, .. }, Some(parent)) => {
+                            self.check_under(tenant, parent, *parent_epoch, &identity).await?;
+                        }
+                        _ => {}
+                    }
                     if matches!(e.action(), Action::Delete) {
                         return Err(invalid("a space is deleted through POST /v1/spaces/{space}/delete"));
                     }
@@ -726,6 +782,17 @@ impl<S: SyncStore> Server<S> {
                     log.apply(e.clone()).map_err(|e| invalid(format!("membership entry: {e}")))?;
                     ev.member_index = Some(e.index());
                     ev.epoch = log.epoch();
+                    match e.action() {
+                        Action::Attach { parent, .. } => {
+                            batch.parent = ParentUpdate::Attach(*parent);
+                            unsealed.insert(log.epoch());
+                        }
+                        Action::Detach => batch.parent = ParentUpdate::Detach,
+                        Action::Follow { epoch, .. } => {
+                            unsealed.insert(*epoch);
+                        }
+                        _ => {}
+                    }
                     let author = e.author();
                     let offered = |who: &SignPublic| before.member(who).or_else(|| before.invitation(who));
                     let mirror = match e.action() {
@@ -782,14 +849,52 @@ impl<S: SyncStore> Server<S> {
                     ev.kind = KeyEventKind::Epoch;
                     ev.recipient = Some(self.account_of(tenant, &mut accounts, w.to().0).await?);
                 }
+                KeyPayload::Child(w) => {
+                    w.verify().map_err(|_| invalid("wrapped key: the signature doesn't verify"))?;
+                    if w.author() != identity {
+                        return Err(refused(ErrorKind::Forbidden, "a key wrapped by another account"));
+                    }
+                    let (parent, at) = w.parent();
+                    if w.space() != space || !log.was_under(w.epoch(), parent, at) {
+                        return Err(invalid(
+                            "a wrapped key for another space, or an epoch that isn't under that parent",
+                        ));
+                    }
+                    let admin = log.member(&identity).is_some_and(|m| m.role == ROLE_ADMIN);
+                    if !admin && log.starter(w.epoch()).is_none_or(|s| s.author != identity) {
+                        return Err(refused(
+                            ErrorKind::Forbidden,
+                            "only an admin or who started the epoch seals its key for the parent's members",
+                        ));
+                    }
+                    // For everyone in the space: no recipient.
+                    ev.kind = KeyEventKind::Epoch;
+                    unsealed.remove(&w.epoch());
+                }
                 _ => return Err(invalid("an unknown key event")),
             }
             batch.events.push(ev);
         }
 
+        if !unsealed.is_empty() {
+            return Err(invalid("a space under a parent needs its new key sealed for the parent's members"));
+        }
+        let moved = match batch.parent {
+            ParentUpdate::Keep => None,
+            ParentUpdate::Attach(_) | ParentUpdate::Detach => Some(info.parent),
+        };
+        // Out of its parent: the parent's members hear why they lose the space.
+        if let Some(Some(before)) = moved {
+            let out = self.store.members(tenant, before).await?;
+            removed.extend(out.iter().filter(|m| m.state == MemberState::Active).map(|m| m.account));
+        }
+
         let actor = crate::Actor::account(account);
         let space_ref = crate::events::SpaceRef::from(&info);
         batch.outbox = self.events.members(tenant, &space_ref, actor, &batch.members, self.clock.now_ms())?;
+        if moved.is_some() {
+            batch.outbox.extend(self.events.space_parent(tenant, &info, log.parent(), actor, self.clock.now_ms())?);
+        }
         let changed = batch.members.clone();
         let recipients: Vec<Option<AccountId>> = batch.events.iter().map(|e| e.recipient).collect();
         let payloads: Vec<Vec<u8>> = batch.events.iter().map(|e| e.payload.clone()).collect();
@@ -826,7 +931,7 @@ impl<S: SyncStore> Server<S> {
                 (a, key_run(space, first, mine, last, false))
             })
             .collect();
-        Ok(KeyPosted { space, seqs, deliveries, members: changed })
+        Ok(KeyPosted { space, seqs, deliveries, members: changed, moved })
     }
 
     /// Deletes a private space on a member's signed word: `entry` (a `KeyPayload` holding the log's next entry, a

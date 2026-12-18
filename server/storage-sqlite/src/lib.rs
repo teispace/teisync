@@ -2576,6 +2576,7 @@ impl SyncStore for SqliteStore {
                 .db()?;
                 seqs.push(Seq(seq as u64));
             }
+            set_parent(&tx, t, s, batch.parent)?;
             for m in &batch.members {
                 upsert_member(&tx, t, s, m)?;
             }

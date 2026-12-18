@@ -822,15 +822,6 @@ public enum Method
   METHOD_WATCHERS(223),
   /**
    * <pre>
-   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
-   * network and OpenRequest.api_url.
-   * </pre>
-   *
-   * <code>METHOD_ASK_TO_JOIN = 232;</code>
-   */
-  METHOD_ASK_TO_JOIN(232),
-  /**
-   * <pre>
    * 83 to 86: account key rotation (#151).
    * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
    * OpenRequest.account_root and api_url.
@@ -935,6 +926,33 @@ public enum Method
    * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
    */
   METHOD_CONTACT_RECOVERY_CANCEL(99),
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  METHOD_ATTACH_SPACE(230),
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  METHOD_DETACH_SPACE(231),
+  /**
+   * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  METHOD_ASK_TO_JOIN(232),
   UNRECOGNIZED(-1),
   ;
 
@@ -1744,15 +1762,6 @@ public enum Method
   public static final int METHOD_WATCHERS_VALUE = 223;
   /**
    * <pre>
-   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
-   * network and OpenRequest.api_url.
-   * </pre>
-   *
-   * <code>METHOD_ASK_TO_JOIN = 232;</code>
-   */
-  public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
-  /**
-   * <pre>
    * 83 to 86: account key rotation (#151).
    * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
    * OpenRequest.account_root and api_url.
@@ -1857,6 +1866,33 @@ public enum Method
    * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
    */
   public static final int METHOD_CONTACT_RECOVERY_CANCEL_VALUE = 99;
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  public static final int METHOD_ATTACH_SPACE_VALUE = 230;
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  public static final int METHOD_DETACH_SPACE_VALUE = 231;
+  /**
+   * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
 
 
   @java.lang.Override
@@ -1978,7 +2014,6 @@ public enum Method
       case 221: return METHOD_WATCH;
       case 222: return METHOD_UNWATCH;
       case 223: return METHOD_WATCHERS;
-      case 232: return METHOD_ASK_TO_JOIN;
       case 87: return METHOD_SAVE_RECOVERY_CONTACTS;
       case 88: return METHOD_RECOVERY_CONTACTS;
       case 89: return METHOD_DELETE_RECOVERY_CONTACTS;
@@ -1992,6 +2027,9 @@ public enum Method
       case 97: return METHOD_CONTACT_RECOVERY_COLLECT;
       case 98: return METHOD_CONTACT_RECOVERY_FINISH;
       case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
+      case 230: return METHOD_ATTACH_SPACE;
+      case 231: return METHOD_DETACH_SPACE;
+      case 232: return METHOD_ASK_TO_JOIN;
       default: return null;
     }
   }

@@ -7,6 +7,7 @@
 //!   epoch key wrapped to one account. Every kind is signed by an account identity, so a server that can only
 //!   store and relay them can't forge one: a KEM wrap on its own is unauthenticated (anyone can seal to a
 //!   public key), which is why [`SignedWrap`] carries the wrapping admin's signature.
+//! - A [`ChildWrap`] is the epoch key of a space with a parent, sealed once for all the parent's members.
 //! - An [`AccountBox`] hands an account's random box keys (made when it revokes a device) to its remaining
 //!   devices: every seed so far, sealed to each device's own box keys, signed by the account identity.
 //! - [`seal_at_rest`] and [`open_at_rest`] keep secrets on the device (epoch keys, device key seeds) sealed under
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::{DeviceId, SpaceId};
 
 use crate::CryptoError;
+use crate::child::ChildWrap;
 use crate::keys::{
     AccountKeys, BoxKeys, BoxPublic, CertV1, CertV2, DeviceCert, DeviceKeys, EpochKey, SignPublic, Versioned,
     read_versioned, sig_serde, verify, write_v2,
@@ -534,6 +536,8 @@ pub enum KeyPayload {
     Device(DeviceCert),
     /// An epoch key for one account. Opaque to the server.
     Epoch(SignedWrap),
+    /// A child space's epoch key, for every member of its parent. Opaque to the server.
+    Child(ChildWrap),
 }
 
 /// How a [`KeyPayload`] is encoded: format-1 kinds keep their tags, format 2 adds new ones.
@@ -544,6 +548,7 @@ enum PayloadWire {
     Epoch(WrapV1),
     DeviceV2(CertV2),
     EpochV2(WrapV2),
+    Child(ChildWrap),
 }
 
 impl KeyPayload {
@@ -559,6 +564,7 @@ impl KeyPayload {
                 Versioned::V2(w) => PayloadWire::EpochV2(w),
                 Versioned::V1(w) => PayloadWire::Epoch(w),
             },
+            Self::Child(w) => PayloadWire::Child(w.clone()),
         };
         bytes_of(&wire, "key event")
     }
@@ -572,6 +578,7 @@ impl KeyPayload {
             PayloadWire::DeviceV2(c) => Self::Device(DeviceCert::from_wire(Versioned::V2(c))),
             PayloadWire::Epoch(w) => Self::Epoch(SignedWrap::from_v1(w)),
             PayloadWire::EpochV2(w) => Self::Epoch(SignedWrap::from_v2(w)),
+            PayloadWire::Child(w) => Self::Child(w),
         })
     }
 
@@ -579,6 +586,7 @@ impl KeyPayload {
     pub fn epoch(&self) -> u32 {
         match self {
             Self::Epoch(w) => w.epoch(),
+            Self::Child(w) => w.epoch(),
             Self::Member(_) | Self::Device(_) => 0,
         }
     }

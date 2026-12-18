@@ -2139,6 +2139,7 @@ impl SyncStore for PgStore {
             .pg()?;
             seqs.push(Seq(seq as u64));
         }
+        set_parent(&tx, t, s, batch.parent).await?;
         upsert_members(&tx, t, s, &batch.members).await?;
         insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
         tx.commit().await.pg()?;

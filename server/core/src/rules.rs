@@ -228,7 +228,8 @@ impl<S: SyncStore> Server<S> {
                 let aged = horizon.is_some_and(|h| row.sort.is_none_or(|s| s < h));
                 let rec = match row.body {
                     Some(body) if row.present && !aged => {
-                        let rec = postcard::from_bytes::<Record>(&body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                        let mut rec = postcard::from_bytes::<Record>(&body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                        self.open_records(t, space, std::slice::from_mut(&mut rec)).await?;
                         match coll {
                             Some(c) => c.view(reader, rec),
                             None => Some(rec),

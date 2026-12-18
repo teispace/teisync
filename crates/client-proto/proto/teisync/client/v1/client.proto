@@ -227,9 +227,6 @@ enum Method {
   METHOD_UNWATCH = 222;
   // WatchersRequest -> WatchersReply. How many other devices watch a channel this device sends on. Local.
   METHOD_WATCHERS = 223;
-  // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
-  // network and OpenRequest.api_url.
-  METHOD_ASK_TO_JOIN = 232;
   // 83 to 86: account key rotation (#151).
   // SaveRecoveryContactsRequest -> SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
   // OpenRequest.account_root and api_url.
@@ -258,6 +255,15 @@ enum Method {
   METHOD_CONTACT_RECOVERY_FINISH = 98;
   // ContactRecoveryCancelRequest -> ContactRecoveryCancelReply. Ends the asks still open.
   METHOD_CONTACT_RECOVERY_CANCEL = 99;
+  // AttachSpaceRequest -> AttachSpaceReply. Puts a private space under a parent space, whose members become members
+  // of it. Needs the network and OpenRequest.api_url.
+  METHOD_ATTACH_SPACE = 230;
+  // DetachSpaceRequest -> DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+  // the network and OpenRequest.api_url.
+  METHOD_DETACH_SPACE = 231;
+  // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+  // network and OpenRequest.api_url.
+  METHOD_ASK_TO_JOIN = 232;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1668,6 +1674,30 @@ message AskToJoinReply {
   // True when the request is stored; false when this account is in the space already.
   bool requested = 1;
 }
+
+// Puts a private space under another one: the parent's members become members of it, with their role there, and read
+// all of it. Whoever joins the parent later opens every space under it too, and when someone leaves the parent its
+// spaces start new epochs on their own. Only an admin of the space who may write in the parent can; a parent can't
+// have a parent itself. Fails with CONFLICT when the members changed first; try again once it has synced.
+message AttachSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The parent space (16 bytes).
+  bytes parent = 2;
+}
+
+// The space is under the parent.
+message AttachSpaceReply {}
+
+// Takes a private space out of its parent (a bike is sold) and starts a new key epoch: the parent's members stop
+// receiving it at once and read nothing written after. The space's own members stay. Only an admin of the space can.
+message DetachSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space has no parent.
+message DetachSpaceReply {}
 
 // Gives a member a new role: hands the admin role over, or changes a writer to a reader. Only an admin can, and the
 // space must keep an admin.

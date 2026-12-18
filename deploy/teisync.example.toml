@@ -200,6 +200,14 @@ listen = "0.0.0.0:9464"
 # Leave out to disable.
 # token = "..."
 
+# The keys of the schema's server_encrypt fields (docs/design.md 5.1): needed when it has any. Never in the database,
+# so that destroying a key reaches the database's backups too. Back the directory up on its own, and keep those copies
+# only as long as a destroyed key may linger. Losing the directory or the master key loses every encrypted field.
+# [field_keys]
+# store = "local"                       # a file per key; several nodes need one shared volume
+# dir = "/var/lib/teisync/field-keys"   # one directory per database, outside what backs the database up
+# master_key = "..."                    # 32 bytes, base64 (openssl rand -base64 32); TEISYNC_FIELD_MASTER_KEY overrides
+
 [files]
 # Where file bytes live. "fs": a directory this server serves through signed URLs (one node).
 store = "fs"

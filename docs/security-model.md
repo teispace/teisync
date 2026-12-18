@@ -14,6 +14,7 @@ operator.
 |---|---|---|
 | **Content of private spaces**: records, files, series, notices | Devices (plaintext, in the device database); server and blob store (ciphertext) | Epoch keys (§4); the device database key |
 | **Content of readable and server spaces** | Devices and server, in the clear | The server's access rules and the database's encryption at rest. Not end-to-end encrypted, by design |
+| **Encrypted fields of readable and server spaces** (`server_encrypt`) | Devices, and the server while it runs, in the clear; the server's database and its backups, sealed | A key per space or person, kept outside the database (`server/fieldkeys`, `server/core/src/fields.rs`) and destroyed to erase |
 | **Account root key (ARK)** and everything derived from it | Devices only, sealed by the platform key store | `crates/crypto/src/keys.rs`; never sent except sealed (§4.3) |
 | **Device keys** (DSK signing, DBK box) | The one device | The platform key store (Secure Enclave, Android Keystore) through the host's `KeyStore` port |
 | **Epoch keys** of private spaces | Devices, sealed at rest under the AVK (`seal_at_rest` in `crates/client/src/keys.rs`) | Wrapped to member accounts only (hybrid HPKE) |
@@ -46,7 +47,7 @@ operator.
 2. **Device ↔ device, through the server.** Key events go in a per-space key log the server orders but can't forge:
    - signed membership entries (`crates/crypto/src/membership.rs`, hash-chained);
    - device certificates signed by the account identity (`DeviceCert`);
-   - epoch-key wraps (`delivery.rs`).
+   - epoch-key wraps (`delivery.rs`), and the wraps of spaces under a parent (`child.rs`).
 
    Every device replays and checks every event (`StoreKeyring::check` in `crates/client/src/keys.rs`), and drops
    anything that doesn't verify.
@@ -88,6 +89,9 @@ Design §7.1 is the frozen source. In short:
   keys derive from it, each with its own label.
   - A new epoch starts on every removal, on a revoke (via the box move), and on demand.
   - Wraps are hybrid: X25519 + ML-KEM-768.
+  - A space under a parent has its epoch key sealed once more, under a key derived from the parent's epoch key
+    (`ChildWrap`, `crates/crypto/src/child.rs`), for all the parent's members. It starts a new epoch whenever the
+    parent does, and when it leaves the parent.
   - Once the log has bound an ML-KEM key to a box, a classic-only wrap to that box is refused as a downgrade
     (`requires_hybrid`).
 
@@ -175,6 +179,8 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Removed member keeps reading | I | Removal starts a new epoch wrapped only to the remaining members | `Keys::change`, `rekey` |
 | Lost device keeps reading | I | Revoke moves the account box to a random key the device doesn't get, and rotates each private space. Since #150 this also happens when the backend removes the device | `private.rs` `rekey`, `drop_removed` |
 | Classic-only wrap to downgrade post-quantum protection | I | Refused once the log binds an ML-KEM key to the box | `requires_hybrid` |
+| A member of a parent space is removed and keeps reading its children | I | Each child starts a new epoch under the parent's new one, by any remaining member; devices in the parent seal nothing in a child until it has | `pending_rotations`, `current` in `crates/client/src/keys.rs` |
+| Server takes an epoch of a child space from a stranger | E | Devices in the parent check its author against the parent's log, and seal only with the key of the log's newest epoch; members outside the parent take keys only from an admin of the child | `rightly_started`, `open_child` in `crates/client/src/keys.rs`; `membership.rs` `Starter` |
 | Wrap by an account that may not hand out the epoch key | E | Only an admin, or the epoch's rotator, may wrap (`may_wrap`), checked by devices and the server | `membership.rs`; `server/core/src/keys.rs` |
 | Ciphertext length leaks content | I | Padding to size classes; zstd before padding | `sealed.rs` |
 
@@ -307,6 +313,11 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
 - **R4. Metadata.** §5 is what the server learns. Sealed sender and traffic padding are out of scope because the
   server must check write rights.
 - **R5. Readable spaces are not end-to-end encrypted.** That is their definition. Apps choose the mode per space.
+  `server_encrypt` (design §5.1) protects chosen fields in the database and its backups, not from the server: a running
+  or compromised server has the keys, and the bus carries small changes in clear between nodes.
+- **R5a. What a destroyed field key doesn't reach.** Devices' copies, values stored before the field was encrypted, and
+  backups of the key directory or key service made before. Their retention bounds crypto-shredding. Other nodes may
+  open values with a destroyed key for up to 60 seconds.
 - **R6. Admin token length.** The comparison is constant time but returns early on a length mismatch, which shows
   the token's length. Use a fixed-length random token.
 - **R7. Forward secrecy is per epoch, not per message.** History stays readable to members on purpose (research
@@ -314,6 +325,9 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
 - **R8. Recovery contacts are social.** A threshold of colluding contacts, with the asking device's code each time,
   can recover the account. Owners choose the threshold.
 - **R9. External audit.** Not yet done (#188).
+- **R10. A member of a child space who isn't in its parent trusts the server for who in the parent may write.** It
+  doesn't see the parent's log, on purpose. With a colluding server, an account that holds the child's current epoch
+  key could add changes that only such a member's devices take (#282). It can't give them an epoch key.
 
 ## 8. Keeping this page true
 

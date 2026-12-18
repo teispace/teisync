@@ -34,6 +34,8 @@ sha2.workspace = true
 teisync-auth.workspace = true
 teisync-blobs.workspace = true
 teisync-blobstore = { workspace = true, features = ["s3"] }
+teisync-crypto.workspace = true
+teisync-fieldkeys.workspace = true
 teisync-bus = { workspace = true, features = ["valkey"] }
 teisync-foundation.workspace = true
 teisync-gateway.workspace = true
@@ -62,7 +64,6 @@ standardwebhooks.workspace = true
 teisync-capi.workspace = true
 teisync-client.workspace = true
 teisync-client-proto.workspace = true
-teisync-crypto.workspace = true
 teisync-merge.workspace = true
 teisync-wire.workspace = true
 teisync.workspace = true

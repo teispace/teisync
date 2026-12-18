@@ -154,11 +154,12 @@ impl<S: SyncStore> Server<S> {
                 pos = next;
                 continue;
             }
-            let records = page
+            let mut records = page
                 .records
                 .iter()
                 .map(|r| postcard::from_bytes::<Record>(&r.body).map_err(|_| CoreError::Corrupt(r.seq)))
                 .collect::<Result<Vec<_>, _>>()?;
+            self.open_records(tenant, space.id, &mut records).await?;
             return Ok(vec![Incoming::Snapshot { space: space.id, upto: at, after: start, next, records, more }]);
         }
     }

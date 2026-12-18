@@ -1190,6 +1190,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // Key events first, so a removed member's connections get the removal before they leave the space.
         self.publish_key_events(tenant, posted.deliveries).await;
         self.publish_members(tenant, posted.space, &posted.members).await;
+        if let Some(before) = posted.moved {
+            self.publish_parent(tenant, posted.space, before).await;
+        }
     }
 
     /// Sends the signed `Delete` to the members' connections, then has them leave the space (after
