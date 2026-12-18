@@ -1130,6 +1130,7 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
   | Backend | Where a key lives | A destroy |
   |---|---|---|
   | `KeyDir` (local) | a file per key in a directory, sealed under a master key the operator holds (`HKDF(master, "teisync/v1/field/wrap")`, the key's name as associated data) | leaves a mark, then deletes the file; the mark stays, so the key is never made again |
+  | `KeyDir` + `AwsKms` (`store = "aws_kms"`) | as `KeyDir`, each file sealed by a symmetric AWS KMS key (`Encrypt`, with a hash of the key's name as the encryption context) instead of a master key. A KMS key per subject would cost and wait too much to destroy | as `KeyDir` |
   | `OpenBao` (`store = "openbao"`) | the sync database keeps the key wrapped by a transit key of its own (`aes256-gcm96`, the key's name as associated data), which never leaves OpenBao or Vault | makes an empty `<name>-destroyed` transit key as the mark, then deletes the transit key |
 
 - **What bounds a destroy:** a backup of the key directory (or a snapshot of OpenBao) holds keys; after restoring
@@ -2200,4 +2201,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
 | 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
 | 2026-12-18 | §7.7: the OpenBao (and Vault) transit backend for field keys, `[field_keys] store = "openbao"`, `TEISYNC_OPENBAO_TOKEN` | Several nodes without a shared volume; keys in the operator's key service (#171, part 5) |
+| 2026-12-18 | §7.7: a key directory sealed by AWS KMS (`Sealer`, `AwsKms`, `[field_keys] store = "aws_kms"`), signed with the SigV4 signer already in the tree | Operators on AWS keep the master key in KMS (#171, part 6) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
