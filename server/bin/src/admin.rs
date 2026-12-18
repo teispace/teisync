@@ -1625,7 +1625,8 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     if zip {
         return crate::export_zip::response(a.clone(), tenant, info);
     }
-    let collections = crate::export::collections(a.gw.server.schema().map(|s| &**s));
-    let body = crate::export::body(a.store.clone(), tenant, info, collections);
+    let schema = a.gw.server.schema().map(|s| &**s);
+    let (collections, latest) = (crate::export::collections(schema), crate::export::latest(schema));
+    let body = crate::export::body(a.store.clone(), tenant, info, collections, latest);
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
 }

@@ -602,7 +602,8 @@ impl SyncEngine {
     }
 
     /// Takes a page of a space's bootstrap snapshot: the log below this device's position is gone, so the space's
-    /// records come instead (design §6.5).
+    /// records come instead, and the change each key of a latest kv collection keeps, opened like pulled changes
+    /// (design §6.5).
     #[allow(clippy::too_many_arguments)]
     fn snapshot(
         &mut self,
@@ -612,10 +613,20 @@ impl SyncEngine {
         after: SnapshotPos,
         next: SnapshotPos,
         records: &[Record],
+        kv: Vec<(Seq, Envelope)>,
         more: bool,
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
-        match store.apply_snapshot(space, upto, after.is_start(), &after.encode(), &next.encode(), records, more)? {
+        let (opened, held) = if kv.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let writers = store.write_roles(space)?;
+            let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
+            store.put_franking(space, &franked)?;
+            (opened, held)
+        };
+        let (a, n) = (after.encode(), next.encode());
+        match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
             SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
             SnapshotTook::Done => {
                 let held = self.resnapshot.remove(&space);
@@ -755,8 +766,8 @@ impl SyncEngine {
                     self.resubscribe.insert(id);
                 }
             }
-            Incoming::Snapshot { space, upto, after, next, records, more } => {
-                self.snapshot(store, space, upto, after, next, &records, more, out)?;
+            Incoming::Snapshot { space, upto, after, next, records, kv, more } => {
+                self.snapshot(store, space, upto, after, next, &records, kv, more, out)?;
             }
             Incoming::StreamStatus { id, buckets, since } => {
                 store.set_stream_buckets(id, &buckets, since)?;

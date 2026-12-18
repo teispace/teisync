@@ -689,7 +689,8 @@ fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_
     assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::LocalWrite(space)).unwrap()), none);
 
     // The last page settles it; the log goes on after the snapshot, and the write goes up.
-    let page = Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], more: false };
+    let page =
+        Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], kv: vec![], more: false };
     let acts = engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
     let acts = sent(&acts);
     assert_eq!(acts[0], &Outgoing::Pull { space, after: Seq(2) });
@@ -722,7 +723,8 @@ fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_
     let mut engine = SyncEngine::new(1);
     connect(&mut engine, &mut store, space);
     let other = teisync_client::SnapshotPos { coll: teisync_foundation::CollectionId(1), after: None };
-    let stale = Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], more: true };
+    let stale =
+        Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], kv: vec![], more: true };
     let acts = engine.handle(&mut store, 1_000, Event::Received(stale)).unwrap();
     assert_eq!(sent(&acts), Vec::<&Outgoing>::new());
     assert_eq!(store.due_snapshots().unwrap(), vec![space]);

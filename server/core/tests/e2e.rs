@@ -1107,6 +1107,144 @@ async fn a_private_latest_kv_collection_keeps_one_sealed_change_per_key() {
     assert_eq!(w.stored_bodies(space).await.len(), 1);
 }
 
+/// [`LATEST`] plus a latest kv collection whose entries live until replaced.
+const FLAGS: &str = r#"
+[collections.flags]
+id = 6
+kind = "kv"
+log = "latest"
+"#;
+
+/// Spaces with latest kv collections keep a bounded log (#299): past the history window the server drops the log but
+/// keeps each key's change, and a device that was offline below the new floor, and a brand-new one, bootstrap and
+/// read the same kv values as a device that never fell behind. An entry whose change lapsed and left goes, a deleted
+/// one stays deleted, and what the offline device wrote stays and is pushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devices_behind_the_floor_read_the_same_latest_kv_entries() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account, account], &format!("{SCHEMA}{LATEST}{FLAGS}")).await;
+    // One key a page, so the snapshot takes several.
+    let schema = w.server.schema().cloned();
+    let config = teisync_server_core::Config { pull_rows: 1, ..teisync_server_core::Config::default() };
+    w.server = Server::new(w.server.store().clone(), schema, Arc::new(Wall(w.clock.clone()))).with_config(config);
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert!(w.server.keeps_records(&info), "latest kv collections don't turn snapshots off");
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    for (coll, key, v) in [("position", "ana", "a1"), ("position", "bo", "b1"), ("flags", "theme", "dark")] {
+        w.devs[0].store.write(space, |x| x.kv_put(coll, key.as_bytes(), v, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[1].store.kv_get(space, "flags", b"theme").unwrap(), Some(Value::from("dark")));
+
+    // Device 1 goes offline and writes a flag.
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, 10_000, Event::Disconnected).unwrap();
+    d.session = None;
+    w.devs[1].store.write(space, |x| x.kv_put("flags", b"offline", "yes", None)).unwrap();
+    // Meanwhile device 0 moves ana, deletes the theme and writes more notes.
+    w.clock.store(20_000, Ordering::Relaxed);
+    w.devs[0].store.write(space, |x| x.kv_put("position", b"ana", "a2", None)).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(space, |x| x.kv_del("flags", b"theme")).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    for i in 0..3 {
+        w.devs[0].store.write(space, |x| x.create("note", [("body", format!("n{i}").into())])).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+
+    // A day on, bo's entry lapses and its change leaves; then the history window drops the rest of the log, all
+    // but the changes the keys keep.
+    w.clock.store(10_000 + 86_400_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 1);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap(), 4, "the notes go");
+    let head = w.server.store().space_head(w.tenant, space).await.unwrap();
+    assert_eq!(head.floor, head.seq.next());
+
+    // Device 1 returns, and device 2 starts fresh.
+    w.devs[1].online = true;
+    w.devs[1].server = ServerCodec::new();
+    w.act(1, Event::Tick).await;
+    w.act(2, Event::Start).await;
+    w.act(0, Event::Tick).await;
+
+    let head = w.server.store().space_head(w.tenant, space).await.unwrap().seq;
+    let read = |d: &Store, coll: &str, key: &str| d.kv_get(space, coll, key.as_bytes()).unwrap();
+    for (i, d) in w.devs.iter().enumerate() {
+        let d = &d.store;
+        assert_eq!(read(d, "position", "ana"), Some(Value::from("a2")), "device {i}");
+        assert_eq!(read(d, "position", "bo"), None, "device {i}: lapsed");
+        assert_eq!(read(d, "flags", "theme"), None, "device {i}: deleted stays deleted");
+        assert_eq!(read(d, "flags", "offline"), Some(Value::from("yes")), "device {i}: the offline write");
+        assert_eq!(d.list(space, "note", false).unwrap().len(), 4, "device {i}");
+        assert_eq!(d.pending(space, 10).unwrap(), vec![], "device {i}");
+        assert_eq!(d.applied_seq(space).unwrap(), head, "device {i}");
+    }
+    // The export reads the kept changes below the floor too.
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    let mut export = w.server.export_lines(w.tenant, info.clone()).unwrap();
+    let mut lines = Vec::new();
+    while let Some(page) = export.next(&mut |_| serde_json::Value::Null).await.unwrap() {
+        lines.extend(page);
+    }
+    assert_eq!(export.counts().kv, 2, "ana and the offline flag: {}", String::from_utf8_lossy(&lines));
+    assert!(contains(&lines, "a2") && contains(&lines, "yes"));
+    // A schema with a kv collection that keeps its history still keeps the log whole.
+    let history = "[collections.prefs]\nid = 7\nkind = \"kv\"\n";
+    let schema = Arc::new(teisync_schema::Schema::from_toml(&format!("{SCHEMA}{LATEST}{history}")).unwrap());
+    let server = Server::new(w.server.store().clone(), Some(schema), Arc::new(Wall(w.clock.clone())));
+    assert!(!server.keeps_records(&info));
+}
+
+/// Private spaces have no floor yet (their member-built sealed snapshot comes later), but their snapshot pages
+/// carry latest kv entries the same way (#299): as the sealed change each key keeps, which the device opens like a
+/// pulled change. Here a device that was offline takes such a page: it reads the newest value, drops the entry no
+/// page named, and quarantines nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_opens_sealed_kv_changes_in_a_snapshot_page() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    for (key, at) in [("ana", "SECRET-1"), ("bo", "SECRET-2")] {
+        w.devs[0].store.write(space, |x| x.kv_put("position", key.as_bytes(), at, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    assert_eq!(w.devs[1].store.kv_get(space, "position", b"bo").unwrap(), Some(Value::from("SECRET-2")));
+    let d = &mut w.devs[1];
+    d.online = false;
+    d.engine.handle(&mut d.store, 10_000, Event::Disconnected).unwrap();
+    d.session = None;
+    let seen = w.server.store().space_head(w.tenant, space).await.unwrap().seq;
+    w.devs[0].store.write(space, |x| x.kv_put("position", b"ana", "SECRET-3", None)).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+
+    // A page naming ana's sealed change only, as the server holds it.
+    let session = w.devs[0].session.clone().unwrap();
+    let mut pulled = w.server.pull(&session, space, seen).await.unwrap();
+    let Some(Incoming::Changes { changes, .. }) = pulled.drain(..).next() else { panic!() };
+    assert!(changes.iter().all(|(_, e)| matches!(e, Envelope::Sealed(_))));
+    let upto = changes.last().unwrap().0;
+    let start = teisync_client::SnapshotPos::START;
+    let page = Incoming::Snapshot { space, upto, after: start, next: start, records: vec![], kv: changes, more: false };
+    let d = &mut w.devs[1];
+    d.engine.handle(&mut d.store, 10_000, Event::Received(page)).unwrap();
+    assert_eq!(d.store.kv_get(space, "position", b"ana").unwrap(), Some(Value::from("SECRET-3")));
+    assert_eq!(d.store.kv_get(space, "position", b"bo").unwrap(), None, "no page named it");
+    assert_eq!(d.store.quarantined().unwrap(), vec![]);
+    assert_eq!(d.store.applied_seq(space).unwrap(), upto);
+}
+
 /// Notes leave Trash a day after they are deleted (design §6.5).
 const RETAINED: &str = r#"
 version = 1

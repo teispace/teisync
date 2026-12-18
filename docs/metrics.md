@@ -43,7 +43,7 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `errors_total` | counter | `kind` | Errors and refusals sent to clients, by error kind |
 | `limited_total` | counter | `op`, `scope` | Requests refused by a rate limit |
 | `snapshot_pages_total` | counter | | Bootstrap snapshot pages sent to devices behind the floor |
-| `snapshot_records_total` | counter | | Records in those pages |
+| `snapshot_records_total` | counter | | Records and kv entries in those pages |
 
 ### HTTP and files
 
