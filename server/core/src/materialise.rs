@@ -11,7 +11,8 @@ use crate::CoreError;
 
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
-/// series and nothing more, and their points must read back.
+/// series and nothing more, and their points must read back. A change that writes a kv collection keeping only its
+/// latest entries writes one key of it and nothing else.
 pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind, String)> {
     let invalid = |why: String| Err((ErrorKind::Invalid, why));
     let mut chunks = false;
@@ -58,6 +59,11 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
     }
     if chunks && cs.series_index().chunk.is_none() {
         return invalid("series chunks are written alone: one series per change, no other ops".into());
+    }
+    if let Some(c) = cs.ops.iter().filter_map(|op| schema.by_id(op.collection())).find(|c| c.latest())
+        && cs.kv_key().is_none()
+    {
+        return invalid(format!("{} keeps only its latest entries: one key per change, no other ops", c.name));
     }
     Ok(())
 }

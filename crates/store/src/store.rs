@@ -215,6 +215,16 @@ impl Store {
             self.notify(&tags);
             return Ok((out, None));
         }
+        // The server drops a write to a kv collection that keeps only its latest entries once a newer one for the
+        // key arrives, so such a write carries that one key and nothing else (design §5).
+        if let Some(c) = ops.iter().filter_map(|op| self.schema.by_id(op.collection())).find(|c| c.latest())
+            && teisync_merge::kv_key(&ops).is_none()
+        {
+            return Err(StoreError::Invalid(format!(
+                "collection {} keeps only its latest entries: write one key of it per write, with no other ops",
+                c.name
+            )));
+        }
         // The server can't read a private space, so it couldn't keep a restricted collection's records from members
         // who may not see them (design §6.3.2).
         if let Some(c) = ops.iter().filter_map(|op| self.schema.by_id(op.collection())).find(|c| c.restricted())

@@ -1,6 +1,5 @@
 //! [`KeyDir`]: field keys as files in a directory, sealed under a master key.
 
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -10,7 +9,7 @@ use teisync_crypto::field::{unwrap_key, wrap_key};
 use teisync_crypto::keys::Secret as Secret32;
 use teisync_foundation::FieldKeyName;
 
-use crate::{CipherError, CipherFuture, FieldCipher, NewKey};
+use crate::{CipherError, CipherFuture, FieldCipher, NewKey, hex};
 
 /// Field keys in a directory: one file per key, sealed under a master key the operator holds elsewhere (an
 /// environment variable, a secret mount).
@@ -285,13 +284,6 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// The error without the path, which names a tenant and a person.
 fn io_error(e: &io::Error) -> CipherError {
     CipherError::Unavailable(format!("the key directory: {}", e.kind()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 #[cfg(test)]
