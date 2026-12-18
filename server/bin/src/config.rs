@@ -169,12 +169,42 @@ pub(crate) enum FieldKeysConfig {
         #[serde(default)]
         master_key: String,
     },
+    /// An OpenBao (or HashiCorp Vault) transit engine: a transit key per field key.
+    OpenBao {
+        /// `https://bao.internal:8200`, or `http://` on this machine (an agent's listener).
+        address: String,
+        #[serde(default = "default_bao_mount")]
+        mount: String,
+        /// What its key names start with: one per database sharing the engine.
+        #[serde(default = "default_bao_prefix")]
+        prefix: String,
+        namespace: Option<String>,
+        /// A file holding the token, kept current by an agent; `TEISYNC_OPENBAO_TOKEN` is used when it is set.
+        token_file: Option<PathBuf>,
+        #[serde(default = "default_bao_timeout")]
+        timeout_secs: u64,
+    },
+}
+
+fn default_bao_mount() -> String {
+    "transit".into()
+}
+
+fn default_bao_prefix() -> String {
+    "teisync-".into()
+}
+
+const fn default_bao_timeout() -> u64 {
+    10
 }
 
 impl std::fmt::Debug for FieldKeysConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local { dir, .. } => f.debug_struct("Local").field("dir", dir).finish_non_exhaustive(),
+            Self::OpenBao { address, mount, .. } => {
+                f.debug_struct("OpenBao").field("address", address).field("mount", mount).finish_non_exhaustive()
+            }
         }
     }
 }
@@ -184,6 +214,7 @@ impl FieldKeysConfig {
     pub(crate) const fn name(&self) -> &'static str {
         match self {
             Self::Local { .. } => "local",
+            Self::OpenBao { .. } => "openbao",
         }
     }
 
@@ -203,6 +234,26 @@ impl FieldKeysConfig {
                 };
                 let keys = keys.map_err(|e| bad(e.to_string()))?;
                 Ok(std::sync::Arc::new(keys))
+            }
+            Self::OpenBao { address, mount, prefix, namespace, token_file, timeout_secs } => {
+                use teisync_fieldkeys::{BaoToken, OpenBao, OpenBaoConfig};
+                let token = match (std::env::var("TEISYNC_OPENBAO_TOKEN"), token_file) {
+                    (Ok(t), _) => BaoToken::Token(t.into()),
+                    (Err(_), Some(file)) => BaoToken::File(file.clone()),
+                    (Err(_), None) => return Err(bad("token_file (or TEISYNC_OPENBAO_TOKEN) is required".into())),
+                };
+                if !(1..=300).contains(timeout_secs) {
+                    return Err(bad("timeout_secs: 1 to 300".into()));
+                }
+                let config = OpenBaoConfig {
+                    address: address.clone(),
+                    mount: mount.clone(),
+                    prefix: prefix.clone(),
+                    namespace: namespace.clone(),
+                    token,
+                    timeout: Duration::from_secs(*timeout_secs),
+                };
+                Ok(std::sync::Arc::new(OpenBao::new(config).map_err(|e| bad(e.to_string()))?))
             }
         }
     }
@@ -1427,6 +1478,7 @@ mod tests {
             ("sessions", keys::<SessionsConfig>("")),
             ("franking", keys::<FrankingConfig>("")),
             ("field_keys", keys::<FieldKeysConfig>("store = \"local\"\n")),
+            ("field_keys", keys::<FieldKeysConfig>("store = \"openbao\"\n")),
             ("events", keys::<EventsConfig>("")),
             ("events.feeds", keys::<FeedConfig>("")),
             ("tls", keys::<Tls>("")),
