@@ -19,9 +19,9 @@
 use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId};
 use teisync_merge::Record;
-use teisync_storage::{Limit, SpaceInfo, SpaceMode, SyncStore};
+use teisync_storage::{KvLatestRow, Limit, SpaceInfo, SpaceMode, SyncStore};
 
-use crate::{CoreError, Server, Session, decode_body};
+use crate::{CoreError, Server, Session, decode_body, kv_latest};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Tombstones read per page while looking for expired ones.
@@ -52,7 +52,48 @@ impl<S: SyncStore> Server<S> {
         if before <= space.floor {
             return Ok(0);
         }
+        self.reindex_kv(tenant, space, before).await?;
         Ok(self.store.prune(tenant, space.id, before).await?)
+    }
+
+    /// Before a prune below `before` (design §6.5): the changes it would drop that write one key of a kv collection
+    /// keeping only its latest entries become the key's kept change when they are its newest (`kv_reindex`), so the
+    /// prune keeps them. Changes written while the collection kept its history have no index otherwise (#309). Ones
+    /// lapsed by now go with the prune, and so do changes from then that wrote several keys or other ops too: a key
+    /// keeps one change of its own, so those can't be indexed.
+    async fn reindex_kv(&self, tenant: TenantId, space: &SpaceInfo, before: Seq) -> Result<(), CoreError> {
+        let schema = self.schema.as_deref();
+        if !schema.is_some_and(|s| s.collections.values().any(teisync_schema::Collection::latest)) {
+            return Ok(());
+        }
+        // The floor as it is now: another node may have pruned since `space` was read.
+        let floor = self.store.space_head(tenant, space.id).await?.floor;
+        if before <= floor {
+            return Ok(());
+        }
+        let now = self.clock.now_ms();
+        let mut after = Seq(floor.0.saturating_sub(1));
+        let mut found = Vec::new();
+        while after.next() < before {
+            let page = self.store.changes_after(tenant, space.id, after, Limit { rows: 500, bytes: 4 << 20 }).await?;
+            for c in page.changes.iter().take_while(|c| c.seq < before) {
+                let Some(kv) = decode_body(space.mode, &c.body).and_then(|e| kv_latest(schema, &e)) else { continue };
+                if kv.lapses_ms.is_some_and(|at| at <= now) {
+                    continue;
+                }
+                let stamp = teisync_foundation::Stamp::new(c.hlc, c.device_id);
+                let row = KvLatestRow { change: c.seq, stamp, bytes: c.body.len() as u64, lapses_ms: kv.lapses_ms };
+                found.push((kv.key, row));
+            }
+            match page.changes.last() {
+                Some(last) if page.has_more => after = last.seq,
+                _ => break,
+            }
+        }
+        if !found.is_empty() {
+            self.store.kv_reindex(tenant, space.id, &found).await?;
+        }
+        Ok(())
     }
 
     /// Expires `space`'s Trash (design §6.5): in each table collection with `retention_days`, the records deleted

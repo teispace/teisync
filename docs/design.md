@@ -594,8 +594,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   deletes.
 - **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
   device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
-- **Today** (`[retention]`): readable and server spaces under a schema without key-value collections. The server's
-  materialised records are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
+- **Today** (`[retention]`): readable and server spaces under a schema without series or `log = "history"` kv
+  collections. The server's materialised records, and the change each latest kv key keeps, are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
   changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
   floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
   from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
@@ -617,8 +617,7 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   Private spaces keep their whole log until the member-built sealed snapshot lands. Series chunks (§9b) and kv
   collections that keep their history (`log = "history"`: the log is their history) live only in the log, so a
   schema with either turns retention off; an app that wants a bounded log for a kv collection declares it
-  `log = "latest"` (without `ttl_ms`, an entry lives until replaced). The retention pass itself still skips any
-  schema with a kv collection until #299's last part.
+  `log = "latest"` (without `ttl_ms`, an entry lives until replaced).
 - **Trash expiry** (`retention_days` on a table collection, §5): in readable and server spaces, the same pass (any
   schema, and with `history_days = 0` too) expires the collection's records deleted more than that many days ago, by
   the stamp that deleted them (the deleting device's clock, as Trash counts on devices), at most
@@ -642,8 +641,15 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
   at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
   themselves, so the pass's interval only bounds how long the log holds it. Snapshot pages carry each key's change
-  (above), but the retention pass still turns log retention off for any schema with a kv collection until #299's
-  last part. Metric:
+  (above), so latest kv collections leave log retention on. A collection that was `log = "history"` and becomes
+  `log = "latest"` has no index for the changes written before the switch, so before each prune the pass reads the
+  changes it is about to drop and indexes those that write one key of a latest collection and are its newest, not
+  lapsed (`SyncStore::kv_reindex`, highest stamp wins as in a commit); the prune then keeps them, and older ones go
+  (#309). Only a change that writes one key and nothing else can be a key's (a newer write of the key drops it from
+  the log): a key last written before the switch in a change that wrote several keys, or other ops too, is gone from
+  bootstraps and exports once the window passes it, so write such keys again after the switch. In private spaces a sealed change written before the switch carries no `ext[3]`, so the server can't
+  index it; private spaces have no floor, so it stays in the log and devices merge it by stamp; a member-built
+  sealed snapshot will have to carry such keys itself. Metric:
   `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
@@ -1489,7 +1495,9 @@ drops lapsed keys' changes and stale ones below the head under the space's lock,
 each key's kept change and its index row, below the floor too, with its bytes (a bootstrap snapshot sends them,
 §6.5; a newer write of the key or its lapse still drops them), finding them by an index on the change;
 `kv_page` reads a collection's kept changes by key
-digest, a page at a time. Deleting a space empties it.
+digest, a page at a time. `kv_reindex` indexes changes already in the log (a collection switched to `latest`):
+under the space's lock, each becomes its key's kept change when it is still there, isn't a losing head, and its
+stamp beats the indexed one (`reindex_plan`). Deleting a space empties it.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
@@ -2403,6 +2411,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
 | 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
 | 2026-12-18 | §6.3.1, §7.3, §8.1, §8b: a device drops a space the account lost access to (left, removed, banned, deleted): at the `Welcome` that no longer lists it, its pending changes go to "Couldn't sync" (each keeping its turn as an empty change), its data and bookkeeping go, and its applied seq returns to 0; private spaces keep their keyring; `ChangeTags::left` and `left_spaces`/`dismiss_left_spaces` (C ABI 280, 281; `ChangesItem.left_spaces = 4`) tell the app | A removed member kept reading the space on the device, and dropping only part of it left a hole if the account came back (#304) |
+| 2026-12-18 | §6.5: the retention pass drops logs under a schema whose kv collections are all `log = "latest"`; series and `log = "history"` kv collections still keep logs whole (a history kv collection's log is its history) | Spaces with latest kv collections (a ride group's last-known positions) keep a bounded log (#299, part 3) |
+| 2026-12-18 | §6.5, §8.2: before a prune, the retention pass indexes the changes it would drop that write one key of a `log = "latest"` kv collection and are its newest (`SyncStore::kv_reindex`, `reindex_plan`); private spaces can't index sealed changes without `ext[3]` and keep them in the log | A kv collection switched from `history` to `latest` keeps keys last written before the switch past the floor (#309) |
 | 2026-12-18 | §14.2 B6: a silence timer may name an ephemeral channel of its space (`PUT /v1/scheduled/{name}` with `"extend_on": {"channel"}`, declared in the schema, not with `fire_at_ms`): the arming account's messages there, from any of its devices, over a socket or `POST /v1/ephemeral`, count as extends; another account's don't. The message path only notes them in node memory (never waiting on storage); a task of the timer loop writes the timers' `heard_ms` (new columns `channel`, `heard_ms` on `scheduled_notify`) every 250 ms, at most once per `min(silence/4, 30 s)` per space and channel, the last message included; the write leaves the due time and generation alone. A timer that comes due fires only if `heard_ms + silence_ms <= now` (its delete is guarded on it too), otherwise it moves to that time. The write tells a node whether timers are there; "none" is kept 30 s, and arming one with a channel tells every node over the bus (a write that raced the arming isn't taken as an answer). `GET /v1/scheduled` lists `extend_on` and the due time the messages make | A rider's phone already streams its location; the alert should fire when that stops, without a second request on a battery-bound path (#292) |
 | 2026-12-18 | §14.2 B6: the SDK arms a silence timer that the account's messages on a channel extend: `FireWhen::SilenceOn { silence, channel }` (no longer `Copy`), and `Scheduled::extend_on` lists it; C ABI `ScheduleNotifyRequest.extend_on` (field 12, with `silence_ms` only) and `ScheduledNotify.extend_on` (field 6), both additive, no new method; Swift `.silenceOn(ms, channel:)`, Kotlin `FireWhen.SilenceOn` | Apps reach channel-extended timers from the device (#292, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
