@@ -8,13 +8,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
+reqwest = { workspace = true, features = ["rustls", "json"] }
+serde.workspace = true
+serde_json.workspace = true
 teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "fs"] }
+zeroize.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+axum = { workspace = true, features = ["json", "http1", "tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 uuid.workspace = true
 
 [lints]
