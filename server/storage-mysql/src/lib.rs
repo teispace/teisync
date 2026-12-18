@@ -34,8 +34,8 @@ use teisync_storage::{
     RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
-    plan_kv, storage_size,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
+    plan_commit, plan_kv, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -3369,6 +3369,9 @@ impl SyncStore for MyStore {
         tx.exec_drop("DELETE FROM kv_latest WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
             .await
             .my()?;
+        tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+            .await
+            .my()?;
         tx.exec_drop(
             "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
             (key.2, int(freed), key.0, key.1),
@@ -3445,11 +3448,7 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         let lapsed = rows.iter().map(kv_latest).collect::<Result<Vec<_>, _>>()?;
-        let gone = KvPlan {
-            rows: Vec::new(),
-            dropped: lapsed.iter().map(|(_, r)| r.change).collect(),
-            freed: lapsed.iter().fold(0u64, |n, (_, r)| n.saturating_add(r.bytes)),
-        };
+        let gone = expired_plan(&lapsed, &read_stale(&mut tx, t, s, head).await?);
         write_kv(&mut tx, t, s, &gone).await?;
         for chunk in lapsed.chunks(CHUNK) {
             let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
@@ -3467,7 +3466,7 @@ impl SyncStore for MyStore {
             .my()?;
         }
         tx.commit().await.my()?;
-        Ok(lapsed.len() as u64)
+        Ok(gone.dropped.len() as u64)
     }
 }
 
@@ -3499,7 +3498,9 @@ impl MyWrite {
 
         let last = device_seqs(tx, t, s, &batch.devices()).await?;
         let plan = plan_commit(head, batch, &last, &caps)?;
-        let kv = plan_kv(batch, &plan.seqs, read_kv(tx, t, s, &batch.kv_keys()).await?);
+        let keys = batch.kv_keys();
+        let stale = if keys.is_empty() { Vec::new() } else { read_stale(tx, t, s, Seq(u64::MAX)).await? };
+        let kv = plan_kv(batch, &plan.seqs, read_kv(tx, t, s, &keys).await?, &stale);
 
         let change_ids: Vec<ChangeId> = batch.entries.iter().map(BatchEntry::change_id).collect();
         for chunk in change_ids.chunks(CHUNK) {
@@ -3677,21 +3678,46 @@ async fn read_kv(
     Ok(out)
 }
 
-/// Drops the changes `kv` supersedes from the log and the space's byte count, and keeps the winners.
+/// The changes kept as heads that lost (`kv_stale`), below `below`: `(seq, bytes)`.
+async fn read_stale(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    below: Seq,
+) -> Result<Vec<(Seq, u64)>, StoreError> {
+    let rows: Vec<Row> = tx
+        .exec(
+            "SELECT change_seq, bytes FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?",
+            (b(t.as_bytes()), b(s.as_bytes()), int(sql_u64(below.0))),
+        )
+        .await
+        .my()?;
+    rows.iter().map(|r| Ok((r.seq(0)?, r.int_as(1, "bytes")?))).collect()
+}
+
+/// Drops the changes `kv` supersedes from the log (and from `kv_stale`) and the space's byte count, remembers the new
+/// stale heads, and keeps the winners.
 async fn write_kv(tx: &mut Transaction<'static>, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<(), StoreError> {
     for chunk in kv.dropped.chunks(CHUNK) {
         let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
         p.extend(chunk.iter().map(|q| u(q.0)));
+        let seqs = vec!["?"; chunk.len()].join(",");
         tx.exec_drop(
-            format!(
-                "DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq IN ({})",
-                vec!["?"; chunk.len()].join(",")
-            ),
+            format!("DELETE FROM changes WHERE tenant_id = ? AND space_id = ? AND seq IN ({seqs})"),
+            p.clone(),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            format!("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq IN ({seqs})"),
             p,
         )
         .await
         .my()?;
     }
+    let stale: Vec<[Value; 4]> =
+        kv.stale.iter().map(|(q, n)| [b(t.as_bytes()), b(s.as_bytes()), u(q.0), int(sql_u64(*n))]).collect();
+    insert_rows(tx, "INSERT INTO kv_stale (tenant_id, space_id, change_seq, bytes) VALUES", "", stale).await?;
     if kv.freed > 0 {
         tx.exec_drop(
             "UPDATE spaces SET bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",

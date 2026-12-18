@@ -95,8 +95,9 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Drops `space`'s entries of kv collections that keep only their latest entries once their `ttl_ms` has passed
-    /// by `now_ms` (design §5): each one's change leaves the log, at most `max` in one call. A device behind still
-    /// holds at most an older entry for the key, which lapsed no later on it. Returns how many went.
+    /// by `now_ms` (design §5): each one's change leaves the log, at most `max` in one call, and so do late writes a
+    /// commit kept as its head once a change follows them. A device behind still holds at most an older entry for
+    /// the key, which lapsed no later on it. Returns how many changes went.
     pub async fn expire_kv(
         &self,
         tenant: TenantId,
@@ -104,7 +105,7 @@ impl<S: SyncStore> Server<S> {
         now_ms: u64,
         max: u32,
     ) -> Result<u64, CoreError> {
-        if !self.schema.as_ref().is_some_and(|s| s.collections.values().any(|c| c.kv_ttl_ms().is_some())) {
+        if !self.schema.as_ref().is_some_and(|s| s.collections.values().any(teisync_schema::Collection::latest)) {
             return Ok(0);
         }
         Ok(self.store.kv_expire(tenant, space.id, now_ms, max).await?)

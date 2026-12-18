@@ -1143,8 +1143,9 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Drops the entries of kv collections that keep only their latest entries (design §5) that lapsed at or before
     /// `now_ms`: under the space's lock, each one's change leaves the log and the space's byte count, at most `limit`
     /// in one call, the soonest lapsed first. The change at the head stays until another follows it, so a device
-    /// behind always finds the head in the log. A device behind has nothing to miss: the older entry it may still
-    /// hold for the key lapsed no later. Returns how many went. [`StoreError::SpaceNotFound`] when absent.
+    /// behind always finds the head in the log; late writes a commit kept as its head (`kv_stale`) go once they
+    /// aren't. Returns how many changes went. A device behind has nothing to miss: the older entry it may still
+    /// hold for the key lapsed no later. [`StoreError::SpaceNotFound`] when absent.
     fn kv_expire(
         &self,
         tenant: TenantId,
