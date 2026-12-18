@@ -29,6 +29,7 @@ public  final class ScheduleNotifyRequest extends
     collapseKey_ = "";
     payload_ = com.google.protobuf.ByteString.EMPTY;
     context_ = com.google.protobuf.ByteString.EMPTY;
+    extendOn_ = "";
   }
   private int bitField0_;
   public static final int NAME_FIELD_NUMBER = 1;
@@ -714,6 +715,83 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
   private void clearSilenceMs() {
 
     silenceMs_ = 0L;
+  }
+
+  public static final int EXTEND_ON_FIELD_NUMBER = 12;
+  private java.lang.String extendOn_;
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   * @return The extendOn.
+   */
+  @java.lang.Override
+  public java.lang.String getExtendOn() {
+    return extendOn_;
+  }
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   * @return The bytes for extendOn.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getExtendOnBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(extendOn_);
+  }
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   * @param value The extendOn to set.
+   */
+  private void setExtendOn(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    extendOn_ = value;
+  }
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   */
+  private void clearExtendOn() {
+
+    extendOn_ = getDefaultInstance().getExtendOn();
+  }
+  /**
+   * <pre>
+   * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+   * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+   * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+   * </pre>
+   *
+   * <code>string extend_on = 12;</code>
+   * @param value The bytes for extendOn to set.
+   */
+  private void setExtendOnBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    extendOn_ = value.toStringUtf8();
+
   }
 
   public static com.teispace.teisync.proto.client.v1.ScheduleNotifyRequest parseFrom(
@@ -1535,6 +1613,85 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * </pre>
+     *
+     * <code>string extend_on = 12;</code>
+     * @return The extendOn.
+     */
+    @java.lang.Override
+    public java.lang.String getExtendOn() {
+      return instance.getExtendOn();
+    }
+    /**
+     * <pre>
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * </pre>
+     *
+     * <code>string extend_on = 12;</code>
+     * @return The bytes for extendOn.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getExtendOnBytes() {
+      return instance.getExtendOnBytes();
+    }
+    /**
+     * <pre>
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * </pre>
+     *
+     * <code>string extend_on = 12;</code>
+     * @param value The extendOn to set.
+     * @return This builder for chaining.
+     */
+    public Builder setExtendOn(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setExtendOn(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * </pre>
+     *
+     * <code>string extend_on = 12;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearExtendOn() {
+      copyOnWrite();
+      instance.clearExtendOn();
+      return this;
+    }
+    /**
+     * <pre>
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * </pre>
+     *
+     * <code>string extend_on = 12;</code>
+     * @param value The bytes for extendOn to set.
+     * @return This builder for chaining.
+     */
+    public Builder setExtendOnBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setExtendOnBytes(value);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.ScheduleNotifyRequest)
   }
   @java.lang.Override
@@ -1564,10 +1721,11 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             DisclosedDefaultEntryHolder.defaultEntry,
             "fireAtMs_",
             "silenceMs_",
+            "extendOn_",
           };
           java.lang.String info =
-              "\u0000\u000b\u0000\u0001\u0001\u000b\u000b\u0001\u0001\u0000\u0001\u0208\u0002\n" +
-              "\u0003\u001c\u0004\f\u0005\u0208\u0006\n\u0007\u1009\u0000\b\n\t2\n\u0003\u000b\u0003" +
+              "\u0000\f\u0000\u0001\u0001\f\f\u0001\u0001\u0000\u0001\u0208\u0002\n\u0003\u001c" +
+              "\u0004\f\u0005\u0208\u0006\n\u0007\u1009\u0000\b\n\t2\n\u0003\u000b\u0003\f\u0208" +
               "";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }

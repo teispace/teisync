@@ -329,6 +329,16 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // One the rider's location on a channel keeps quiet goes the same way.
+        do {
+            _ = try await client.scheduleNotify(
+                name: "ride", space: space, when: .silenceOn(60_000, channel: "location"), notifyClass: .critical
+            )
+            XCTFail("scheduled notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        XCTAssertNotEqual(FireWhen.silenceOn(60_000, channel: "location"), .silence(60_000))
         do {
             _ = try await client.extendScheduled(name: "a/b")
             XCTFail("not a timer's name")

@@ -21,6 +21,7 @@ public  final class ScheduledNotify extends
   private ScheduledNotify() {
     name_ = "";
     space_ = com.google.protobuf.ByteString.EMPTY;
+    extendOn_ = "";
   }
   public static final int NAME_FIELD_NUMBER = 1;
   private java.lang.String name_;
@@ -240,6 +241,73 @@ public  final class ScheduledNotify extends
   private void clearCreatedMs() {
 
     createdMs_ = 0L;
+  }
+
+  public static final int EXTEND_ON_FIELD_NUMBER = 6;
+  private java.lang.String extendOn_;
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   * @return The extendOn.
+   */
+  @java.lang.Override
+  public java.lang.String getExtendOn() {
+    return extendOn_;
+  }
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   * @return The bytes for extendOn.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getExtendOnBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(extendOn_);
+  }
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   * @param value The extendOn to set.
+   */
+  private void setExtendOn(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    extendOn_ = value;
+  }
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   */
+  private void clearExtendOn() {
+
+    extendOn_ = getDefaultInstance().getExtendOn();
+  }
+  /**
+   * <pre>
+   * The ephemeral channel whose messages extend it; empty for none.
+   * </pre>
+   *
+   * <code>string extend_on = 6;</code>
+   * @param value The bytes for extendOn to set.
+   */
+  private void setExtendOnBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    extendOn_ = value.toStringUtf8();
+
   }
 
   public static com.teispace.teisync.proto.client.v1.ScheduledNotify parseFrom(
@@ -572,6 +640,75 @@ public  final class ScheduledNotify extends
       return this;
     }
 
+    /**
+     * <pre>
+     * The ephemeral channel whose messages extend it; empty for none.
+     * </pre>
+     *
+     * <code>string extend_on = 6;</code>
+     * @return The extendOn.
+     */
+    @java.lang.Override
+    public java.lang.String getExtendOn() {
+      return instance.getExtendOn();
+    }
+    /**
+     * <pre>
+     * The ephemeral channel whose messages extend it; empty for none.
+     * </pre>
+     *
+     * <code>string extend_on = 6;</code>
+     * @return The bytes for extendOn.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getExtendOnBytes() {
+      return instance.getExtendOnBytes();
+    }
+    /**
+     * <pre>
+     * The ephemeral channel whose messages extend it; empty for none.
+     * </pre>
+     *
+     * <code>string extend_on = 6;</code>
+     * @param value The extendOn to set.
+     * @return This builder for chaining.
+     */
+    public Builder setExtendOn(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setExtendOn(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The ephemeral channel whose messages extend it; empty for none.
+     * </pre>
+     *
+     * <code>string extend_on = 6;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearExtendOn() {
+      copyOnWrite();
+      instance.clearExtendOn();
+      return this;
+    }
+    /**
+     * <pre>
+     * The ephemeral channel whose messages extend it; empty for none.
+     * </pre>
+     *
+     * <code>string extend_on = 6;</code>
+     * @param value The bytes for extendOn to set.
+     * @return This builder for chaining.
+     */
+    public Builder setExtendOnBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setExtendOnBytes(value);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.ScheduledNotify)
   }
   @java.lang.Override
@@ -593,10 +730,11 @@ public  final class ScheduledNotify extends
             "dueMs_",
             "silenceMs_",
             "createdMs_",
+            "extendOn_",
           };
           java.lang.String info =
-              "\u0000\u0005\u0000\u0000\u0001\u0005\u0005\u0000\u0000\u0000\u0001\u0208\u0002\n" +
-              "\u0003\u0003\u0004\u0003\u0005\u0003";
+              "\u0000\u0006\u0000\u0000\u0001\u0006\u0006\u0000\u0000\u0000\u0001\u0208\u0002\n" +
+              "\u0003\u0003\u0004\u0003\u0005\u0003\u0006\u0208";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

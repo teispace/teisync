@@ -6578,6 +6578,11 @@ public nonisolated struct Teisync_Client_V1_ScheduleNotifyRequest: Sendable {
   /// METHOD_EXTEND_SCHEDULED make it due that long from then. 0 to fire at `fire_at_ms` instead.
   public var silenceMs: UInt64 = 0
 
+  /// With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+  /// from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+  /// extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+  public var extendOn: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6704,6 +6709,9 @@ public nonisolated struct Teisync_Client_V1_ScheduledNotify: Sendable {
 
   /// When it was first armed (Unix milliseconds).
   public var createdMs: UInt64 = 0
+
+  /// The ephemeral channel whose messages extend it; empty for none.
+  public var extendOn: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -15927,7 +15935,7 @@ nonisolated extension Teisync_Client_V1_WatchersReply: SwiftProtobuf.Message, Sw
 
 nonisolated extension Teisync_Client_V1_ScheduleNotifyRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ScheduleNotifyRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}space\0\u{1}to\0\u{3}notify_class\0\u{3}collapse_key\0\u{1}payload\0\u{1}purpose\0\u{1}context\0\u{1}disclosed\0\u{3}fire_at_ms\0\u{3}silence_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}space\0\u{1}to\0\u{3}notify_class\0\u{3}collapse_key\0\u{1}payload\0\u{1}purpose\0\u{1}context\0\u{1}disclosed\0\u{3}fire_at_ms\0\u{3}silence_ms\0\u{3}extend_on\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -15946,6 +15954,7 @@ nonisolated extension Teisync_Client_V1_ScheduleNotifyRequest: SwiftProtobuf.Mes
       case 9: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Teisync_Sync_V1_ValueMsg>.self, value: &self.disclosed) }()
       case 10: try { try decoder.decodeSingularUInt64Field(value: &self.fireAtMs) }()
       case 11: try { try decoder.decodeSingularUInt64Field(value: &self.silenceMs) }()
+      case 12: try { try decoder.decodeSingularStringField(value: &self.extendOn) }()
       default: break
       }
     }
@@ -15989,6 +15998,9 @@ nonisolated extension Teisync_Client_V1_ScheduleNotifyRequest: SwiftProtobuf.Mes
     if self.silenceMs != 0 {
       try visitor.visitSingularUInt64Field(value: self.silenceMs, fieldNumber: 11)
     }
+    if !self.extendOn.isEmpty {
+      try visitor.visitSingularStringField(value: self.extendOn, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -16004,6 +16016,7 @@ nonisolated extension Teisync_Client_V1_ScheduleNotifyRequest: SwiftProtobuf.Mes
     if lhs.disclosed != rhs.disclosed {return false}
     if lhs.fireAtMs != rhs.fireAtMs {return false}
     if lhs.silenceMs != rhs.silenceMs {return false}
+    if lhs.extendOn != rhs.extendOn {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -16215,7 +16228,7 @@ nonisolated extension Teisync_Client_V1_ScheduledReply: SwiftProtobuf.Message, S
 
 nonisolated extension Teisync_Client_V1_ScheduledNotify: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ScheduledNotify"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}space\0\u{3}due_ms\0\u{3}silence_ms\0\u{3}created_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}space\0\u{3}due_ms\0\u{3}silence_ms\0\u{3}created_ms\0\u{3}extend_on\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16228,6 +16241,7 @@ nonisolated extension Teisync_Client_V1_ScheduledNotify: SwiftProtobuf.Message, 
       case 3: try { try decoder.decodeSingularUInt64Field(value: &self.dueMs) }()
       case 4: try { try decoder.decodeSingularUInt64Field(value: &self.silenceMs) }()
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self.createdMs) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.extendOn) }()
       default: break
       }
     }
@@ -16249,6 +16263,9 @@ nonisolated extension Teisync_Client_V1_ScheduledNotify: SwiftProtobuf.Message, 
     if self.createdMs != 0 {
       try visitor.visitSingularUInt64Field(value: self.createdMs, fieldNumber: 5)
     }
+    if !self.extendOn.isEmpty {
+      try visitor.visitSingularStringField(value: self.extendOn, fieldNumber: 6)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -16258,6 +16275,7 @@ nonisolated extension Teisync_Client_V1_ScheduledNotify: SwiftProtobuf.Message, 
     if lhs.dueMs != rhs.dueMs {return false}
     if lhs.silenceMs != rhs.silenceMs {return false}
     if lhs.createdMs != rhs.createdMs {return false}
+    if lhs.extendOn != rhs.extendOn {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -470,6 +470,35 @@ public object ScheduleNotifyRequestKt {
     public fun clearSilenceMs() {
       _builder.clearSilenceMs()
     }
+
+    /**
+     * ```
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * ```
+     *
+     * `string extend_on = 12;`
+     */
+    public var extendOn: kotlin.String
+      @kotlin.jvm.JvmName("getExtendOn")
+        get() = _builder.extendOn
+      @kotlin.jvm.JvmName("setExtendOn")
+        set(value) {
+        _builder.extendOn = value
+      }
+    /**
+     * ```
+     * With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+     * from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+     * extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+     * ```
+     *
+     * `string extend_on = 12;`
+     */
+    public fun clearExtendOn() {
+      _builder.clearExtendOn()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.ScheduleNotifyRequest.copy(block: `com.teispace.teisync.proto.client.v1`.ScheduleNotifyRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.ScheduleNotifyRequest =

@@ -157,6 +157,31 @@ public object ScheduledNotifyKt {
     public fun clearCreatedMs() {
       _builder.clearCreatedMs()
     }
+
+    /**
+     * ```
+     * The ephemeral channel whose messages extend it; empty for none.
+     * ```
+     *
+     * `string extend_on = 6;`
+     */
+    public var extendOn: kotlin.String
+      @kotlin.jvm.JvmName("getExtendOn")
+        get() = _builder.extendOn
+      @kotlin.jvm.JvmName("setExtendOn")
+        set(value) {
+        _builder.extendOn = value
+      }
+    /**
+     * ```
+     * The ephemeral channel whose messages extend it; empty for none.
+     * ```
+     *
+     * `string extend_on = 6;`
+     */
+    public fun clearExtendOn() {
+      _builder.clearExtendOn()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.ScheduledNotify.copy(block: `com.teispace.teisync.proto.client.v1`.ScheduledNotifyKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.ScheduledNotify =

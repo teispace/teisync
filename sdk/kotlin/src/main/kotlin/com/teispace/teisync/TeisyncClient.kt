@@ -275,7 +275,7 @@ public typealias NotifyClass = com.teispace.teisync.proto.client.v1.NotifyClass
 
 /**
  * One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
- * `createdMs`.
+ * `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
  */
 public typealias ScheduledNotify = com.teispace.teisync.proto.client.v1.ScheduledNotify
 
@@ -289,6 +289,15 @@ public sealed class FireWhen {
      * [TeisyncClient.extendScheduled] make it due that long from then.
      */
     public data class Silence(val ms: Long) : FireWhen()
+
+    /**
+     * As [Silence], and the account's messages on [channel] (an ephemeral channel declared in the schema) in the
+     * timer's space count as extends: what [TeisyncClient.send] or [TeisyncClient.sendEphemeralHttp] sends there from
+     * any of its devices, such as a rider's live location, so the app needn't send heartbeats too. Another account's
+     * messages don't count. A message counts within a quarter of the silence (at most 30 s), so send at least every
+     * half of it.
+     */
+    public data class SilenceOn(val ms: Long, val channel: String) : FireWhen()
 }
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
@@ -1707,6 +1716,10 @@ public class TeisyncClient(
             when (fire) {
                 is FireWhen.At -> this.fireAtMs = fire.ms
                 is FireWhen.Silence -> this.silenceMs = fire.ms
+                is FireWhen.SilenceOn -> {
+                    this.silenceMs = fire.ms
+                    this.extendOn = fire.channel
+                }
             }
         }
         return com.teispace.teisync.proto.client.v1.ScheduleNotifyReply
