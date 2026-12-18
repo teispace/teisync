@@ -595,6 +595,7 @@ fn ephemeral_messages_over_http_need_a_server_and_watching_counts_calls() {
         channel: "location".into(),
         value: Some(Value::from("27.7,85.3").into()),
         ttl_ms: 0,
+        at_ms: 0,
     };
     // Without OpenRequest.api_url there is nowhere to post; a malformed message fails the batch before anything
     // is sent.
@@ -654,6 +655,7 @@ fn ephemeral_grants_and_recovery_codes_locally() {
         channel: "location".into(),
         value: Some(Value::from("27.7,85.3").into()),
         ttl_ms: 0,
+        at_ms: 0,
     };
     let _: pb::SendReply = e.call(Method::Send, &send).unwrap();
     let bad = pb::SendRequest { space: vec![1; 3], ..send };

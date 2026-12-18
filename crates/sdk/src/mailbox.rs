@@ -20,6 +20,7 @@ pub(crate) struct Waiting {
     pub(crate) channel: String,
     pub(crate) payload: Vec<u8>,
     pub(crate) ttl_ms: u32,
+    pub(crate) seq: u64,
 }
 
 #[derive(Default, Debug)]
@@ -82,7 +83,7 @@ mod tests {
     use super::*;
 
     fn msg(space: SpaceId, channel: &str, n: u8) -> Waiting {
-        Waiting { space, channel: channel.into(), payload: vec![n], ttl_ms: 0 }
+        Waiting { space, channel: channel.into(), payload: vec![n], ttl_ms: 0, seq: u64::from(n) }
     }
 
     #[test]

@@ -3116,6 +3116,10 @@ public nonisolated struct Teisync_Client_V1_SendRequest: Sendable {
   /// How long receivers keep it (ms); 0 for the channel's own.
   public var ttlMs: UInt32 = 0
 
+  /// METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+  /// message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+  public var atMs: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -9356,7 +9360,7 @@ nonisolated extension Teisync_Client_V1_CloseReply: SwiftProtobuf.Message, Swift
 
 nonisolated extension Teisync_Client_V1_SendRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SendRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}channel\0\u{1}value\0\u{3}ttl_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}channel\0\u{1}value\0\u{3}ttl_ms\0\u{3}at_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9368,6 +9372,7 @@ nonisolated extension Teisync_Client_V1_SendRequest: SwiftProtobuf.Message, Swif
       case 2: try { try decoder.decodeSingularStringField(value: &self.channel) }()
       case 3: try { try decoder.decodeSingularMessageField(value: &self._value) }()
       case 4: try { try decoder.decodeSingularUInt32Field(value: &self.ttlMs) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.atMs) }()
       default: break
       }
     }
@@ -9390,6 +9395,9 @@ nonisolated extension Teisync_Client_V1_SendRequest: SwiftProtobuf.Message, Swif
     if self.ttlMs != 0 {
       try visitor.visitSingularUInt32Field(value: self.ttlMs, fieldNumber: 4)
     }
+    if self.atMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.atMs, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9398,6 +9406,7 @@ nonisolated extension Teisync_Client_V1_SendRequest: SwiftProtobuf.Message, Swif
     if lhs.channel != rhs.channel {return false}
     if lhs._value != rhs._value {return false}
     if lhs.ttlMs != rhs.ttlMs {return false}
+    if lhs.atMs != rhs.atMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

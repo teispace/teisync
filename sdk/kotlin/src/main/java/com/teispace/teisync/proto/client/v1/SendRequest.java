@@ -235,6 +235,47 @@ public  final class SendRequest extends
     ttlMs_ = 0;
   }
 
+  public static final int AT_MS_FIELD_NUMBER = 5;
+  private long atMs_;
+  /**
+   * <pre>
+   * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+   * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+   * </pre>
+   *
+   * <code>uint64 at_ms = 5;</code>
+   * @return The atMs.
+   */
+  @java.lang.Override
+  public long getAtMs() {
+    return atMs_;
+  }
+  /**
+   * <pre>
+   * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+   * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+   * </pre>
+   *
+   * <code>uint64 at_ms = 5;</code>
+   * @param value The atMs to set.
+   */
+  private void setAtMs(long value) {
+    
+    atMs_ = value;
+  }
+  /**
+   * <pre>
+   * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+   * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+   * </pre>
+   *
+   * <code>uint64 at_ms = 5;</code>
+   */
+  private void clearAtMs() {
+
+    atMs_ = 0L;
+  }
+
   public static com.teispace.teisync.proto.client.v1.SendRequest parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -557,6 +598,49 @@ public  final class SendRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+     * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+     * </pre>
+     *
+     * <code>uint64 at_ms = 5;</code>
+     * @return The atMs.
+     */
+    @java.lang.Override
+    public long getAtMs() {
+      return instance.getAtMs();
+    }
+    /**
+     * <pre>
+     * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+     * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+     * </pre>
+     *
+     * <code>uint64 at_ms = 5;</code>
+     * @param value The atMs to set.
+     * @return This builder for chaining.
+     */
+    public Builder setAtMs(long value) {
+      copyOnWrite();
+      instance.setAtMs(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+     * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+     * </pre>
+     *
+     * <code>uint64 at_ms = 5;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearAtMs() {
+      copyOnWrite();
+      instance.clearAtMs();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.SendRequest)
   }
   @java.lang.Override
@@ -578,10 +662,11 @@ public  final class SendRequest extends
             "channel_",
             "value_",
             "ttlMs_",
+            "atMs_",
           };
           java.lang.String info =
-              "\u0000\u0004\u0000\u0001\u0001\u0004\u0004\u0000\u0000\u0000\u0001\n\u0002\u0208" +
-              "\u0003\u1009\u0000\u0004\u000b";
+              "\u0000\u0005\u0000\u0001\u0001\u0005\u0005\u0000\u0000\u0000\u0001\n\u0002\u0208" +
+              "\u0003\u1009\u0000\u0004\u000b\u0005\u0003";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

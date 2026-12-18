@@ -394,18 +394,18 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Checks an ephemeral message (design §6.6) and stamps who sent it: the channel must be declared, the sender an
-    /// active member, the payload within the channel's size (sealed in private spaces). Returns the message to fan
+    /// active member, the payload within the channel's size (sealed in private spaces). The message is `(payload,
+    /// ttl_ms, seq)`; the sender's `seq` passes through. Returns the message to fan
     /// out to the space and the channel, whose rate the transport enforces. Nothing is stored.
     pub async fn ephemeral(
         &self,
         session: &Session,
         space: SpaceId,
         channel: &str,
-        payload: Vec<u8>,
-        ttl_ms: u32,
+        (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
     ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
         let sender = Sender { tenant: session.tenant, account: session.account, device: session.device };
-        self.ephemeral_from(sender, space, channel, payload, ttl_ms).await
+        self.ephemeral_from(sender, space, channel, (payload, ttl_ms, seq)).await
     }
 
     /// [`Server::ephemeral`] for a sender without a connection: a device posting over HTTP (`POST /v1/ephemeral`),
@@ -415,8 +415,7 @@ impl<S: SyncStore> Server<S> {
         sender: Sender,
         space: SpaceId,
         channel: &str,
-        payload: Vec<u8>,
-        ttl_ms: u32,
+        (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
     ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
         let declared = self
             .schema
@@ -446,6 +445,7 @@ impl<S: SyncStore> Server<S> {
             account: sender.account,
             payload,
             ttl_ms,
+            seq,
         };
         Ok((msg, declared))
     }
