@@ -302,7 +302,6 @@ async fn restricted_collections_leave_the_log_snapshots_windows_and_reads() {
 
     // In a space that syncs in full, the log keeps its records on the device, but not a restricted collection's:
     // an order handed to another buyer leaves this one's device.
-    db.set_cursor(home, b"synced").unwrap();
     let order = w.create(home, ORDER, vec![(1, uuid(bob)), (2, Value::I64(9))]).await;
     let orders = db.subscribe("@visible/order", &none).unwrap();
     sync(&w.server, &sb, &mut db, orders).await;
