@@ -944,6 +944,15 @@ public enum Method
    * <code>METHOD_DETACH_SPACE = 231;</code>
    */
   METHOD_DETACH_SPACE(231),
+  /**
+   * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  METHOD_ASK_TO_JOIN(232),
   UNRECOGNIZED(-1),
   ;
 
@@ -1875,6 +1884,15 @@ public enum Method
    * <code>METHOD_DETACH_SPACE = 231;</code>
    */
   public static final int METHOD_DETACH_SPACE_VALUE = 231;
+  /**
+   * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
 
 
   @java.lang.Override
@@ -2011,6 +2029,7 @@ public enum Method
       case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
       case 230: return METHOD_ATTACH_SPACE;
       case 231: return METHOD_DETACH_SPACE;
+      case 232: return METHOD_ASK_TO_JOIN;
       default: return null;
     }
   }

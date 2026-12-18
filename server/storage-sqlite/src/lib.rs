@@ -60,6 +60,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0025_scheduled_notify.sql"),
     include_str!("0026_space_parents.sql"),
     include_str!("0027_field_keys.sql"),
+    include_str!("0028_member_expiry.sql"),
+    include_str!("0029_membership_feeds.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -361,7 +363,8 @@ fn parent_members(
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
     conn.prepare_cached(
         "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state",
+         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+           expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END",
     )
     .db()?
     .execute(params![t.as_bytes(), s.as_bytes(), m.account.as_bytes(), m.role, m.state.code()])
@@ -469,6 +472,43 @@ impl SyncStore for SqliteStore {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if let Some(f) = &u.feed {
+                let last: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM membership_feeds WHERE tenant_id = ?1 AND space_id = ?2 AND source = ?3",
+                        params![t.as_bytes(), s.as_bytes(), f.source],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .db()?;
+                let expected = last.map_or(1, |n| n as u64 + 1);
+                if f.seq != expected {
+                    return Err(StoreError::FeedOrder { expected });
+                }
+                tx.execute(
+                    "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (tenant_id, space_id, source) DO UPDATE SET seq = excluded.seq",
+                    params![t.as_bytes(), s.as_bytes(), f.source, row::sql_u64(f.seq)],
+                )
+                .db()?;
+            }
+            for e in &u.expect {
+                let row: Option<(Member, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT account_id, role, state, expires_ms FROM members
+                         WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
+                        params![t.as_bytes(), s.as_bytes(), e.account.as_bytes()],
+                        |r| Ok((row::member_at(r, 0), r.get::<_, Option<i64>>(3)?)),
+                    )
+                    .optional()
+                    .db()?
+                    .map(|(m, at)| m.map(|m| (m, at)))
+                    .transpose()?;
+                let (m, at) = row.map_or((None, None), |(m, at)| (Some(m), at));
+                if !e.holds(m, at) {
+                    return Err(StoreError::MemberChanged);
+                }
+            }
             if let Some(status) = u.status {
                 tx.execute(
                     "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
@@ -479,6 +519,13 @@ impl SyncStore for SqliteStore {
             set_parent(&tx, t, s, u.parent)?;
             for m in &u.members {
                 upsert_member(&tx, t, s, m)?;
+            }
+            for (a, at) in &u.expiries {
+                tx.execute(
+                    "UPDATE members SET expires_ms = ?4 WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
+                    params![t.as_bytes(), s.as_bytes(), a.as_bytes(), at],
+                )
+                .db()?;
             }
             insert_events(&tx, t, s, &u.events, |_| info.seq)?;
             tx.commit().db()?;
@@ -579,6 +626,40 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT tenant_id, space_id, account_id, role, state FROM members
+                     WHERE state = ?1 AND expires_ms IS NOT NULL AND expires_ms <= ?2 ORDER BY expires_ms LIMIT ?3",
+                )
+                .db()?;
+            all(&mut stmt, params![MemberState::Active.code(), now_ms, limit], |r| {
+                Ok((
+                    r.id(0, TenantId::from_slice, "tenant id")?,
+                    r.id(1, SpaceId::from_slice, "space id")?,
+                    row::member_at(r, 2)?,
+                ))
+            })
+        })
+        .await
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT account_id, expires_ms FROM members
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND expires_ms IS NOT NULL ORDER BY account_id",
+                )
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), s.as_bytes()], |r| {
+                Ok((r.id(0, AccountId::from_slice, "account id")?, r.int(1)?))
+            })
+        })
+        .await
+    }
+
     async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         call(&self.reader, move |conn| {
             let mut stmt = conn
@@ -593,7 +674,7 @@ impl SyncStore for SqliteStore {
 
     async fn membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
         let own = self.own_membership(t, s, a).await?;
-        if own.is_some_and(|m| m.state == MemberState::Active) {
+        if own.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Banned)) {
             return Ok(own);
         }
         Ok(call(&self.reader, move |conn| parent_members(conn, t, s, Some(a))).await?.pop().or(own))
@@ -642,7 +723,9 @@ impl SyncStore for SqliteStore {
                 "SELECT c.space_id, c.kind, c.mode, c.status, c.parent, c.seq, c.floor, c.created, c.bytes,
                  m.account_id, m.role, m.state
                  FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
-                 WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3",
+                 WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND m.state = ?3
+                   AND NOT EXISTS (SELECT 1 FROM members b WHERE b.tenant_id = c.tenant_id AND b.space_id = c.space_id
+                     AND b.account_id = m.account_id AND b.state = 5)",
             )?;
             Ok(row::with_children(own, children))
         })

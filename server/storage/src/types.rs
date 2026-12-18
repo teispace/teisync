@@ -63,6 +63,10 @@ pub enum MemberState {
     Left,
     /// Removed by an admin.
     Removed,
+    /// Asked to join; an admin decides. Reads and writes nothing until then.
+    Requested,
+    /// Removed and kept out: it may not ask to join, and doesn't come in through the space's parent.
+    Banned,
 }
 
 impl MemberState {
@@ -73,6 +77,8 @@ impl MemberState {
             Self::Active => 1,
             Self::Left => 2,
             Self::Removed => 3,
+            Self::Requested => 4,
+            Self::Banned => 5,
         }
     }
 
@@ -83,6 +89,8 @@ impl MemberState {
             1 => Some(Self::Active),
             2 => Some(Self::Left),
             3 => Some(Self::Removed),
+            4 => Some(Self::Requested),
+            5 => Some(Self::Banned),
             _ => None,
         }
     }
@@ -136,10 +144,46 @@ pub struct SpaceUpdate {
     pub status: Option<SpaceStatus>,
     /// What happens to its parent. Parents are one level deep: a space with a parent can't be one.
     pub parent: ParentUpdate,
-    /// Members to add or change.
+    /// Members to add or change. A member whose state changes loses the expiry it had.
     pub members: Vec<Member>,
+    /// When memberships end, applied after `members`: an active member is removed then ([`SyncStore::expired_members`](crate::SyncStore::expired_members)). `None` takes an expiry off.
+    pub expiries: Vec<(AccountId, Option<i64>)>,
     /// Outbox events to write with it (each carries the space's head).
     pub events: Vec<NewOutboxEvent>,
+    /// A step of an ordered membership feed: applied only when it is the next of its stream, which it then becomes
+    /// ([`StoreError::FeedOrder`](crate::StoreError::FeedOrder) otherwise, and nothing is written).
+    pub feed: Option<FeedStep>,
+    /// What the update expects of memberships first; when one isn't so, it fails with
+    /// [`StoreError::MemberChanged`](crate::StoreError::MemberChanged) and writes nothing.
+    pub expect: Vec<Expect>,
+}
+
+/// One event of an external membership feed (design §14.1 G9): its stream is the source and the space, and its
+/// sequence numbers go 1, 2, 3…
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FeedStep {
+    /// The feed's source (CloudEvents `source`).
+    pub source: String,
+    /// The event's number in the stream.
+    pub seq: u64,
+}
+
+/// An account's own membership as an update expects it ([`SpaceUpdate::expect`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Expect {
+    /// The account.
+    pub account: AccountId,
+    /// Its row: `None` for none.
+    pub member: Option<Member>,
+    /// When set, its expiry is at or before this (Unix milliseconds).
+    pub expired_by: Option<i64>,
+}
+
+impl Expect {
+    /// Whether the stored row (`member`, `expires_ms`) is what this expects.
+    pub fn holds(&self, member: Option<Member>, expires_ms: Option<i64>) -> bool {
+        member == self.member && self.expired_by.is_none_or(|by| expires_ms.is_some_and(|at| at <= by))
+    }
 }
 
 /// A stored space.

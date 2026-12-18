@@ -22,10 +22,11 @@ use teisync_foundation::{
 
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
-    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
+    Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState,
+    NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey,
+    RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -102,6 +103,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     status_blocks_writes(&*store).await;
     updates_a_space_in_one_step(&*store).await;
     children_inherit_their_parents_members(&*store).await;
+    members_expire_ask_and_are_banned(&*store).await;
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
@@ -2027,6 +2029,93 @@ pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
     assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
     assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
     assert_eq!(store.membership(t, bike, dee).await.unwrap(), Some(m(dee, 2, active)));
+}
+
+/// Memberships end when their expiry passes (the server removes them); a change of state takes the expiry off; a
+/// ban keeps a member of the parent out.
+pub async fn members_expire_ask_and_are_banned<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let [ana, ben, cy] = [(); 3].map(|()| AccountId::new_random());
+    let m = |account, state| Member { account, role: 2, state };
+    let family = new_space(SpaceMode::Readable, vec![m(ana, MemberState::Active), m(ben, MemberState::Active)]);
+    store.create_space(t, family.clone()).await.unwrap();
+    let bike = NewSpace { parent: Some(family.id), ..new_space(SpaceMode::Readable, vec![]) };
+    store.create_space(t, bike.clone()).await.unwrap();
+    let (family, bike) = (family.id, bike.id);
+    for state in [MemberState::Requested, MemberState::Banned] {
+        assert_eq!(MemberState::from_code(state.code()), Some(state));
+    }
+
+    // A support grant for Cy, and one for Ana that ends later.
+    let at = NOW_MS + 1_000_000_000;
+    let grant = |who, until| SpaceUpdate {
+        members: vec![m(who, MemberState::Active)],
+        expiries: vec![(who, Some(until))],
+        ..SpaceUpdate::default()
+    };
+    store.update_space(t, family, grant(cy, at)).await.unwrap();
+    store.update_space(t, family, grant(ana, at + 10)).await.unwrap();
+    let mut both = vec![(ana, at + 10), (cy, at)];
+    both.sort_by_key(|(a, _)| *a);
+    assert_eq!(store.member_expiries(t, family).await.unwrap(), both);
+    let mine = |v: Vec<(TenantId, SpaceId, Member)>| v.into_iter().filter(|(x, _, _)| *x == t).collect::<Vec<_>>();
+    assert_eq!(mine(store.expired_members(at - 1, 10).await.unwrap()), []);
+    assert_eq!(mine(store.expired_members(at, 10).await.unwrap()), [(t, family, m(cy, MemberState::Active))]);
+    let due = mine(store.expired_members(at + 10, 1000).await.unwrap());
+    assert_eq!(due.iter().map(|(_, _, m)| m.account).collect::<Vec<_>>(), [cy, ana], "soonest first");
+    // An update that expects the row as it was writes nothing once it changed.
+    let expect = |member, expired_by| Expect { account: cy, member, expired_by };
+    let stale = SpaceUpdate {
+        members: vec![m(cy, MemberState::Removed)],
+        expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at - 1))],
+        ..SpaceUpdate::default()
+    };
+    let e = store.update_space(t, family, stale).await.unwrap_err();
+    assert!(matches!(e, StoreError::MemberChanged), "{e:?}");
+    let absent = SpaceUpdate { expect: vec![expect(None, None)], ..SpaceUpdate::default() };
+    assert!(matches!(store.update_space(t, family, absent).await, Err(StoreError::MemberChanged)));
+    assert_eq!(store.membership(t, family, cy).await.unwrap(), Some(m(cy, MemberState::Active)));
+    let due =
+        SpaceUpdate { expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at))], ..SpaceUpdate::default() };
+    store.update_space(t, family, due).await.unwrap();
+    // A feed's events apply once, in order, per source.
+    let step = |source: &str, seq| SpaceUpdate {
+        feed: Some(FeedStep { source: source.into(), seq }),
+        members: vec![m(cy, MemberState::Active)],
+        ..SpaceUpdate::default()
+    };
+    store.update_space(t, family, step("idp", 1)).await.unwrap();
+    for (seq, expected) in [(1, 2), (3, 2)] {
+        let e = store.update_space(t, family, step("idp", seq)).await.unwrap_err();
+        assert!(matches!(e, StoreError::FeedOrder { expected: x } if x == expected), "{e:?}");
+    }
+    store.update_space(t, family, step("idp", 2)).await.unwrap();
+    store.update_space(t, family, step("other", 1)).await.unwrap();
+    // A role change keeps it, a new state ends it, and `None` takes it off.
+    let keep =
+        SpaceUpdate { members: vec![Member { role: 3, ..m(cy, MemberState::Active) }], ..SpaceUpdate::default() };
+    store.update_space(t, family, keep).await.unwrap();
+    assert_eq!(mine(store.expired_members(at, 10).await.unwrap()).len(), 1);
+    let gone = SpaceUpdate { members: vec![m(cy, MemberState::Removed)], ..SpaceUpdate::default() };
+    store.update_space(t, family, gone).await.unwrap();
+    let back = SpaceUpdate { members: vec![m(cy, MemberState::Active)], ..SpaceUpdate::default() };
+    store.update_space(t, family, back).await.unwrap();
+    let off = SpaceUpdate { expiries: vec![(ana, None)], ..SpaceUpdate::default() };
+    store.update_space(t, family, off).await.unwrap();
+    assert_eq!(store.member_expiries(t, family).await.unwrap(), []);
+    assert_eq!(mine(store.expired_members(at + 10, 10).await.unwrap()), []);
+
+    // Asking to join gives nothing; a ban in the bike keeps Ben out of it, though he is in the family.
+    let ask = SpaceUpdate { members: vec![m(ben, MemberState::Requested)], ..SpaceUpdate::default() };
+    store.update_space(t, bike, ask).await.unwrap();
+    assert_eq!(store.membership(t, bike, ben).await.unwrap(), Some(m(ben, MemberState::Active)), "the family's");
+    let ban = SpaceUpdate { members: vec![m(ben, MemberState::Banned)], ..SpaceUpdate::default() };
+    store.update_space(t, bike, ban).await.unwrap();
+    assert_eq!(store.membership(t, bike, ben).await.unwrap(), Some(m(ben, MemberState::Banned)));
+    assert!(store.members(t, bike).await.unwrap().contains(&m(ben, MemberState::Banned)));
+    let bens: Vec<SpaceId> = store.account_spaces(t, ben).await.unwrap().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(bens, [family]);
+    assert!(store.account_space_infos(t, ben).await.unwrap().iter().all(|(i, _)| i.id == family));
 }
 
 /// The same space id in two tenants is two spaces.
