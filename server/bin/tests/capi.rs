@@ -638,6 +638,16 @@ fn the_c_abi_gets_an_account_back_from_two_recovery_contacts() {
         });
         card
     };
+    // A contact must be an account the server knows: its identity is pinned when its first device registers, which
+    // the engine does in the background after it starts. Its card is on the device before that.
+    for who in ["erin", "finn"] {
+        eventually("the contact's device registered", || {
+            let (status, body) = rt.block_on(http(&addr, "GET", "/v1/devices", &token(who), ""));
+            status == 200
+                && serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["devices"].as_array().is_some_and(|d| !d.is_empty()))
+        });
+    }
     let cards = vec![own_card(&erin), own_card(&finn)];
     let _: pb::SaveRecoveryContactsReply =
         owner.ok(Method::SaveRecoveryContacts, &pb::SaveRecoveryContactsRequest { cards: cards.clone(), threshold: 2 });
