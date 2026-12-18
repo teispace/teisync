@@ -111,7 +111,10 @@ impl<S: SyncStore> Server<S> {
         Ok(self.store.kv_expire(tenant, space.id, now_ms, max).await?)
     }
 
-    /// The next pages of `space`'s bootstrap snapshot from `after` (design §6.5).
+    /// The next pages of `space`'s bootstrap snapshot from `after` (design §6.5). A device also asks for one from
+    /// the start, at its applied seq, when a schema update lifted a visibility restriction (design §6.3.2): the log
+    /// it read left that collection's records out. Its log is there, so the snapshot needs only the records: under a
+    /// schema with key-value or series collections too, whose entries and chunks the device already has from the log.
     pub async fn pull_snapshot(
         &self,
         session: &Session,
@@ -125,6 +128,8 @@ impl<S: SyncStore> Server<S> {
 
     /// The snapshot's page from `pos`: one per request, so the device's pace is the flow control and nothing is
     /// held for it. Empty collections are skipped. `upto` is `None` when it begins: the first page's head becomes it.
+    /// A device behind the floor gets one only where [`Server::keeps_records`]; a readable or server space under any
+    /// schema has one of its records, which is what a device that read the log asks for.
     pub(crate) async fn snapshot(
         &self,
         tenant: TenantId,
@@ -132,12 +137,13 @@ impl<S: SyncStore> Server<S> {
         upto: Option<Seq>,
         mut pos: SnapshotPos,
     ) -> Result<Vec<Incoming>, CoreError> {
-        let Some(schema) = self.schema.as_ref().filter(|_| self.keeps_records(space)) else {
+        let Some(schema) = self.schema.as_ref().filter(|_| space.mode != SpaceMode::Private) else {
             return Err(CoreError::Refused(ErrorKind::Unsupported, "this space has no server snapshot".into()));
         };
-        // Restricted collections (design §6.3.2) reach devices through their visibility buckets only.
+        // Restricted collections (design §6.3.2) reach devices through their visibility buckets only; key-value
+        // entries and series chunks only through the log.
         let mut colls: Vec<CollectionId> =
-            schema.collections.values().filter(|c| !c.restricted()).map(|c| c.id).collect();
+            schema.collections.values().filter(|c| !c.restricted() && !c.log_only()).map(|c| c.id).collect();
         colls.sort_unstable();
         let start = pos;
         let mut upto = upto;
