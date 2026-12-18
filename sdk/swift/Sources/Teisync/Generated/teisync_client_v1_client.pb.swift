@@ -415,6 +415,13 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
 
   /// ScheduledRequest -> ScheduledReply. The account's armed scheduled notifications. Needs the network.
   case scheduled // = 263
+
+  /// LeftSpacesRequest -> LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+  /// Local.
+  case leftSpaces // = 280
+
+  /// DismissLeftSpacesRequest -> DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+  case dismissLeftSpaces // = 281
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -542,6 +549,8 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     case 261: self = .extendScheduled
     case 262: self = .cancelScheduled
     case 263: self = .scheduled
+    case 280: self = .leftSpaces
+    case 281: self = .dismissLeftSpaces
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -667,6 +676,8 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     case .extendScheduled: return 261
     case .cancelScheduled: return 262
     case .scheduled: return 263
+    case .leftSpaces: return 280
+    case .dismissLeftSpaces: return 281
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -792,6 +803,8 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     .extendScheduled,
     .cancelScheduled,
     .scheduled,
+    .leftSpaces,
+    .dismissLeftSpaces,
   ]
 
 }
@@ -2355,6 +2368,11 @@ public nonisolated struct Teisync_Client_V1_ChangesItem: Sendable {
   /// The reader fell behind and changes were dropped: re-run every query.
   public var lagged: Bool = false
 
+  /// Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+  /// device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+  /// for an app that wasn't listening or fell behind.
+  public var leftSpaces: [Data] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2937,7 +2955,7 @@ public nonisolated struct Teisync_Client_V1_AddMemberReply: Sendable {
 }
 
 /// Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
-/// account keeps what it could already read, and can't read anything new.
+/// account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
 public nonisolated struct Teisync_Client_V1_RemoveMemberRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -4692,8 +4710,8 @@ public nonisolated struct Teisync_Client_V1_DeclineReply: Sendable {
   public init() {}
 }
 
-/// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
-/// member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+/// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+/// (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
 /// admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
 /// (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
 public nonisolated struct Teisync_Client_V1_LeaveRequest: Sendable {
@@ -5146,6 +5164,82 @@ public nonisolated struct Teisync_Client_V1_CouldntSync: Sendable {
   public init() {}
 
   fileprivate var _change: Teisync_Client_V1_LocalChange? = nil
+}
+
+/// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or the
+/// space was deleted), oldest first, so the app can tell the person. Each stays listed until
+/// METHOD_DISMISS_LEFT_SPACES, or until the account is back in the space, which then syncs from the start. A space
+/// that is only read-only, frozen or archived is still the account's and keeps its data.
+public nonisolated struct Teisync_Client_V1_LeftSpacesRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// The spaces dropped.
+public nonisolated struct Teisync_Client_V1_LeftSpacesReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Oldest first.
+  public var spaces: [Teisync_Client_V1_LeftSpace] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// A space this device dropped because the account lost access to it.
+public nonisolated struct Teisync_Client_V1_LeftSpace: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The space (16 bytes).
+  public var space: Data = Data()
+
+  /// Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
+  public var kind: String = String()
+
+  /// When this device dropped it (Unix ms).
+  public var leftMs: UInt64 = 0
+
+  /// How many changes made on this device and not yet synced went to METHOD_COULDNT_SYNC (code `forbidden`).
+  public var couldntSync: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Takes spaces off METHOD_LEFT_SPACES once the app has told the person. Spaces not listed are skipped.
+public nonisolated struct Teisync_Client_V1_DismissLeftSpacesRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The spaces (16 bytes each).
+  public var spaces: [Data] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// The spaces are off the list.
+public nonisolated struct Teisync_Client_V1_DismissLeftSpacesReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// Changes from the server this device couldn't open (a missing key, a bad signature).
@@ -6621,7 +6715,7 @@ public nonisolated struct Teisync_Client_V1_ScheduledNotify: Sendable {
 fileprivate nonisolated let _protobuf_package = "teisync.client.v1"
 
 nonisolated extension Teisync_Client_V1_Method: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0METHOD_UNSPECIFIED\0\u{1}METHOD_OPEN\0\u{1}METHOD_START\0\u{1}METHOD_STOP\0\u{1}METHOD_SET_TOKEN\0\u{1}METHOD_WRITE\0\u{1}METHOD_GET\0\u{1}METHOD_LIST\0\u{1}METHOD_KV_GET\0\u{1}METHOD_QUERY\0\u{1}METHOD_STATUS\0\u{1}METHOD_CHANGES\0\u{1}METHOD_CLOSE\0\u{1}METHOD_SUBSCRIBE\0\u{1}METHOD_REFRESH\0\u{1}METHOD_UNSUBSCRIBE\0\u{1}METHOD_WINDOW\0\u{1}METHOD_ATTACH\0\u{1}METHOD_FETCH\0\u{1}METHOD_UPLOAD_STATE\0\u{1}METHOD_ACCOUNT_CARD\0\u{1}METHOD_MEMBERS\0\u{1}METHOD_HAS_KEY\0\u{1}METHOD_CREATE_PRIVATE_SPACE\0\u{1}METHOD_START_PRIVATE_SPACE\0\u{1}METHOD_ADD_MEMBER\0\u{1}METHOD_REMOVE_MEMBER\0\u{1}METHOD_DERIVE_ID\0\u{1}METHOD_KV_ENTRIES\0\u{1}METHOD_SEND\0\u{1}METHOD_EPHEMERAL\0\u{1}METHOD_PRESENCE\0\u{1}METHOD_SPACES\0\u{1}METHOD_ACCOUNT\0\u{1}METHOD_NEW_RECOVERY_CODE\0\u{1}METHOD_PARSE_RECOVERY_CODE\0\u{1}METHOD_SAVE_RECOVERY\0\u{1}METHOD_RECOVER\0\u{1}METHOD_INVITE\0\u{1}METHOD_INVITATIONS\0\u{1}METHOD_ACCEPT\0\u{1}METHOD_DECLINE\0\u{1}METHOD_COULDNT_SYNC\0\u{1}METHOD_QUARANTINED\0\u{1}METHOD_PENDING\0\u{1}METHOD_ATTACH_PATH\0\u{1}METHOD_FETCH_TO_PATH\0\u{1}METHOD_LINK_REQUEST\0\u{1}METHOD_LINK_CODE\0\u{1}METHOD_LINK_FINISH\0\u{1}METHOD_LINK_CANCEL\0\u{1}METHOD_LINK_REQUESTS\0\u{1}METHOD_LINK_BEGIN\0\u{1}METHOD_LINK_APPROVE\0\u{1}METHOD_LINK_DENY\0\u{1}METHOD_DEVICES\0\u{1}METHOD_REVOKE_DEVICE\0\u{1}METHOD_RELEASE_FILE\0\u{1}METHOD_FILE_USAGE\0\u{1}METHOD_SET_TRANSFER_CONDITIONS\0\u{1}METHOD_SET_TRANSFER_POLICY\0\u{1}METHOD_APPEND_SERIES\0\u{1}METHOD_READ_SERIES\0\u{1}METHOD_DELETE_SERIES\0\u{1}METHOD_SEAL_FOR_SPACE\0\u{1}METHOD_OPEN_SEALED\0\u{1}METHOD_LEAVE\0\u{1}METHOD_SET_ROLE\0\u{1}METHOD_DELETE_PRIVATE_SPACE\0\u{1}METHOD_CREATE_INVITE\0\u{1}METHOD_INVITES\0\u{1}METHOD_REVOKE_INVITE\0\u{1}METHOD_REDEEM_INVITE\0\u{1}METHOD_ACCOUNT_HAS_KEYS\0\u{1}METHOD_FRANKING\0\u{1}METHOD_FRANKING_OPENING_KEY\0\u{1}METHOD_FRANKING_COMMITMENT\0\u{1}METHOD_SAVE_PASSKEY_WRAP\0\u{1}METHOD_PASSKEY_WRAPS\0\u{1}METHOD_DELETE_PASSKEY_WRAP\0\u{1}METHOD_RECOVER_WITH_PASSKEY\0\u{1}METHOD_PASSKEY_PRF_INPUT\0\u{1}METHOD_PASSKEY_REF\0\u{1}METHOD_ROTATE_ACCOUNT\0\u{1}METHOD_ADOPT_ACCOUNT_CHANGE\0\u{1}METHOD_IDENTITY_CHANGES\0\u{1}METHOD_RESET_ACCOUNT\0\u{1}METHOD_SAVE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_CONTACTS\0\u{1}METHOD_DELETE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_ASKS\0\u{1}METHOD_RECOVERY_ASK_BEGIN\0\u{1}METHOD_RECOVERY_ASK_APPROVE\0\u{1}METHOD_RECOVERY_ASK_DENY\0\u{1}METHOD_CONTACT_RECOVERY_START\0\u{1}METHOD_CONTACT_RECOVERY_ASK\0\u{1}METHOD_CONTACT_RECOVERY_CODE\0\u{1}METHOD_CONTACT_RECOVERY_COLLECT\0\u{1}METHOD_CONTACT_RECOVERY_FINISH\0\u{1}METHOD_CONTACT_RECOVERY_CANCEL\0\u{2}=METHOD_OPEN_PRIVATE_SPACE\0\u{1}METHOD_PRIVATE_STATE\0\u{2}\u{1d}METHOD_EXPORT_SPACE\0\u{1}METHOD_IMPORT_SPACE\0\u{2}\u{9}METHOD_CREATE_SHARE\0\u{1}METHOD_SHARES\0\u{1}METHOD_REVOKE_SHARE\0\u{1}METHOD_READ_SHARE\0\u{2}\u{11}METHOD_SEND_EPHEMERAL_HTTP\0\u{1}METHOD_WATCH\0\u{1}METHOD_UNWATCH\0\u{1}METHOD_WATCHERS\0\u{2}\u{7}METHOD_ATTACH_SPACE\0\u{1}METHOD_DETACH_SPACE\0\u{1}METHOD_ASK_TO_JOIN\0\u{2}\u{1c}METHOD_SCHEDULE_NOTIFY\0\u{1}METHOD_EXTEND_SCHEDULED\0\u{1}METHOD_CANCEL_SCHEDULED\0\u{1}METHOD_SCHEDULED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0METHOD_UNSPECIFIED\0\u{1}METHOD_OPEN\0\u{1}METHOD_START\0\u{1}METHOD_STOP\0\u{1}METHOD_SET_TOKEN\0\u{1}METHOD_WRITE\0\u{1}METHOD_GET\0\u{1}METHOD_LIST\0\u{1}METHOD_KV_GET\0\u{1}METHOD_QUERY\0\u{1}METHOD_STATUS\0\u{1}METHOD_CHANGES\0\u{1}METHOD_CLOSE\0\u{1}METHOD_SUBSCRIBE\0\u{1}METHOD_REFRESH\0\u{1}METHOD_UNSUBSCRIBE\0\u{1}METHOD_WINDOW\0\u{1}METHOD_ATTACH\0\u{1}METHOD_FETCH\0\u{1}METHOD_UPLOAD_STATE\0\u{1}METHOD_ACCOUNT_CARD\0\u{1}METHOD_MEMBERS\0\u{1}METHOD_HAS_KEY\0\u{1}METHOD_CREATE_PRIVATE_SPACE\0\u{1}METHOD_START_PRIVATE_SPACE\0\u{1}METHOD_ADD_MEMBER\0\u{1}METHOD_REMOVE_MEMBER\0\u{1}METHOD_DERIVE_ID\0\u{1}METHOD_KV_ENTRIES\0\u{1}METHOD_SEND\0\u{1}METHOD_EPHEMERAL\0\u{1}METHOD_PRESENCE\0\u{1}METHOD_SPACES\0\u{1}METHOD_ACCOUNT\0\u{1}METHOD_NEW_RECOVERY_CODE\0\u{1}METHOD_PARSE_RECOVERY_CODE\0\u{1}METHOD_SAVE_RECOVERY\0\u{1}METHOD_RECOVER\0\u{1}METHOD_INVITE\0\u{1}METHOD_INVITATIONS\0\u{1}METHOD_ACCEPT\0\u{1}METHOD_DECLINE\0\u{1}METHOD_COULDNT_SYNC\0\u{1}METHOD_QUARANTINED\0\u{1}METHOD_PENDING\0\u{1}METHOD_ATTACH_PATH\0\u{1}METHOD_FETCH_TO_PATH\0\u{1}METHOD_LINK_REQUEST\0\u{1}METHOD_LINK_CODE\0\u{1}METHOD_LINK_FINISH\0\u{1}METHOD_LINK_CANCEL\0\u{1}METHOD_LINK_REQUESTS\0\u{1}METHOD_LINK_BEGIN\0\u{1}METHOD_LINK_APPROVE\0\u{1}METHOD_LINK_DENY\0\u{1}METHOD_DEVICES\0\u{1}METHOD_REVOKE_DEVICE\0\u{1}METHOD_RELEASE_FILE\0\u{1}METHOD_FILE_USAGE\0\u{1}METHOD_SET_TRANSFER_CONDITIONS\0\u{1}METHOD_SET_TRANSFER_POLICY\0\u{1}METHOD_APPEND_SERIES\0\u{1}METHOD_READ_SERIES\0\u{1}METHOD_DELETE_SERIES\0\u{1}METHOD_SEAL_FOR_SPACE\0\u{1}METHOD_OPEN_SEALED\0\u{1}METHOD_LEAVE\0\u{1}METHOD_SET_ROLE\0\u{1}METHOD_DELETE_PRIVATE_SPACE\0\u{1}METHOD_CREATE_INVITE\0\u{1}METHOD_INVITES\0\u{1}METHOD_REVOKE_INVITE\0\u{1}METHOD_REDEEM_INVITE\0\u{1}METHOD_ACCOUNT_HAS_KEYS\0\u{1}METHOD_FRANKING\0\u{1}METHOD_FRANKING_OPENING_KEY\0\u{1}METHOD_FRANKING_COMMITMENT\0\u{1}METHOD_SAVE_PASSKEY_WRAP\0\u{1}METHOD_PASSKEY_WRAPS\0\u{1}METHOD_DELETE_PASSKEY_WRAP\0\u{1}METHOD_RECOVER_WITH_PASSKEY\0\u{1}METHOD_PASSKEY_PRF_INPUT\0\u{1}METHOD_PASSKEY_REF\0\u{1}METHOD_ROTATE_ACCOUNT\0\u{1}METHOD_ADOPT_ACCOUNT_CHANGE\0\u{1}METHOD_IDENTITY_CHANGES\0\u{1}METHOD_RESET_ACCOUNT\0\u{1}METHOD_SAVE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_CONTACTS\0\u{1}METHOD_DELETE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_ASKS\0\u{1}METHOD_RECOVERY_ASK_BEGIN\0\u{1}METHOD_RECOVERY_ASK_APPROVE\0\u{1}METHOD_RECOVERY_ASK_DENY\0\u{1}METHOD_CONTACT_RECOVERY_START\0\u{1}METHOD_CONTACT_RECOVERY_ASK\0\u{1}METHOD_CONTACT_RECOVERY_CODE\0\u{1}METHOD_CONTACT_RECOVERY_COLLECT\0\u{1}METHOD_CONTACT_RECOVERY_FINISH\0\u{1}METHOD_CONTACT_RECOVERY_CANCEL\0\u{2}=METHOD_OPEN_PRIVATE_SPACE\0\u{1}METHOD_PRIVATE_STATE\0\u{2}\u{1d}METHOD_EXPORT_SPACE\0\u{1}METHOD_IMPORT_SPACE\0\u{2}\u{9}METHOD_CREATE_SHARE\0\u{1}METHOD_SHARES\0\u{1}METHOD_REVOKE_SHARE\0\u{1}METHOD_READ_SHARE\0\u{2}\u{11}METHOD_SEND_EPHEMERAL_HTTP\0\u{1}METHOD_WATCH\0\u{1}METHOD_UNWATCH\0\u{1}METHOD_WATCHERS\0\u{2}\u{7}METHOD_ATTACH_SPACE\0\u{1}METHOD_DETACH_SPACE\0\u{1}METHOD_ASK_TO_JOIN\0\u{2}\u{1c}METHOD_SCHEDULE_NOTIFY\0\u{1}METHOD_EXTEND_SCHEDULED\0\u{1}METHOD_CANCEL_SCHEDULED\0\u{1}METHOD_SCHEDULED\0\u{2}\u{11}METHOD_LEFT_SPACES\0\u{1}METHOD_DISMISS_LEFT_SPACES\0")
 }
 
 nonisolated extension Teisync_Client_V1_ErrorCode: SwiftProtobuf._ProtoNameProviding {
@@ -8228,7 +8322,7 @@ nonisolated extension Teisync_Client_V1_ChangesRequest: SwiftProtobuf.Message, S
 
 nonisolated extension Teisync_Client_V1_ChangesItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ChangesItem"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}records\0\u{1}kv\0\u{1}lagged\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}records\0\u{1}kv\0\u{1}lagged\0\u{3}left_spaces\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -8239,6 +8333,7 @@ nonisolated extension Teisync_Client_V1_ChangesItem: SwiftProtobuf.Message, Swif
       case 1: try { try decoder.decodeRepeatedMessageField(value: &self.records) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.kv) }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self.lagged) }()
+      case 4: try { try decoder.decodeRepeatedBytesField(value: &self.leftSpaces) }()
       default: break
       }
     }
@@ -8254,6 +8349,9 @@ nonisolated extension Teisync_Client_V1_ChangesItem: SwiftProtobuf.Message, Swif
     if self.lagged != false {
       try visitor.visitSingularBoolField(value: self.lagged, fieldNumber: 3)
     }
+    if !self.leftSpaces.isEmpty {
+      try visitor.visitRepeatedBytesField(value: self.leftSpaces, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -8261,6 +8359,7 @@ nonisolated extension Teisync_Client_V1_ChangesItem: SwiftProtobuf.Message, Swif
     if lhs.records != rhs.records {return false}
     if lhs.kv != rhs.kv {return false}
     if lhs.lagged != rhs.lagged {return false}
+    if lhs.leftSpaces != rhs.leftSpaces {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -13462,6 +13561,149 @@ nonisolated extension Teisync_Client_V1_CouldntSync: SwiftProtobuf.Message, Swif
     if lhs._change != rhs._change {return false}
     if lhs.code != rhs.code {return false}
     if lhs.message != rhs.message {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_LeftSpacesRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LeftSpacesRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_LeftSpacesRequest, rhs: Teisync_Client_V1_LeftSpacesRequest) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_LeftSpacesReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LeftSpacesReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}spaces\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.spaces) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.spaces.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.spaces, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_LeftSpacesReply, rhs: Teisync_Client_V1_LeftSpacesReply) -> Bool {
+    if lhs.spaces != rhs.spaces {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_LeftSpace: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LeftSpace"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}kind\0\u{3}left_ms\0\u{3}couldnt_sync\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.space) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.leftMs) }()
+      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.couldntSync) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.space.isEmpty {
+      try visitor.visitSingularBytesField(value: self.space, fieldNumber: 1)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 2)
+    }
+    if self.leftMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.leftMs, fieldNumber: 3)
+    }
+    if self.couldntSync != 0 {
+      try visitor.visitSingularUInt32Field(value: self.couldntSync, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_LeftSpace, rhs: Teisync_Client_V1_LeftSpace) -> Bool {
+    if lhs.space != rhs.space {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.leftMs != rhs.leftMs {return false}
+    if lhs.couldntSync != rhs.couldntSync {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_DismissLeftSpacesRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DismissLeftSpacesRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}spaces\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedBytesField(value: &self.spaces) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.spaces.isEmpty {
+      try visitor.visitRepeatedBytesField(value: self.spaces, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_DismissLeftSpacesRequest, rhs: Teisync_Client_V1_DismissLeftSpacesRequest) -> Bool {
+    if lhs.spaces != rhs.spaces {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_DismissLeftSpacesReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DismissLeftSpacesReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_DismissLeftSpacesReply, rhs: Teisync_Client_V1_DismissLeftSpacesReply) -> Bool {
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

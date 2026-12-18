@@ -987,6 +987,23 @@ public enum Method
    * <code>METHOD_SCHEDULED = 263;</code>
    */
   METHOD_SCHEDULED(263),
+  /**
+   * <pre>
+   * LeftSpacesRequest -&gt; LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LEFT_SPACES = 280;</code>
+   */
+  METHOD_LEFT_SPACES(280),
+  /**
+   * <pre>
+   * DismissLeftSpacesRequest -&gt; DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
+   */
+  METHOD_DISMISS_LEFT_SPACES(281),
   UNRECOGNIZED(-1),
   ;
 
@@ -1961,6 +1978,23 @@ public enum Method
    * <code>METHOD_SCHEDULED = 263;</code>
    */
   public static final int METHOD_SCHEDULED_VALUE = 263;
+  /**
+   * <pre>
+   * LeftSpacesRequest -&gt; LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LEFT_SPACES = 280;</code>
+   */
+  public static final int METHOD_LEFT_SPACES_VALUE = 280;
+  /**
+   * <pre>
+   * DismissLeftSpacesRequest -&gt; DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
+   */
+  public static final int METHOD_DISMISS_LEFT_SPACES_VALUE = 281;
 
 
   @java.lang.Override
@@ -2102,6 +2136,8 @@ public enum Method
       case 261: return METHOD_EXTEND_SCHEDULED;
       case 262: return METHOD_CANCEL_SCHEDULED;
       case 263: return METHOD_SCHEDULED;
+      case 280: return METHOD_LEFT_SPACES;
+      case 281: return METHOD_DISMISS_LEFT_SPACES;
       default: return null;
     }
   }

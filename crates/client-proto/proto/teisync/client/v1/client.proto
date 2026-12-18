@@ -274,6 +274,11 @@ enum Method {
   METHOD_CANCEL_SCHEDULED = 262;
   // ScheduledRequest -> ScheduledReply. The account's armed scheduled notifications. Needs the network.
   METHOD_SCHEDULED = 263;
+  // LeftSpacesRequest -> LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+  // Local.
+  METHOD_LEFT_SPACES = 280;
+  // DismissLeftSpacesRequest -> DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+  METHOD_DISMISS_LEFT_SPACES = 281;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -669,6 +674,10 @@ message ChangesItem {
   repeated Touched kv = 2;
   // The reader fell behind and changes were dropped: re-run every query.
   bool lagged = 3;
+  // Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+  // device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+  // for an app that wasn't listening or fell behind.
+  repeated bytes left_spaces = 4;
 }
 
 // A collection of a space that changed.
@@ -927,7 +936,7 @@ message AddMemberRequest {
 message AddMemberReply {}
 
 // Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
-// account keeps what it could already read, and can't read anything new.
+// account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
 message RemoveMemberRequest {
   // The space (16 bytes).
   bytes space = 1;
@@ -1659,8 +1668,8 @@ message DeclineRequest {
 // The invitation was declined.
 message DeclineReply {}
 
-// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
-// member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+// (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
 // admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
 // (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
 message LeaveRequest {
@@ -1852,6 +1861,39 @@ message CouldntSync {
   // The server's reason.
   string message = 3;
 }
+
+// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or the
+// space was deleted), oldest first, so the app can tell the person. Each stays listed until
+// METHOD_DISMISS_LEFT_SPACES, or until the account is back in the space, which then syncs from the start. A space
+// that is only read-only, frozen or archived is still the account's and keeps its data.
+message LeftSpacesRequest {}
+
+// The spaces dropped.
+message LeftSpacesReply {
+  // Oldest first.
+  repeated LeftSpace spaces = 1;
+}
+
+// A space this device dropped because the account lost access to it.
+message LeftSpace {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
+  string kind = 2;
+  // When this device dropped it (Unix ms).
+  uint64 left_ms = 3;
+  // How many changes made on this device and not yet synced went to METHOD_COULDNT_SYNC (code `forbidden`).
+  uint32 couldnt_sync = 4;
+}
+
+// Takes spaces off METHOD_LEFT_SPACES once the app has told the person. Spaces not listed are skipped.
+message DismissLeftSpacesRequest {
+  // The spaces (16 bytes each).
+  repeated bytes spaces = 1;
+}
+
+// The spaces are off the list.
+message DismissLeftSpacesReply {}
 
 // Changes from the server this device couldn't open (a missing key, a bad signature).
 message QuarantinedRequest {}

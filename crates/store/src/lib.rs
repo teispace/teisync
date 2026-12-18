@@ -20,6 +20,7 @@ mod franking;
 mod grants;
 mod import;
 mod keys;
+mod left;
 mod local;
 mod pending;
 mod read;
@@ -39,6 +40,7 @@ pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name
 pub use franking::Franked;
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
 pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};
+pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;

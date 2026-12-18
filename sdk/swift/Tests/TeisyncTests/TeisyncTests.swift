@@ -580,6 +580,15 @@ final class TeisyncTests: XCTestCase {
         XCTAssertTrue(refused.isEmpty)
         let held = try await client.quarantined()
         XCTAssertTrue(held.isEmpty)
+        let left = try await client.leftSpaces()
+        XCTAssertTrue(left.isEmpty, "no handshake yet: nothing dropped")
+        try await client.dismissLeftSpaces([space])
+        do {
+            try await client.dismissLeftSpaces([Data([1, 2, 3])])
+            XCTFail("a space id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
 
         let file = dir.appendingPathComponent("clip.bin")
         let clip = Data((0..<120_000).map { UInt8($0 % 249) })

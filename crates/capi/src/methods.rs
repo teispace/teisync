@@ -1045,6 +1045,17 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 .collect();
             pb::CouldntSyncReply { changes }.encode_to_vec()
         }
+        Ok(Method::LeftSpaces) => {
+            decode::<pb::LeftSpacesRequest>(req)?;
+            let left = client.left_spaces().map_err(sdk)?;
+            pb::LeftSpacesReply { spaces: left.into_iter().map(convert::left_space).collect() }.encode_to_vec()
+        }
+        Ok(Method::DismissLeftSpaces) => {
+            let r: pb::DismissLeftSpacesRequest = decode(req)?;
+            let spaces = r.spaces.iter().map(|s| convert::space(s)).collect::<Result<Vec<_>, _>>()?;
+            client.dismiss_left_spaces(&spaces).map_err(sdk)?;
+            pb::DismissLeftSpacesReply {}.encode_to_vec()
+        }
         Ok(Method::Quarantined) => {
             decode::<pb::QuarantinedRequest>(req)?;
             let held = client.read(Store::quarantined).map_err(sdk)?;
