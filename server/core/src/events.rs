@@ -649,6 +649,28 @@ impl Events {
         self.emit(&d, None, now_ms)
     }
 
+    /// The event for a space that moved to another `parent`, or out of one (then it has none) (`space.parent`). Its
+    /// members change with it, without an event each.
+    pub fn space_parent(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        parent: Option<SpaceId>,
+        actor: Actor,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let r = SpaceRef::from(space);
+        let mut extra = Map::new();
+        if let Some(p) = parent {
+            extra.insert("parent".into(), p.to_string().into());
+        }
+        if let Some(by) = actor.account {
+            extra.insert("by".into(), by.to_string().into());
+        }
+        let d = Draft { kind: "space.parent", tenant, space: Some(&r), actor, collection: None, extra, values: None };
+        self.emit(&d, None, now_ms)
+    }
+
     /// The event for a deleted space: `cause` says how (`admin`: the admin API; `member`: an admin of a private
     /// space, on its signed word; `account.erased`: the erasure of the only account in it), and `by` names the
     /// account for the last two.
