@@ -321,6 +321,62 @@ fn sealed_series_changes_show_their_index_and_must_not_lie() {
 }
 
 #[test]
+fn sealed_latest_kv_changes_show_a_blinded_key_and_must_not_lie() {
+    use prost::Message as _;
+    use teisync_crypto::sealed::{SealInput, SealedChange};
+    use teisync_foundation::Value;
+
+    let schema = Schema::from_toml(
+        "version = 1\n[collections.position]\nid = 5\nkind = \"kv\"\nlog = \"latest\"\n\
+         [collections.prefs]\nid = 6\nkind = \"kv\"\n",
+    )
+    .unwrap();
+    let space = SpaceId::new_v7(1);
+    let put = |coll: u32, key: &[u8]| Op::KvPut {
+        coll: CollectionId(coll),
+        key: key.to_vec(),
+        value: Value::from("27.7,85.3"),
+        expires_at: None,
+    };
+    let mut cs = change(space);
+    cs.ops = vec![put(5, b"ana")];
+    let keys = keyring(space, cs.device_id);
+    let epoch = keys.current(space).unwrap();
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    // The server sees the collection and the key blinded for the epoch, not the key or the value.
+    assert_eq!(sealed.kv_index().unwrap(), Some((CollectionId(5), epoch.blind_kv(5, b"ana"))));
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
+    // A kv collection that keeps its history says nothing; neither does a plain change (its ops do).
+    let mut prefs = change(space);
+    prefs.ops = vec![put(6, b"ana")];
+    assert_eq!(seal(prefs, &keys, &schema).unwrap().kv_index().unwrap(), None);
+    assert_eq!(Envelope::Plain(cs.clone()).kv_index().unwrap(), None);
+
+    // A writer whose header names another key than its body writes is caught by every member that opens it.
+    let forge = |ext: Vec<u8>| {
+        let input = SealInput {
+            change_id: cs.change_id,
+            device: cs.device_id,
+            device_seq: cs.device_seq.0,
+            hlc: cs.hlc,
+            collection: "position",
+            prev_hash: [0; 32],
+            exposed: std::collections::BTreeMap::new(),
+            ext: std::collections::BTreeMap::from([(teisync_proto::EXT_KV, ext)]),
+            body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
+        };
+        Envelope::Sealed(SealedChange::seal(&epoch, &keys.device_keys().unwrap(), &input).unwrap())
+    };
+    let other_key = forge(teisync_proto::kv_ext(CollectionId(5), epoch.blind_kv(5, b"bo")));
+    assert!(matches!(open(space, &other_key, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    let other_coll = forge(teisync_proto::kv_ext(CollectionId(6), epoch.blind_kv(6, b"ana")));
+    assert!(matches!(open(space, &other_coll, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    // An index that doesn't read is an error for the server as well.
+    let garbled = forge(vec![0xff]);
+    assert!(garbled.kv_index().is_err());
+}
+
+#[test]
 fn franked_changes_show_their_commitment_carry_the_tag_and_must_not_lie() {
     use prost::Message as _;
     use teisync_crypto::franking::Franking;
