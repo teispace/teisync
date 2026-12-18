@@ -147,6 +147,11 @@ fn record_keys_from_pb(
     keys.iter().map(|k| Ok((CollectionId(k.coll), RecordId::from_bytes(id16(&k.id, what)?)))).collect()
 }
 
+/// Change sets with their seqs, as `Changes` and snapshot pages carry them.
+fn sequenced(changes: Vec<pb::SequencedChange>) -> Result<Vec<(Seq, Envelope)>, ProtoError> {
+    changes.into_iter().map(|s| Ok((Seq(s.seq), unenvelope(s.change)?))).collect()
+}
+
 fn plain_records(records: Vec<pb::SnapshotRecord>) -> Result<Vec<Record>, ProtoError> {
     records
         .into_iter()
@@ -482,11 +487,7 @@ impl ClientCodec {
             Body::Changes(c) => Incoming::Changes {
                 space: space_of(c.scope.as_ref())?,
                 after: Seq(c.from_seq.saturating_sub(1)),
-                changes: c
-                    .changes
-                    .into_iter()
-                    .map(|s| Ok((Seq(s.seq), unenvelope(s.change)?)))
-                    .collect::<Result<_, ProtoError>>()?,
+                changes: sequenced(c.changes)?,
             },
             Body::Poke(p) if is_keys(p.scope.as_ref()) => {
                 Incoming::KeyPoke { space: space_of(p.scope.as_ref())?, seq: Seq(p.seq) }
@@ -541,6 +542,7 @@ impl ClientCodec {
                 after: snapshot_pos(&p.page_token, "snapshot_page.page_token")?,
                 next: snapshot_pos(&p.next_page_token, "snapshot_page.next_page_token")?,
                 records: plain_records(p.records)?,
+                kv: sequenced(p.kv_changes)?,
                 more: p.has_more,
             },
             Body::SnapshotPage(p) if p.subscription_id != 0 => {
@@ -756,10 +758,16 @@ impl ServerCodec {
                     ..snapshot_page(bucket_scope(space, bucket), upto.seq, after.encode(), upto.encode(), records, more)
                 })
             }
-            Incoming::Snapshot { space, upto, after, next, records, more } => Body::SnapshotPage(pb::SnapshotPage {
-                reset: after.is_start(),
-                ..snapshot_page(scope(space), upto, after.encode(), next.encode(), records, more)
-            }),
+            Incoming::Snapshot { space, upto, after, next, records, kv, more } => {
+                Body::SnapshotPage(pb::SnapshotPage {
+                    reset: after.is_start(),
+                    kv_changes: kv
+                        .into_iter()
+                        .map(|(s, e)| Ok(pb::SequencedChange { seq: s.0, change: Some(e.try_into()?) }))
+                        .collect::<Result<_, ProtoError>>()?,
+                    ..snapshot_page(scope(space), upto, after.encode(), next.encode(), records, more)
+                })
+            }
             Incoming::StreamStatus { id, buckets, since } => Body::StreamStatus(pb::StreamStatus {
                 subscription_id: id,
                 scopes: buckets.into_iter().map(|(s, b)| bucket_scope(s, b)).collect(),
