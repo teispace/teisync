@@ -277,13 +277,13 @@ member's position on a family map. A write to one carries one key of it and noth
 key, no other ops), and devices and the server refuse one that doesn't (`invalid`), so the server can drop a change
 once a newer one for its key arrives and a device opening the space reads one change per key instead of every put.
 `ttl_ms` (at most ten years) bounds an entry's life: devices hide it `ttl_ms` after its write's stamp, or at its own
-`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. In
-readable and server spaces the server keeps one change per key (§6.5, §8.2): the one with the highest stamp, as
+`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. The
+server keeps one change per key (§6.5, §8.2): the one with the highest stamp, as
 devices merge, so a late write from a device that was offline is dropped at once rather than replacing a newer
 value, and the retention pass drops a key's change once `ttl_ms` has passed since its stamp. A per-put `expires_at`
 only shortens what devices show: a device behind may still hold an older entry for the key, which lapses on it no
 later than the newer one, so dropping at the TTL never leaves it showing a value that should be gone. Private spaces
-keep every change for now (#263).
+do the same by the key blinded in the sealed header (§7.2).
 
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
 type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
@@ -609,7 +609,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   record's history, its delete included, stays until `history_days`, so a device behind still learns of the delete.
   Private spaces are not expired (the server can't read a delete there); a deleted series' chunks already leave the
   log at once (§9b). Metric: `teisync_retention_expired_records_total`.
-- **Latest kv entries** (kv collections with `log = "latest"`, §5): in readable and server spaces a commit keeps one
+- **Latest kv entries** (kv collections with `log = "latest"`, §5): in every space (private ones by the blinded key
+  of §7.2) a commit keeps one
   change per key, the one with the highest stamp, and drops the rest from the log and the space's byte count (gaps
   in the log are fine, as for deleted series). With `ttl_ms`, the same pass (any schema, and with `history_days = 0`
   too) drops a key's change once the TTL has passed since its stamp, at most `max_changes_per_space` per space and
@@ -740,7 +741,7 @@ SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
-         ext[2] = the series index)
+         ext[2] = the series index, ext[3] = the kv index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
@@ -753,8 +754,17 @@ values and mutation names stay inside the ciphertext. The one exception is the *
 chunk number) and the series it deletes. The server needs it to drop a deleted series' chunks and refuse late ones
 (§9b). It is authenticated with the header, and every member checks it against the decrypted body and refuses a
 change whose index disagrees, so a device can't hide chunks from a delete or delete what it didn't name. It shows
-the server which parent ids have series and how many chunks, not what is in them. Readable spaces use the same envelope without encryption, still
-signed.
+the server which parent ids have series and how many chunks, not what is in them. The **kv index** (`KvIndexMsg` in
+`ext[3]`, only when the change writes one key of a kv collection with `log = "latest"`, §5) names the collection and
+the key blinded for the epoch, `HMAC(blind subkey, "teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)[..16]`, so the
+server keeps one change per key without reading keys or values; members refuse a change whose body doesn't write that
+key. It shows the server which changes write the same key within an epoch; after a rotation keys blind anew, so a key
+may keep one older change per epoch until its TTL (devices merge by stamp). As with the series index, the server acts
+on it before any member opens the change: a writer whose index names a key its body doesn't write can have the
+server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
+can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
+which in private spaces devices check. Readable spaces use the same envelope
+without encryption, still signed.
 
 ### 7.3 Membership and rotation
 
@@ -2322,5 +2332,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
 | 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
 | 2026-12-18 | §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`) | A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2) |
+| 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
 | 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

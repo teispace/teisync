@@ -1069,6 +1069,44 @@ async fn a_latest_kv_collection_keeps_one_change_per_key() {
     assert_eq!(d.kv_get(space, "position", b"bo").unwrap(), None);
 }
 
+/// In a private space the server keeps one sealed change per key too (#263), by the key blinded in the header: it
+/// never sees the key or the value, and a device opening the space reads each key's latest value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_latest_kv_collection_keeps_one_sealed_change_per_key() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account, account], &format!("{SCHEMA}{LATEST}")).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true, true]).await;
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    for at in ["SECRET-70", "SECRET-71", "SECRET-72"] {
+        w.devs[0].store.write(space, |x| x.kv_put("position", b"ana-key", at, None)).unwrap();
+        w.act(0, Event::LocalWrite(space)).await;
+    }
+    w.devs[1].store.write(space, |x| x.kv_put("position", b"bo-key", "SECRET-60", None)).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    let bodies = w.stored_bodies(space).await;
+    assert_eq!(bodies.len(), 3, "one sealed change per key, and the note");
+    for b in &bodies {
+        assert!(!contains(b, "SECRET") && !contains(b, "ana-key") && !contains(b, "bo-key"));
+    }
+
+    w.act(2, Event::Start).await;
+    let d = &w.devs[2].store;
+    assert_eq!(d.kv_get(space, "position", b"ana-key").unwrap(), Some(Value::from("SECRET-72")));
+    assert_eq!(d.kv_get(space, "position", b"bo-key").unwrap(), Some(Value::from("SECRET-60")));
+    assert_eq!(d.quarantined().unwrap(), vec![]);
+
+    // The entries lapse a day on, there too.
+    w.clock.store(10_000 + 86_400_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.expire_kv(w.tenant, &info, w.now(), 100).await.unwrap(), 2);
+    assert_eq!(w.stored_bodies(space).await.len(), 1);
+}
+
 /// Notes leave Trash a day after they are deleted (design §6.5).
 const RETAINED: &str = r#"
 version = 1
