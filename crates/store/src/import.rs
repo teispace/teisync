@@ -148,17 +148,18 @@ impl Store {
         let (mine, theirs) = (entries(self, from)?, entries(self, into)?);
         let (now, ttl) = (self.now_ms(), c.kv_ttl_ms());
         // The import is a new write, so an entry keeps the time it lapses at (its collection's TTL counts from its
-        // first write), and one that has lapsed stays out.
+        // first write). One that has lapsed goes as a delete when the target holds an older entry it hid, and stays
+        // out otherwise.
         let ops: Vec<Op> = mine
             .into_iter()
             .filter(|(k, e)| theirs.get(k).is_none_or(|t| e.stamp > t.stamp))
-            .filter(|(k, e)| e.value.is_some() || theirs.contains_key(k))
             .filter_map(|(key, e)| {
                 let lapses = e.lapses_at(ttl);
+                let hides = theirs.contains_key(&key);
                 match e.value {
-                    Some(_) if lapses.is_some_and(|at| at <= now) => None,
+                    Some(_) if lapses.is_some_and(|at| at <= now) => hides.then_some(Op::KvDel { coll: c.id, key }),
                     Some(value) => Some(Op::KvPut { coll: c.id, key, value, expires_at: lapses }),
-                    None => Some(Op::KvDel { coll: c.id, key }),
+                    None => hides.then_some(Op::KvDel { coll: c.id, key }),
                 }
             })
             .collect();

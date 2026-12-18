@@ -113,16 +113,22 @@ fn an_import_writes_one_key_per_change() {
     .unwrap();
     now.store(10_600, Ordering::Relaxed);
     s.write(guest, |w| w.kv_put("position", b"bo", "27.6,85.2", None)).unwrap();
+    // The account holds an older position for Cy, which the guest's newer one, lapsed by now, hid.
+    now.store(10_700, Ordering::Relaxed);
+    s.write(account, |w| w.kv_put("position", b"cy", "1,1", None)).unwrap();
+    now.store(10_800, Ordering::Relaxed);
+    s.write(guest, |w| w.kv_put("position", b"cy", "2,2", Some(10_900))).unwrap();
 
     // Ana's position lapsed at 11 000 and stays out; Bo's keeps the time it lapses at, 11 600.
     now.store(11_000, Ordering::Relaxed);
     let imported = s.import_local(guest, account).unwrap();
-    assert_eq!(imported.entries, 4);
+    assert_eq!(imported.entries, 5);
     let pending = s.pending(account, 10).unwrap();
-    assert_eq!(pending.len(), 4);
+    assert_eq!(pending.len(), 6, "Cy's own put, then one change per imported key");
     assert!(pending.iter().all(|cs| cs.kv_key().is_some()));
     assert_eq!(s.kv_entries(account, "flags").unwrap().len(), 3);
     assert_eq!(s.kv_get(account, "position", b"ana").unwrap(), None);
+    assert_eq!(s.kv_get(account, "position", b"cy").unwrap(), None, "the older position stays hidden");
     assert_eq!(s.kv_get(account, "position", b"bo").unwrap(), Some(Value::from("27.6,85.2")));
     now.store(11_600, Ordering::Relaxed);
     assert_eq!(s.kv_get(account, "position", b"bo").unwrap(), None);
