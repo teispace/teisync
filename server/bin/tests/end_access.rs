@@ -239,7 +239,17 @@ async fn the_backend_removes_many_devices_once() {
     let run = |body: String| {
         let addr = addr.clone();
         async move {
-            let (status, out) = http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &body).await;
+            // A 503 is a retry the API asks for: on MySQL, tests sharing the database can deadlock the batch,
+            // which then rolls back whole.
+            let mut tries = 0;
+            let (status, out) = loop {
+                let (status, out) = http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &body).await;
+                tries += 1;
+                if status != 503 || tries == 5 {
+                    break (status, out);
+                }
+                tokio::time::sleep(Duration::from_millis(100 * tries)).await;
+            };
             assert_eq!(status, 200, "{out}");
             let out: Json = serde_json::from_str(&out).unwrap();
             let results: Vec<String> =

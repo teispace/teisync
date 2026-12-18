@@ -139,7 +139,7 @@ async fn sensitive_fields_stay_out_of_events() {
     let mut dev = w.device();
     let session = w.hello(alice, &dev).await;
     dev.write(space, |x| {
-        x.create("person", [("nick", "Sita".into()), ("birth", "1990-04-01".into()), ("code", "4821".into())])
+        x.create("person", [("nick", "Sita".into()), ("birth", "1990-04-01".into()), ("code", "PIN-4821".into())])
     })
     .unwrap();
     w.server.push(&session, space, pushed(dev.pending(space, 10).unwrap())).await.unwrap();
@@ -148,7 +148,8 @@ async fn sensitive_fields_stay_out_of_events() {
     assert_eq!(events[0]["fields"], serde_json::json!({ "nick": "Sita" }));
     assert_eq!(events[0]["fields_withheld"], serde_json::json!(["birth", "code"]));
     let text = serde_json::to_string(&events).unwrap();
-    assert!(!text.contains("1990") && !text.contains("4821"), "{text}");
+    // Ids are random hex, so look for whole values, which no id can contain.
+    assert!(!text.contains("1990-04-01") && !text.contains("PIN-4821"), "{text}");
     assert_eq!(w.events_of("bare").await[0].get("fields_withheld"), None, "no values asked for, none withheld");
 }
 
