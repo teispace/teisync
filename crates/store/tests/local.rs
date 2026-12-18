@@ -13,7 +13,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" } }
+fields = { body = { tag = 1, type = "text" }, cursor = { tag = 2, type = "i64", local = true } }
 [collections.capture]
 id = 2
 sync = false
@@ -42,8 +42,12 @@ impl Clock for TestClock {
 }
 
 fn device() -> Store {
+    device_at(1_000)
+}
+
+fn device_at(ms: u64) -> Store {
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
-    Store::open_in_memory(schema, Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap()
+    Store::open_in_memory(schema, Arc::new(TestClock(AtomicU64::new(ms)))).unwrap()
 }
 
 #[test]
@@ -149,4 +153,37 @@ fn copies_into_a_local_space_keep_their_stamps() {
     }
     assert_eq!(s.copy_to_local(other_keep, &CopyFilter::Space(synced)).unwrap(), 2);
     assert_eq!(s.get(other_keep, "note", b).unwrap().unwrap().get("body"), Value::from("b"));
+}
+
+#[test]
+fn a_local_field_is_never_uploaded_and_survives_rebuilds() {
+    let mut s = device();
+    let space = SpaceId::new_v7(1);
+    let (note, change) =
+        s.write(space, |w| w.create("note", [("body", "draft".into()), ("cursor", 7i64.into())])).unwrap();
+    let sent = s.pending(space, 10).unwrap();
+    let teisync_merge::Op::Create { fields, .. } = &sent[0].ops[0] else { panic!("a create") };
+    assert_eq!(fields.len(), 1, "the create goes up without its local field: {fields:?}");
+    assert_eq!(s.get(space, "note", note).unwrap().unwrap().get("cursor"), Value::I64(7));
+    s.ack(change.unwrap(), Seq(1)).unwrap();
+
+    // Writing only a local field uploads nothing.
+    let ((), change) = s.write(space, |w| w.set("note", note, "cursor", 12i64)).unwrap();
+    assert_eq!(change, None);
+    assert_eq!(s.pending(space, 10).unwrap(), vec![]);
+
+    // A refused change rebuilds the record from the confirmed base: the local field comes back with it.
+    let ((), bad) = s.write(space, |w| w.set("note", note, "body", "refused")).unwrap();
+    s.reject(bad.unwrap(), "forbidden", "no").unwrap();
+    let row = s.get(space, "note", note).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("cursor")), (Value::from("draft"), Value::I64(12)));
+
+    // Another device's edit merges in; the local field stays.
+    let mut other = device_at(60_000);
+    let ((), theirs) = other.write(space, |w| w.set("note", note, "body", "edited elsewhere")).unwrap();
+    let cs = other.pending(space, 1).unwrap().remove(0);
+    assert_eq!(Some(cs.change_id), theirs);
+    s.apply_remote(space, &[(Seq(2), cs)]).unwrap();
+    let row = s.get(space, "note", note).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("cursor")), (Value::from("edited elsewhere"), Value::I64(12)));
 }

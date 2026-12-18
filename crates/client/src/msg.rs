@@ -154,6 +154,8 @@ pub enum Outgoing {
         payload: Vec<u8>,
         /// How long receivers keep it; 0 asks for the channel's own.
         ttl_ms: u32,
+        /// Rising per device and channel, so receivers drop late messages; 0 for no order.
+        seq: u64,
     },
     /// This device shows an ephemeral channel (a map that is open): devices sending on it learn someone watches.
     /// Held while the connection lasts, until [`Outgoing::Unwatch`].
@@ -270,6 +272,8 @@ pub enum Incoming {
         payload: Vec<u8>,
         /// How long to keep it.
         ttl_ms: u32,
+        /// The sender's order: drop it when not above the last kept from that device (0: no order).
+        seq: u64,
     },
     /// How many other devices watch a channel this device sends on. On the wire an ephemeral message with the
     /// receiving device's own id and no payload, so a device that doesn't know it drops it as its own.

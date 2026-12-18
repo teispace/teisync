@@ -29,7 +29,7 @@ use teisync_blobs::{Addr, BlobId, ObjectKind, blob_prefix, object_key};
 use teisync_blobstore::{BlobStore, Presigned};
 use teisync_foundation::{Clock, ErrorKind, SpaceId};
 use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WRITER, SpaceRef};
-use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, StoreError, SyncStore};
+use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, SpaceStatus, StoreError, SyncStore};
 use teisync_telemetry::metrics;
 
 use crate::rest::{fail, fail_kind, principal, unhex};
@@ -203,6 +203,16 @@ fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, bool), R
 }
 
 impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
+    /// The space `p` adds files to. One that takes no writes now answers 503: its status can change back, so the
+    /// device keeps the file and tries again.
+    async fn can_add(&self, p: &Principal, space: &str) -> Result<SpaceId, Response> {
+        let space = self.can_write(p, space).await?;
+        match self.store.space(p.tenant, space).await.map_err(unavailable)? {
+            Some(i) if i.status == SpaceStatus::Active => Ok(space),
+            _ => Err(fail_kind(StatusCode::SERVICE_UNAVAILABLE, ErrorKind::Retry, "the space takes no writes now")),
+        }
+    }
+
     async fn can_write(&self, p: &Principal, space: &str) -> Result<SpaceId, Response> {
         let space: SpaceId = space.parse().map_err(|_| fail(StatusCode::BAD_REQUEST, "bad space"))?;
         let m = self
@@ -332,7 +342,7 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         _ => return fail(StatusCode::BAD_REQUEST, "operation must be upload or download"),
     };
     if upload {
-        let space = match f.can_write(&p, &body.space).await {
+        let space = match f.can_add(&p, &body.space).await {
             Ok(s) => s,
             Err(r) => return r,
         };
@@ -405,7 +415,7 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let space = match f.can_write(&p, &body.space).await {
+    let space = match f.can_add(&p, &body.space).await {
         Ok(s) => s,
         Err(r) => return r,
     };

@@ -15,6 +15,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::{Registry, Unit};
 use teisync_foundation::ErrorKind;
+use teisync_storage::StorageSize;
 
 type L1 = [(&'static str, &'static str); 1];
 type L2 = [(&'static str, &'static str); 2];
@@ -45,6 +46,9 @@ pub struct Metrics {
     bus_publish_errors: Counter,
     storage_seconds: Timings<L1>,
     storage_errors: Family<L2, Counter>,
+    storage_database_bytes: Gauge,
+    storage_table_rows: Family<L1, Gauge>,
+    storage_table_bytes: Family<L1, Gauge>,
     errors: Family<L1, Counter>,
     limited: Family<L2, Counter>,
     http_requests: Family<Http, Counter>,
@@ -105,6 +109,9 @@ impl Metrics {
             bus_publish_errors: Counter::default(),
             storage_seconds: Family::new_with_constructor(latency),
             storage_errors: Family::default(),
+            storage_database_bytes: Gauge::default(),
+            storage_table_rows: Family::default(),
+            storage_table_bytes: Family::default(),
             errors: Family::default(),
             limited: Family::default(),
             http_requests: Family::default(),
@@ -141,6 +148,23 @@ impl Metrics {
         r.register("bus_publish_errors", "Bus publishes that failed", m.bus_publish_errors.clone());
         r.register_with_unit("storage", "Storage call latency, by operation", Unit::Seconds, m.storage_seconds.clone());
         r.register("storage_errors", "Storage calls that failed, by operation and kind", m.storage_errors.clone());
+        r.register_with_unit(
+            "storage_database",
+            "The database's size on disk, as last sampled",
+            Unit::Bytes,
+            m.storage_database_bytes.clone(),
+        );
+        r.register(
+            "storage_table_rows",
+            "Rows in the tables that grow with use, by table, as last sampled (estimates on Postgres and MySQL)",
+            m.storage_table_rows.clone(),
+        );
+        r.register_with_unit(
+            "storage_table",
+            "Bytes on disk of the tables that grow with use, indexes included, by table, as last sampled",
+            Unit::Bytes,
+            m.storage_table_bytes.clone(),
+        );
         r.register("errors", "Errors and refusals sent to clients, by kind", m.errors.clone());
         r.register("limited", "Requests refused by a rate limit, by operation and scope", m.limited.clone());
         r.register("http_requests", "HTTP requests, by route, method and status", m.http_requests.clone());
@@ -268,6 +292,17 @@ impl Metrics {
         }
     }
 
+    /// The database's size, as just sampled.
+    pub fn storage_size(&self, size: &StorageSize) {
+        let g = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        self.storage_database_bytes.set(g(size.database_bytes));
+        for t in &size.tables {
+            let l = [("table", t.table)];
+            self.storage_table_rows.get_or_create(&l).set(g(t.rows));
+            self.storage_table_bytes.get_or_create(&l).set(g(t.bytes));
+        }
+    }
+
     /// An error or refusal of this kind went to a client.
     pub fn error(&self, kind: ErrorKind) {
         self.errors.get_or_create(&[("kind", kind.code())]).inc();
@@ -389,6 +424,7 @@ mod tests {
         m.event_delivery("hooks", 1, false, Duration::from_millis(4));
         m.events_dead_lettered("hooks", 1);
         m.events_dropped("hooks", 5);
+        m.storage_size(&teisync_storage::storage_size(4096, [("changes".to_owned(), 7, 2048)]));
         m.event_backlog("gone", FeedBacklog::default());
         m.forget_feed("gone");
         let text = m.encode();
@@ -410,6 +446,10 @@ mod tests {
             "teisync_events_dead_lettered_total{feed=\"hooks\"} 1",
             "teisync_events_dropped_total{feed=\"hooks\"} 5",
             "teisync_event_delivery_seconds_count{feed=\"hooks\"} 2",
+            "teisync_storage_database_bytes 4096",
+            "teisync_storage_table_rows{table=\"changes\"} 7",
+            "teisync_storage_table_bytes{table=\"changes\"} 2048",
+            "teisync_storage_table_rows{table=\"outbox\"} 0",
         ] {
             assert!(text.contains(line), "{line} missing from:\n{text}");
         }

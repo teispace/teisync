@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{ADMIN, TENANT, http, subject, token};
+use common::{ADMIN, TENANT, hex, http, subject, token};
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"
@@ -13,14 +13,6 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" } }
 "#;
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut h, b| {
-        use std::fmt::Write;
-        let _ = write!(h, "{b:02x}");
-        h
-    })
-}
 
 /// Registers a new device for `user`, certified by the account's keys `me`, and returns its id.
 async fn register(addr: &str, user: &str, me: &teisync_crypto::keys::AccountKeys) -> teisync::DeviceId {

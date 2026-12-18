@@ -65,6 +65,11 @@ impl LinkSecret {
         self.id
     }
 
+    /// The request's box key, for answers sealed to it.
+    pub(crate) fn box_keys(&self) -> &BoxKeys {
+        &self.keys
+    }
+
     /// The box key the root key will be sealed to.
     pub fn public(&self) -> BoxPublic {
         self.keys.public()

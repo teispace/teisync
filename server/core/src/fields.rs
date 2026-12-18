@@ -418,7 +418,7 @@ impl Sealer<'_> {
             let Some(coll) = self.schema.by_id(op.collection()).filter(|c| c.server_encrypts()) else { continue };
             let Some(key) = materialise::record_op(op) else { continue };
             // Merging skips an op that doesn't fit its field, but the log would keep its value in clear.
-            if let Some(tag) = materialise::tag(op).filter(|_| writes(op).is_none())
+            if let Some(tag) = op.tag().filter(|_| writes(op).is_none())
                 && let Some(f) = coll.field_by_tag(tag).filter(|f| f.server_encrypt.is_some())
             {
                 return Err(bad(format!("this op doesn't fit field {} of {}", f.name, coll.name)));

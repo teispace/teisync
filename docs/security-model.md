@@ -225,7 +225,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 |---|---|---|
 | Stolen locked device | I | Keys sealed by the platform key store; the device database is encrypted (sqlite3mc, `cipher` feature) with a key from the key store |
 | Stolen unlocked device, or malware in the app's sandbox | I | Out of scope for data already on it. Revoke or backend removal stops new data (§6.2) |
-| Secrets in logs | I | Debug impls redact keys and tokens (`Secret32`, `RefreshToken`); the rule "never log private values" is in CLAUDE.md and review |
+| Secrets in logs | I | The field classes in §6.9; Debug impls redact keys and tokens (`Secret32`, `RefreshToken`, `PushTarget`) |
 
 ### 6.7 Admin API and the app's backend
 
@@ -243,6 +243,42 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Huge frames or changes | Largest frame and change caps; `too_large` refusals | `limits.rs` |
 | Storage exhaustion | Space, account and tenant byte quotas; per-collection record caps in readable spaces | `record_limits.rs` |
 | Slow TLS handshakes | Off the accept path, 1024 at once, 10 s each | `server/bin` |
+
+### 6.9 Logs, metrics and traces (#193)
+
+The server's logs (text or JSON lines), its Prometheus metrics and its OpenTelemetry spans go to systems with wider
+access than the database: log stores, dashboards, a collector run by someone else. Every field they carry belongs to
+one of these classes, and the class decides where it may go.
+
+| Class | Examples | Logs and spans | Metric labels |
+|---|---|---|---|
+| Ids | tenant, space, account, device, change, connection and request ids; notification and job ids | Yes, as fields | Never (a series per id) |
+| Words the server chose | operations, outcomes, error kinds and codes, close reasons, route templates (`/v1/spaces/{space}/notify`), table names, push platforms | Yes | Yes |
+| Counts, sizes and times | rows, bytes, attempts, durations, sequence numbers | Yes | As values, never labels |
+| Operator settings | listen addresses, issuer URLs, the files directory or bucket, event feed names | Yes (startup lines, feed names) | Feed names only |
+| Error messages | storage, protocol and auth errors | Yes: they name ids and kinds, never values | The kind only |
+| Credentials | sign-in tokens, session access and refresh tokens, the admin token, webhook and relay secrets, signing secrets and keys, the files secret and presigned URLs, invite and link codes, push tokens | **Never** | **Never** |
+| Keys | account root keys, device and epoch keys, recovery codes and envelopes, passkey outputs | **Never** (the server never holds most of them) | **Never** |
+| Values | record field values, change and record bodies, file contents, event payloads, a notification's `disclosed` fields, request and response bodies | **Never** | **Never** |
+| Ciphertext | sealed changes, wraps, sealed notifications, share link bodies | **Never** (opaque, and bulky) | **Never** |
+| Paths and queries | the request path with its ids, query strings | Never: the route template stands in | Never |
+| Replies from elsewhere | a webhook receiver's or the relay's reply | The HTTP status only (a reply may echo what was sent). The webhook reply's first 300 characters are kept with the events, which the admin API shows | Never |
+
+Rules that hold this up:
+
+- A field goes in only when its class allows it; a new kind of field picks its class in review.
+- Errors are logged by their `Display`, which names ids and kinds, never a value; HTTP clients drop the URL from
+  their errors (`without_url`), since a URL can hold a secret.
+- Types that hold secrets redact them in `Debug` (`Secret32`, `RefreshToken`, `PushTarget`, the authenticator's
+  keys), so `?value` can't leak one.
+- `x-request-id` from a caller is kept only when short and plain (1 to 64 letters, digits, `.`, `-`, `_`);
+  otherwise the server makes its own.
+
+`server/bin/tests/redaction.rs` runs the flows that handle these classes (the sync handshake, a readable write sent
+to a webhook with its values and echoed back by the receiver, a private-space write, a device with a push target, a
+sealed notification through the relay, a session exchange and refresh, admin calls including a feed defined with its
+secret) with `RUST_LOG=trace` and JSON logs, and with `otel` every span posted to a collector, and checks that none
+of the tokens, secrets, keys, values or sealed payloads appear in the logs or in the spans.
 
 ## 7. Open risks
 

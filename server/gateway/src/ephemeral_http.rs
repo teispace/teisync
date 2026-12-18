@@ -1,14 +1,14 @@
 //! Ephemeral messages over HTTP (design §6.6), for a device the system keeps in the background, where it can't
 //! hold a socket open (live location from a phone in a pocket):
 //!
-//! - `POST /v1/ephemeral` `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"?}]}`: sends a batch of
+//! - `POST /v1/ephemeral` `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"?, "seq"?}]}`: sends a batch of
 //!   at most [`MAX_BATCH`] messages to the members connected to each space, as `Ephemeral` frames stamped with the
 //!   token's device and account. Answers `200 {"results": [{"status", "watchers"?, "kind"?, "error"?}]}`, one per
 //!   message in the order sent; `watchers` (on `sent` and `dropped`) is how many other devices watch the channel
 //!   now, so a phone can post less often while nobody does. `status` is:
 //!   - `sent`: handed to the space's connections;
-//!   - `superseded`: a later message in the batch on the same space and channel was sent or dropped, and only the
-//!     newest goes (this one would arrive stale);
+//!   - `superseded`: a newer message in the batch on the same space and channel (a higher `seq`, or the same and
+//!     later in the batch) was sent or dropped, and only the newest goes (this one would arrive stale);
 //!   - `dropped`: over the channel's rate, dropped as on a socket (the next one replaces it);
 //!   - `refused`: the message is wrong (`kind` and `error` say how): an undeclared channel, a payload over the
 //!     channel's size or not sealed in a private space, or a space the account isn't an active member of.
@@ -63,6 +63,8 @@ struct MessageIn {
     payload: String,
     #[serde(default)]
     ttl_ms: u32,
+    #[serde(default)]
+    seq: u64,
 }
 
 type Key = (TenantId, AccountId, SpaceId, String);
@@ -165,24 +167,27 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => return fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), "storage unavailable"),
     };
     let sender = Sender { tenant: p.tenant, account: p.account, device };
-    // Newest first: the newest message per space and channel that passes the checks goes; the older ones would
-    // arrive stale. A refused message doesn't hide an older good one.
+    // Newest first (by `seq`, then by place in the batch): the newest message per space and channel that passes
+    // the checks goes; the older ones would arrive stale. A refused message doesn't hide an older good one.
     let mut done = HashSet::new();
-    let mut results = Vec::with_capacity(body.messages.len());
-    for m in body.messages.into_iter().rev() {
+    let mut results = vec![serde_json::Value::Null; body.messages.len()];
+    let mut order: Vec<(usize, MessageIn)> = body.messages.into_iter().enumerate().collect();
+    order.sort_by_key(|(i, m)| std::cmp::Reverse((m.seq, *i)));
+    for (i, m) in order {
+        let slot = &mut results[i];
         let Ok(space) = m.space.parse::<SpaceId>() else {
-            results.push(refused(ErrorKind::Invalid, "space is not a valid id"));
+            *slot = refused(ErrorKind::Invalid, "space is not a valid id");
             continue;
         };
         if done.contains(&(space, m.channel.clone())) {
-            results.push(json!({ "status": "superseded" }));
+            *slot = json!({ "status": "superseded" });
             continue;
         }
         let Some(payload) = unhex_vec(&m.payload) else {
-            results.push(refused(ErrorKind::Invalid, "payload must be hex"));
+            *slot = refused(ErrorKind::Invalid, "payload must be hex");
             continue;
         };
-        match gw.server.ephemeral_from(sender, space, &m.channel, payload, m.ttl_ms).await {
+        match gw.server.ephemeral_from(sender, space, &m.channel, (payload, m.ttl_ms, m.seq)).await {
             Ok((out, declared)) => {
                 done.insert((space, m.channel.clone()));
                 let watching = crate::ephemeral::watch_topic(p.tenant, space, &m.channel);
@@ -200,10 +205,10 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
                 if let Ok(n) = gw.bus.watchers(&watching, &device.to_string()).await {
                     result["watchers"] = n.into();
                 }
-                results.push(result);
+                *slot = result;
             }
-            Err(CoreError::Refused(kind, why)) => results.push(refused(kind, &why)),
-            Err(e) if e.kind() == ErrorKind::NotFound => results.push(refused(ErrorKind::NotFound, "no such space")),
+            Err(CoreError::Refused(kind, why)) => *slot = refused(kind, &why),
+            Err(e) if e.kind() == ErrorKind::NotFound => *slot = refused(ErrorKind::NotFound, "no such space"),
             // Storage can't say who may hear it: the device sends the batch again (the newest wins anyway).
             Err(e) => {
                 metrics().request("ephemeral_http", false, start.elapsed());
@@ -211,7 +216,6 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
             }
         }
     }
-    results.reverse();
     metrics().request("ephemeral_http", true, start.elapsed());
     Json(json!({ "results": results })).into_response()
 }
