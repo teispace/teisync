@@ -511,7 +511,7 @@ final class TeisyncTests: XCTestCase {
         let invitations = try await client.invitations()
         XCTAssertTrue(invitations.isEmpty)
         let card = try await client.accountCard()
-        for attempt in 0..<12 {
+        for attempt in 0..<13 {
             do {
                 switch attempt {
                 case 0: try await client.invite(space: space, card: card.card, role: .reader, history: false)
@@ -525,6 +525,7 @@ final class TeisyncTests: XCTestCase {
                 case 8: _ = try await client.redeemInvite(code: "0000-0000-0000-0000")
                 case 9: try await client.attachSpace(space, to: Data(repeating: 2, count: 16))
                 case 10: try await client.detachSpace(space)
+                case 11: _ = try await client.askToJoin(space)
                 default: try await client.decline(space: space)
                 }
                 XCTFail("no server")
