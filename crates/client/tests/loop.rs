@@ -836,3 +836,109 @@ fn records_a_subscription_lets_go_of_stay_in_a_space_synced_in_full() {
     assert!(!has(&store, team, t2));
     assert!(has(&store, notes, n2) && has(&store, notes, n1));
 }
+
+/// A space the account lost access to (#304): the `Welcome` that no longer lists it drops what the device holds of
+/// it, reports the change still pending as "Couldn't sync" and sends an empty change in its turn. A space that is
+/// only read-only keeps its data, and a dropped connection drops nothing. Back in the space, the device reads its log
+/// from the start, so nothing it had is missing.
+#[test]
+fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
+    use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 9);
+    let Device { store: mut other, .. } = device(&clock, 10);
+    let (home, club) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let welcome = |spaces: Vec<SpaceGrant>| {
+        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+    };
+    let notes = |s: &Store, space| s.list(space, "note", false).unwrap().len();
+    // What another member wrote in each space, as their logs carry it.
+    let mut logs = BTreeMap::new();
+    for (space, n) in [(home, 2), (club, 1)] {
+        for i in 0..n {
+            other.write(space, |w| w.create("note", [("body", format!("note {i}").into())])).unwrap();
+        }
+        let log: Vec<(Seq, Envelope)> = other
+            .pending(space, 10)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, cs)| (Seq(i as u64 + 1), Envelope::Plain(cs)))
+            .collect();
+        logs.insert(space, log);
+    }
+    let changes = |space, after: u64| {
+        let changes = logs[&space].iter().filter(|(s, _)| s.0 > after).cloned().collect();
+        Event::Received(Incoming::Changes { space, after: Seq(after), changes })
+    };
+
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, welcome(vec![grant(home), grant(club)])).unwrap();
+    for space in [home, club] {
+        engine.handle(&mut store, 1_001, changes(space, 0)).unwrap();
+    }
+    assert_eq!((notes(&store, home), notes(&store, club)), (2, 1));
+    // Written here and on its way when the account is removed.
+    let (_, mine) = store.write(home, |w| w.create("note", [("body", "mine".into())])).unwrap();
+    let mine = mine.unwrap();
+    let acts = engine.handle(&mut store, 1_002, Event::LocalWrite(home)).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Push { space, .. }] if *space == home));
+    let refused =
+        PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "not a member".into(), retryable: false };
+
+    // A dropped connection and a server error say nothing about access: everything stays.
+    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    assert_eq!(notes(&store, home), 3);
+    engine.handle(&mut store, 3_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 3_000, Event::Connected).unwrap();
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "busy".into(), about: None, retry_after_ms: 0 };
+    engine.handle(&mut store, 3_001, Event::Received(busy)).unwrap();
+    assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (3, Seq(2)));
+    engine.handle(&mut store, 9_000, Event::Tick).unwrap();
+    let acts = engine.handle(&mut store, 9_000, Event::Connected).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Hello { cursors, .. }] if cursors.contains(&(home, Seq(2)))));
+
+    engine.handle(&mut store, 9_001, welcome(vec![grant(home), grant(club)])).unwrap();
+    let feed = store.subscribe("feed", &BTreeMap::new()).unwrap();
+    // The write went up and is to be tried again later (the server's clock is behind).
+    let later = PushOutcome::Rejected { kind: ErrorKind::ClockAhead, message: "later".into(), retryable: true };
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, later)] };
+    engine.handle(&mut store, 9_001, Event::Received(answer)).unwrap();
+
+    // On the open connection, the server lists the spaces again: the account was removed from `home`, and `club`
+    // became read-only.
+    let readonly = SpaceGrant { status: SpaceStatus::ReadOnly, ..grant(club) };
+    let acts = engine.handle(&mut store, 9_001, welcome(vec![readonly.clone()])).unwrap();
+    assert_eq!(notes(&store, home), 0, "the records went");
+    assert_eq!(store.applied_seq(home).unwrap(), Seq(0));
+    assert_eq!(store.left_spaces().unwrap().iter().map(|l| (l.space, l.couldnt_sync)).collect::<Vec<_>>(), [(home, 1)]);
+    let couldnt = store.couldnt_sync().unwrap();
+    assert_eq!(
+        couldnt.iter().map(|(cs, code, _)| (cs.change_id, code.as_str())).collect::<Vec<_>>(),
+        [(mine, "forbidden")]
+    );
+    assert_eq!(store.pending_summary().unwrap(), vec![]);
+    // Its turn goes up empty, so the server's device sequence for the space has no gap; and subscriptions are asked
+    // for again, since the server counts what they held there as still on the device.
+    match &sent(&acts)[..] {
+        [Outgoing::Push { space, changes }, Outgoing::Subscribe { id, .. }] => {
+            assert_eq!((*space, *id), (home, feed));
+            assert!(matches!(&changes[..], [Envelope::Plain(cs)] if cs.change_id == mine && cs.ops.is_empty()));
+        }
+        other => panic!("{other:?}"),
+    }
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, refused)] };
+    engine.handle(&mut store, 9_002, Event::Received(answer)).unwrap();
+    assert_eq!(store.pending(home, 10).unwrap(), vec![]);
+    assert_eq!(store.couldnt_sync().unwrap().len(), 1, "the refused empty turn adds nothing");
+    assert_eq!((notes(&store, club), store.applied_seq(club).unwrap()), (1, Seq(1)), "read-only keeps its data");
+
+    // Back in `home` on the same connection: the server pokes the space and the device reads it from the start.
+    engine.handle(&mut store, 9_003, welcome(vec![grant(home), readonly])).unwrap();
+    assert_eq!(store.left_spaces().unwrap(), vec![]);
+    let acts = engine.handle(&mut store, 9_003, Event::Received(Incoming::Poke { space: home, seq: Seq(2) })).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Pull { space, after }] if *space == home && *after == Seq(0)));
+    engine.handle(&mut store, 9_004, changes(home, 0)).unwrap();
+    assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (2, Seq(2)));
+}

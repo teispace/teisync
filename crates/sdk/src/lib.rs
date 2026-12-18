@@ -89,8 +89,9 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LocalSpace, PendingChange, PendingTarget,
-    PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
+    PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window,
+    Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -704,6 +705,21 @@ impl Client {
         self.read(Store::grants)
     }
 
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person: each with its kind, when, and how many
+    /// changes made here went to "Couldn't sync" with it. [`Client::changes`] names them in [`ChangeTags::left`] as it
+    /// happens; this list keeps them until [`Client::dismiss_left_spaces`], or until the account is back in the space
+    /// (which then syncs from the start). A space that is only read-only, frozen or archived is still the account's
+    /// and keeps its data.
+    pub fn left_spaces(&self) -> Result<Vec<LeftSpace>, Error> {
+        self.read(Store::left_spaces)
+    }
+
+    /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
+    pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
+    }
+
     /// The signed-in account, once the server has told it (after the first connection).
     pub fn account(&self) -> Result<Option<AccountId>, Error> {
         self.read(Store::account)
@@ -1109,7 +1125,8 @@ impl Client {
     }
 
     /// Removes a member (by its identity key) and moves the space to a new key epoch that only the remaining
-    /// members receive. The removed account keeps what it could already read, and can't read anything new.
+    /// members receive. The removed account can't read anything new, and its devices drop the space
+    /// ([`Client::left_spaces`]).
     #[cfg(feature = "private")]
     pub async fn remove_member(&self, space: SpaceId, member: keys::SignPublic) -> Result<(), Error> {
         let ring = self.ring()?;
@@ -1393,7 +1410,8 @@ impl Client {
         self.remove_member(space, card.identity()).await
     }
 
-    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+    /// ([`Client::left_spaces`]); a
     /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
     /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
     /// member deletes it instead ([`Client::delete_private_space`]). Needs the network.
