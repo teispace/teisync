@@ -26,7 +26,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 13] = [
+pub const ACCOUNT_TABLES: [&str; 15] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -40,6 +40,8 @@ pub const ACCOUNT_TABLES: [&str; 13] = [
     "share_links",
     "contact_asks",
     "scheduled_notify",
+    "account_limits",
+    "account_usage",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
@@ -70,14 +72,15 @@ pub const SPACE_TABLES: [&str; 21] = [
 /// records, series chunks, sync-rule buckets, the key logs and the event outbox.
 pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
 pub use types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
-    DeviceRegistration, Expect, FeedId, FeedStats, FeedStep, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage,
-    KnownChange, KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member,
-    MemberState, NewChange, NewIdentity, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    Rejection, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredKeyEvent, StoredWindow, TableSize, feed_stats, outbox_error, storage_size, window_ids, window_ids_from,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch, BatchEntry,
+    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage,
+    CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, Expect, FeedId, FeedStats, FeedStep,
+    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatest, KvLatestRow,
+    KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate,
+    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize, feed_stats,
+    outbox_error, storage_size, window_ids, window_ids_from,
 };

@@ -74,6 +74,8 @@ impl World {
         let space = SpaceId::new_v7(T0);
         let members = [rider, family].map(|account| Member { account, role: 1, state: MemberState::Active });
         let ns = NewSpace {
+            account: None,
+            capped: false,
             id: space,
             kind: "family".into(),
             mode: SpaceMode::Readable,

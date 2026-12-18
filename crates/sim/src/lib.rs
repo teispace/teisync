@@ -483,6 +483,8 @@ impl Sim {
         {
             let server = self.server.as_ref().ok_or("no server")?;
             let ns = NewSpace {
+                account: None,
+                capped: false,
                 id: shared,
                 kind: "shared".into(),
                 mode: SpaceMode::Readable,
@@ -492,6 +494,8 @@ impl Sim {
             };
             self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create space"))?;
             let ns = NewSpace {
+                account: None,
+                capped: false,
                 id: self.board,
                 kind: "board".into(),
                 mode: SpaceMode::Readable,
@@ -514,6 +518,8 @@ impl Sim {
             for (a, _) in &self.accounts {
                 let id = SpaceId::personal(tenant, *a);
                 let ns = NewSpace {
+                    account: None,
+                    capped: false,
                     id,
                     kind: "personal".into(),
                     mode: SpaceMode::Readable,

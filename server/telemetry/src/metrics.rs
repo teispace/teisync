@@ -57,6 +57,7 @@ pub struct Metrics {
     storage_table_bytes: Family<L1, Gauge>,
     errors: Family<L1, Counter>,
     limited: Family<L2, Counter>,
+    plan_limited: Family<L2, Counter>,
     http_requests: Family<Http, Counter>,
     http_seconds: Timings<Route>,
     files: Family<L2, Counter>,
@@ -133,6 +134,7 @@ impl Metrics {
             storage_table_bytes: Family::default(),
             errors: Family::default(),
             limited: Family::default(),
+            plan_limited: Family::default(),
             http_requests: Family::default(),
             http_seconds: Family::new_with_constructor(latency),
             files: Family::default(),
@@ -199,6 +201,11 @@ impl Metrics {
         );
         r.register("errors", "Errors and refusals sent to clients, by kind", m.errors.clone());
         r.register("limited", "Requests refused by a rate limit, by operation and scope", m.limited.clone());
+        r.register(
+            "plan_limited",
+            "Changes and spaces held back by a limit the app's backend set, by scope and limit",
+            m.plan_limited.clone(),
+        );
         r.register("http_requests", "HTTP requests, by route, method and status", m.http_requests.clone());
         r.register_with_unit("http_request", "HTTP request latency, by route", Unit::Seconds, m.http_seconds.clone());
         r.register("file_requests", "File API requests, by operation and outcome", m.files.clone());
@@ -423,6 +430,12 @@ impl Metrics {
     /// `account`, `tenant`).
     pub fn limited(&self, op: &'static str, scope: &'static str) {
         self.limited.get_or_create(&[("op", op), ("scope", scope)]).inc();
+    }
+
+    /// A limit the app's backend set held a change or a new space back: `scope` is `space` or `account`, `limit`
+    /// is `bytes`, `records` or `spaces`.
+    pub fn plan_limited(&self, scope: &'static str, limit: &'static str) {
+        self.plan_limited.get_or_create(&[("scope", scope), ("limit", limit)]).inc();
     }
 
     /// An HTTP request finished. `route` is the matched route template (`/v1/devices/{device}`), never a path.

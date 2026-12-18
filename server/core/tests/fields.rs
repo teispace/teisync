@@ -148,6 +148,8 @@ impl World {
         let (tenant, space, alice) = (TenantId::new_random(), SpaceId::new_v7(1), AccountId::new_random());
         let member = Member { account: alice, role: ROLE_ADMIN, state: MemberState::Active };
         let ns = NewSpace {
+            account: None,
+            capped: false,
             id: space,
             kind: "home".into(),
             mode: SpaceMode::Readable,
@@ -484,6 +486,8 @@ async fn a_deleted_space_takes_its_key_and_a_new_one_gets_another() {
     // A personal space comes back under the same id.
     let member = Member { account: w.alice, role: ROLE_ADMIN, state: MemberState::Active };
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: w.space,
         kind: "home".into(),
         mode: SpaceMode::Readable,
@@ -593,6 +597,8 @@ async fn without_keys_encrypted_fields_are_refused_and_the_wrong_keys_stop_the_s
     fresh.migrate().await.unwrap();
     let member = Member { account: w.alice, role: ROLE_ADMIN, state: MemberState::Active };
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: w.space,
         kind: "home".into(),
         mode: SpaceMode::Readable,

@@ -233,6 +233,8 @@ mod tests {
         store.migrate().await.unwrap();
         let (t, s) = (TenantId::new_random(), SpaceId::new_v7(1));
         let space = NewSpace {
+            account: None,
+            capped: false,
             id: s,
             kind: "t".into(),
             mode: SpaceMode::Readable,

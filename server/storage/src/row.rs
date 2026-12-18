@@ -77,7 +77,7 @@ pub fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId
 }
 
 /// The columns [`space_at`] reads, in its order (without the space id).
-pub const SPACE_COLUMNS: &str = "kind, mode, status, parent, seq, floor, created, bytes";
+pub const SPACE_COLUMNS: &str = "kind, mode, status, parent, seq, floor, created, bytes, account_id";
 
 /// Space `id` from [`SPACE_COLUMNS`] starting at column `at`.
 pub fn space_at<B>(r: &impl Columns<B>, id: SpaceId, at: usize) -> Result<SpaceInfo, StoreError> {
@@ -94,6 +94,10 @@ pub fn space_at<B>(r: &impl Columns<B>, id: SpaceId, at: usize) -> Result<SpaceI
         floor: r.seq(at + 5)?,
         created_ms: r.int(at + 6)?,
         bytes: r.int_as(at + 7, "space bytes")?,
+        account: r
+            .opt_bytes(at + 8)?
+            .map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("space account")))
+            .transpose()?,
     })
 }
 
@@ -419,6 +423,7 @@ mod tests {
             V::I(2),
             V::I(1_700_000_000_000),
             V::I(bytes),
+            V::Null,
         ])
     }
 
@@ -430,6 +435,12 @@ mod tests {
             (s.id, s.kind.as_str(), s.mode, s.parent, s.seq, s.floor, s.bytes),
             (id, "notes", SpaceMode::Readable, None, Seq(7), Seq(2), 42)
         );
+        assert_eq!(s.account, None);
+        let mut billed = space_row(SpaceMode::Readable.code().into(), 42);
+        billed.0[8] = V::B(vec![5; 16]);
+        assert_eq!(space_at(&billed, id, 0).unwrap().account, Some(AccountId::from_bytes([5; 16])));
+        billed.0[8] = V::B(vec![5; 3]);
+        assert!(matches!(space_at(&billed, id, 0), Err(StoreError::Corrupt(_))), "short account id");
         assert!(matches!(space_at(&space_row(99, 42), id, 0), Err(StoreError::Corrupt(_))), "unknown mode");
         assert!(matches!(space_at(&space_row(1, -1), id, 0), Err(StoreError::Corrupt(_))), "negative bytes");
         assert!(matches!(space_at(&space_row(1 << 20, 0), id, 0), Err(StoreError::Corrupt(_))), "mode past i16");

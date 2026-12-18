@@ -937,6 +937,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok((replies, pushed)) => {
                 if let Some(p) = &pushed {
                     count_push(&p.reply);
+                    for l in &p.limited {
+                        metrics().plan_limited(l.scope, l.limit);
+                    }
                 }
                 for r in &replies {
                     if let Incoming::Snapshot { records, kv, .. } = r {

@@ -86,6 +86,8 @@ async fn a_commit_before_the_bucket_is_followed_reaches_the_device() {
     let space = SpaceId::new_v7(1);
     let member = Member { account: account_id(tenant, ISS, "user-1"), role: ROLE_ADMIN, state: MemberState::Active };
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "team".into(),
         mode: SpaceMode::Readable,

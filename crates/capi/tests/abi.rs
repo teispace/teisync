@@ -1056,6 +1056,8 @@ fn two_engines_sync_through_the_gateway() {
             TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
         let account = account_id(tenant, ISS, "user-1");
         let ns = NewSpace {
+            account: None,
+            capped: false,
             id: space,
             kind: "notes".into(),
             mode: SpaceMode::Readable,
