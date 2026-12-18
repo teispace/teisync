@@ -5,17 +5,20 @@
 //! in the database**. Each backend keeps it elsewhere:
 //!
 //! - [`KeyDir`]: a file per key in a directory of its own, sealed under a master key the operator holds.
+//! - [`OpenBao`]: a transit key per field key in OpenBao (or HashiCorp Vault), which wraps it.
 //!
 //! The sync database keeps only what a backend gives it to keep ([`NewKey::wrapped`]), useless without the backend,
 //! and which keys were destroyed. A backup of the key directory or the key service does hold keys: how long such
 //! backups are kept bounds how long destroyed data could still be recovered.
 
 mod dir;
+mod openbao;
 
 use std::future::Future;
 use std::pin::Pin;
 
 pub use dir::KeyDir;
+pub use openbao::{BaoToken, OpenBao, OpenBaoConfig};
 use teisync_crypto::keys::Secret as Secret32;
 use teisync_foundation::{ErrorKind, FieldKeyName};
 
@@ -80,4 +83,25 @@ pub trait FieldCipher: Send + Sync + std::fmt::Debug {
     /// copy of the sync database. Destroying a key twice, or one never made, is fine, so the caller must know that this
     /// is the key service its keys are in: open one of them at start ([`CipherError::Missing`] when it isn't).
     fn destroy<'a>(&'a self, name: &'a FieldKeyName) -> CipherFuture<'a, ()>;
+}
+
+/// Lowercase hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Checks a key service's address: field keys travel to it, so `https://`, or `http://` on this machine only.
+pub(crate) fn check_address(address: &str) -> Result<(), CipherError> {
+    let bad = |why: &str| Err(CipherError::Refused(why.into()));
+    let Ok(url) = reqwest::Url::parse(address) else { return bad("the address isn't a URL") };
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() == "https" || (url.scheme() == "http" && local) {
+        Ok(())
+    } else {
+        bad("the address must be https:// (http:// only on this machine)")
+    }
 }
