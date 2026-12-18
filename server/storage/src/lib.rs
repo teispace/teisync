@@ -75,6 +75,6 @@ pub use types::{
     RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify, SeriesChunkRow,
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize, feed_stats, outbox_error, storage_size, window_ids,
-    window_ids_from,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize, feed_stats, outbox_error,
+    storage_size, window_ids, window_ids_from,
 };
