@@ -10,6 +10,7 @@ import com.teispace.teisync.proto.client.v1.AccountCardReply
 import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
+import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
@@ -58,7 +59,6 @@ import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.WindowReply
-import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
 import com.teispace.teisync.proto.client.v1.accountHasKeysRequest
