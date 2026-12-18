@@ -60,7 +60,7 @@ public object LeftSpaceKt {
 
     /**
      * ```
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * ```
      *
      * `string kind = 2;`
@@ -74,7 +74,7 @@ public object LeftSpaceKt {
       }
     /**
      * ```
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * ```
      *
      * `string kind = 2;`

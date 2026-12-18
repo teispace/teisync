@@ -479,8 +479,9 @@ who = "members"                    # members (default) | anyone (server spaces o
   change to it is pending, or its space syncs in full. A space syncs in full on a device when the last handshake
   granted it and it doesn't sync by rules (private spaces always do): the device follows its log, which has moved
   past the record and wouldn't bring it back. Before its first pull such a space keeps records too, since that pull
-  brings every one. A space the account left, and one read only through windows (a server space the account isn't a
-  member of), keep a record only while something above holds it. A device's own write in a sync-rule space is kept until the
+  brings every one. A space read only through windows (a server space the account isn't a member of) keeps a record
+  only while something above holds it. A space the account lost access to goes whole (§8b, "Spaces the account
+  lost"). A device's own write in a sync-rule space is kept until the
   next `StreamStatus` (the server answers a subscription again once the space's outbox has drained), because the
   answer then holds it if a stream selects it; otherwise it goes. Unsubscribing keeps what only that subscription
   held for the TTL. Records that age out of a `since` window are evicted on the device by the same field.
@@ -920,7 +921,8 @@ without encryption, still signed.
   invitation starts a new epoch, and the invitee gets only that key. A rotation also wraps the new key to open
   invitees.
 - **Leaving, roles and deleting** (#127). A member leaves with a `Leave` it signs itself; the server mirrors it as
-  left and stops serving the account at once. The leaver can't start the next epoch (it would know the key), so
+  left and stops serving the account at once, and the leaver's devices drop the space (§8b, "Spaces the account
+  lost"). The leaver can't start the next epoch (it would know the key), so
   the log waits: until a `Rotate` follows, any remaining member, admin or not, may post one and wrap its key to
   the members and open invitees (it becomes that epoch's rotator), and no device seals anything new with the
   current key, which the leaver still holds. Every remaining member's device does this on its own; the first post
@@ -1264,7 +1266,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
 - **Open devices hear about their spaces.** When an account joins or leaves a space, or its role or a space's
   status changes, its connections get a new `Welcome` with the whole list of spaces (the same message as at the
-  handshake; changes close together cost one message, at most one a second). So `Client::spaces` is right without reconnecting.
+  handshake; changes close together cost one message, at most one a second). So `Client::spaces` is right without reconnecting,
+  and a device drops a space it no longer has at once (§8b, "Spaces the account lost").
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
@@ -1734,6 +1737,7 @@ export class TeisyncEvents {
   | `_ts_cursor` | sync position per space |
   | `_ts_applied` | ids of changes already applied |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
+  | `_ts_left` | spaces the account lost access to, whose data the device dropped |
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
@@ -1814,6 +1818,30 @@ export class TeisyncEvents {
 - **Files of a local space** are staged on the device and never queued for upload. Releasing one, or deleting the
   space, deletes the staged copy unless an upload still waits for it (a synced space's file copied in) or another
   local space holds it.
+- **Spaces the account lost** (left, removed, banned, or the space deleted; #304). A device learns it only from a
+  `Welcome`, the handshake's answer or the list sent again on an open connection: always the account's whole list
+  from one storage read (a failed read sends nothing, and a failed handshake is an error, never a `Welcome`). A space
+  the new list doesn't have is dropped, in the transaction that stores the list (`Store::set_grants`), when the
+  stored list had it or the device has read its log: an open connection reads a space it just joined before the
+  list that has it comes, so an account removed meanwhile never sees it listed. Dropping a space means:
+  - each change still pending goes to "Couldn't sync" (`forbidden`, "this account no longer has access to the
+    space"), and an empty change keeps its turn in the outbox, as `discard_pending` does. The server refuses that
+    one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back;
+  - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
+    changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each;
+  - its applied seq goes back to 0 (the device sequence stays), so if the account is back the device reads the
+    space from the start, the log from 0 or a snapshot past the floor, and nothing is missing;
+  - private spaces keep their keyring (key log, cursor, epoch keys): the key log is a signed chain the device checks
+    one event at a time and reads on from its cursor if the account is back. New epochs aren't wrapped to it, and
+    the sealed log isn't served to it, so the old keys open nothing it can still fetch.
+
+  Spaces never listed whose log the device never read (local spaces, server spaces read through windows or sync
+  rules, a private space made here that the server doesn't have yet) and spaces that are only read-only, frozen,
+  archived or being deleted are left alone. Apps hear of it in `ChangeTags::left` (`ChangesItem.left_spaces`) as it
+  happens, and `left_spaces()` (C ABI 280; kind, time, and how many changes went to "Couldn't sync") keeps each
+  space until `dismiss_left_spaces` (281) or until the account is back in it (`_ts_left`). Files queued for upload in
+  the space fail as the server refuses them. An admin who removes a member by mistake and adds them back costs that
+  device a full download.
 - **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
   (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
   and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
@@ -2356,4 +2384,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §6.3.1: a space syncs in full on a device when the last handshake granted it and it doesn't sync by rules (`Store::syncs_in_full`); released and window records stay there, and a restricted collection's window records go after the TTL like its released ones. `Store::cursor` and `Store::set_cursor` are gone (`_ts_space.cursor` stays, unused) | Nothing ever set the cursor these checks read, so devices dropped records from spaces they sync in full, and the log never brought them back (#301) |
 | 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
 | 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
+| 2026-12-18 | §6.3.1, §7.3, §8.1, §8b: a device drops a space the account lost access to (left, removed, banned, deleted): at the `Welcome` that no longer lists it, its pending changes go to "Couldn't sync" (each keeping its turn as an empty change), its data and bookkeeping go, and its applied seq returns to 0; private spaces keep their keyring; `ChangeTags::left` and `left_spaces`/`dismiss_left_spaces` (C ABI 280, 281; `ChangesItem.left_spaces = 4`) tell the app | A removed member kept reading the space on the device, and dropping only part of it left a hole if the account came back (#304) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

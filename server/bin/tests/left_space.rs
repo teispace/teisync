@@ -79,21 +79,30 @@ async fn a_removed_member_loses_the_space_on_the_device_and_reads_it_from_the_st
     // The club becomes read-only. The member writes in the family offline, and is removed from it meanwhile.
     let status = format!(r#"{{"tenant":"{TENANT}","status":"read_only"}}"#);
     assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{club}/status"), ADMIN, &status).await.0, 204);
-    let read_only = || b.spaces().unwrap().iter().any(|g| g.space == club && g.status == teisync::SpaceStatus::ReadOnly);
+    let read_only =
+        || b.spaces().unwrap().iter().any(|g| g.space == club && g.status == teisync::SpaceStatus::ReadOnly);
     assert!(eventually(read_only).await);
     b.stop();
     let (_, mine) = b.write(family, |w| w.create("note", [("body", "offline".into())])).unwrap();
     let members = format!("/v1/admin/spaces/{family}/members");
-    let set = |state: &str| format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{member}","role":2,"state":"{state}"}}]}}"#);
+    let set = |state: &str| {
+        format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{member}","role":2,"state":"{state}"}}]}}"#)
+    };
     assert_eq!(http(&addr, "PUT", &members, ADMIN, &set("removed")).await.0, 204);
 
     let mut changes = b.changes();
     b.start();
     assert!(eventually(|| bodies(&b, family).is_empty()).await, "the family's records leave the device");
     let left = b.left_spaces().unwrap();
-    assert_eq!(left.iter().map(|l| (l.space, l.kind.as_str(), l.couldnt_sync)).collect::<Vec<_>>(), [(family, "family", 1)]);
+    assert_eq!(
+        left.iter().map(|l| (l.space, l.kind.as_str(), l.couldnt_sync)).collect::<Vec<_>>(),
+        [(family, "family", 1)]
+    );
     let refused = b.read(Store::couldnt_sync).unwrap();
-    assert_eq!(refused.iter().map(|(cs, code, _)| (Some(cs.change_id), code.as_str())).collect::<Vec<_>>(), [(mine, "forbidden")]);
+    assert_eq!(
+        refused.iter().map(|(cs, code, _)| (Some(cs.change_id), code.as_str())).collect::<Vec<_>>(),
+        [(mine, "forbidden")]
+    );
     let mut told = false;
     while let Ok(tags) = changes.try_recv() {
         told |= tags.left.contains(&family);
@@ -122,7 +131,7 @@ async fn a_removed_member_loses_the_space_on_the_device_and_reads_it_from_the_st
     assert!(eventually(|| bodies(&b, family).is_empty()).await, "removed on an open connection");
     assert_eq!(b.left_spaces().unwrap().len(), 1);
     b.dismiss_left_spaces(&[family]).unwrap();
-    assert!(b.left_spaces().unwrap().is_empty());
+    assert_eq!(b.left_spaces().unwrap(), vec![]);
     assert_eq!(bodies(&b, club), ["ride"]);
     drop((a, b));
     drop(server);

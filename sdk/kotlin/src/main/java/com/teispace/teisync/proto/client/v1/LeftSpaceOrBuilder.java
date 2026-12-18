@@ -22,7 +22,7 @@ public interface LeftSpaceOrBuilder extends
 
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>
@@ -31,7 +31,7 @@ public interface LeftSpaceOrBuilder extends
   java.lang.String getKind();
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>

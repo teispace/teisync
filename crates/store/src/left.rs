@@ -22,7 +22,8 @@ pub const LEFT_MESSAGE: &str = "this account no longer has access to the space";
 pub struct LeftSpace {
     /// The space.
     pub space: SpaceId,
-    /// Its kind, as the last handshake that listed it said.
+    /// Its kind, as the last handshake that listed it said; empty when none did (the account joined and lost it
+    /// between two lists).
     pub kind: String,
     /// When this device dropped it, in milliseconds since the Unix epoch.
     pub left_ms: u64,
@@ -35,8 +36,9 @@ impl Store {
     /// the space was deleted), oldest first, so the app can tell the person. A space stays listed until
     /// [`Store::dismiss_left_spaces`], or until a handshake lists it again.
     pub fn left_spaces(&self) -> Result<Vec<LeftSpace>, StoreError> {
-        let mut st =
-            self.conn.prepare_cached("SELECT space, kind, left_ms, couldnt_sync FROM _ts_left ORDER BY left_ms, space")?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT space, kind, left_ms, couldnt_sync FROM _ts_left ORDER BY left_ms, space")?;
         let rows = st.query_map([], |r| {
             Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
         })?;

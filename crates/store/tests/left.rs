@@ -5,8 +5,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use teisync_foundation::{AccountId, Clock, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Value};
-use teisync_merge::ChangeSet;
+use teisync_foundation::{
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, FieldTag, Hlc, RecordId, Seq, SpaceGrant, SpaceId,
+    SpaceMode, SpaceStatus, Stamp, Value,
+};
+use teisync_merge::{ChangeSet, DeletePolicy, Op, Record};
 use teisync_schema::Schema;
 use teisync_store::{ChangeTags, KeyringUpdate, LEFT_MESSAGE, Store};
 
@@ -50,6 +53,22 @@ fn log(space: SpaceId, names: &[&str]) -> Vec<(Seq, ChangeSet)> {
     other.pending(space, 100).unwrap().into_iter().enumerate().map(|(i, cs)| (Seq(i as u64 + 1), cs)).collect()
 }
 
+/// A task as a window sends it.
+fn record(id: RecordId, name: &str) -> Record {
+    let coll = CollectionId(1);
+    let mut r = Record::new(coll, id);
+    let op = Op::Create { coll, rec: id, fields: vec![(FieldTag(1), Value::from(name))] };
+    r.apply(
+        &op,
+        Stamp::new(Hlc::new(1, 0), DeviceId::new_random()),
+        ChangeId::new_random(),
+        &|_| None,
+        DeletePolicy::DeleteWins,
+    )
+    .unwrap();
+    r
+}
+
 fn names(store: &Store, space: SpaceId) -> Vec<Value> {
     store.list(space, "task", false).unwrap().into_iter().map(|r| r.get("name")).collect()
 }
@@ -77,8 +96,10 @@ fn a_space_the_account_lost_goes_and_comes_back_from_the_start() {
     d.apply_remote(home, &home_log).unwrap();
     d.apply_remote(club, &log(club, &["ride"])).unwrap();
     d.apply_remote(vault, &log(vault, &["passwords"])).unwrap();
-    // A server space this account reads without being a member, and a space that lives only here.
-    d.apply_remote(public, &log(public, &["news"])).unwrap();
+    // A server space this account reads through a window without being a member, and a space that lives only here.
+    let feed = d.subscribe("news", &std::collections::BTreeMap::new()).unwrap();
+    let story = RecordId::new_v7(5);
+    d.apply_window(feed, public, 1, &[(CollectionId(1), story)], &[record(story, "news")]).unwrap();
     let local = d.create_local_space("drafts").unwrap();
     d.write(local, |w| w.create("task", [("name", "draft".into())])).unwrap();
     d.keyring_update(vault, &KeyringUpdate { private: true, cursor: Some(Seq(7)), ..KeyringUpdate::default() })
@@ -93,9 +114,7 @@ fn a_space_the_account_lost_goes_and_comes_back_from_the_start() {
 
     // Removed from `home`, and `vault` deleted: the next list lacks both.
     heard.lock().unwrap().clear();
-    let mut left = d
-        .set_grants(account(), &[grant(club, "club", SpaceMode::Readable, SpaceStatus::ReadOnly)])
-        .unwrap();
+    let mut left = d.set_grants(account(), &[grant(club, "club", SpaceMode::Readable, SpaceStatus::ReadOnly)]).unwrap();
     left.sort();
     let mut want = vec![home, vault];
     want.sort();
@@ -110,7 +129,7 @@ fn a_space_the_account_lost_goes_and_comes_back_from_the_start() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].0.change_id, mine);
     assert_eq!((refused[0].1.as_str(), refused[0].2.as_str()), (ErrorKind::Forbidden.code(), LEFT_MESSAGE));
-    assert!(d.pending_summary().unwrap().is_empty());
+    assert_eq!(d.pending_summary().unwrap(), vec![]);
     let turn = d.pending(home, 10).unwrap();
     assert_eq!(turn.len(), 1);
     assert_eq!((turn[0].change_id, turn[0].ops.len()), (mine, 0));
@@ -139,7 +158,7 @@ fn a_space_the_account_lost_goes_and_comes_back_from_the_start() {
 
     // The server refuses the empty change for good, which takes its turn; "Couldn't sync" keeps the real one.
     d.reject(mine, ErrorKind::Forbidden.code(), "not a member").unwrap();
-    assert!(d.pending(home, 10).unwrap().is_empty());
+    assert_eq!(d.pending(home, 10).unwrap(), vec![]);
     assert_eq!(d.couldnt_sync().unwrap().len(), 1);
 
     // Back in `home`: it comes off the list, and its whole log applies again from seq 1.
@@ -163,7 +182,7 @@ fn a_space_the_account_lost_goes_and_comes_back_from_the_start() {
     assert_eq!(d.get(home, "task", first).unwrap().unwrap().get("cursor"), Value::Null, "local fields went with it");
 
     d.dismiss_left_spaces(&[vault, SpaceId::new_v7(9)]).unwrap();
-    assert!(d.left_spaces().unwrap().is_empty());
+    assert_eq!(d.left_spaces().unwrap(), vec![]);
 }
 
 #[test]
@@ -178,5 +197,23 @@ fn a_status_change_or_the_same_list_drops_nothing() {
         assert_eq!(names(&d, home), vec![Value::from("groceries")], "{status:?}");
     }
     assert_eq!(d.applied_seq(home).unwrap(), Seq(2));
-    assert!(d.left_spaces().unwrap().is_empty());
+    assert_eq!(d.left_spaces().unwrap(), vec![]);
+}
+
+/// On an open connection the device reads a space it just joined before the list that has it comes: an account
+/// removed meanwhile never sees it listed, and the space still goes.
+#[test]
+fn a_space_joined_and_lost_between_two_lists_goes_too() {
+    let mut d = device();
+    let (home, club) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    d.set_grants(account(), &[grant(club, "club", SpaceMode::Readable, SpaceStatus::Active)]).unwrap();
+    d.apply_remote(home, &log(home, &["groceries"])).unwrap();
+    assert_eq!(
+        d.set_grants(account(), &[grant(club, "club", SpaceMode::Readable, SpaceStatus::Active)]).unwrap(),
+        [home]
+    );
+    assert_eq!(names(&d, home), vec![]);
+    assert_eq!(d.applied_seq(home).unwrap(), Seq(0));
+    let left = d.left_spaces().unwrap();
+    assert_eq!(left.iter().map(|l| (l.space, l.kind.as_str())).collect::<Vec<_>>(), [(home, "")]);
 }

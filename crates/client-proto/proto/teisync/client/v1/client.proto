@@ -936,7 +936,7 @@ message AddMemberRequest {
 message AddMemberReply {}
 
 // Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
-// account keeps what it could already read, and can't read anything new.
+// account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
 message RemoveMemberRequest {
   // The space (16 bytes).
   bytes space = 1;
@@ -1668,8 +1668,8 @@ message DeclineRequest {
 // The invitation was declined.
 message DeclineReply {}
 
-// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
-// member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+// (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
 // admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
 // (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
 message LeaveRequest {
@@ -1878,7 +1878,7 @@ message LeftSpacesReply {
 message LeftSpace {
   // The space (16 bytes).
   bytes space = 1;
-  // Its kind, as the last handshake that listed it said.
+  // Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
   string kind = 2;
   // When this device dropped it (Unix ms).
   uint64 left_ms = 3;

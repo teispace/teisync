@@ -882,7 +882,8 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     let mine = mine.unwrap();
     let acts = engine.handle(&mut store, 1_002, Event::LocalWrite(home)).unwrap();
     assert!(matches!(sent(&acts)[..], [Outgoing::Push { space, .. }] if *space == home));
-    let refused = PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "not a member".into(), retryable: false };
+    let refused =
+        PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "not a member".into(), retryable: false };
 
     // A dropped connection and a server error say nothing about access: everything stays.
     engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
@@ -903,8 +904,11 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     assert_eq!(store.applied_seq(home).unwrap(), Seq(0));
     assert_eq!(store.left_spaces().unwrap().iter().map(|l| (l.space, l.couldnt_sync)).collect::<Vec<_>>(), [(home, 1)]);
     let couldnt = store.couldnt_sync().unwrap();
-    assert_eq!(couldnt.iter().map(|(cs, code, _)| (cs.change_id, code.as_str())).collect::<Vec<_>>(), [(mine, "forbidden")]);
-    assert!(store.pending_summary().unwrap().is_empty());
+    assert_eq!(
+        couldnt.iter().map(|(cs, code, _)| (cs.change_id, code.as_str())).collect::<Vec<_>>(),
+        [(mine, "forbidden")]
+    );
+    assert_eq!(store.pending_summary().unwrap(), vec![]);
     // Its turn goes up empty, so the server's device sequence for the space has no gap.
     match &sent(&acts)[..] {
         [Outgoing::Push { space, changes }] => {
@@ -915,13 +919,13 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     }
     let answer = Incoming::PushResult { space: home, results: vec![(mine, refused)] };
     engine.handle(&mut store, 9_002, Event::Received(answer)).unwrap();
-    assert!(store.pending(home, 10).unwrap().is_empty());
+    assert_eq!(store.pending(home, 10).unwrap(), vec![]);
     assert_eq!(store.couldnt_sync().unwrap().len(), 1, "the refused empty turn adds nothing");
     assert_eq!((notes(&store, club), store.applied_seq(club).unwrap()), (1, Seq(1)), "read-only keeps its data");
 
     // Back in `home` on the same connection: the server pokes the space and the device reads it from the start.
     engine.handle(&mut store, 9_003, welcome(vec![grant(home), readonly])).unwrap();
-    assert!(store.left_spaces().unwrap().is_empty());
+    assert_eq!(store.left_spaces().unwrap(), vec![]);
     let acts = engine.handle(&mut store, 9_003, Event::Received(Incoming::Poke { space: home, seq: Seq(2) })).unwrap();
     assert!(matches!(sent(&acts)[..], [Outgoing::Pull { space, after }] if *space == home && *after == Seq(0)));
     engine.handle(&mut store, 9_004, changes(home, 0)).unwrap();

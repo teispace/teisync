@@ -11,16 +11,25 @@ use crate::{ChangeTags, Store, StoreError};
 
 impl Store {
     /// Replaces the account and its spaces with what the server granted at the handshake (the account's whole list,
-    /// from a `Welcome`). A space the last list had and this one doesn't is one the account lost access to: in the
-    /// same transaction this device drops what it holds of it, its pending changes go to "Couldn't sync", and its
-    /// log position goes back to 0 (see [`Store::left_spaces`], design §8b). A space listed again comes off
-    /// [`Store::left_spaces`]. Spaces that were never listed (local spaces, server spaces read through windows) are
-    /// left alone. Returns the spaces dropped; listeners hear of them in [`ChangeTags::left`].
+    /// from a `Welcome`). A space this list doesn't have that the last list had, or whose log this device has read,
+    /// is one the account lost access to: in the same transaction this device drops what it holds of it, its pending
+    /// changes go to "Couldn't sync", and its log position goes back to 0 (see [`Store::left_spaces`], design §8b).
+    /// The log counts because an open connection reads a space it just joined before the list that has it comes, so
+    /// an account removed meanwhile never sees it listed. A space listed again comes off [`Store::left_spaces`].
+    /// Spaces it never listed and never read the log of (local spaces, server spaces read through windows or sync
+    /// rules, a private space made here that the server doesn't have yet) are left alone. Returns the spaces dropped;
+    /// listeners hear of them in [`ChangeTags::left`].
     pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<Vec<SpaceId>, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
+        // Each candidate once, with the kind the last list said (empty when no list had it).
         let before: Vec<(Vec<u8>, String)> = {
-            let mut st = tx.prepare_cached("SELECT space, kind FROM _ts_grant")?;
+            let mut st = tx.prepare_cached(
+                "SELECT space, max(kind) FROM (SELECT space, kind FROM _ts_grant \
+                 UNION ALL SELECT space, '' FROM _ts_space WHERE applied_seq > 0 \
+                 UNION ALL SELECT space, '' FROM _ts_boot) \
+                 WHERE space NOT IN (SELECT space FROM _ts_local_space) GROUP BY space",
+            )?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
         let mut tags = ChangeTags::default();

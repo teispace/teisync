@@ -13,7 +13,7 @@ public inline fun removeMemberRequest(block: com.teispace.teisync.proto.client.v
 /**
  * ```
  * Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
- * account keeps what it could already read, and can't read anything new.
+ * account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
  * ```
  *
  * Protobuf type `teisync.client.v1.RemoveMemberRequest`

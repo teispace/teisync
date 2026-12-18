@@ -123,12 +123,13 @@ fn a_space_synced_in_full_keeps_its_records() {
     s.apply_rows(id, space, bucket, BucketPos::at(Seq(1)), BucketPos::at(Seq(2)), &[], &[(TASK, r)], false).unwrap();
     assert_eq!(ids(&s, space), vec![r]);
 
-    // Once the account left the space, the log no longer keeps it: what nothing holds goes.
+    // Once the account left the space, the device drops all of it (#304), what a subscription held included, and
+    // the subscription reads the space from the start if the account is back.
     let r2 = RecordId::new_v7(2);
     s.apply_rows(id, space, bucket, BucketPos::at(Seq(2)), BucketPos::at(Seq(3)), &[task(r2, "two")], &[], false)
         .unwrap();
-    s.set_grants(AccountId::new_random(), &[]).unwrap();
+    assert_eq!(s.set_grants(AccountId::new_random(), &[]).unwrap(), vec![space]);
     assert!(!s.syncs_in_full(space).unwrap());
-    s.apply_rows(id, space, bucket, BucketPos::at(Seq(3)), BucketPos::at(Seq(4)), &[], &[(TASK, r2)], false).unwrap();
-    assert_eq!(ids(&s, space), vec![r]);
+    assert_eq!(ids(&s, space), vec![]);
+    assert_eq!(s.rule_positions(id).unwrap(), vec![]);
 }

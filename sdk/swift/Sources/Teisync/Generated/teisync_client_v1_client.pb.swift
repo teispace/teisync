@@ -2955,7 +2955,7 @@ public nonisolated struct Teisync_Client_V1_AddMemberReply: Sendable {
 }
 
 /// Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
-/// account keeps what it could already read, and can't read anything new.
+/// account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
 public nonisolated struct Teisync_Client_V1_RemoveMemberRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -4710,8 +4710,8 @@ public nonisolated struct Teisync_Client_V1_DeclineReply: Sendable {
   public init() {}
 }
 
-/// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
-/// member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+/// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+/// (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
 /// admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
 /// (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
 public nonisolated struct Teisync_Client_V1_LeaveRequest: Sendable {
@@ -5203,7 +5203,7 @@ public nonisolated struct Teisync_Client_V1_LeftSpace: Sendable {
   /// The space (16 bytes).
   public var space: Data = Data()
 
-  /// Its kind, as the last handshake that listed it said.
+  /// Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
   public var kind: String = String()
 
   /// When this device dropped it (Unix ms).

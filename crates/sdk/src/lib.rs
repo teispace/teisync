@@ -89,8 +89,9 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange, PendingTarget,
-    PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window, Writer,
+    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
+    PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window,
+    Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -1124,7 +1125,8 @@ impl Client {
     }
 
     /// Removes a member (by its identity key) and moves the space to a new key epoch that only the remaining
-    /// members receive. The removed account keeps what it could already read, and can't read anything new.
+    /// members receive. The removed account can't read anything new, and its devices drop the space
+    /// ([`Client::left_spaces`]).
     #[cfg(feature = "private")]
     pub async fn remove_member(&self, space: SpaceId, member: keys::SignPublic) -> Result<(), Error> {
         let ring = self.ring()?;
@@ -1408,7 +1410,8 @@ impl Client {
         self.remove_member(space, card.identity()).await
     }
 
-    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+    /// ([`Client::left_spaces`]); a
     /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
     /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
     /// member deletes it instead ([`Client::delete_private_space`]). Needs the network.

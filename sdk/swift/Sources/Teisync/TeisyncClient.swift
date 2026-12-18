@@ -1469,8 +1469,8 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DeclineReply = try await call(.decline, req)
     }
 
-    /// Leaves the private space `space`. This account stops receiving it at once and keeps what it could already
-    /// read; a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
+    /// Leaves the private space `space`. This account stops receiving it at once, and its devices drop the space
+    /// (`leftSpaces()`); a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
     /// space keeps an admin: its last admin hands the role over first (`setRole`), and its last member deletes it
     /// instead (`deletePrivateSpace`). Fails with `.conflict` when the members changed first. Needs the network.
     public func leave(space: Data) async throws {

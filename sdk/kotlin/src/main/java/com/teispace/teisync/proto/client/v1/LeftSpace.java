@@ -65,7 +65,7 @@ public  final class LeftSpace extends
   private java.lang.String kind_;
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>
@@ -77,7 +77,7 @@ public  final class LeftSpace extends
   }
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>
@@ -90,7 +90,7 @@ public  final class LeftSpace extends
   }
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>
@@ -104,7 +104,7 @@ public  final class LeftSpace extends
   }
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>
@@ -115,7 +115,7 @@ public  final class LeftSpace extends
   }
   /**
    * <pre>
-   * Its kind, as the last handshake that listed it said.
+   * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
    * </pre>
    *
    * <code>string kind = 2;</code>
@@ -347,7 +347,7 @@ public  final class LeftSpace extends
 
     /**
      * <pre>
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * </pre>
      *
      * <code>string kind = 2;</code>
@@ -359,7 +359,7 @@ public  final class LeftSpace extends
     }
     /**
      * <pre>
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * </pre>
      *
      * <code>string kind = 2;</code>
@@ -372,7 +372,7 @@ public  final class LeftSpace extends
     }
     /**
      * <pre>
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * </pre>
      *
      * <code>string kind = 2;</code>
@@ -387,7 +387,7 @@ public  final class LeftSpace extends
     }
     /**
      * <pre>
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * </pre>
      *
      * <code>string kind = 2;</code>
@@ -400,7 +400,7 @@ public  final class LeftSpace extends
     }
     /**
      * <pre>
-     * Its kind, as the last handshake that listed it said.
+     * Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
      * </pre>
      *
      * <code>string kind = 2;</code>

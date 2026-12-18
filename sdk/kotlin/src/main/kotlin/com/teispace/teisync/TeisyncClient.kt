@@ -1503,8 +1503,8 @@ public class TeisyncClient(
         AskToJoinReply.parseFrom(call(Method.METHOD_ASK_TO_JOIN, askToJoinRequest { this.space = space })).requested
 
     /**
-     * Leaves the private space [space]. This account stops receiving it at once and keeps what it could already read;
-     * a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The space
+     * Leaves the private space [space]. This account stops receiving it at once, and its devices drop the space
+     * ([leftSpaces]); a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The space
      * keeps an admin: its last admin hands the role over first ([setRole]), and its last member deletes it instead
      * ([deletePrivateSpace]). Fails with CONFLICT when the members changed first. Needs the network.
      */
