@@ -668,7 +668,7 @@ fn sent(acts: &[Action]) -> Vec<&Outgoing> {
 }
 
 #[test]
-fn a_lifted_restriction_asks_for_a_snapshot_and_lets_go_when_the_server_has_none() {
+fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_server_has_none() {
     let dir = std::env::temp_dir().join(format!("teisync-lifted-{}", SpaceId::new_v7(0)));
     std::fs::create_dir_all(&dir).unwrap();
     let space = SpaceId::new_v7(1);
@@ -679,10 +679,21 @@ fn a_lifted_restriction_asks_for_a_snapshot_and_lets_go_when_the_server_has_none
     let asked = Outgoing::PullSnapshot { space, upto: Seq(2), after: start };
     assert!(sent(&acts).contains(&&asked), "{acts:?}");
 
-    // The last page settles it, and the log goes on after the snapshot.
+    // Until the last page the space's log and pushes wait.
+    let changes = Incoming::Changes { space, after: Seq(2), changes: vec![] };
+    let none: Vec<&Outgoing> = vec![];
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::Received(changes)).unwrap()), none);
+    let poke = Incoming::Poke { space, seq: Seq(3) };
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::Received(poke)).unwrap()), none);
+    store.write(space, |w| w.create("order", [("total", Value::I64(1))])).unwrap();
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::LocalWrite(space)).unwrap()), none);
+
+    // The last page settles it; the log goes on after the snapshot, and the write goes up.
     let page = Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], more: false };
     let acts = engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
-    assert_eq!(sent(&acts), [&Outgoing::Pull { space, after: Seq(2) }]);
+    let acts = sent(&acts);
+    assert_eq!(acts[0], &Outgoing::Pull { space, after: Seq(2) });
+    assert!(matches!(acts[1], Outgoing::Push { space: s, .. } if *s == space), "{acts:?}");
     assert_eq!(store.due_snapshots().unwrap(), Vec::<SpaceId>::new());
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -698,9 +709,8 @@ fn a_lifted_restriction_asks_for_a_snapshot_and_lets_go_when_the_server_has_none
         about: Some(teisync_client::About::Pull(space)),
         retry_after_ms: 0,
     };
-    engine.handle(&mut store, 1_000, Event::Received(refused)).unwrap();
+    let acts = engine.handle(&mut store, 1_000, Event::Received(refused)).unwrap();
     assert_eq!(store.due_snapshots().unwrap(), Vec::<SpaceId>::new());
-    let acts = engine.handle(&mut store, 1_000, Event::Received(Incoming::Poke { space, seq: Seq(3) })).unwrap();
     assert_eq!(sent(&acts), [&Outgoing::Pull { space, after: Seq(2) }], "still followed");
 
     // A page of another run (the log's floor passed the device meanwhile): the one asked for here stops rather
@@ -714,7 +724,7 @@ fn a_lifted_restriction_asks_for_a_snapshot_and_lets_go_when_the_server_has_none
     let other = teisync_client::SnapshotPos { coll: teisync_foundation::CollectionId(1), after: None };
     let stale = Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], more: true };
     let acts = engine.handle(&mut store, 1_000, Event::Received(stale)).unwrap();
-    assert!(sent(&acts).is_empty(), "{acts:?}");
+    assert_eq!(sent(&acts), Vec::<&Outgoing>::new());
     assert_eq!(store.due_snapshots().unwrap(), vec![space]);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();

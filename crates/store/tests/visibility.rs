@@ -206,11 +206,13 @@ fn a_lifted_restriction_brings_the_records_the_log_left_out_with_a_snapshot() {
     s.evict_windows().unwrap();
     assert_eq!(ids(&s, space, "order"), vec![mine]);
 
-    // The snapshot brings the other buyer's order too, and settles it.
-    s.apply_snapshot(space, Seq(2), true, b"", b"p1", &[order(mine), order(theirs), n], false).unwrap();
+    // The snapshot brings the other buyer's order, and settles it. The log is there, so it only adds: what it
+    // leaves out stays (a server still on the old schema leaves the orders out).
+    s.apply_snapshot(space, Seq(2), true, b"", b"p1", &[order(theirs)], false).unwrap();
     let mut got = ids(&s, space, "order");
     got.sort();
     assert_eq!(got, vec![mine, theirs]);
+    assert_eq!(ids(&s, space, "note"), vec![note]);
     assert_eq!(s.due_snapshots().unwrap(), Vec::<SpaceId>::new());
     drop(s);
     assert!(at(&open_schema).due_snapshots().unwrap().is_empty(), "opened again, nothing is due");

@@ -528,8 +528,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   collection is back in the log from then on, but the changes the device already read came without its ops, and it
   skips changes it has applied: so each readable or server space it syncs in full and has read the log of is due a
   snapshot bootstrap (kept on the device until one ends). On its next connection it asks for one from the start at
-  its applied seq (`PullSnapshot`, no new message), takes it like any bootstrap (§6.5), and pulls the log after it.
-  A server that can't send one refuses it, and the space goes on from its log. The server answers such a request in
+  its applied seq (`PullSnapshot`, no new message), with the space's log and pushes waiting until the last page, and
+  takes it like any bootstrap (§6.5) except that nothing goes: the log is there, so the snapshot only adds. Then it
+  pulls the log after it. A server that can't send one refuses it, and the space goes on from its log. The server answers such a request in
   any readable or server space: the snapshot leaves out restricted collections and the key-value entries and series
   chunks that only the log carries, which the device already has.
 - **Today** the server (#163 part 1) and devices (part 2) are in place; devices take a snapshot when a restriction
