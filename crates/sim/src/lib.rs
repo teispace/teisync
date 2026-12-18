@@ -29,9 +29,10 @@
 //! - **sync rules:** in the space that syncs by rules, each device holds exactly the tasks its stream selects for its
 //!   account (no more: nothing it may not read, nothing that left; no less), each in the server's state, and its
 //!   position has reached the space's head;
-//! - **visibility** (design §6.3.2): readers with different roles hold exactly the orders they may see there, the
-//!   ones whose buyer is their account as orders are handed between accounts, each cut to the fields their role
-//!   sees (the admin gets the margin, the writer never does);
+//! - **visibility** (design §6.3.2): readers with different roles hold exactly the orders they may see, on the board
+//!   and in the shared space (which syncs in full), the ones whose buyer is their account as orders are handed
+//!   between accounts, each cut to the fields their role sees (the board's admin gets the margin, its writer never
+//!   does), with no subscription of their own: every store reads the visibility stream;
 //! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine;
 //! - **revocation:** when the run revokes one of the first account's devices, the account moves to a new box key
 //!   and the private space to a new epoch; every other device opens it, and the revoked device, even fed the
@@ -569,7 +570,10 @@ impl Sim {
         let engine = SyncEngine::new(jitter).with_keyring(ring.clone());
         // Every device reads its account's open tasks (the same subscription again after a restart).
         store.subscribe(STREAM, &BTreeMap::new()).map_err(err("subscribe"))?;
-        store.subscribe(VISIBLE, &BTreeMap::new()).map_err(err("subscribe"))?;
+        // The visibility stream needs no subscribing: every store reads it from the start.
+        if !store.subscriptions().map_err(err("subscriptions"))?.iter().any(|s| s.stream == VISIBLE) {
+            return Err(format!("a store opened without {VISIBLE}"));
+        }
         let id = store.device_id();
         Ok(Device {
             account,
@@ -1147,6 +1151,10 @@ impl Sim {
         if space == self.board {
             return self.write_task(i);
         }
+        // Orders in the shared space, which syncs in full: they still reach only their buyers.
+        if space == self.shared && self.rng.chance(0.2) {
+            return self.write_order(i, space);
+        }
         let n = 1 + self.rng.below(3);
         let mut ops = Vec::new();
         for _ in 0..n {
@@ -1202,7 +1210,7 @@ impl Sim {
     /// accounts, deleted and restored, so they move in and out of each account's bucket.
     fn write_task(&mut self, i: usize) -> R<()> {
         if self.rng.chance(0.4) {
-            return self.write_order(i);
+            return self.write_order(i, self.board);
         }
         let board = self.board;
         let n = 1 + self.rng.below(2);
@@ -1241,10 +1249,10 @@ impl Sim {
         Ok(())
     }
 
-    /// One random transaction on the board's orders: created for either account, handed between them, their
-    /// margin (admins only) changed, deleted and restored, so they move between the accounts' visibility buckets.
-    fn write_order(&mut self, i: usize) -> R<()> {
-        let board = self.board;
+    /// One random transaction on the orders of `board` (the board, or the shared space): created for either
+    /// account, handed between them, their margin (admins only) changed, deleted and restored, so they move between
+    /// the accounts' visibility buckets.
+    fn write_order(&mut self, i: usize, board: SpaceId) -> R<()> {
         let r = self.rng.next_u64();
         let buyers: Vec<AccountId> = self.accounts.iter().map(|(a, _)| *a).collect();
         let d = &mut self.devs[i];
@@ -1270,7 +1278,7 @@ impl Sim {
         if let Some(c) = change {
             d.committed.insert(c);
             self.report.writes += 1;
-            self.report.board_writes += 1;
+            self.report.board_writes += u64::from(board == self.board);
             self.event(i, Event::LocalWrite(board))?;
         }
         Ok(())
@@ -1455,7 +1463,8 @@ impl Sim {
         // The board: each device holds what its stream selects. (Its position need not reach the head: writes to
         // other buckets never poke it.)
         let tasks = self.server_tasks()?;
-        let orders = self.server_orders()?;
+        let orders = self.server_orders(self.board)?;
+        let shared_orders = self.server_orders(self.shared)?;
         for i in 0..self.devs.len() {
             // A revoked device stopped syncing.
             if Some(i) == self.revocation.device {
@@ -1464,8 +1473,10 @@ impl Sim {
             if held_tasks(&self.devs[i].store, self.board)? != self.board_want(&tasks, i)? {
                 return Ok(false);
             }
-            if held_rows(&self.devs[i].store, self.board, "c_order")? != self.orders_want(&orders, i)? {
-                return Ok(false);
+            for (space, orders) in [(self.board, &orders), (self.shared, &shared_orders)] {
+                if held_rows(&self.devs[i].store, space, "c_order")? != self.orders_want(space, orders, i)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -1479,10 +1490,20 @@ impl Sim {
             let q = d.store.quarantined().map_or(0, |q| q.len());
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
-            let orders = match self
-                .server_orders()
-                .and_then(|o| Ok((held_rows(&d.store, self.board, "c_order")?, self.orders_want(&o, i)?)))
-            {
+            let orders = match [self.board, self.shared]
+                .into_iter()
+                .map(|sp| {
+                    let o = self.server_orders(sp)?;
+                    Ok((held_rows(&d.store, sp, "c_order")?, self.orders_want(sp, &o, i)?))
+                })
+                .collect::<R<Vec<_>>>()
+                .map(|v| {
+                    v.into_iter().fold((BTreeMap::new(), BTreeMap::new()), |(mut h, mut w), (a, b)| {
+                        h.extend(a);
+                        w.extend(b);
+                        (h, w)
+                    })
+                }) {
                 Ok((have, want)) => format!(
                     "orders {} extra, {} missing, {} stale",
                     have.keys().filter(|k| !want.contains_key(*k)).count(),
@@ -1724,33 +1745,41 @@ impl Sim {
     /// Visibility: each device holds exactly the orders its account buys, cut to its role's fields; nothing
     /// another reader may see reached it.
     fn check_orders(&mut self) -> R<()> {
-        let orders = self.server_orders()?;
         let mut held = 0;
-        for (i, d) in self.devs.iter().enumerate() {
-            if Some(i) == self.revocation.device {
-                continue;
-            }
-            let want = self.orders_want(&orders, i)?;
-            let have = held_rows(&d.store, self.board, "c_order")?;
-            held += have.len() as u64;
-            if have != want {
-                return Err(format!(
-                    "dev{i}: the board's orders differ from what it may see: {} extra, {} missing, {} stale",
-                    have.keys().filter(|k| !want.contains_key(*k)).count(),
-                    want.keys().filter(|k| !have.contains_key(*k)).count(),
-                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
-                ));
+        for space in [self.board, self.shared] {
+            let orders = self.server_orders(space)?;
+            for (i, d) in self.devs.iter().enumerate() {
+                if Some(i) == self.revocation.device {
+                    continue;
+                }
+                let want = self.orders_want(space, &orders, i)?;
+                let have = held_rows(&d.store, space, "c_order")?;
+                held += have.len() as u64;
+                if have != want {
+                    return Err(format!(
+                        "dev{i}: the orders of {space} differ from what it may see: {} extra, {} missing, {} stale",
+                        have.keys().filter(|k| !want.contains_key(*k)).count(),
+                        want.keys().filter(|k| !have.contains_key(*k)).count(),
+                        want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                    ));
+                }
             }
         }
         self.report.orders_held = held;
         Ok(())
     }
 
-    /// The orders device `i` may see, as its role and account see them (live ones: a deleted order leaves).
-    fn orders_want(&self, orders: &BTreeMap<Vec<u8>, Record>, i: usize) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+    /// The orders of `space` device `i` may see, as its role and account see them (live ones: a deleted order
+    /// leaves). Every account administers the shared space; on the board only the first does.
+    fn orders_want(
+        &self,
+        space: SpaceId,
+        orders: &BTreeMap<Vec<u8>, Record>,
+        i: usize,
+    ) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
         let account = self.devs[i].account;
         let reader = teisync_schema::Reader {
-            role: if account == 0 { ROLE_ADMIN } else { ROLE_WRITER },
+            role: if account == 0 || space != self.board { ROLE_ADMIN } else { ROLE_WRITER },
             account: self.accounts[account].0,
         };
         let coll = self.schema.by_id(ORDER).ok_or("no order collection")?;
@@ -1766,12 +1795,12 @@ impl Sim {
         Ok(out)
     }
 
-    /// The board's orders as the server materialised them.
-    fn server_orders(&self) -> R<BTreeMap<Vec<u8>, Record>> {
+    /// The orders of `space` as the server materialised them.
+    fn server_orders(&self, space: SpaceId) -> R<BTreeMap<Vec<u8>, Record>> {
         let server = self.server.as_ref().ok_or("no server")?;
         let page = self
             .rt
-            .block_on(server.store().snapshot_page(self.tenant, self.board, ORDER, None, 10_000))
+            .block_on(server.store().snapshot_page(self.tenant, space, ORDER, None, 10_000))
             .map_err(err("snapshot"))?;
         page.records
             .into_iter()

@@ -469,6 +469,16 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 - **Reads.** The read API (§8.1) gives an account the same records and fields; the backend without `subject`, and
   the admin export, read everything (they are the app's own view). A device export holds what the device was sent.
 - **Private spaces** sync in full and sealed, so the server can't enforce visibility there: a device refuses writes
+  to restricted collections in a private space (`invalid`, from the grant's mode).
+- **On the device.** Every store subscribes to each `@visible/<collection>` when it opens, so apps don't. A
+  restricted collection's records stay only while a subscription holds them, also in spaces that sync in full: a
+  bucket removal drops them, and a snapshot bootstrap leaves them alone (it never carries them). An own write to one
+  is kept like an own write in a space that syncs by rules: after its ack (or when the log brings it back first,
+  without its restricted ops, which then come from the outbox copy), until the next `StreamStatus`, which the
+  device asks for once the space's queue drains. A write for another buyer therefore leaves the writer's device.
+  When a schema update restricts a collection the device already synced, its old records go the same way: at the next
+  `StreamStatus`, unless the subscription holds them (private spaces keep theirs). When an update lifts the
+  restriction, the device ends the subscription and keeps what it held.
   to restricted collections in a private space (part 2).
 - **Today** the server side is in place (#163 part 1); devices subscribe to the visibility streams by name. Part 2
   subscribes them automatically, covers own writes and snapshot bootstraps in spaces that sync in full, and
@@ -1103,6 +1113,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   account's key events and signals: a membership change (admin API, key events, a new space) makes the account's
   connections on every node join or leave the space's topic at once, and removing a device closes its connections
   and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
+- **Open devices hear about their spaces.** When an account joins or leaves a space, or its role or a space's
+  status changes, its connections get a new `Welcome` with the whole list of spaces (the same message as at the
+  handshake; changes close together cost one message, at most one a second). So `Client::spaces` is right without reconnecting.
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
@@ -1132,6 +1145,24 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   The log records what was done and where, never record values. A member's delete of a private space (§7.3) is
   recorded too, as `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event
   as the admin API.
+- **Space status** (§14.1 G9): `PUT /v1/admin/spaces/{space}/status` with `{"tenant", "status"}`, where `status` is
+  `active`, `read_only`, `frozen`, `archived` or `deleting`. Audited as `space.status`, with a `space.status` event
+  (`status`, `before`).
+
+  | Status | Meaning |
+  |---|---|
+  | `active` | Takes writes |
+  | `read_only` | Readable, no writes |
+  | `frozen` | Locked by the app's backend, for now |
+  | `archived` | Kept for history |
+  | `deleting` | Will be deleted: the backend deletes it once its grace period ends, or makes it active again |
+
+  Only an `active` space takes writes to its data: changes, files, the admin API's own writes, and notifications
+  sent by members. Members still read it in every status, and its membership still changes (a member can be removed
+  from an archived space, and its key log goes on). The statuses other than `active` are enforced alike; which one
+  it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
+  server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
+  any status.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -1356,7 +1387,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
-  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.deleted`
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.status`
+  (`status`, and the one `before`), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
@@ -1915,7 +1947,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per day, one-to-one chat spaces) |
 | G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
 | G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, username uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
-| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
 | G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
 | G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
 | Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
@@ -2076,10 +2108,12 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
 | 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
 | 2026-12-17 | §14.2 B6: scheduled notifications (dead-man alerts): `PUT /v1/scheduled/{name}` arms a sealed notification (the notify body plus `fire_at_ms` or `silence_ms`) under a name the account chooses; `POST …/extend` is the heartbeat (a silence timer becomes due `silence_ms` from then), `DELETE` cancels, `GET /v1/scheduled` lists; checked as a notify when armed, and when fired the account must still be an active member (named recipients who left are passed over; the space's status doesn't stop it); stored in `scheduled_notify` (at most 16 per account, gone with the account or the space); a timer loop on every node leases due timers and fires each by deleting it and queueing its notify job in one transaction, guarded by a generation every arm and extend raises | Teiride's check-in timers and "the phone went silent" alerts must reach the family even when the phone dies (#181, part 1) |
+| 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; devices subscribe on their own and keep restricted records only while held; private spaces refuse restricted writes; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
 | 2026-12-17 | §6.6: `Ephemeral.seq` (field 9): the sending device orders its messages per channel and receivers drop late ones; the HTTP batch takes the highest | Batches posted from the background can arrive out of order (#179) |
 | 2026-12-17 | §8.1, §8.2: `SyncStore::storage_size` (the database's bytes, and rows and bytes of the tables that grow with use) sampled into `teisync_storage_*` gauges; field classes for logs, metrics and spans | Dashboards must show storage growth, and what may reach a log store or a collector must be written down and tested (#193) |
 | 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
 | 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
+| 2026-12-17 | §8.1, §14.1 G9: space status: `PUT /v1/admin/spaces/{space}/status`, a `deleting` status, a `space.status` event; a space that isn't active refuses writes for now, not for good, and its members can still change; open connections get `Welcome` again when the account's spaces, roles or a space's status change (one added enum value, no new frame) | Space lifecycle (#165) |
 | 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
 | 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
 | 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |

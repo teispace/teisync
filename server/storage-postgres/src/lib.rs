@@ -27,9 +27,9 @@ use teisync_storage::{
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
     ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore, feed_stats,
-    outbox_error, plan_commit, storage_size,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize,
+    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
+    feed_stats, outbox_error, plan_commit, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -222,6 +222,37 @@ async fn gc_schedule<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16], due_m
         .pg()?;
     c.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &due_ms]).await.pg()?;
     Ok(())
+}
+
+/// The stored outcomes of `ids`, unknown ones left out.
+async fn known_changes<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    ids: &[ChangeId],
+) -> Result<Vec<KnownChange>, StoreError> {
+    let ids: Vec<&[u8]> = ids.iter().map(|i| &i.as_bytes()[..]).collect();
+    let stmt = c
+        .prepare_cached(
+            "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+             WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)",
+        )
+        .await
+        .pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
+    rows.iter()
+        .map(|r| {
+            Ok(KnownChange {
+                change_id: r.id(0, ChangeId::from_slice, "change id")?,
+                device_id: r.id(1, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
+                outcome: match get::<Option<String>>(r, 4)? {
+                    Some(code) => KnownOutcome::Rejected(code),
+                    None => KnownOutcome::Accepted(r.seq(3)?),
+                },
+            })
+        })
+        .collect()
 }
 
 async fn read_space<C: GenericClient>(
@@ -421,16 +452,21 @@ impl SyncStore for PgStore {
         read_space(&self.client().await?, t, s, false).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
+    async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        if let Some(status) = u.status {
+            tx.execute(
                 "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
                 &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
             )
             .await
             .pg()?;
-        if n == 0 { Err(StoreError::SpaceNotFound) } else { Ok(()) }
+        }
+        upsert_members(&tx, t, s, &u.members).await?;
+        insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
+        tx.commit().await.pg()
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<PgWrite, StoreError> {
@@ -584,6 +620,30 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes,
+                 m.account_id, m.role, m.state
+                 FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND m.state = $3 ORDER BY s.space_id",
+            )
+            .await
+            .pg()?;
+        let active = MemberState::Active.code();
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &active]).await.pg()?;
+        rows.iter()
+            .map(|r| {
+                Ok((row::space_at(r, Columns::id(r, 0, SpaceId::from_slice, "space id")?, 1)?, row::member_at(r, 9)?))
+            })
+            .collect()
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        known_changes(&self.client().await?, t, s, ids).await
     }
 
     async fn account_spaces_in(
@@ -3351,30 +3411,7 @@ impl SpaceWrite for PgWrite {
     }
 
     async fn known_changes(&mut self, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
-        let c = self.tx.conn()?;
-        let (t, s) = self.key();
-        let ids: Vec<&[u8]> = ids.iter().map(|i| &i.as_bytes()[..]).collect();
-        let stmt = c
-            .prepare_cached(
-                "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
-                 WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)",
-            )
-            .await
-            .pg()?;
-        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
-        rows.iter()
-            .map(|r| {
-                Ok(KnownChange {
-                    change_id: r.id(0, ChangeId::from_slice, "change id")?,
-                    device_id: r.id(1, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
-                    outcome: match get::<Option<String>>(r, 4)? {
-                        Some(code) => KnownOutcome::Rejected(code),
-                        None => KnownOutcome::Accepted(r.seq(3)?),
-                    },
-                })
-            })
-            .collect()
+        known_changes(self.tx.conn()?, self.tenant, self.info.id, ids).await
     }
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {

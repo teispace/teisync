@@ -268,6 +268,11 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   `{"issuer", "tenant"?, "dry_run", "devices": [{"subject", "device"}, …]}`, at most 1000 per call. Each item answers
   `removed` (or `would_remove` in a dry run), `gone` or `invalid`, with totals; each removal is audited as a single one
   is. Run it with `"dry_run": true` first.
+- **Close a space**: `PUT /v1/admin/spaces/{space}/status` with `{"tenant", "status"}`: `read_only`, `frozen`,
+  `archived` or `deleting` stop writes to it (members still read it, and devices keep what they wrote until it opens);
+  `active` opens it again. Use `deleting` for the grace period before `DELETE /v1/admin/spaces/{space}`. A server
+  from before `deleting` existed can't read a space that has it, so first upgrade every node, and take it back
+  (`active`) before rolling one back.
 - **Export a space**: `GET /v1/admin/spaces/{space}/export` (bodies stay sealed in private spaces). For the person's
   readable copy of a readable or server space, add `&format=zip`: the export format a device writes, with its files
   (design §8b). It holds every member's records, not one member's view. A private space answers 409; its members

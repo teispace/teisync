@@ -24,7 +24,7 @@ use crate::{
     FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert,
     RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite, StoreError, SyncStore,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -99,6 +99,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     outbox_lease_ack_and_fail(&*store).await;
     outbox_leases_are_exclusive(store.clone()).await;
     status_blocks_writes(&*store).await;
+    updates_a_space_in_one_step(&*store).await;
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
@@ -1831,7 +1832,7 @@ pub async fn outbox_leases_are_exclusive<S: SyncStore>(store: Arc<S>) {
 /// Only active spaces accept writes.
 pub async fn status_blocks_writes<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
-    for status in [SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived] {
+    for status in [SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived, SpaceStatus::Deleting] {
         store.set_space_status(t, s, status).await.unwrap();
         assert_eq!(store.space(t, s).await.unwrap().unwrap().status, status);
         let e = store.begin_write(t, s).await.err().unwrap();
@@ -1842,6 +1843,50 @@ pub async fn status_blocks_writes<S: SyncStore>(store: &S) {
     assert!(store.begin_write(t, s).await.is_ok());
     let e = store.set_space_status(TenantId::new_random(), s, SpaceStatus::Frozen).await.unwrap_err();
     assert!(matches!(e, StoreError::SpaceNotFound), "{e:?}");
+}
+
+/// A space's status and members change together with their events, whatever the status; a missing space changes
+/// nothing.
+pub async fn updates_a_space_in_one_step<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let d = DeviceId::new_random();
+    let first = change(d, 1, vec![]);
+    commit(store, t, s, accepts(std::slice::from_ref(&first))).await.unwrap();
+    let feed = FeedId(format!("update-{s}"));
+    store.feed_put(&feed, "{}", NOW_MS).await.unwrap();
+    let event = |n: u8| NewOutboxEvent { feed: feed.clone(), entry: None, at_ms: NOW_MS, payload: vec![n] };
+    let member = Member { account: AccountId::new_random(), role: 2, state: MemberState::Active };
+    store
+        .update_space(
+            t,
+            s,
+            SpaceUpdate { status: Some(SpaceStatus::Archived), members: vec![member], events: vec![event(1)] },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().status, SpaceStatus::Archived);
+    assert_eq!(store.membership(t, s, member.account).await.unwrap(), Some(member));
+    let listed = store.account_space_infos(t, member.account).await.unwrap();
+    assert_eq!(listed, [(store.space(t, s).await.unwrap().unwrap(), member)]);
+    // What it stored before is still answered.
+    let known = store.known_changes(t, s, &[ChangeId::new_random(), first.change_id]).await.unwrap();
+    assert_eq!(
+        known.iter().map(|k| (k.change_id, &k.outcome)).collect::<Vec<_>>(),
+        [(first.change_id, &KnownOutcome::Accepted(Seq(1)))]
+    );
+    // An archived space's members still change, and nothing else does.
+    let gone = Member { state: MemberState::Removed, ..member };
+    let update = SpaceUpdate { members: vec![gone], events: vec![event(2)], ..SpaceUpdate::default() };
+    store.update_space(t, s, update.clone()).await.unwrap();
+    assert_eq!(store.membership(t, s, member.account).await.unwrap(), Some(gone));
+    assert_eq!(store.account_space_infos(t, member.account).await.unwrap(), []);
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().status, SpaceStatus::Archived);
+    let read = store.outbox_lease(&feed, NOW_MS, 1_000, 10).await.unwrap();
+    assert_eq!(read.iter().map(|e| (e.payload[0], e.seq)).collect::<Vec<_>>(), [(1, Seq(1)), (2, Seq(1))]);
+
+    let e = store.update_space(t, SpaceId::new_v7(NOW_MS as u64), update).await.unwrap_err();
+    assert!(matches!(e, StoreError::SpaceNotFound), "{e:?}");
+    assert!(store.feed_delete(&feed).await.unwrap());
 }
 
 /// The same space id in two tenants is two spaces.

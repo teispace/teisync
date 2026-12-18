@@ -1107,6 +1107,8 @@ enum SpaceStatus {
   SPACE_STATUS_FROZEN = 3;
   // Kept for history only.
   SPACE_STATUS_ARCHIVED = 4;
+  // Being deleted: its data goes soon, and it takes no writes.
+  SPACE_STATUS_DELETING = 5;
 }
 
 // The signed-in account.
