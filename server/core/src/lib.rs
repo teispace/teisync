@@ -83,14 +83,14 @@ use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, BucketId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey, SpaceGrant, SpaceId,
-    TenantId, Value, within_drift,
+    AccountId, BucketId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey,
+    SpaceGrant, SpaceId, TenantId, Value, within_drift,
 };
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
-    BatchEntry, CommitBatch, KnownOutcome, Limit, Member, MemberState, NewChange, NewSpace, RecordKey, Rejection,
-    SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange, NewSpace, RecordKey,
+    Rejection, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -963,6 +963,7 @@ impl<S: SyncStore> Server<S> {
             hlc: e.hlc(),
             body: encode_body(stored)?,
             series: index.chunk,
+            kv: kv_latest(self.schema.as_deref(), &e),
         }));
         batch.outbox = self.events.changes(
             self.schema.as_deref(),
@@ -1240,6 +1241,8 @@ impl<S: SyncStore> Server<S> {
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
+                // Read from what the device sent, in clear in readable and server spaces.
+                let kv = kv_latest(self.schema.as_deref(), sent);
                 // The limit is on what the device sent: it can't know what sealing adds.
                 let sent = if std::ptr::eq(sent, e) { body.len() } else { encode_body(sent)?.len() };
                 let max = self.config.limits.max_change_bytes;
@@ -1274,6 +1277,7 @@ impl<S: SyncStore> Server<S> {
                         hlc: e.hlc(),
                         body,
                         series: index.chunk,
+                        kv,
                     }));
                     for key in &index.deleted {
                         if deleted.insert(*key) {
@@ -1498,6 +1502,33 @@ impl Have {
     pub fn holds(&self, fp: u64) -> bool {
         self.exact.contains(&fp) || self.filter.as_ref().is_some_and(|f| f.contains(fp))
     }
+}
+
+/// What a change that writes one key of a kv collection keeping only its latest entries tells the store (design §5):
+/// the key's digest and when the entry lapses, `ttl_ms` after the change's stamp. Read from the ops of a plain change;
+/// a sealed change of a private space says nothing here, so its space keeps every change.
+fn kv_latest(schema: Option<&Schema>, e: &Envelope) -> Option<KvLatest> {
+    let Envelope::Plain(cs) = e else { return None };
+    let (coll, key) = cs.kv_key()?;
+    let c = schema?.by_id(coll).filter(|c| c.latest())?;
+    Some(KvLatest {
+        key: KvKey { coll, key: kv_digest(coll, key) },
+        lapses_ms: c.kv_ttl_ms().map(|ttl| cs.hlc.ms().saturating_add(ttl)),
+    })
+}
+
+/// A kv key's digest in readable and server spaces, which the server indexes:
+/// `SHA-256("teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)`, the first 16 bytes.
+fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"teisync/v1/kv-key");
+    h.update(coll.0.to_be_bytes());
+    h.update(key);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
 }
 
 /// The window key for one account's own list (a personal feed).

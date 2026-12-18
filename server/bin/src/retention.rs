@@ -2,8 +2,9 @@
 //! log older than the history window, a bounded number of changes per space and pass, so one pass never holds a
 //! long transaction. Devices behind the new floor bootstrap from the space's records. In the same pass, records of
 //! table collections with `retention_days` that have been in Trash that long expire for good (the log is left
-//! alone). Every node may run it: a prune is one transaction that only ever raises the floor, and an expiry only
-//! removes tombstones nothing wrote since, so two nodes at once do the work once.
+//! alone), and entries of kv collections with `log = "latest"` whose `ttl_ms` has passed leave the log. Every node
+//! may run it: a prune is one transaction that only ever raises the floor, and an expiry only removes tombstones
+//! nothing wrote since or entries still lapsed under the space's lock, so two nodes at once do the work once.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,7 +56,8 @@ impl Retention {
 }
 
 /// Starts the worker when it has work: dropping logs past the history window (retention on, and the server keeps
-/// records it can bootstrap devices from), or expiring Trash (a table collection has `retention_days`).
+/// records it can bootstrap devices from), expiring Trash (a table collection has `retention_days`), or dropping
+/// lapsed kv entries (a kv collection has `log = "latest"`).
 pub(crate) fn start<S: SyncStore>(
     server: Arc<Server<S>>,
     tenants: Vec<TenantId>,
@@ -67,6 +69,7 @@ pub(crate) fn start<S: SyncStore>(
         return;
     };
     let expire = schema.collections.values().any(teisync_schema::Collection::expires_trash);
+    let lapse = schema.collections.values().any(teisync_schema::Collection::latest);
     let prune = if config.history_days == 0 {
         info!("log retention off: logs are kept whole");
         false
@@ -76,7 +79,7 @@ pub(crate) fn start<S: SyncStore>(
     } else {
         true
     };
-    if !prune && !expire {
+    if !prune && !expire && !lapse {
         return;
     }
     let config = config.clone();
@@ -92,6 +95,7 @@ pub(crate) fn start<S: SyncStore>(
             let work = Work {
                 prune_before_ms: prune.then(|| now_ms.saturating_sub(config.history_days.saturating_mul(DAY_MS))),
                 expire_at_ms: expire.then_some(now_ms),
+                lapse_at_ms: lapse.then_some(now_ms),
                 max,
             };
             let (mut done, mut ok) = (Done::default(), true);
@@ -105,9 +109,10 @@ pub(crate) fn start<S: SyncStore>(
                 }
             }
             metrics().retention_pass(done.pruned, done.expired, ok, started.elapsed());
-            if done.pruned > 0 || done.expired > 0 {
+            metrics().retention_kv_expired(done.lapsed);
+            if done.pruned > 0 || done.expired > 0 || done.lapsed > 0 {
                 let took_ms = started.elapsed().as_millis() as u64;
-                info!(pruned = done.pruned, expired = done.expired, took_ms, "retention pass");
+                info!(pruned = done.pruned, expired = done.expired, lapsed = done.lapsed, took_ms, "retention pass");
             }
         }
     });
@@ -119,6 +124,8 @@ struct Work {
     prune_before_ms: Option<u64>,
     /// Expire Trash as of this time (collections with `retention_days`).
     expire_at_ms: Option<u64>,
+    /// Drop kv entries lapsed by this time, and late ones kept as a head (kv collections with `log = "latest"`).
+    lapse_at_ms: Option<u64>,
     /// The most changes dropped, and the most records expired per collection, in one space per pass.
     max: u64,
 }
@@ -128,6 +135,7 @@ struct Work {
 struct Done {
     pruned: u64,
     expired: u64,
+    lapsed: u64,
 }
 
 /// One tenant's spaces, a page at a time.
@@ -144,6 +152,9 @@ async fn pass<S: SyncStore>(
         for space in &page {
             if let Some(at) = work.expire_at_ms {
                 done.expired += server.expire_trash(t, space, at, max_records).await?;
+            }
+            if let Some(at) = work.lapse_at_ms {
+                done.lapsed += server.expire_kv(t, space, at, max_records).await?;
             }
             if let Some(before) = work.prune_before_ms {
                 done.pruned += server.compact(t, space, before, work.max).await?;

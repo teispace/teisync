@@ -94,6 +94,23 @@ impl<S: SyncStore> Server<S> {
         Ok(expired)
     }
 
+    /// Drops `space`'s entries of kv collections that keep only their latest entries once their `ttl_ms` has passed
+    /// by `now_ms` (design §5): each one's change leaves the log, at most `max` in one call, and so do late writes a
+    /// commit kept as its head once a change follows them. A device behind still holds at most an older entry for
+    /// the key, which lapsed no later on it. Returns how many changes went.
+    pub async fn expire_kv(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        now_ms: u64,
+        max: u32,
+    ) -> Result<u64, CoreError> {
+        if !self.schema.as_ref().is_some_and(|s| s.collections.values().any(teisync_schema::Collection::latest)) {
+            return Ok(0);
+        }
+        Ok(self.store.kv_expire(tenant, space.id, now_ms, max).await?)
+    }
+
     /// The next pages of `space`'s bootstrap snapshot from `after` (design §6.5). A device also asks for one from
     /// the start, at its applied seq, when a schema update lifted a visibility restriction (design §6.3.2): the log
     /// it read left that collection's records out. Its log is there, so the snapshot needs only the records: under a

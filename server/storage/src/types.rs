@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, Stamp, TenantId,
 };
 pub use teisync_foundation::{BucketId, BucketPos, SeriesKey, SpaceMode, SpaceStatus};
 
@@ -284,6 +284,42 @@ pub struct NewChange {
     /// When the change holds only chunks of one series: the series and its first chunk number. The store indexes
     /// it, so deleting the series drops the change (design §9b).
     pub series: Option<(SeriesKey, u64)>,
+    /// When the change writes one key of a kv collection that keeps only its latest entries (design §5): the key and
+    /// when its entry lapses. The store keeps the change with the highest stamp per key and drops the others.
+    pub kv: Option<KvLatest>,
+}
+
+/// A key of a kv collection that keeps only its latest entries, as stores index it (design §5): the collection and a
+/// 16-byte digest of the key, blinded in private spaces (§7.2), so the server matches keys without holding them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct KvKey {
+    /// The kv collection.
+    pub coll: CollectionId,
+    /// The key's digest.
+    pub key: [u8; 16],
+}
+
+/// What a change that writes one key of a kv collection keeping only its latest entries tells the store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KvLatest {
+    /// The key.
+    pub key: KvKey,
+    /// When the entry lapses on the server, in Unix milliseconds (its stamp's time plus the collection's `ttl_ms`):
+    /// [`SyncStore::kv_expire`](crate::SyncStore::kv_expire) drops the change then. `None` keeps it until replaced.
+    pub lapses_ms: Option<u64>,
+}
+
+/// The change a store keeps for a key of a kv collection that keeps only its latest entries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KvLatestRow {
+    /// The change's seq.
+    pub change: Seq,
+    /// The change's stamp: its stamp's time and writing device, the order devices merge entries in.
+    pub stamp: Stamp,
+    /// The change's stored bytes.
+    pub bytes: u64,
+    /// When the entry lapses, in Unix milliseconds.
+    pub lapses_ms: Option<u64>,
 }
 
 /// A series chunk change in a store's index (design §9b).
