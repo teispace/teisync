@@ -108,12 +108,17 @@ impl Store {
     /// A collection that became restricted since the store was last open may have records here from the space's log,
     /// which this account may not see any more. They go like own writes: at the next stream status, unless a
     /// subscription holds them by then. Private spaces keep theirs, since the server can't send them any other way.
-    /// Streams the schema no longer has are let go of.
+    /// Streams the schema no longer has are let go of. When the collection is still there, its restriction was
+    /// lifted: see [`Store::lift_visibility`].
     fn follow_visibility(&mut self) -> Result<(), StoreError> {
         use teisync_schema::visibility::VISIBLE_PREFIX;
         let schema = Arc::clone(&self.schema);
         let subs = self.subscriptions()?;
         for sub in subs.iter().filter(|s| s.stream.starts_with(VISIBLE_PREFIX) && schema.visible(&s.stream).is_none()) {
+            let lifted = sub.stream.strip_prefix(VISIBLE_PREFIX).and_then(|name| schema.collection(name));
+            if let Some(c) = lifted.filter(|c| !c.restricted()) {
+                self.lift_visibility(sub.id, c.id)?;
+            }
             self.unsubscribe(sub.id)?;
         }
         let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
@@ -127,6 +132,60 @@ impl Store {
             )?;
             self.subscribe(name, &std::collections::BTreeMap::new())?;
         }
+        Ok(())
+    }
+
+    /// A schema update lifted collection `coll`'s restriction, whose records subscription `sub` read (design
+    /// §6.3.2). In the spaces this device syncs in full the log carries the collection from now on, but the
+    /// changes it already read came without its ops, and the device skips changes it has applied: those spaces
+    /// are due a snapshot bootstrap ([`Store::due_snapshots`]), which brings every record. Readable and server
+    /// spaces only (a private space's log always carried them), and only those it has read the log of.
+    ///
+    /// What the subscription held, and the own writes waiting for a stream status, stay there for good: the full
+    /// sync keeps them now. In a space that syncs by rules they go as an ended subscription's do.
+    fn lift_visibility(&mut self, sub: u64, coll: CollectionId) -> Result<(), StoreError> {
+        // The account's readable and server spaces, and whether this device has read their log.
+        let granted: Vec<(Vec<u8>, bool)> = {
+            let mut st = self.conn.prepare_cached(
+                "SELECT g.space, EXISTS (SELECT 1 FROM _ts_space s WHERE s.space = g.space AND s.applied_seq > 0) \
+                 FROM _ts_grant g WHERE g.mode <> ?1",
+            )?;
+            st.query_map([SpaceMode::Private.code()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        let mut full = Vec::with_capacity(granted.len());
+        for (s, read) in granted {
+            let space = SpaceId::from_slice(&s).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
+            if !self.syncs_by_rules(space)? {
+                full.push((space, read));
+            }
+        }
+        let sub = i64::try_from(sub).unwrap_or(-1);
+        let tx = self.conn.transaction()?;
+        for (space, read) in full {
+            let s = space.as_bytes().as_slice();
+            if read {
+                tx.exec("INSERT INTO _ts_resnap (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
+            }
+            tx.exec("DELETE FROM _ts_held WHERE sub = ?1 AND space = ?2", params![sub, s])?;
+            tx.exec("DELETE FROM _ts_own WHERE space = ?1 AND coll = ?2", params![s, coll.0])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Spaces due a snapshot bootstrap although their log is there, because a schema update lifted a visibility
+    /// restriction (design §6.3.2): ask for one ([`Store::apply_snapshot`] from the start, at the applied seq). The
+    /// last page of any snapshot of the space settles it.
+    pub fn due_snapshots(&self) -> Result<Vec<SpaceId>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT space FROM _ts_resnap ORDER BY space")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
+    }
+
+    /// Forgets that `space` is due a snapshot ([`Store::due_snapshots`]): it isn't the account's any more, or the
+    /// server can't send one.
+    pub fn forget_due_snapshot(&mut self, space: SpaceId) -> Result<(), StoreError> {
+        self.conn.exec("DELETE FROM _ts_resnap WHERE space = ?1", [space.as_bytes()])?;
         Ok(())
     }
 

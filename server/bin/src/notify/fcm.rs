@@ -152,6 +152,10 @@ impl Pusher for Fcm {
             outcome(status, &code, after)
         })
     }
+
+    fn sender(&self, _: &str) -> &'static str {
+        "fcm"
+    }
 }
 
 #[cfg(test)]

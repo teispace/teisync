@@ -195,7 +195,11 @@ impl<S: SyncStore> ExportLines<'_, S> {
         let Some(&coll) = self.latest.get(i) else {
             return Ok(Phase::Log(Seq(self.space.floor.0.saturating_sub(1))));
         };
-        let page = self.server.store.kv_page(self.tenant, self.space.id, coll, after, PAGE).await?;
+        let page = self
+            .server
+            .store
+            .kv_page(self.tenant, self.space.id, coll, after, Limit { rows: PAGE, bytes: LOG_BYTES })
+            .await?;
         for c in &page.changes {
             let cs: ChangeSet = postcard::from_bytes(&c.body).map_err(|_| CoreError::Corrupt(c.seq))?;
             self.fold(&cs);

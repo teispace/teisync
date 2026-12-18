@@ -23,8 +23,8 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
     StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit,
@@ -3239,6 +3239,28 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        type Row = (i64, Option<i64>, Option<i64>, i64, Option<i64>);
+        let (jobs, oldest_job_ms, next_job_ms, timers, next_timer_ms): Row = call(&self.reader, |conn| {
+            conn.prepare_cached(
+                "SELECT (SELECT count(*) FROM notify_jobs), (SELECT min(created_ms) FROM notify_jobs), \
+                 (SELECT min(due_ms) FROM notify_jobs), (SELECT count(*) FROM scheduled_notify), \
+                 (SELECT min(due_ms) FROM scheduled_notify)",
+            )
+            .db()?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .db()
+        })
+        .await?;
+        Ok(NotifyStats {
+            jobs: jobs.max(0) as u64,
+            oldest_job_ms,
+            next_job_ms,
+            timers: timers.max(0) as u64,
+            next_timer_ms,
+        })
+    }
+
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         let rows: Vec<(String, i16, i64, Option<i64>)> = call(&self.reader, |conn| {
             conn.prepare_cached("SELECT feed, state, count(*), min(created_ms) FROM outbox GROUP BY feed, state")
@@ -3462,13 +3484,13 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<[u8; 16]>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KvPage, StoreError> {
         call(&self.reader, move |conn| {
             let tx = conn.transaction().db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
             let after: &[u8] = after.as_ref().map_or(&[], |k| k.as_slice());
-            let limit = limit.max(1);
+            let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
             let mut stmt = tx
                 .prepare_cached(
                     "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
@@ -3478,13 +3500,20 @@ impl SyncStore for SqliteStore {
                      ORDER BY k.kv_key LIMIT ?5",
                 )
                 .db()?;
-            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1]).db()?;
+            let mut rows =
+                stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(max_rows) + 1]).db()?;
             let mut changes = Vec::new();
-            let mut last = None;
+            let (mut last, mut bytes) = (None, 0usize);
             while let Some(r) = rows.next().db()? {
-                if changes.len() == limit as usize {
+                if changes.len() == max_rows as usize {
                     return Ok(KvPage { as_of: info.seq, changes, next: last });
                 }
+                let body: Vec<u8> = r.get(6).db()?;
+                // A page stops at the byte budget, but always holds one change.
+                if !changes.is_empty() && bytes + body.len() > max_bytes {
+                    return Ok(KvPage { as_of: info.seq, changes, next: last });
+                }
+                bytes += body.len();
                 let key: Vec<u8> = r.get(0).db()?;
                 last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
                 let change_id: Vec<u8> = r.get(2).db()?;
@@ -3495,7 +3524,7 @@ impl SyncStore for SqliteStore {
                     device_id: id(&device_id, DeviceId::from_slice, "device id")?,
                     device_seq: DeviceSeq(r.get::<_, i64>(4).db()? as u64),
                     hlc: Hlc::from_u64(r.get::<_, i64>(5).db()? as u64),
-                    body: r.get(6).db()?,
+                    body,
                 });
             }
             Ok(KvPage { as_of: info.seq, changes, next: None })

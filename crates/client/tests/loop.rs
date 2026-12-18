@@ -633,3 +633,101 @@ fn watches_are_told_on_every_connection_and_counts_only_from_the_server_about_us
     let acts = d.engine.handle(&mut d.store, 1_005, count(teisync_foundation::DeviceId::new_random())).unwrap();
     assert!(!acts.iter().any(|a| matches!(a, Action::Watchers { .. })), "{acts:?}");
 }
+
+/// A store whose schema just lifted a visibility restriction (design §6.3.2), in a readable space whose log it read
+/// up to seq 2 without that collection's records.
+fn lifted(dir: &std::path::Path, space: SpaceId) -> Store {
+    let path = dir.join("db");
+    let clock: Arc<dyn Clock> = Arc::new(Wall(Arc::new(AtomicU64::new(1_000))));
+    let restricted = "version = 1\n[collections.order]\nid = 1\nvisibility = \"roles:[1]\"\n\
+                      fields = { total = { tag = 1, type = \"i64\" } }\n";
+    {
+        let mut s = Store::open(&path, Arc::new(Schema::from_toml(restricted).unwrap()), clock.clone()).unwrap();
+        s.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[grant(space)]).unwrap();
+        s.apply_snapshot(space, Seq(2), true, b"", b"p", &[], false).unwrap();
+    }
+    let open = restricted.replace("visibility = \"roles:[1]\"\n", "").replace("version = 1", "version = 2");
+    let s = Store::open(&path, Arc::new(Schema::from_toml(&open).unwrap()), clock).unwrap();
+    assert_eq!(s.due_snapshots().unwrap(), vec![space]);
+    s
+}
+
+fn connect(engine: &mut SyncEngine, store: &mut Store, space: SpaceId) -> Vec<Action> {
+    engine.handle(store, 1_000, Event::Start).unwrap();
+    engine.handle(store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+    };
+    engine.handle(store, 1_000, Event::Received(welcome)).unwrap()
+}
+
+fn sent(acts: &[Action]) -> Vec<&Outgoing> {
+    acts.iter().filter_map(|a| if let Action::Send(m) = a { Some(m) } else { None }).collect()
+}
+
+#[test]
+fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_server_has_none() {
+    let dir = std::env::temp_dir().join(format!("teisync-lifted-{}", SpaceId::new_v7(0)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let space = SpaceId::new_v7(1);
+    let mut store = lifted(&dir, space);
+    let mut engine = SyncEngine::new(1);
+    let acts = connect(&mut engine, &mut store, space);
+    let start = teisync_client::SnapshotPos::START;
+    let asked = Outgoing::PullSnapshot { space, upto: Seq(2), after: start };
+    assert!(sent(&acts).contains(&&asked), "{acts:?}");
+
+    // Until the last page the space's log and pushes wait.
+    let changes = Incoming::Changes { space, after: Seq(2), changes: vec![] };
+    let none: Vec<&Outgoing> = vec![];
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::Received(changes)).unwrap()), none);
+    let poke = Incoming::Poke { space, seq: Seq(3) };
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::Received(poke)).unwrap()), none);
+    store.write(space, |w| w.create("order", [("total", Value::I64(1))])).unwrap();
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::LocalWrite(space)).unwrap()), none);
+
+    // The last page settles it; the log goes on after the snapshot, and the write goes up.
+    let page =
+        Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], kv: vec![], more: false };
+    let acts = engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
+    let acts = sent(&acts);
+    assert_eq!(acts[0], &Outgoing::Pull { space, after: Seq(2) });
+    assert!(matches!(acts[1], Outgoing::Push { space: s, .. } if *s == space), "{acts:?}");
+    assert_eq!(store.due_snapshots().unwrap(), Vec::<SpaceId>::new());
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A server that can't send one: the space is no longer due, and it syncs on from its log.
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = lifted(&dir, space);
+    let mut engine = SyncEngine::new(1);
+    connect(&mut engine, &mut store, space);
+    let refused = Incoming::Error {
+        kind: ErrorKind::Unsupported,
+        message: "this space has no server snapshot".into(),
+        about: Some(teisync_client::About::Pull(space)),
+        retry_after_ms: 0,
+    };
+    let acts = engine.handle(&mut store, 1_000, Event::Received(refused)).unwrap();
+    assert_eq!(store.due_snapshots().unwrap(), Vec::<SpaceId>::new());
+    assert_eq!(sent(&acts), [&Outgoing::Pull { space, after: Seq(2) }], "still followed");
+
+    // A page of another run (the log's floor passed the device meanwhile): the one asked for here stops rather
+    // than start over, so the two can't keep restarting each other; it stays due until a snapshot ends.
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = lifted(&dir, space);
+    let mut engine = SyncEngine::new(1);
+    connect(&mut engine, &mut store, space);
+    let other = teisync_client::SnapshotPos { coll: teisync_foundation::CollectionId(1), after: None };
+    let stale =
+        Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], kv: vec![], more: true };
+    let acts = engine.handle(&mut store, 1_000, Event::Received(stale)).unwrap();
+    assert_eq!(sent(&acts), Vec::<&Outgoing>::new());
+    assert_eq!(store.due_snapshots().unwrap(), vec![space]);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

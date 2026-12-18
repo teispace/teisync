@@ -15,10 +15,11 @@ use crate::types::{
     AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvPage, Limit, LinkStep, Member, MemberState,
-    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -500,6 +501,11 @@ pub trait SyncStore: Send + Sync + 'static {
         notify: Option<Vec<u8>>,
         now_ms: i64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The notify worker's backlog across tenants: how many notifications wait, when the oldest was queued and when
+    /// the earliest is due, how many scheduled notifications are armed and when the earliest is due. For the metrics, every few seconds:
+    /// both tables are small next to the change logs, and the earliest due time comes from an index.
+    fn notify_stats(&self) -> impl Future<Output = Result<NotifyStats, StoreError>> + Send;
 
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(
@@ -1157,15 +1163,16 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// One page of the changes kv collection `coll` (one that keeps only its latest entries, design §5) keeps for
-    /// its keys, in key digest order after `after`, at most `limit`: what a bootstrap snapshot sends for it (design
-    /// §6.5). Below the floor too, since a prune leaves them. [`StoreError::SpaceNotFound`] when absent.
+    /// its keys, in key digest order after `after`, at most `limit.rows` and, past the first change, `limit.bytes` of
+    /// bodies: what a bootstrap snapshot sends for it (design §6.5). Below the floor too, since a prune leaves them.
+    /// [`StoreError::SpaceNotFound`] when absent.
     fn kv_page(
         &self,
         tenant: TenantId,
         space: SpaceId,
         coll: CollectionId,
         after: Option<[u8; 16]>,
-        limit: u32,
+        limit: Limit,
     ) -> impl Future<Output = Result<KvPage, StoreError>> + Send;
 
     /// Remembers a field key just made (design §5.1), unless its scope already has that generation (then `false`, and

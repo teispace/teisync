@@ -30,8 +30,8 @@ use teisync_storage::{
     BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink,
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
     StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
@@ -3110,6 +3110,26 @@ impl SyncStore for MyStore {
         Ok(c.affected_rows())
     }
 
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        let mut c = self.conn().await?;
+        let r: Option<Row> = c
+            .query_first(
+                "SELECT (SELECT count(*) FROM notify_jobs), (SELECT min(created_ms) FROM notify_jobs), \
+                 (SELECT min(due_ms) FROM notify_jobs), (SELECT count(*) FROM scheduled_notify), \
+                 (SELECT min(due_ms) FROM scheduled_notify)",
+            )
+            .await
+            .my()?;
+        let r = r.ok_or_else(|| corrupt("notify stats"))?;
+        Ok(NotifyStats {
+            jobs: get::<i64>(&r, 0)?.max(0) as u64,
+            oldest_job_ms: get(&r, 1)?,
+            next_job_ms: get(&r, 2)?,
+            timers: get::<i64>(&r, 3)?.max(0) as u64,
+            next_timer_ms: get(&r, 4)?,
+        })
+    }
+
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         let mut c = self.conn().await?;
         let rows: Vec<Row> =
@@ -3473,12 +3493,12 @@ impl SyncStore for MyStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<[u8; 16]>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KvPage, StoreError> {
         let mut tx = self.read_tx().await?;
         let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |k| &k[..]);
-        let limit = limit.max(1);
+        let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
         let rows: Vec<Row> = tx
             .exec(
                 "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
@@ -3486,17 +3506,23 @@ impl SyncStore for MyStore {
                    ON c.tenant_id = k.tenant_id AND c.space_id = k.space_id AND c.seq = k.change_seq
                  WHERE k.tenant_id = ? AND k.space_id = ? AND k.coll = ? AND k.kv_key > ?
                  ORDER BY k.kv_key LIMIT ?",
-                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(i64::from(limit) + 1)),
+                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(i64::from(max_rows) + 1)),
             )
             .await
             .my()?;
         tx.commit().await.my()?;
         let mut changes = Vec::with_capacity(rows.len());
-        let mut last = None;
+        let (mut last, mut bytes) = (None, 0usize);
         for r in &rows {
-            if changes.len() == limit as usize {
+            if changes.len() == max_rows as usize {
                 return Ok(KvPage { as_of: info.seq, changes, next: last });
             }
+            let body: Vec<u8> = get(r, 6)?;
+            // A page stops at the byte budget, but always holds one change.
+            if !changes.is_empty() && bytes + body.len() > max_bytes {
+                return Ok(KvPage { as_of: info.seq, changes, next: last });
+            }
+            bytes += body.len();
             let key: Vec<u8> = get(r, 0)?;
             last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
             #[allow(clippy::cast_sign_loss)]
@@ -3506,7 +3532,7 @@ impl SyncStore for MyStore {
                 device_id: Columns::id(r, 3, DeviceId::from_slice, "device id")?,
                 device_seq: DeviceSeq(get::<i64>(r, 4)? as u64),
                 hlc: Hlc::from_u64(get::<i64>(r, 5)? as u64),
-                body: get(r, 6)?,
+                body,
             });
         }
         Ok(KvPage { as_of: info.seq, changes, next: None })

@@ -34,7 +34,8 @@ pub enum SnapshotTook {
 
 impl Store {
     /// Takes one page of `space`'s bootstrap snapshot at `upto`. `after` and `next` are the page's opaque start and
-    /// end positions; `start` says it begins the snapshot.
+    /// end positions; `start` says it begins the snapshot. In a space due one for a lifted visibility restriction
+    /// ([`Store::due_snapshots`]) the last page drops nothing: the log is there, so the snapshot only adds.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_snapshot(
         &mut self,
@@ -123,10 +124,18 @@ impl Store {
             tx.exec("UPDATE _ts_boot SET pos = ?2 WHERE space = ?1", params![s, next])?;
             SnapshotTook::More
         } else {
-            tags.merge(drop_unseen(&tx, &self.schema, space)?);
-            tags.merge(drop_unseen_kv(&tx, &self.schema, space)?);
+            // A space due a snapshot for a lifted restriction has its log: the snapshot only adds what the log left
+            // out. Nothing goes, so a server still on the restricting schema (whose snapshot leaves the collection
+            // out) can't take the records the device kept.
+            let due: bool = tx.row("SELECT EXISTS (SELECT 1 FROM _ts_resnap WHERE space = ?1)", [s], |r| r.get(0))?;
+            if !due {
+                tags.merge(drop_unseen(&tx, &self.schema, space)?);
+                tags.merge(drop_unseen_kv(&tx, &self.schema, space)?);
+            }
             tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
             tx.exec("DELETE FROM _ts_boot WHERE space = ?1", [s])?;
+            // Whichever snapshot it was, the space has every record now.
+            tx.exec("DELETE FROM _ts_resnap WHERE space = ?1", [s])?;
             advance_seq(&tx, space, upto)?;
             SnapshotTook::Done
         };

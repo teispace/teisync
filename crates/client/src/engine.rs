@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
@@ -151,6 +151,9 @@ pub struct SyncEngine {
     spaces: BTreeSet<SpaceId>,
     in_flight: BTreeMap<SpaceId, usize>,
     pulling: BTreeSet<SpaceId>,
+    /// Spaces whose snapshot this device asked for on this connection, though their log is there: a schema update
+    /// lifted a visibility restriction ([`Store::due_snapshots`]).
+    resnapshot: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
@@ -186,6 +189,7 @@ impl SyncEngine {
             spaces: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             pulling: BTreeSet::new(),
+            resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
             retry: BTreeMap::new(),
@@ -336,6 +340,7 @@ impl SyncEngine {
         self.retry.clear();
         self.in_flight.clear();
         self.pulling.clear();
+        self.resnapshot.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
         self.resubscribe.clear();
@@ -416,6 +421,19 @@ impl SyncEngine {
                 self.push_next(store, space, out)?;
             }
             About::Pull(space) => {
+                // A snapshot asked for after a lifted restriction that the server can't send (an older one, under a
+                // schema with key-value or series collections): the space goes on from its log as before.
+                if self.resnapshot.remove(&space) {
+                    store.forget_due_snapshot(space)?;
+                    if kind == ErrorKind::Unsupported {
+                        // The log was held for the snapshot: it goes on from what is applied.
+                        self.pulling.remove(&space);
+                        let have = store.applied_seq(space)?;
+                        self.pull(space, have, out);
+                        self.push_next(store, space, out)?;
+                        return Ok(());
+                    }
+                }
                 // Stop following the space on this connection; the next handshake says whether it's ours again.
                 self.pulling.remove(&space);
                 self.spaces.remove(&space);
@@ -611,10 +629,20 @@ impl SyncEngine {
         match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
             SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
             SnapshotTook::Done => {
+                let held = self.resnapshot.remove(&space);
                 self.pulling.remove(&space);
                 self.pull(space, upto, out);
+                if held {
+                    self.push_next(store, space, out)?;
+                }
             }
             SnapshotTook::Stale => {
+                // A run this device asked for itself (a lifted restriction) met another (the log's floor passed it
+                // too): only one of them can follow on. The page that doesn't is let go of, rather than start over,
+                // so the two can't keep restarting each other; the other run's last page settles both.
+                if self.resnapshot.contains(&space) {
+                    return Ok(());
+                }
                 // A page from another run: ask again from what is applied, which starts the snapshot over.
                 self.pulling.remove(&space);
                 let have = store.applied_seq(space)?;
@@ -645,6 +673,7 @@ impl SyncEngine {
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
         let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
+        let readable: BTreeSet<_> = spaces.iter().filter(|g| g.mode != SpaceMode::Private).map(|g| g.space).collect();
         // Open again: its changes don't sit out the rest of a pause it got for being closed.
         for open in self.closed.difference(&closed) {
             self.retry.remove(open);
@@ -656,6 +685,21 @@ impl SyncEngine {
         }
         if !opened {
             return Ok(());
+        }
+        // A schema update lifted a visibility restriction (design §6.3.2): the log this device read left that
+        // collection's records out, so each readable or server space it syncs in full takes a snapshot, at its
+        // applied seq, then the log after it as usual. Until the last page the space's log and pushes wait, so
+        // nothing the device applies meanwhile is older in a page than on the device. The server answers in order,
+        // so a push already out is in the pages.
+        for space in store.due_snapshots()? {
+            if !readable.contains(&space) || store.syncs_by_rules(space)? {
+                store.forget_due_snapshot(space)?;
+                continue;
+            }
+            self.resnapshot.insert(space);
+            self.pulling.insert(space);
+            let upto = store.applied_seq(space)?;
+            out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: SnapshotPos::START }));
         }
         for sub in store.subscriptions()? {
             out.push(Action::Send(self.subscribe_msg(sub)));
@@ -724,8 +768,10 @@ impl SyncEngine {
                 self.key_event(store, space, seq, prev, &payload, out)?;
             }
             Incoming::PushResult { space, results } => self.push_result(store, space, results, out)?,
-            // A space that syncs by rules is read through its buckets only.
-            Incoming::Changes { space, .. } | Incoming::Poke { space, .. } if store.syncs_by_rules(space)? => {}
+            // A space that syncs by rules is read through its buckets only; one taking a snapshot it asked for reads
+            // its log after it.
+            Incoming::Changes { space, .. } | Incoming::Poke { space, .. }
+                if self.resnapshot.contains(&space) || store.syncs_by_rules(space)? => {}
             Incoming::Changes { space, after, changes } => {
                 let have = store.applied_seq(space)?;
                 if after > have {
@@ -841,7 +887,8 @@ impl SyncEngine {
 
     fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting {
+        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.resnapshot.contains(&space)
+        {
             return Ok(());
         }
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).
