@@ -509,9 +509,14 @@ impl<S: SyncStore> Server<S> {
             Some(keys) => keys.check(&*self.store, self.clock.now_ms()).await,
             None if self.schema.as_ref().is_some_and(|s| s.server_encrypts()) => Err(no_keys()),
             // A schema from before `server_encrypt`: this server would hand out sealed values as they are.
-            None if !self.store.field_keys(TenantId::nil(), FieldKeyScope::Check).await?.is_empty() => Err(no_keys()),
+            None if self.has_field_keys().await? => Err(no_keys()),
             None => Ok(()),
         }
+    }
+
+    /// Whether this database has made field keys (the key service's check key, made at the first start with keys).
+    pub async fn has_field_keys(&self) -> Result<bool, CoreError> {
+        Ok(!self.store.field_keys(TenantId::nil(), FieldKeyScope::Check).await?.is_empty())
     }
 
     /// Destroys every key again that this database marks destroyed, and returns how many. For when the key service was
@@ -561,29 +566,30 @@ impl<S: SyncStore> Server<S> {
         }
     }
 
-    /// Destroys the keys that go with an account: nothing sealed for it as a subject opens again. Does nothing when the
-    /// server seals nothing by subject. Part of erasing an account; see [`Server::shred_subject`].
-    pub async fn shred_account(&self, tenant: TenantId, account: AccountId) -> Result<(), CoreError> {
-        let used = self.schema.as_ref().is_some_and(|s| s.collections.values().any(by_subject));
-        if !used {
-            return Ok(());
+    /// Destroys the key of an account as a subject, if it has one: nothing sealed for it opens again. Part of erasing
+    /// an account; see [`Server::shred_subject`]. Decided by the keys there are, not by this node's schema, which may
+    /// be older than another's. Returns whether there was a key: what was destroyed, for the audit log.
+    pub async fn shred_account(&self, tenant: TenantId, account: AccountId) -> Result<bool, CoreError> {
+        let scope = FieldKeyScope::Subject(*account.as_bytes());
+        if self.field_keys.is_none() || self.store.field_keys(tenant, scope).await?.is_empty() {
+            return Ok(false);
         }
-        self.shred_subject(tenant, *account.as_bytes()).await
+        self.shred_subject(tenant, *account.as_bytes()).await?;
+        Ok(true)
     }
 
     /// Destroys a space's key, as part of deleting the space: what `server_encrypt = "space_key"` sealed in it stays
-    /// unreadable in backups. Does nothing in a private space, or when the schema has no such field.
+    /// unreadable in backups. Does nothing in a private space, or one that has no key: decided by the keys there are,
+    /// not by this node's schema.
     ///
     /// Call it before the delete, so that a failure leaves a space to delete again, and after it
     /// ([`Server::shred_gone_space`]), for a push that came in between.
     pub async fn shred_space_key(&self, tenant: TenantId, space: &SpaceInfo) -> Result<(), CoreError> {
-        let by_space = |c: &Collection| c.fields.values().any(|f| f.server_encrypt == Some(ServerEncrypt::SpaceKey));
-        let used = self.schema.as_ref().is_some_and(|s| s.collections.values().any(by_space));
-        if space.mode == SpaceMode::Private || !used {
+        let (Some(keys), scope) = (&self.field_keys, FieldKeyScope::Space(space.id)) else { return Ok(()) };
+        if space.mode == SpaceMode::Private || self.store.field_keys(tenant, scope).await?.is_empty() {
             return Ok(());
         }
-        let keys = self.field_keys.as_ref().ok_or_else(no_keys)?;
-        keys.shred(&*self.store, tenant, FieldKeyScope::Space(space.id), self.clock.now_ms()).await
+        keys.shred(&*self.store, tenant, scope, self.clock.now_ms()).await
     }
 
     /// Destroys the key a space that is gone left behind, if it did.

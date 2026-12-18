@@ -173,10 +173,6 @@ async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
             } else {
                 Schema::from_toml(&text)?
             };
-            // Never store in clear what the schema says is encrypted (design §5.1).
-            if s.server_encrypts() {
-                return Err("the schema has server_encrypt fields, which this server can't encrypt yet".into());
-            }
             Some(Arc::new(s))
         }
         None => None,
@@ -231,7 +227,8 @@ async fn run<S: SyncStore, B: Bus>(
 /// in clear without any.
 async fn with_field_keys<S: SyncStore>(mut server: Server<S>, config: &Config) -> Result<Server<S>, BoxError> {
     if let Some(keys) = &config.field_keys {
-        server = server.with_field_keys(Arc::new(FieldKeys::new(keys.open()?, DEFAULT_KEY_AGE)));
+        let fresh = !server.has_field_keys().await?;
+        server = server.with_field_keys(Arc::new(FieldKeys::new(keys.open(fresh)?, DEFAULT_KEY_AGE)));
         info!(store = keys.name(), "field keys on");
     }
     server.check_field_keys().await.map_err(|e| match std::error::Error::source(&e) {

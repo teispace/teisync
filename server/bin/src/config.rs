@@ -187,8 +187,8 @@ impl FieldKeysConfig {
         }
     }
 
-    /// The key service.
-    pub(crate) fn open(&self) -> Result<std::sync::Arc<dyn teisync_fieldkeys::FieldCipher>, ConfigError> {
+    /// The key service. `set_up` lets a new key directory be made: only for a database that has no keys yet.
+    pub(crate) fn open(&self, set_up: bool) -> Result<std::sync::Arc<dyn teisync_fieldkeys::FieldCipher>, ConfigError> {
         let bad = |why: String| ConfigError::Invalid(format!("field_keys: {why}"));
         match self {
             Self::Local { dir, master_key } => {
@@ -196,7 +196,12 @@ impl FieldKeysConfig {
                 let key = key32(&key)
                     .ok_or_else(|| bad("master_key (or TEISYNC_FIELD_MASTER_KEY) must be 32 bytes of base64".into()))?;
                 let key = teisync_crypto::keys::Secret::from_bytes(key);
-                let keys = teisync_fieldkeys::KeyDir::open(dir, key).map_err(|e| bad(e.to_string()))?;
+                let keys = if set_up {
+                    teisync_fieldkeys::KeyDir::set_up(dir, key)
+                } else {
+                    teisync_fieldkeys::KeyDir::open(dir, key)
+                };
+                let keys = keys.map_err(|e| bad(e.to_string()))?;
                 Ok(std::sync::Arc::new(keys))
             }
         }

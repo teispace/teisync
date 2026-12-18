@@ -140,7 +140,7 @@ impl World {
     async fn with(set: impl FnOnce(Server<SqliteStore>) -> Server<SqliteStore>) -> Self {
         let dir = Temp(std::env::temp_dir().join(format!("teisync-fields-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
-        let keys = KeyDir::open(dir.0.join("keys"), Secret::from_bytes([5; 32])).unwrap();
+        let keys = KeyDir::set_up(dir.0.join("keys"), Secret::from_bytes([5; 32])).unwrap();
         let (down, hold) = (AtomicBool::new(false), AtomicBool::new(false));
         let service = Arc::new(Service { keys, down, hold, held: AtomicU64::new(0), calls: AtomicU64::new(0) });
         let clock = Arc::new(AtomicU64::new(1_765_000_000_000));
@@ -456,11 +456,11 @@ async fn a_subject_shredded_before_the_backup_knew_its_key_stays_shredded() {
     let mut dev = w.device().await;
     w.push(&mut dev, vec![person(RecordId::new_v7(1), [7; 16], "1990")]).await;
     w.server.shred_subject(w.tenant, [7; 16]).await.unwrap();
-    // One never seen: whoever is erased first can't be written later either.
-    w.server.shred_account(w.tenant, AccountId::from_bytes([9; 16])).await.unwrap();
+    // Erasing an account with no key destroys nothing: there is nothing sealed for it.
+    assert!(!w.server.shred_account(w.tenant, AccountId::from_bytes([9; 16])).await.unwrap());
 
     let restored = open(&backup, &w.service, &w.clock).await;
-    for who in [[7; 16], [9; 16]] {
+    for who in [[7; 16]] {
         let write = restored.write_as_server(w.tenant, w.space, vec![person(RecordId::new_v7(2), who, "1991")]).await;
         assert_eq!(write.unwrap_err().kind(), ErrorKind::NotFound);
     }
@@ -590,7 +590,7 @@ async fn without_keys_encrypted_fields_are_refused_and_the_wrong_keys_stop_the_s
     assert!(!holds(&w.database(), "CLEAR-1991"));
 
     let with = |dir: &str, master: u8| {
-        let keys = KeyDir::open(w.dir.0.join(dir), Secret::from_bytes([master; 32])).unwrap();
+        let keys = KeyDir::set_up(w.dir.0.join(dir), Secret::from_bytes([master; 32])).unwrap();
         server().with_field_keys(Arc::new(FieldKeys::new(Arc::new(keys), Duration::from_secs(60))))
     };
     assert!(with("keys", 6).check_field_keys().await.is_err(), "another master key");

@@ -259,6 +259,8 @@ destroying one reaches every database backup. Keep it that way:
   starting the nodes: the copy brings back keys destroyed since it was made, and this destroys every key the database
   marks destroyed (it prints how many; running it again is fine). Restoring only the database needs nothing. When both
   are restored, use the newest database you have for this: an older one doesn't know of later erasures.
+- **A new key directory** is set up only by a server whose database has no field keys yet. Any other start refuses a
+  directory without its mark: an empty directory there is a volume that isn't mounted.
 - **Turning `server_encrypt` on** takes two rollouts: first `[field_keys]` on every node, then the schema. A node
   without `[field_keys]` can't open what the others seal, and would send devices the sealed bytes. Rolling the schema
   back keeps working as long as `[field_keys]` stays; a server without it refuses to start on a database that has
@@ -279,8 +281,9 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 - **Erase an account** (right to erasure): `DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`. Spaces nobody
   else is in are deleted with everything in them; in shared spaces its membership ends and what it wrote stays. Its
   identity, devices, card, recovery envelopes, sessions and quota go, its connections close, and an `account.erased`
-  event is written. Its key for `server_encrypt = "subject_key"` fields is destroyed. Safe to repeat: 404 means
-  already done.
+  event is written. Its key for `server_encrypt = "subject_key"` fields is destroyed, and audited as `subject.shred`.
+  Safe to repeat: 404 means already done. A `keys_left` list in the audit entry names deleted spaces whose field key
+  couldn't be destroyed then: `DELETE /v1/admin/spaces/{space}` on each finishes it.
 - **Destroy one person's encrypted data** (someone without an account, or before the account goes):
   `DELETE /v1/admin/subjects/{id}/key?tenant=…`, with the id in the collection's `subject` field. 204 when done; on 503
   ask again. Devices keep their copies until the records are deleted, so delete those too. `PUT` on the same path lets

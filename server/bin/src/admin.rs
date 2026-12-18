@@ -461,11 +461,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         actor: Actor,
     ) -> Result<serde_json::Value, Response> {
         let space = info.id;
-        // First, so that a failure leaves a space to delete again: once it is gone, nobody would ask for its key.
-        self.gw.server.shred_space_key(tenant, info).await.map_err(|e| core_fail(&e))?;
         // Read before the delete: afterwards nobody knows who was in it.
         let members = self.store.members(tenant, space).await.map_err(|e| store_fail(&e))?;
         let events = self.gw.server.events().space_deleted(tenant, info, actor, now_ms()).map_err(|e| core_fail(&e))?;
+        // Before the delete, so that a failure leaves a space to delete again: once it is gone, nobody would ask for its
+        // key. After everything else that can refuse, so a delete that is refused doesn't take the space's values.
+        self.gw.server.shred_space_key(tenant, info).await.map_err(|e| core_fail(&e))?;
         let orphans = self.store.space_delete(tenant, space, events).await.map_err(|e| store_fail(&e))?;
         let gone: Vec<Member> = members.iter().map(|m| Member { state: MemberState::Removed, ..*m }).collect();
         self.gw.publish_members(tenant, space, &gone).await;
@@ -521,9 +522,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         account: AccountId,
         subject: &str,
     ) -> Result<Option<serde_json::Value>, Response> {
-        // First, for the same reason: a repeat after a failure must still find the account.
-        self.gw.server.shred_account(tenant, account).await.map_err(|e| core_fail(&e))?;
-        let (mut deleted, mut left) = (0u64, 0u64);
+        // First, for the same reason: a repeat after a failure must still find the account. It is audited at once: it
+        // can't be undone, whatever comes after.
+        if self.gw.server.shred_account(tenant, account).await.map_err(|e| core_fail(&e))? {
+            let detail = serde_json::json!({ "cause": "account.erase" });
+            self.audit(None, Some(tenant), "subject.shred", account, detail).await;
+        }
+        let (mut deleted, mut left, mut keys_left) = (0u64, 0u64, Vec::new());
         for state in [MemberState::Active, MemberState::Invited] {
             let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;
             for (space, member) in spaces {
@@ -535,7 +540,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                         .map_err(|e| core_fail(&e))?;
                     left += 1;
                 } else {
-                    self.remove_space(tenant, &info, Actor::erasing(account)).await?;
+                    let detail = self.remove_space(tenant, &info, Actor::erasing(account)).await?;
+                    if detail["key_left"] == true {
+                        keys_left.push(space.to_string());
+                    }
                     deleted += 1;
                 }
             }
@@ -552,7 +560,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
             return Ok(None);
         }
         self.gw.publish_account_erased(tenant, account).await;
-        Ok(Some(serde_json::json!({ "spaces_deleted": deleted, "spaces_left": left })))
+        let mut detail = serde_json::json!({ "spaces_deleted": deleted, "spaces_left": left });
+        // Spaces whose field key is left: `DELETE /v1/admin/spaces/{space}` destroys it.
+        if !keys_left.is_empty() {
+            detail["keys_left"] = keys_left.into();
+        }
+        Ok(Some(detail))
     }
 
     /// Whether anyone but `account` is an active or invited member of `space`.

@@ -168,6 +168,9 @@ async fn destroying_a_persons_key_reaches_a_restored_backup() {
 
     let (_, body) = admin(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}"), "").await;
     assert!(body.contains("subject.shred") && body.contains(&aama_id), "{body}");
+    let audit = parsed(&body);
+    let erased = audit["entries"].as_array().unwrap().iter().find(|e| e["target"] == ram_id.as_str()).unwrap();
+    assert_eq!((&erased["action"], &erased["detail"]["cause"]), (&"subject.shred".into(), &"account.erase".into()));
     for logs in [running.stop_and_logs().await, restored.stop_and_logs().await] {
         assert!(logs.contains("field keys on"));
         for secret in ["BORN-", "SPACE-NOTE", MASTER] {
@@ -201,5 +204,5 @@ async fn a_server_without_the_keys_does_not_start() {
     assert!(refused("").contains("no keys for encrypted fields"));
     assert!(refused(&local(&dir, "keys", "c2hvcnQ=")).contains("32 bytes of base64"));
     assert!(refused(&local(&dir, "keys", &MASTER.replace('B', "C"))).contains("doesn't open with this master key"));
-    assert!(refused(&local(&dir, "elsewhere", MASTER)).contains("no such key"), "another directory");
+    assert!(refused(&local(&dir, "elsewhere", MASTER)).contains("isn't a key directory"), "another directory");
 }
