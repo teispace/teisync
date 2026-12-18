@@ -606,6 +606,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         subject: &str,
     ) -> Result<Option<serde_json::Value>, Response> {
         let (mut deleted, mut left) = (0u64, 0u64);
+        // Asked or banned: never its space to delete, only its row to end.
+        for state in [MemberState::Requested, MemberState::Banned] {
+            let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;
+            for (space, member) in spaces {
+                let gone = Member { state: MemberState::Removed, ..member };
+                self.write_members(tenant, space, &[gone], Actor::erasing(account)).await.map_err(|e| core_fail(&e))?;
+                left += 1;
+            }
+        }
         for state in [MemberState::Active, MemberState::Invited] {
             let spaces = self.store.account_spaces_in(tenant, account, state).await.map_err(|e| store_fail(&e))?;
             for (space, member) in spaces {

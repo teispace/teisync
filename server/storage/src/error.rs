@@ -14,6 +14,10 @@ pub enum StoreError {
     /// A space with this id already exists in this tenant.
     #[error("space already exists")]
     SpaceExists,
+    /// A membership wasn't as the update expected ([`SpaceUpdate::expect`](crate::SpaceUpdate::expect)): it changed
+    /// meanwhile. Nothing was written.
+    #[error("a membership changed meanwhile")]
+    MemberChanged,
     /// The space doesn't accept writes in its current status.
     #[error("space is {0:?}")]
     NotWritable(SpaceStatus),
@@ -65,7 +69,7 @@ impl StoreError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::SpaceNotFound => ErrorKind::NotFound,
-            Self::SpaceExists | Self::DuplicateChange(_) => ErrorKind::Conflict,
+            Self::SpaceExists | Self::DuplicateChange(_) | Self::MemberChanged => ErrorKind::Conflict,
             Self::NotWritable(_) => ErrorKind::Forbidden,
             Self::DeviceSeqGap { .. } | Self::Invalid(_) => ErrorKind::Invalid,
             Self::TooLarge(_) => ErrorKind::TooLarge,

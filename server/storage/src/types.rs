@@ -150,6 +150,27 @@ pub struct SpaceUpdate {
     pub expiries: Vec<(AccountId, Option<i64>)>,
     /// Outbox events to write with it (each carries the space's head).
     pub events: Vec<NewOutboxEvent>,
+    /// What the update expects of memberships first; when one isn't so, it fails with
+    /// [`StoreError::MemberChanged`](crate::StoreError::MemberChanged) and writes nothing.
+    pub expect: Vec<Expect>,
+}
+
+/// An account's own membership as an update expects it ([`SpaceUpdate::expect`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Expect {
+    /// The account.
+    pub account: AccountId,
+    /// Its row: `None` for none.
+    pub member: Option<Member>,
+    /// When set, its expiry is at or before this (Unix milliseconds).
+    pub expired_by: Option<i64>,
+}
+
+impl Expect {
+    /// Whether the stored row (`member`, `expires_ms`) is what this expects.
+    pub fn holds(&self, member: Option<Member>, expires_ms: Option<i64>) -> bool {
+        member == self.member && self.expired_by.is_none_or(|by| expires_ms.is_some_and(|at| at <= by))
+    }
 }
 
 /// A stored space.

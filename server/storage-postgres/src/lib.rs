@@ -515,6 +515,23 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        for e in &u.expect {
+            let found = tx
+                .query_opt(
+                    "SELECT account_id, role, state, expires_ms FROM members
+                     WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3 FOR UPDATE",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&e.account.as_bytes()[..]],
+                )
+                .await
+                .pg()?;
+            let (member, at) = match &found {
+                Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
+                None => (None, None),
+            };
+            if !e.holds(member, at) {
+                return Err(StoreError::MemberChanged);
+            }
+        }
         if let Some(status) = u.status {
             tx.execute(
                 "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",

@@ -1170,7 +1170,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     `requested` membership without a role: it reads and writes nothing, and the backend hears of it as `member.changed`
     and decides through `PUT …/members`. A private space takes invitations and invite codes instead.
   - **Banned** is removed and kept out: the account can't ask again, and a ban in a child keeps a member of the parent
-    out of it. The admin API sets `"state"` on a member: `active`, `removed`, `requested` or `banned`.
+    out of it, and it can't call a server space's mutations or read its streams for anyone. The admin API sets
+    `"state"` on a member: `active`, `removed`, `requested` or `banned`. Asking and expiring change a membership only
+    if it is still as read (`SpaceUpdate::expect`), so they never undo an approval, a ban or an extension.
   - **Expiry.** `"expires_ms"` on an active member in `PUT …/members` ends the membership then (a support grant, a trip
     circle); `null` takes it off, and a change of state drops it. Every node checks every 2 s and removes what has
     passed, with a `member.changed` event whose `cause` is `expired`, and the account's connections leave the space.

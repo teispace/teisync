@@ -469,6 +469,23 @@ impl SyncStore for SqliteStore {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            for e in &u.expect {
+                let row: Option<(Member, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT account_id, role, state, expires_ms FROM members
+                         WHERE tenant_id = ?1 AND space_id = ?2 AND account_id = ?3",
+                        params![t.as_bytes(), s.as_bytes(), e.account.as_bytes()],
+                        |r| Ok((row::member_at(r, 0), r.get::<_, Option<i64>>(3)?)),
+                    )
+                    .optional()
+                    .db()?
+                    .map(|(m, at)| m.map(|m| (m, at)))
+                    .transpose()?;
+                let (m, at) = row.map_or((None, None), |(m, at)| (Some(m), at));
+                if !e.holds(m, at) {
+                    return Err(StoreError::MemberChanged);
+                }
+            }
             if let Some(status) = u.status {
                 tx.execute(
                     "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",

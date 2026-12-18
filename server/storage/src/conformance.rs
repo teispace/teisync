@@ -21,7 +21,7 @@ use teisync_foundation::{
 
 use crate::{
     AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
+    Expect, FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
     RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo,
     SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, SyncStore,
@@ -2008,6 +2008,21 @@ pub async fn members_expire_ask_and_are_banned<S: SyncStore>(store: &S) {
     assert_eq!(mine(store.expired_members(at, 10).await.unwrap()), [(t, family, m(cy, MemberState::Active))]);
     let due = mine(store.expired_members(at + 10, 1000).await.unwrap());
     assert_eq!(due.iter().map(|(_, _, m)| m.account).collect::<Vec<_>>(), [cy, ana], "soonest first");
+    // An update that expects the row as it was writes nothing once it changed.
+    let expect = |member, expired_by| Expect { account: cy, member, expired_by };
+    let stale = SpaceUpdate {
+        members: vec![m(cy, MemberState::Removed)],
+        expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at - 1))],
+        ..SpaceUpdate::default()
+    };
+    let e = store.update_space(t, family, stale).await.unwrap_err();
+    assert!(matches!(e, StoreError::MemberChanged), "{e:?}");
+    let absent = SpaceUpdate { expect: vec![expect(None, None)], ..SpaceUpdate::default() };
+    assert!(matches!(store.update_space(t, family, absent).await, Err(StoreError::MemberChanged)));
+    assert_eq!(store.membership(t, family, cy).await.unwrap(), Some(m(cy, MemberState::Active)));
+    let due =
+        SpaceUpdate { expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at))], ..SpaceUpdate::default() };
+    store.update_space(t, family, due).await.unwrap();
     // A role change keeps it, a new state ends it, and `None` takes it off.
     let keep =
         SpaceUpdate { members: vec![Member { role: 3, ..m(cy, MemberState::Active) }], ..SpaceUpdate::default() };

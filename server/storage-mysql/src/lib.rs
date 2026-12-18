@@ -605,6 +605,23 @@ impl SyncStore for MyStore {
         let mut tx = self.write_tx().await?;
         // From here on, an error drops `tx`, which rolls back.
         let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+        for e in &u.expect {
+            let found: Option<Row> = tx
+                .exec_first(
+                    "SELECT account_id, role, state, expires_ms FROM members
+                     WHERE tenant_id = ? AND space_id = ? AND account_id = ? FOR UPDATE",
+                    (b(t.as_bytes()), b(s.as_bytes()), b(e.account.as_bytes())),
+                )
+                .await
+                .my()?;
+            let (member, at) = match &found {
+                Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
+                None => (None, None),
+            };
+            if !e.holds(member, at) {
+                return Err(StoreError::MemberChanged);
+            }
+        }
         if let Some(status) = u.status {
             tx.exec_drop(
                 "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",

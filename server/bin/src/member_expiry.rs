@@ -1,6 +1,6 @@
 //! The membership expiry sweep (design §14.1 G9): every few seconds, active memberships whose `expires_ms` has passed
-//! are removed, with their events, and the accounts' open connections leave those spaces. Every node may run it: a
-//! membership removed twice is removed once, with one event per removal that was written.
+//! are removed, with their events, and the accounts' open connections leave those spaces (and their children). Every
+//! node may run it: a removal happens only over the row as read, so a membership ends once, with one event.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,15 +23,16 @@ pub(crate) fn start<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match gw.server.expire_members(BATCH).await {
-                Ok(gone) if gone.is_empty() => {}
-                Ok(gone) => {
-                    info!(memberships = gone.len(), "expired memberships ended");
-                    for (tenant, space, m) in gone {
-                        gw.publish_members(tenant, space, &[m]).await;
-                    }
-                }
-                Err(e) => warn!(error = %e, "membership expiry failed; trying again next pass"),
+            let (gone, failed) = gw.server.expire_members(BATCH).await;
+            if !gone.is_empty() {
+                info!(memberships = gone.len(), "expired memberships ended");
+            }
+            // Out of the space, and of its children: the connections look their spaces up again.
+            for (tenant, space, m) in gone {
+                gw.publish_members(tenant, space, &[m]).await;
+            }
+            if let Some(e) = failed {
+                warn!(error = %e, "some memberships didn't expire; trying again next pass");
             }
         }
     });

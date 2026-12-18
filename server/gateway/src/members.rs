@@ -37,6 +37,7 @@ async fn ask<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(_) => StatusCode::ACCEPTED.into_response(),
         Err(CoreError::Store(StoreError::SpaceNotFound)) => fail(StatusCode::NOT_FOUND, "no such space"),
         Err(CoreError::Refused(ErrorKind::Forbidden, why)) => fail(StatusCode::FORBIDDEN, &why),
+        Err(CoreError::Refused(ErrorKind::Conflict, why)) => fail(StatusCode::CONFLICT, &why),
         Err(CoreError::Refused(_, why)) => fail(StatusCode::BAD_REQUEST, &why),
         Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
     }
