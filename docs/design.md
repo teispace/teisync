@@ -399,7 +399,7 @@ since the server opens old values by it.
 | C→S | `Push` | change sets, ordered per space |
 | S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
 | S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
-| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
+| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, the change each latest kv key keeps, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
 | S→C | `Checkpoint` | seq and checksum per space or bucket; `complete` or `partial{priority}` |
 | S→C | `Window` | feed: `list_version`, ordered ids, existence filter |
 | C→S | `Fetch` | on-demand records, older pages |
@@ -593,10 +593,19 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
   that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
-  pulls the log after it. A brand-new device bootstraps the same way. Metrics: `teisync_retention_*`,
-  `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
-  member-built sealed snapshot lands; key-value entries and series chunks (§9b) are not materialised yet, so a schema
-  with either turns retention off.
+  pulls the log after it. A brand-new device bootstraps the same way. kv collections with `log = "latest"` (§5)
+  take their turn in collection order as the change each key keeps (`SnapshotPage.kv_changes`, field 11, by key
+  digest; a prune leaves those changes below the floor, §8.2), plain in readable and server spaces and sealed in
+  private ones. The device opens them like pulled changes and merges them under its outbox without moving its
+  applied seq (one it can't open waits in quarantine at seq 0), so an entry keeps its stamp, its `expires_at` and its
+  TTL from the write; after the last page it drops the entries of those collections that no page named (their
+  change lapsed and left) unless its outbox still writes them. The export reads those changes too. Metrics:
+  `teisync_retention_*`, `teisync_snapshot_pages_total`, `teisync_snapshot_records_total` (records and kv entries).
+  Private spaces keep their whole log until the member-built sealed snapshot lands. Series chunks (§9b) and kv
+  collections that keep their history (`log = "history"`: the log is their history) live only in the log, so a
+  schema with either turns retention off; an app that wants a bounded log for a kv collection declares it
+  `log = "latest"` (without `ttl_ms`, an entry lives until replaced). The retention pass itself still skips any
+  schema with a kv collection until #299's last part.
 - **Trash expiry** (`retention_days` on a table collection, §5): in readable and server spaces, the same pass (any
   schema, and with `history_days = 0` too) expires the collection's records deleted more than that many days ago, by
   the stamp that deleted them (the deleting device's clock, as Trash counts on devices), at most
@@ -619,8 +628,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   again and again): a late write that loses as the commit's last change stays in the log (devices merge it away)
   until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
   at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
-  themselves, so the pass's interval only bounds how long the log holds it. kv collections, latest ones included,
-  still turn log retention off: snapshot pages don't carry kv entries. Metric:
+  themselves, so the pass's interval only bounds how long the log holds it. Snapshot pages carry each key's change
+  (above), but the retention pass still turns log retention off for any schema with a kv collection until #299's
+  last part. Metric:
   `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
@@ -2335,4 +2345,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`) | A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2) |
 | 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
 | 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
+| 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; the export reads the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |

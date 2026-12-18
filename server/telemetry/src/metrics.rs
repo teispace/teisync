@@ -202,7 +202,11 @@ impl Metrics {
             "Bootstrap snapshot pages sent to devices behind the floor",
             m.snapshot_pages.clone(),
         );
-        r.register("snapshot_records", "Records sent in bootstrap snapshot pages", m.snapshot_records.clone());
+        r.register(
+            "snapshot_records",
+            "Records and kv entries sent in bootstrap snapshot pages",
+            m.snapshot_records.clone(),
+        );
         r.register(
             "retention_pruned_changes",
             "Changes dropped from logs past the history window",
@@ -236,7 +240,7 @@ impl Metrics {
         out
     }
 
-    /// One bootstrap snapshot page with `records` records went to a device.
+    /// One bootstrap snapshot page with `records` records and kv entries went to a device.
     pub fn snapshot_page(&self, records: usize) {
         self.snapshot_pages.inc();
         self.snapshot_records.inc_by(records as u64);

@@ -5,7 +5,9 @@
 //!
 //! - table and append records from the materialised records, a page at a time; a record's fields are its live
 //!   fields as a device reads them;
-//! - kv entries folded from the log with the device's merge (last writer wins, expired entries left out);
+//! - kv entries folded from the log with the device's merge (last writer wins, expired entries left out), and for
+//!   collections that keep only their latest entries from the change each key keeps, which a prune leaves below the
+//!   floor;
 //! - series chunks from the log, through [`Server::read_series`], one series at a time.
 //!
 //! Collections in id order; within one, records by id (a device writes them in creation order, which the format
@@ -54,6 +56,8 @@ pub struct ExportCounts {
 /// Where an export stands.
 #[derive(Clone, Copy)]
 enum Phase {
+    /// Reading the changes latest kv keys keep, of the `n`th such collection after this key digest.
+    Kept(usize, Option<[u8; 16]>),
     /// Reading the log for kv entries and series, after this position.
     Log(Seq),
     /// Writing the `n`th collection, after this record (or series parent).
@@ -69,6 +73,8 @@ pub struct ExportLines<'a, S> {
     space: SpaceInfo,
     /// The collections exported, in id order.
     colls: Vec<CollectionId>,
+    /// The exported kv collections that keep only their latest entries, in id order.
+    latest: Vec<CollectionId>,
     withheld: Vec<String>,
     phase: Phase,
     kv: BTreeMap<(CollectionId, Vec<u8>), Option<KvEntry>>,
@@ -109,7 +115,10 @@ impl<S: SyncStore> Server<S> {
         cs.sort_by_key(|c| c.id);
         let (withheld, cs): (Vec<&Collection>, Vec<&Collection>) =
             cs.into_iter().partition(|c| c.privacy == Privacy::Private);
-        let phase = if cs.iter().any(|c| c.log_only()) {
+        let latest: Vec<CollectionId> = cs.iter().filter(|c| c.latest()).map(|c| c.id).collect();
+        let phase = if !latest.is_empty() {
+            Phase::Kept(0, None)
+        } else if cs.iter().any(|c| c.log_only()) {
             Phase::Log(Seq(space.floor.0.saturating_sub(1)))
         } else {
             Phase::Coll(0, None)
@@ -118,6 +127,7 @@ impl<S: SyncStore> Server<S> {
             server: self,
             withheld: withheld.iter().map(|c| c.name.clone()).collect(),
             colls: cs.iter().map(|c| c.id).collect(),
+            latest,
             schema: schema.clone(),
             tenant,
             space,
@@ -154,6 +164,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
         let mut out = Vec::new();
         match self.phase {
             Phase::Done => return Ok(None),
+            Phase::Kept(i, after) => self.phase = self.read_kept(i, after).await?,
             Phase::Log(after) => self.phase = self.read_log(after).await?,
             Phase::Coll(i, after) => {
                 let schema = self.schema.clone();
@@ -176,6 +187,23 @@ impl<S: SyncStore> ExportLines<'_, S> {
             }
         }
         Ok(Some(out))
+    }
+
+    /// Folds one page of the changes the `i`th latest kv collection keeps into the kv entries (below the floor too:
+    /// a prune leaves them; those above it come again from the log, which merges the same); returns where to go on.
+    async fn read_kept(&mut self, i: usize, after: Option<[u8; 16]>) -> Result<Phase, CoreError> {
+        let Some(&coll) = self.latest.get(i) else {
+            return Ok(Phase::Log(Seq(self.space.floor.0.saturating_sub(1))));
+        };
+        let page = self.server.store.kv_page(self.tenant, self.space.id, coll, after, PAGE).await?;
+        for c in &page.changes {
+            let cs: ChangeSet = postcard::from_bytes(&c.body).map_err(|_| CoreError::Corrupt(c.seq))?;
+            self.fold(&cs);
+        }
+        Ok(match page.next {
+            Some(key) => Phase::Kept(i, Some(key)),
+            None => Phase::Kept(i + 1, None),
+        })
     }
 
     /// Folds one page of the log into the kv entries and the series list; returns where to go on.

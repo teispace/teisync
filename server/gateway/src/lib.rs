@@ -938,8 +938,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     count_push(&p.reply);
                 }
                 for r in &replies {
-                    if let Incoming::Snapshot { records, .. } = r {
-                        metrics().snapshot_page(records.len());
+                    if let Incoming::Snapshot { records, kv, .. } = r {
+                        metrics().snapshot_page(records.len() + kv.len());
                     }
                 }
                 let ok = conn.send(replies).await;

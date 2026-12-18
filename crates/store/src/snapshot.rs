@@ -6,15 +6,20 @@
 //! no page named (the server forgot them: emptied Trash) unless the outbox still changes them, and moves the
 //! space's applied seq to the snapshot's, from where the device pulls the log. A page that doesn't follow on from
 //! the last one taken (lost, or from an older snapshot) is not taken; the device starts over.
+//!
+//! kv collections that keep only their latest entries come as the change each key keeps. They merge like pulled
+//! changes (last writer wins, so one already applied changes nothing) without moving the applied seq, and the last
+//! page drops the entries of those collections that no page named (the key's change lapsed and left the log),
+//! unless the outbox still writes them.
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{RecordId, Seq, SpaceId};
-use teisync_merge::Record;
+use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId};
+use teisync_merge::{ChangeSet, Op, Record};
 
 use crate::rules::{Key, drop_unless_pending};
 use crate::sql::Cached;
-use crate::store::{advance_seq, pending_of, rebuild_records, save_base};
-use crate::{ChangeTags, Store, StoreError};
+use crate::store::{advance_seq, apply_one, pending_of, rebuild, rebuild_records, save_base, save_clock};
+use crate::{ChangeTags, Quarantined, Store, StoreError};
 
 /// What taking a snapshot page did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +44,26 @@ impl Store {
         after: &[u8],
         next: &[u8],
         records: &[Record],
+        more: bool,
+    ) -> Result<SnapshotTook, StoreError> {
+        self.apply_snapshot_page(space, upto, start, after, next, records, &[], &[], more)
+    }
+
+    /// [`Store::apply_snapshot`] for a page that also carries the change each key of a kv collection that keeps only
+    /// its latest entries keeps (`kv`, opened, with their seqs). They merge like pulled changes without moving the
+    /// applied seq. `held` are such changes this device couldn't open: they wait in quarantine at seq 0, so opening
+    /// them later doesn't move the applied seq either (the snapshot's last page sets it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_snapshot_page(
+        &mut self,
+        space: SpaceId,
+        upto: Seq,
+        start: bool,
+        after: &[u8],
+        next: &[u8],
+        records: &[Record],
+        kv: &[(Seq, ChangeSet)],
+        held: &[Quarantined],
         more: bool,
     ) -> Result<SnapshotTook, StoreError> {
         let s = space.as_bytes().as_slice();
@@ -70,11 +95,36 @@ impl Store {
         }
         let pending = pending_of(&tx, space)?;
         let mut tags = rebuild_records(&tx, &self.schema, space, &pending, keys.iter().map(|(_, c, i)| (*c, *i)))?;
+        if !kv.is_empty() || !held.is_empty() {
+            let wall = self.wall.now_ms();
+            let mut seen =
+                tx.prepare_cached("INSERT OR IGNORE INTO _ts_boot_seen (space, coll, id) VALUES (?1, ?2, ?3)")?;
+            for (seq, cs) in kv {
+                let _ = self.clock.observe(cs.hlc, wall);
+                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, false, wall)?);
+                tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
+                for op in &cs.ops {
+                    if let Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } = op {
+                        seen.execute(params![s, coll.0, key])?;
+                    }
+                }
+            }
+            for q in held {
+                tx.exec(
+                    "INSERT OR REPLACE INTO _ts_quarantine (change_id, space, seq, reason, body) \
+                     VALUES (?1, ?2, 0, ?3, ?4)",
+                    params![q.change_id.as_bytes(), s, q.reason, q.body],
+                )?;
+            }
+            drop(seen);
+            save_clock(&tx, &self.clock)?;
+        }
         let took = if more {
             tx.exec("UPDATE _ts_boot SET pos = ?2 WHERE space = ?1", params![s, next])?;
             SnapshotTook::More
         } else {
             tags.merge(drop_unseen(&tx, &self.schema, space)?);
+            tags.merge(drop_unseen_kv(&tx, &self.schema, space)?);
             tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
             tx.exec("DELETE FROM _ts_boot WHERE space = ?1", [s])?;
             advance_seq(&tx, space, upto)?;
@@ -110,4 +160,40 @@ fn drop_unseen(
     // them.
     let gone = gone.into_iter().filter(|(_, c, _)| !schema.restricted(*c));
     drop_unless_pending(conn, schema, gone)
+}
+
+/// Drops the space's entries of kv collections that keep only their latest entries that no page of the snapshot
+/// named: their confirmed state goes, and what the outbox still writes of them stays visible.
+fn drop_unseen_kv(
+    conn: &rusqlite::Connection,
+    schema: &teisync_schema::Schema,
+    space: SpaceId,
+) -> Result<ChangeTags, StoreError> {
+    let gone: Vec<(CollectionId, Vec<u8>)> = {
+        let mut st = conn.prepare_cached(
+            "SELECT k.coll, k.key FROM _ts_kv k WHERE k.space = ?1 AND k.base IS NOT NULL AND NOT EXISTS \
+             (SELECT 1 FROM _ts_boot_seen s WHERE s.space = k.space AND s.coll = k.coll AND s.id = k.key)",
+        )?;
+        let rows = st.query_map([space.as_bytes()], |r| Ok((CollectionId(r.get::<_, u32>(0)?), r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let gone: Vec<Op> = gone
+        .into_iter()
+        .filter(|(c, _)| schema.by_id(*c).is_some_and(|c| c.latest() && c.sync))
+        .map(|(coll, key)| Op::KvDel { coll, key })
+        .collect();
+    if gone.is_empty() {
+        return Ok(ChangeTags::default());
+    }
+    {
+        let mut st =
+            conn.prepare_cached("UPDATE _ts_kv SET base = NULL WHERE space = ?1 AND coll = ?2 AND key = ?3")?;
+        for op in &gone {
+            if let Op::KvDel { coll, key } = op {
+                st.execute(params![space.as_bytes(), coll.0, key])?;
+            }
+        }
+    }
+    // Each entry again from its (now empty) confirmed state and the outbox: gone unless a local write waits on it.
+    rebuild(conn, schema, space, &gone)
 }

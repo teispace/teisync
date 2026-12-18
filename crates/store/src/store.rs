@@ -44,8 +44,8 @@ pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) schema: Arc<Schema>,
     device: DeviceId,
-    clock: HlcClock,
-    wall: Arc<dyn Clock>,
+    pub(crate) clock: HlcClock,
+    pub(crate) wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
     pub(crate) window_ttl_ms: u64,
 }
@@ -510,7 +510,7 @@ impl Store {
     }
 }
 
-fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
+pub(crate) fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
     set_meta(conn, "hlc", &enc(&(clock.last().as_u64(), clock.offset_ms()))?)
 }
 
@@ -597,7 +597,7 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
     Ok(())
 }
 
-fn apply_one(
+pub(crate) fn apply_one(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
@@ -892,7 +892,12 @@ pub(crate) fn rebuild_records(
     Ok(tags)
 }
 
-fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Result<ChangeTags, StoreError> {
+pub(crate) fn rebuild(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    ops: &[Op],
+) -> Result<ChangeTags, StoreError> {
     let mut recs: BTreeSet<(CollectionId, RecordId)> = BTreeSet::new();
     let mut keys: BTreeSet<(CollectionId, Vec<u8>)> = BTreeSet::new();
     for op in ops {

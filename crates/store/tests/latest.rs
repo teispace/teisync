@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use teisync_foundation::Seq;
 use teisync_foundation::{Clock, SpaceId, Value};
 use teisync_schema::Schema;
-use teisync_store::{Store, StoreError};
+use teisync_store::{Quarantined, SnapshotTook, Store, StoreError};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -132,4 +133,49 @@ fn an_import_writes_one_key_per_change() {
     assert_eq!(s.kv_get(account, "position", b"bo").unwrap(), Some(Value::from("27.6,85.2")));
     now.store(11_600, Ordering::Relaxed);
     assert_eq!(s.kv_get(account, "position", b"bo").unwrap(), None);
+}
+
+/// A bootstrap snapshot brings latest kv entries as the change each key keeps (#299): they merge like pulled changes
+/// and keep their TTL from the write, the applied seq moves only at the last page, changes this device can't open
+/// wait in quarantine without moving it, and entries no page named go unless a local write waits on them.
+#[test]
+fn a_snapshot_brings_the_kept_kv_changes_and_drops_the_rest() {
+    let (mut s, now) = device();
+    let (mut other, _) = device();
+    let space = SpaceId::new_v7(1);
+    let mut wrote = |coll: &str, key: &[u8], v: &str| {
+        other.write(space, |w| w.kv_put(coll, key, v, None)).unwrap();
+        other.pending(space, 100).unwrap().pop().unwrap()
+    };
+    let (old, gone, both) = (wrote("flags", b"ana", "old"), wrote("flags", b"gone", "x"), wrote("flags", b"both", "r"));
+    s.apply_remote(space, &[(Seq(1), old.clone()), (Seq(2), gone), (Seq(3), both)]).unwrap();
+    s.write(space, |w| w.kv_put("flags", b"both", "local", None)).unwrap();
+    let (new, bo) = (wrote("flags", b"ana", "new"), wrote("position", b"bo", "27.6,85.2"));
+    let get = |s: &Store, coll: &str, key: &[u8]| s.kv_get(space, coll, key).unwrap();
+
+    let held = Quarantined {
+        space,
+        seq: Seq(8),
+        change_id: teisync_foundation::ChangeId::new_random(),
+        reason: "no key".into(),
+        body: vec![1, 2, 3],
+    };
+    let page = s
+        .apply_snapshot_page(space, Seq(9), true, b"", b"p1", &[], &[(Seq(4), new), (Seq(1), old)], &[held], true)
+        .unwrap();
+    assert_eq!(page, SnapshotTook::More);
+    assert_eq!(get(&s, "flags", b"ana"), Some(Value::from("new")), "merged at once; the older one changes nothing");
+    assert_eq!(s.applied_seq(space).unwrap(), Seq(3), "the applied seq waits for the last page");
+    assert_eq!(s.quarantined().unwrap().iter().map(|q| q.seq).collect::<Vec<_>>(), vec![Seq(0)]);
+
+    let last = s.apply_snapshot_page(space, Seq(9), false, b"p1", b"p2", &[], &[(Seq(5), bo)], &[], false).unwrap();
+    assert_eq!(last, SnapshotTook::Done);
+    assert_eq!(s.applied_seq(space).unwrap(), Seq(9));
+    assert_eq!(get(&s, "flags", b"ana"), Some(Value::from("new")));
+    assert_eq!(get(&s, "flags", b"gone"), None, "no page named it");
+    assert_eq!(get(&s, "flags", b"both"), Some(Value::from("local")), "a local write waits on it");
+    assert_eq!(get(&s, "position", b"bo"), Some(Value::from("27.6,85.2")));
+    // The entry lapses its TTL after its write, not after the snapshot.
+    now.store(10_000 + 1_000, Ordering::Relaxed);
+    assert_eq!(get(&s, "position", b"bo"), None);
 }

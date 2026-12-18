@@ -58,6 +58,7 @@ fn snapshot_pages_survive_the_wire() {
             after,
             next: SnapshotPos { coll: CollectionId(3), after: Some(RecordId::new_v7(5)) },
             records: vec![teisync_merge::Record::new(CollectionId(3), RecordId::new_v7(5))],
+            kv: vec![(Seq(4), Envelope::Plain(change(space)))],
             more: true,
         };
         assert_eq!(to_client(&mut c, &mut s, page.clone()), page);
