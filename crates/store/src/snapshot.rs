@@ -53,7 +53,8 @@ impl Store {
     /// [`Store::apply_snapshot`] for a page that also carries the change each key of a kv collection that keeps only
     /// its latest entries keeps (`kv`, opened, with their seqs). They merge like pulled changes without moving the
     /// applied seq. `held` are such changes this device couldn't open: they wait in quarantine at seq 0, so opening
-    /// them later doesn't move the applied seq either (the snapshot's last page sets it).
+    /// them later doesn't move the applied seq either (the snapshot's last page sets it), and while any waits the last
+    /// page drops no kv entry, since the key a held change writes is sealed.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_snapshot_page(
         &mut self,
@@ -172,12 +173,21 @@ fn drop_unseen(
 }
 
 /// Drops the space's entries of kv collections that keep only their latest entries that no page of the snapshot
-/// named: their confirmed state goes, and what the outbox still writes of them stays visible.
+/// named: their confirmed state goes, and what the outbox still writes of them stays visible. Nothing goes while a
+/// kv change from a snapshot waits in quarantine (seq 0): its key is sealed, so it may be one of them.
 fn drop_unseen_kv(
     conn: &rusqlite::Connection,
     schema: &teisync_schema::Schema,
     space: SpaceId,
 ) -> Result<ChangeTags, StoreError> {
+    let held: bool = conn.row(
+        "SELECT EXISTS (SELECT 1 FROM _ts_quarantine WHERE space = ?1 AND seq = 0)",
+        [space.as_bytes()],
+        |r| r.get(0),
+    )?;
+    if held {
+        return Ok(ChangeTags::default());
+    }
     let gone: Vec<(CollectionId, Vec<u8>)> = {
         let mut st = conn.prepare_cached(
             "SELECT k.coll, k.key FROM _ts_kv k WHERE k.space = ?1 AND k.base IS NOT NULL AND NOT EXISTS \

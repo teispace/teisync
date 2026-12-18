@@ -137,7 +137,8 @@ fn an_import_writes_one_key_per_change() {
 
 /// A bootstrap snapshot brings latest kv entries as the change each key keeps (#299): they merge like pulled changes
 /// and keep their TTL from the write, the applied seq moves only at the last page, changes this device can't open
-/// wait in quarantine without moving it, and entries no page named go unless a local write waits on them.
+/// wait in quarantine without moving it (and keep every entry while they wait), and entries no page named go unless a
+/// local write waits on them.
 #[test]
 fn a_snapshot_brings_the_kept_kv_changes_and_drops_the_rest() {
     let (mut s, now) = device();
@@ -150,27 +151,36 @@ fn a_snapshot_brings_the_kept_kv_changes_and_drops_the_rest() {
     let (old, gone, both) = (wrote("flags", b"ana", "old"), wrote("flags", b"gone", "x"), wrote("flags", b"both", "r"));
     s.apply_remote(space, &[(Seq(1), old.clone()), (Seq(2), gone), (Seq(3), both)]).unwrap();
     s.write(space, |w| w.kv_put("flags", b"both", "local", None)).unwrap();
-    let (new, bo) = (wrote("flags", b"ana", "new"), wrote("position", b"bo", "27.6,85.2"));
+    let (new, bo, sealed) =
+        (wrote("flags", b"ana", "new"), wrote("position", b"bo", "27.6,85.2"), wrote("flags", b"gone", "y"));
     let get = |s: &Store, coll: &str, key: &[u8]| s.kv_get(space, coll, key).unwrap();
 
-    let held = Quarantined {
-        space,
-        seq: Seq(8),
-        change_id: teisync_foundation::ChangeId::new_random(),
-        reason: "no key".into(),
-        body: vec![1, 2, 3],
-    };
-    let page = s
-        .apply_snapshot_page(space, Seq(9), true, b"", b"p1", &[], &[(Seq(4), new), (Seq(1), old)], &[held], true)
-        .unwrap();
+    // The first snapshot holds a change this device can't open yet.
+    let held = Quarantined { space, seq: Seq(8), change_id: sealed.change_id, reason: "no key".into(), body: vec![1] };
+    let kv = [(Seq(4), new.clone()), (Seq(1), old)];
+    let page = s.apply_snapshot_page(space, Seq(9), true, b"", b"p1", &[], &kv, &[held], true).unwrap();
     assert_eq!(page, SnapshotTook::More);
     assert_eq!(get(&s, "flags", b"ana"), Some(Value::from("new")), "merged at once; the older one changes nothing");
     assert_eq!(s.applied_seq(space).unwrap(), Seq(3), "the applied seq waits for the last page");
     assert_eq!(s.quarantined().unwrap().iter().map(|q| q.seq).collect::<Vec<_>>(), vec![Seq(0)]);
-
-    let last = s.apply_snapshot_page(space, Seq(9), false, b"p1", b"p2", &[], &[(Seq(5), bo)], &[], false).unwrap();
+    let kv = [(Seq(5), bo.clone())];
+    let last = s.apply_snapshot_page(space, Seq(9), false, b"p1", b"p2", &[], &kv, &[], false).unwrap();
     assert_eq!(last, SnapshotTook::Done);
     assert_eq!(s.applied_seq(space).unwrap(), Seq(9));
+    assert_eq!(get(&s, "flags", b"gone"), Some(Value::from("x")), "the held change may write it: it stays");
+
+    // Once it opens it applies, and leaves quarantine without moving the applied seq.
+    s.apply_remote(space, &[(Seq(0), sealed)]).unwrap();
+    assert_eq!((get(&s, "flags", b"gone"), s.applied_seq(space).unwrap()), (Some(Value::from("y")), Seq(9)));
+    assert_eq!(s.quarantined().unwrap(), vec![]);
+
+    // A later snapshot that doesn't name it drops it; a local write keeps its key.
+    let kv = [(Seq(4), new), (Seq(5), bo)];
+    assert_eq!(
+        s.apply_snapshot_page(space, Seq(12), true, b"", b"q1", &[], &kv, &[], false).unwrap(),
+        SnapshotTook::Done
+    );
+    assert_eq!(s.applied_seq(space).unwrap(), Seq(12));
     assert_eq!(get(&s, "flags", b"ana"), Some(Value::from("new")));
     assert_eq!(get(&s, "flags", b"gone"), None, "no page named it");
     assert_eq!(get(&s, "flags", b"both"), Some(Value::from("local")), "a local write waits on it");
