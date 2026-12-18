@@ -15,7 +15,7 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, ASK_COLUMNS, Columns, INVITE_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS, PUSH_COLUMNS,
-    SHARE_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
+    SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId,
@@ -23,10 +23,10 @@ use teisync_storage::{
     DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome,
     Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, OutboxEvent,
     OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecoveryPut, SIZED_TABLES, SPACE_TABLES,
-    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize,
-    StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow, SyncStore,
-    outbox_error, plan_commit, storage_size,
+    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredIdentityChange, StoredWindow,
+    SyncStore, outbox_error, plan_commit, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -56,7 +56,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0022_records_expired.sql"),
     include_str!("0023_share_links.sql"),
     include_str!("0024_contact_asks.sql"),
-    include_str!("0025_space_parents.sql"),
+    include_str!("0025_scheduled_notify.sql"),
+    include_str!("0026_space_parents.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1175,6 +1176,175 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
+        let s = s.clone();
+        call(&self.writer, move |conn| {
+            // One writer, in an immediate transaction: the count and the insert can't interleave with another put.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let others: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM scheduled_notify WHERE tenant_id = ?1 AND account_id = ?2 AND name <> ?3",
+                    params![s.tenant.as_bytes(), s.account.as_bytes(), s.name],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if others >= i64::from(max_per_account) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
+                                               created_ms, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+                 ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = excluded.space_id,
+                     due_ms = excluded.due_ms, silence_ms = excluded.silence_ms,
+                     generation = scheduled_notify.generation + 1, payload = excluded.payload",
+                params![
+                    s.tenant.as_bytes(),
+                    s.account.as_bytes(),
+                    s.name,
+                    s.space.as_bytes(),
+                    s.due_ms,
+                    s.silence_ms,
+                    s.created_ms,
+                    s.payload
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn scheduled_get(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+    ) -> Result<Option<ScheduledNotify>, StoreError> {
+        let name = name.to_owned();
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3"
+            );
+            one(&mut *conn.prepare_cached(&sql).db()?, params![t.as_bytes(), a.as_bytes(), name], |r| {
+                row::scheduled(r)
+            })
+        })
+        .await
+    }
+
+    async fn scheduled_list(&self, t: TenantId, a: AccountId) -> Result<Vec<ScheduledNotify>, StoreError> {
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE tenant_id = ?1 AND account_id = ?2 ORDER BY name"
+            );
+            all(&mut *conn.prepare_cached(&sql).db()?, params![t.as_bytes(), a.as_bytes()], |r| row::scheduled(r))
+        })
+        .await
+    }
+
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let name = name.to_owned();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "UPDATE scheduled_notify SET due_ms = ?4, generation = generation + 1
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3 AND generation = ?5",
+                    params![t.as_bytes(), a.as_bytes(), name, due_ms, generation],
+                )
+                .db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
+        let name = name.to_owned();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM scheduled_notify WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3",
+                    params![t.as_bytes(), a.as_bytes(), name],
+                )
+                .db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<ScheduledNotify>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let mut due = {
+                let sql = format!(
+                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE due_ms <= ?1 ORDER BY due_ms LIMIT ?2"
+                );
+                let mut stmt = tx.prepare_cached(&sql).db()?;
+                all(&mut stmt, params![now_ms, i64::from(limit)], |r| row::scheduled(r))?
+            };
+            let until = now_ms.saturating_add(lease_ms);
+            for s in &mut due {
+                tx.execute(
+                    "UPDATE scheduled_notify SET due_ms = ?4 WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3",
+                    params![s.tenant.as_bytes(), s.account.as_bytes(), s.name, until],
+                )
+                .db()?;
+                s.due_ms = until;
+            }
+            tx.commit().db()?;
+            Ok(due)
+        })
+        .await
+    }
+
+    async fn scheduled_fire(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let name = name.to_owned();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
+                .execute(
+                    "DELETE FROM scheduled_notify
+                     WHERE tenant_id = ?1 AND account_id = ?2 AND name = ?3 AND generation = ?4",
+                    params![t.as_bytes(), a.as_bytes(), name, generation],
+                )
+                .db()?;
+            if n == 0 {
+                return Ok(false);
+            }
+            if let Some(payload) = notify {
+                tx.execute(
+                    "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?1, ?2, ?2, ?3)",
+                    params![t.as_bytes(), now_ms, payload],
+                )
+                .db()?;
+            }
+            tx.commit().db()?;
+            Ok(true)
         })
         .await
     }

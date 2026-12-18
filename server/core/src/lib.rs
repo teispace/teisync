@@ -39,6 +39,7 @@ mod read;
 mod record_limits;
 use record_limits::RecordLimits;
 pub mod rules;
+pub mod scheduled;
 mod series;
 mod shares;
 mod snapshot;
@@ -69,6 +70,7 @@ pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
+pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
 pub use shares::{
     MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
@@ -919,6 +921,27 @@ impl<S: SyncStore> Server<S> {
         from: Option<AccountId>,
         req: NotifyRequest,
     ) -> Result<(String, usize), CoreError> {
+        let notice = self.notice(tenant, from, req, false).await?;
+        let n = notice.accounts.len();
+        if n > 0 {
+            let now = i64::try_from(notice.created_ms).unwrap_or(i64::MAX);
+            self.store.notify_enqueue(tenant, notice.to_bytes(), now).await?;
+        }
+        Ok((notice.id, n))
+    }
+
+    /// Checks a notification request as [`Server::notify`] does and builds the notice it queues; one with no
+    /// recipients queues nothing. Scheduled notifications go through it when armed and again when they fire.
+    /// `firing` is a scheduled one firing, armed when all of this held: the sender must still be an active member,
+    /// but the space's status doesn't stop it, and named recipients who have left are passed over, so an alert
+    /// still reaches whoever is left.
+    pub(crate) async fn notice(
+        &self,
+        tenant: TenantId,
+        from: Option<AccountId>,
+        req: NotifyRequest,
+        firing: bool,
+    ) -> Result<Notice, CoreError> {
         let refuse = |kind, why: &str| CoreError::Refused(kind, why.to_owned());
         if !self.config.notify {
             return Err(refuse(ErrorKind::Unsupported, "this server sends no notifications"));
@@ -926,7 +949,7 @@ impl<S: SyncStore> Server<S> {
         notify::check(&req)?;
         let info =
             self.store.space(tenant, req.space).await?.ok_or_else(|| refuse(ErrorKind::NotFound, "no such space"))?;
-        if from.is_some() && info.status != teisync_foundation::SpaceStatus::Active {
+        if from.is_some() && !firing && info.status != teisync_foundation::SpaceStatus::Active {
             return Err(refuse(ErrorKind::Forbidden, "the space takes no notifications now"));
         }
         let active: HashSet<AccountId> = self
@@ -942,6 +965,7 @@ impl<S: SyncStore> Server<S> {
         }
         let mut accounts: Vec<AccountId> = match req.to {
             Recipients::Members => active.iter().copied().filter(|a| Some(*a) != from).collect(),
+            Recipients::Accounts(list) if firing => list.into_iter().filter(|a| active.contains(a)).collect(),
             Recipients::Accounts(list) => {
                 if let Some(a) = list.iter().find(|a| !active.contains(a)) {
                     return Err(refuse(ErrorKind::Forbidden, &format!("{a} is not a member of this space")));
@@ -955,12 +979,9 @@ impl<S: SyncStore> Server<S> {
             return Err(refuse(ErrorKind::Invalid, "a notification reaches at most 1000 members"));
         }
         let id = uuid::Uuid::now_v7().hyphenated().to_string();
-        if accounts.is_empty() {
-            return Ok((id, 0));
-        }
         let now_ms = self.clock.now_ms();
-        let notice = Notice {
-            id: id.clone(),
+        Ok(Notice {
+            id,
             space: req.space,
             from,
             accounts,
@@ -970,10 +991,7 @@ impl<S: SyncStore> Server<S> {
             disclosed: req.disclosed,
             created_ms: now_ms,
             done: Vec::new(),
-        };
-        let n = notice.accounts.len();
-        self.store.notify_enqueue(tenant, notice.to_bytes(), i64::try_from(now_ms).unwrap_or(i64::MAX)).await?;
-        Ok((id, n))
+        })
     }
 
     /// The schema, when the server has one.
