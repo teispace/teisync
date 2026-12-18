@@ -30,8 +30,8 @@ use teisync_storage::{
     RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, feed_stats, outbox_error, plan_commit,
-    plan_kv, storage_size,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error,
+    plan_commit, plan_kv, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -3326,6 +3326,9 @@ impl SyncStore for PgStore {
         tx.execute("DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
             .await
             .pg()?;
+        tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+            .await
+            .pg()?;
         tx.execute(
             "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
             &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
@@ -3420,16 +3423,12 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         let lapsed: Vec<(KvKey, KvLatestRow)> = rows.iter().map(kv_latest).collect::<Result<_, _>>()?;
-        if lapsed.is_empty() {
+        let gone = expired_plan(&lapsed, &read_stale(&tx, t, s, head).await?);
+        if gone.dropped.is_empty() {
             return Ok(0);
         }
-        let seqs: Vec<i64> = lapsed.iter().map(|(_, r)| r.change.0 as i64).collect();
         let colls: Vec<i64> = lapsed.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
         let digests: Vec<&[u8]> = lapsed.iter().map(|(k, _)| &k.key[..]).collect();
-        let freed = lapsed.iter().fold(0i64, |n, (_, r)| n.saturating_add(sql_u64(r.bytes)));
-        tx.execute("DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)", &[&tb, &sb, &seqs])
-            .await
-            .pg()?;
         tx.execute(
             "DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2
                AND (coll, kv_key) IN (SELECT * FROM UNNEST($3::bigint[], $4::bytea[]))",
@@ -3437,14 +3436,15 @@ impl SyncStore for PgStore {
         )
         .await
         .pg()?;
+        write_kv(&tx, t, s, &gone).await?;
         tx.execute(
             "UPDATE spaces SET bytes = GREATEST(bytes - $3, 0) WHERE tenant_id = $1 AND space_id = $2",
-            &[&tb, &sb, &freed],
+            &[&tb, &sb, &i64::try_from(gone.freed).unwrap_or(i64::MAX)],
         )
         .await
         .pg()?;
         tx.commit().await.pg()?;
-        Ok(lapsed.len() as u64)
+        Ok(gone.dropped.len() as u64)
     }
 }
 
@@ -3540,7 +3540,9 @@ impl PgWrite {
             }
         }
 
-        let kv = plan_kv(batch, &plan.seqs, read_kv(c, t, s, &batch.kv_keys()).await?);
+        let keys = batch.kv_keys();
+        let stale = if keys.is_empty() { Vec::new() } else { read_stale(c, t, s, Seq(u64::MAX)).await? };
+        let kv = plan_kv(batch, &plan.seqs, read_kv(c, t, s, &keys).await?, &stale);
         // The head moves first, under the row lock this write already holds.
         let stmt = c
             .prepare_cached(
@@ -3674,17 +3676,49 @@ async fn read_kv(
     rows.iter().map(kv_latest).collect()
 }
 
-/// Drops the changes `kv` supersedes from the log and keeps the winners (the space's bytes were counted with the
-/// head).
-async fn write_kv(c: &Object, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<(), StoreError> {
+/// The changes kept as heads that lost (`kv_stale`), below `below`: `(seq, bytes)`.
+async fn read_stale<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    below: Seq,
+) -> Result<Vec<(Seq, u64)>, StoreError> {
+    let stmt = c
+        .prepare_cached(
+            "SELECT change_seq, bytes FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3",
+        )
+        .await
+        .pg()?;
+    let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &sql_u64(below.0)]).await.pg()?;
+    rows.iter().map(|r| Ok((r.seq(0)?, r.int_as(1, "bytes")?))).collect()
+}
+
+/// Drops the changes `kv` supersedes from the log (and from `kv_stale`), remembers the new stale heads, and keeps the
+/// winners (the space's bytes were counted with the head).
+async fn write_kv<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<(), StoreError> {
     let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
     if !kv.dropped.is_empty() {
         let seqs: Vec<i64> = kv.dropped.iter().map(|q| q.0 as i64).collect();
         let stmt = c
-            .prepare_cached("DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)")
+            .prepare_cached(
+                "WITH gone AS (DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq = ANY($3))
+                 DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)",
+            )
             .await
             .pg()?;
         c.execute(&stmt, &[&tb, &sb, &seqs]).await.pg()?;
+    }
+    if !kv.stale.is_empty() {
+        let seqs: Vec<i64> = kv.stale.iter().map(|(q, _)| q.0 as i64).collect();
+        let bytes: Vec<i64> = kv.stale.iter().map(|(_, n)| sql_u64(*n)).collect();
+        let stmt = c
+            .prepare_cached(
+                "INSERT INTO kv_stale (tenant_id, space_id, change_seq, bytes)
+                 SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bigint[])",
+            )
+            .await
+            .pg()?;
+        c.execute(&stmt, &[&tb, &sb, &seqs, &bytes]).await.pg()?;
     }
     if kv.rows.is_empty() {
         return Ok(());

@@ -616,8 +616,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   too) drops a key's change once the TTL has passed since its stamp, at most `max_changes_per_space` per space and
   pass, so a device opening the space later downloads one change per live key. The change at the head is never
   dropped (a device moves its place in the log by the changes it gets, so a gap at the head would have it pull
-  again and again): a late write that loses as the commit's last change stays in the log, where devices merge it
-  away, and a lapsed change at the head waits for the next change in the space. Devices hide a lapsed entry
+  again and again): a late write that loses as the commit's last change stays in the log (devices merge it away)
+  until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
+  at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
   themselves, so the pass's interval only bounds how long the log holds it. kv collections, latest ones included,
   still turn log retention off: snapshot pages don't carry kv entries. Metric:
   `teisync_retention_expired_kv_entries_total`.
@@ -1449,7 +1450,8 @@ kv collections with `log = "latest"` (§5) add `kv_latest` (tenant, space, colle
 the change kept, its stamp, bytes and when it lapses). `NewChange.kv` names the key (`SHA-256("teisync/v1/kv-key" ‖
 collection (4, BE) ‖ key)`, first 16 bytes) and the lapse time; a commit keeps the change with the highest stamp
 per key (`plan_kv`, the same on every backend) and deletes the others from `changes`, subtracting their bytes,
-except the head. `kv_expire` drops lapsed keys' changes below the head under the space's lock, the soonest first; prune drops index rows below the
+except the head, which `kv_stale` (tenant, space, change, bytes) remembers until a change follows it. `kv_expire`
+drops lapsed keys' changes and stale ones below the head under the space's lock, the soonest first; prune drops index rows below the
 floor, and deleting a space empties it.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open

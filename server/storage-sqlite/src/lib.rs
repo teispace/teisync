@@ -27,8 +27,8 @@ use teisync_storage::{
     RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, outbox_error, plan_commit, plan_kv,
-    storage_size,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit,
+    plan_kv, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -3335,6 +3335,7 @@ impl SyncStore for SqliteStore {
             tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
             tx.execute("DELETE FROM kv_latest WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
+            tx.execute("DELETE FROM kv_stale WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
             tx.execute(
                 "DELETE FROM bucket_rows WHERE tenant_id = ?1 AND space_id = ?2 AND present = 0 AND seq < ?3",
                 key,
@@ -3432,27 +3433,24 @@ impl SyncStore for SqliteStore {
                 let p = params![tb, sb, sql_u64(now_ms), i64::from(limit), head.0 as i64];
                 all(&mut stmt, p, |r| kv_latest(r))?
             };
-            let mut freed = 0i64;
-            for (k, r) in &lapsed {
-                tx.prepare_cached("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq = ?3")
-                    .db()?
-                    .execute(params![tb, sb, r.change.0 as i64])
-                    .db()?;
+            let stale = read_stale(&tx, t, s, head)?;
+            let gone = expired_plan(&lapsed, &stale);
+            for (k, _) in &lapsed {
                 tx.prepare_cached(
                     "DELETE FROM kv_latest WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND kv_key = ?4",
                 )
                 .db()?
                 .execute(params![tb, sb, k.coll.0, k.key])
                 .db()?;
-                freed = freed.saturating_add(sql_u64(r.bytes));
             }
+            let freed = write_kv(&tx, t, s, &gone)?;
             tx.execute(
                 "UPDATE spaces SET bytes = MAX(bytes - ?3, 0) WHERE tenant_id = ?1 AND space_id = ?2",
                 params![tb, sb, freed],
             )
             .db()?;
             tx.commit().db()?;
-            Ok(lapsed.len() as u64)
+            Ok(gone.dropped.len() as u64)
         })
         .await
     }
@@ -3585,7 +3583,7 @@ fn commit_batch(
             return Err(StoreError::DuplicateChange(e.change_id()));
         }
     }
-    let kv = plan_kv(batch, &plan.seqs, read_kv(&tx, t, s, &batch.kv_keys())?);
+    let kv = plan_latest(&tx, t, s, batch, &plan.seqs)?;
 
     let (tb, sb) = (t.as_bytes(), s.as_bytes());
     let mut at = head;
@@ -3696,11 +3694,45 @@ fn read_kv(
     Ok(out)
 }
 
+/// What the commit of `batch` (at `seqs`) does to the keys of kv collections that keep only their latest entries.
+fn plan_latest(
+    tx: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    batch: &CommitBatch,
+    seqs: &[Option<Seq>],
+) -> Result<KvPlan, StoreError> {
+    let keys = batch.kv_keys();
+    if keys.is_empty() {
+        return Ok(KvPlan::default());
+    }
+    Ok(plan_kv(batch, seqs, read_kv(tx, t, s, &keys)?, &read_stale(tx, t, s, Seq(u64::MAX))?))
+}
+
+/// The changes kept as heads that lost (`kv_stale`), below `below`: `(seq, bytes)`.
+fn read_stale(tx: &Connection, t: TenantId, s: SpaceId, below: Seq) -> Result<Vec<(Seq, u64)>, StoreError> {
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT change_seq, bytes FROM kv_stale WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3",
+        )
+        .db()?;
+    all(&mut stmt, params![t.as_bytes(), s.as_bytes(), sql_u64(below.0)], |r| Ok((r.seq(0)?, r.int_as(1, "bytes")?)))
+}
+
 /// Drops the changes `kv` supersedes from the log and keeps the winners. Returns the bytes freed.
 fn write_kv(tx: &Connection, t: TenantId, s: SpaceId, kv: &KvPlan) -> Result<i64, StoreError> {
     let mut drop = tx.prepare_cached("DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq = ?3").db()?;
+    let mut unstale =
+        tx.prepare_cached("DELETE FROM kv_stale WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq = ?3").db()?;
     for seq in &kv.dropped {
         drop.execute(params![t.as_bytes(), s.as_bytes(), seq.0 as i64]).db()?;
+        unstale.execute(params![t.as_bytes(), s.as_bytes(), seq.0 as i64]).db()?;
+    }
+    let mut stale = tx
+        .prepare_cached("INSERT INTO kv_stale (tenant_id, space_id, change_seq, bytes) VALUES (?1, ?2, ?3, ?4)")
+        .db()?;
+    for (seq, bytes) in &kv.stale {
+        stale.execute(params![t.as_bytes(), s.as_bytes(), seq.0 as i64, sql_u64(*bytes)]).db()?;
     }
     let mut keep = tx
         .prepare_cached(

@@ -126,20 +126,50 @@ impl CommitBatch {
 pub struct KvPlan {
     /// The change each key the batch moved keeps now, to write over the stored one.
     pub rows: Vec<(KvKey, KvLatestRow)>,
-    /// The changes that leave the log: a key's older change, or a new one older than the change kept.
+    /// The changes that leave the log: a key's older change, a new one older than the change kept, and the losers
+    /// an earlier commit had to keep at its head.
     pub dropped: Vec<Seq>,
     /// Their bytes, which leave the space's count.
     pub freed: u64,
+    /// New changes that lost but are the commit's last, so the head stays in the log: `(seq, bytes)`. The store
+    /// remembers them (`kv_stale`) and drops them once a later change follows, at the next commit that writes such
+    /// keys or at [`SyncStore::kv_expire`](crate::SyncStore::kv_expire).
+    pub stale: Vec<(Seq, u64)>,
+}
+
+/// What [`SyncStore::kv_expire`](crate::SyncStore::kv_expire) drops: the changes of `lapsed` keys and the `stale`
+/// changes below the head, with their bytes.
+pub fn expired_plan(lapsed: &[(KvKey, KvLatestRow)], stale: &[(Seq, u64)]) -> KvPlan {
+    let changes = lapsed.iter().map(|(_, r)| (r.change, r.bytes)).chain(stale.iter().copied());
+    let (dropped, freed) = changes.fold((Vec::new(), 0u64), |(mut d, f), (seq, bytes)| {
+        d.push(seq);
+        (d, f.saturating_add(bytes))
+    });
+    KvPlan { dropped, freed, ..KvPlan::default() }
 }
 
 /// Works out which change each key keeps after a commit: of the stored one (`current`, read for
 /// [`CommitBatch::kv_keys`]) and the batch's accepted changes for it (at their `seqs` from [`plan_commit`]), the one
 /// with the highest stamp, the order devices merge entries in. The rest are dropped, so a late write from a device
 /// that was offline never replaces a newer value. The commit's last change stays even when it loses: a device
-/// moves its place in the log by the changes it gets, so the head is never a gap (devices merge it away).
-pub fn plan_kv(batch: &CommitBatch, seqs: &[Option<Seq>], mut current: BTreeMap<KvKey, KvLatestRow>) -> KvPlan {
+/// moves its place in the log by the changes it gets, so the head is never a gap (devices merge it away); it goes
+/// to [`KvPlan::stale`]. `stale` holds the space's stale changes from earlier commits, all below this one's, which
+/// go now when the batch writes such keys.
+pub fn plan_kv(
+    batch: &CommitBatch,
+    seqs: &[Option<Seq>],
+    mut current: BTreeMap<KvKey, KvLatestRow>,
+    stale: &[(Seq, u64)],
+) -> KvPlan {
     let head = seqs.iter().flatten().max().copied();
-    let (mut moved, mut dropped, mut freed) = (BTreeSet::new(), Vec::new(), 0u64);
+    let (mut moved, mut dropped, mut freed, mut at_head) = (BTreeSet::new(), Vec::new(), 0u64, Vec::new());
+    if batch.kv_keys().is_empty() {
+        return KvPlan::default();
+    }
+    for (seq, bytes) in stale {
+        dropped.push(*seq);
+        freed = freed.saturating_add(*bytes);
+    }
     for (e, seq) in batch.entries.iter().zip(seqs) {
         let (BatchEntry::Accept(c), Some(seq)) = (e, seq) else { continue };
         let Some(kv) = c.kv else { continue };
@@ -150,7 +180,10 @@ pub fn plan_kv(batch: &CommitBatch, seqs: &[Option<Seq>], mut current: BTreeMap<
             lapses_ms: kv.lapses_ms,
         };
         let gone = match current.get(&kv.key) {
-            Some(kept) if kept.stamp >= new.stamp && head == Some(new.change) => continue,
+            Some(k) if k.stamp >= new.stamp && head == Some(new.change) => {
+                at_head.push((new.change, new.bytes));
+                continue;
+            }
             Some(kept) if kept.stamp >= new.stamp => new,
             kept => {
                 let kept = kept.copied();
@@ -164,7 +197,7 @@ pub fn plan_kv(batch: &CommitBatch, seqs: &[Option<Seq>], mut current: BTreeMap<
         freed = freed.saturating_add(gone.bytes);
     }
     let rows = moved.into_iter().filter_map(|k| current.get(&k).map(|r| (k, *r))).collect();
-    KvPlan { rows, dropped, freed }
+    KvPlan { rows, dropped, freed, stale: at_head }
 }
 
 #[cfg(test)]
@@ -212,16 +245,20 @@ mod tests {
         };
         assert_eq!(batch.kv_keys(), vec![key(1), key(2)]);
         let seqs: Vec<_> = (11..=15).map(|n| Some(Seq(n))).collect();
-        let p = plan_kv(&batch, &seqs, BTreeMap::from([(key(1), stored)]));
-        assert_eq!(p.dropped, vec![Seq(3), Seq(12), Seq(13), Seq(14)]);
-        assert_eq!(p.freed, 9 + 2 + 3 + 4);
+        let p = plan_kv(&batch, &seqs, BTreeMap::from([(key(1), stored)]), &[(Seq(2), 7)]);
+        assert_eq!(p.dropped, vec![Seq(2), Seq(3), Seq(12), Seq(13), Seq(14)]);
+        assert_eq!(p.freed, 7 + 9 + 2 + 3 + 4);
+        assert_eq!(p.stale, vec![]);
         let kept: Vec<_> = p.rows.iter().map(|(k, r)| (*k, r.change, r.bytes, r.lapses_ms)).collect();
         assert_eq!(kept, vec![(key(1), Seq(11), 1, Some(130)), (key(2), Seq(15), 5, Some(150))]);
 
-        // A change that loses at the head stays, and the key keeps its change.
+        // A change that loses at the head stays as stale, and the key keeps its change.
         let late = CommitBatch { entries: vec![put(b, 6, 10, 1)], ..CommitBatch::default() };
-        let p = plan_kv(&late, &[Some(Seq(16))], BTreeMap::from([(key(1), stored)]));
-        assert_eq!(p, KvPlan::default());
+        let p = plan_kv(&late, &[Some(Seq(16))], BTreeMap::from([(key(1), stored)]), &[]);
+        assert_eq!(p, KvPlan { stale: vec![(Seq(16), 6)], ..KvPlan::default() });
+        // A batch without such keys leaves earlier stale changes alone.
+        let plain = CommitBatch::default();
+        assert_eq!(plan_kv(&plain, &[], BTreeMap::new(), &[(Seq(16), 6)]), KvPlan::default());
     }
 
     #[test]

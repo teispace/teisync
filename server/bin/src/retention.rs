@@ -57,7 +57,7 @@ impl Retention {
 
 /// Starts the worker when it has work: dropping logs past the history window (retention on, and the server keeps
 /// records it can bootstrap devices from), expiring Trash (a table collection has `retention_days`), or dropping
-/// lapsed kv entries (a kv collection has `log = "latest"` and `ttl_ms`).
+/// lapsed kv entries (a kv collection has `log = "latest"`).
 pub(crate) fn start<S: SyncStore>(
     server: Arc<Server<S>>,
     tenants: Vec<TenantId>,
@@ -69,7 +69,7 @@ pub(crate) fn start<S: SyncStore>(
         return;
     };
     let expire = schema.collections.values().any(teisync_schema::Collection::expires_trash);
-    let lapse = schema.collections.values().any(|c| c.kv_ttl_ms().is_some());
+    let lapse = schema.collections.values().any(teisync_schema::Collection::latest);
     let prune = if config.history_days == 0 {
         info!("log retention off: logs are kept whole");
         false
@@ -124,7 +124,7 @@ struct Work {
     prune_before_ms: Option<u64>,
     /// Expire Trash as of this time (collections with `retention_days`).
     expire_at_ms: Option<u64>,
-    /// Drop kv entries lapsed by this time (kv collections with `log = "latest"` and `ttl_ms`).
+    /// Drop kv entries lapsed by this time, and late ones kept as a head (kv collections with `log = "latest"`).
     lapse_at_ms: Option<u64>,
     /// The most changes dropped, and the most records expired per collection, in one space per pass.
     max: u64,

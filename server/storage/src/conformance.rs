@@ -425,8 +425,8 @@ async fn log_seqs<S: SyncStore>(store: &S, t: TenantId, s: SpaceId) -> Vec<u64> 
 
 /// kv collections that keep only their latest entries (design §5): a key keeps the change with the highest stamp and
 /// the others leave the log and the byte count, whatever order they arrive in; a lapsed key's change goes at expiry;
-/// the change at the head always stays, so a device behind always finds the head in the log; other keys,
-/// collections and spaces are left alone.
+/// the change at the head always stays, so a device behind always finds the head in the log, and a late one kept
+/// there goes once a change follows; other keys, collections and spaces are left alone.
 pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let (a, b) = (DeviceId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
@@ -451,16 +451,16 @@ pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
     commit(store, t, s, accepts(&[put(b, 1, 150, key(5, 1), 12), change(b, 2, vec![0; 1])])).await.unwrap();
     assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4, 6]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 10 + 11 + 1);
-    // 7: another late one, at the head: it stays (devices merge it away).
+    // 7: another late one, at the head: it stays (devices merge it away) until a later change follows.
     commit(store, t, s, accepts(&[put(b, 3, 160, key(5, 1), 13)])).await.unwrap();
     assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4, 6, 7]);
-    // 8 and 9 in one commit write k2: 9 (same time, a device that sorts higher) wins, and 3 and 8 go. 10: the same
-    // key digest in another collection stays.
+    // 8 and 9 in one commit write k2: 9 (same time, a device that sorts higher) wins, and 3 and 8 go, and 7 with
+    // them. 10: the same key digest in another collection stays.
     let batch = accepts(&[put(a, 5, 300, key(5, 2), 3), put(b, 4, 300, key(5, 2), 4), put(a, 6, 50, key(6, 2), 5)]);
     let out = commit(store, t, s, batch).await.unwrap();
     assert_eq!(out.head, Seq(10));
-    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 7, 9, 10]);
-    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 11 + 1 + 13 + 4 + 5);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 9, 10]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 11 + 1 + 4 + 5);
     // A retry of a dropped change still gets its answer from the dedupe record.
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(w.known_changes(&[first.change_id]).await.unwrap().len(), 1);
@@ -472,25 +472,31 @@ pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
     commit(store, t, s, accepts(&[change(a, 7, vec![0; 2])])).await.unwrap();
     // The limit holds, the soonest first.
     assert_eq!(store.kv_expire(t, s, 1_250, 1).await.unwrap(), 1);
-    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 7, 9, 11]);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 9, 11]);
     assert_eq!(store.kv_expire(t, s, 1_250, 10).await.unwrap(), 1);
-    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 7, 9, 11]);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 9, 11]);
     // 12: k3, lapsing at 1 400, at the head: 9 goes, 12 stays.
     commit(store, t, s, accepts(&[put(a, 8, 400, key(5, 3), 2)])).await.unwrap();
     assert_eq!(store.kv_expire(t, s, 1_500, 10).await.unwrap(), 1);
-    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 7, 11, 12]);
-    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 1 + 13 + 2 + 2);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12]);
+    // 13: a late k3 at the head stays; 14, a plain change, leaves it; expiry drops it now that it isn't the head.
+    commit(store, t, s, accepts(&[put(b, 5, 390, key(5, 3), 3)])).await.unwrap();
+    commit(store, t, s, accepts(&[change(b, 6, vec![0; 1])])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12, 13, 14]);
+    assert_eq!(store.kv_expire(t, s, 1_300, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12, 14]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 1 + 2 + 2 + 1);
     assert!(matches!(store.kv_expire(TenantId::new_random(), s, 1_500, 10).await, Err(StoreError::SpaceNotFound)));
-    // 13: k1 again, after its change lapsed, with no TTL: it never lapses, and 12 goes now that it isn't the head.
+    // 15: k1 again, after its change lapsed, with no TTL: it never lapses, and 12 goes.
     let never = NewChange { kv: Some(KvLatest { key: key(5, 1), lapses_ms: None }), ..put(a, 9, 120, key(5, 1), 6) };
     commit(store, t, s, accepts(&[never])).await.unwrap();
     assert_eq!(store.kv_expire(t, s, u64::MAX >> 2, 10).await.unwrap(), 1);
-    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 7, 11, 13]);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 14, 15]);
 
     // Pruning and deleting the space forget the index: a later write of the key is kept as new.
-    store.prune(t, s, Seq(14)).await.unwrap();
+    store.prune(t, s, Seq(16)).await.unwrap();
     commit(store, t, s, accepts(&[put(a, 10, 10, key(5, 1), 2)])).await.unwrap();
-    assert_eq!(log_seqs(store, t, s).await, vec![14]);
+    assert_eq!(log_seqs(store, t, s).await, vec![16]);
     store.space_delete(t, s, vec![]).await.unwrap();
     store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
     commit(store, t, s, accepts(&[put(a, 1, 10, key(5, 1), 2)])).await.unwrap();

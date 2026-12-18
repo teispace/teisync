@@ -21,7 +21,7 @@ mod store;
 mod types;
 
 pub use error::StoreError;
-pub use plan::{CommitPlan, KvPlan, plan_commit, plan_kv};
+pub use plan::{CommitPlan, KvPlan, expired_plan, plan_commit, plan_kv};
 pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
@@ -43,11 +43,12 @@ pub const ACCOUNT_TABLES: [&str; 13] = [
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 20] = [
+pub const SPACE_TABLES: [&str; 21] = [
     "changes",
     "series",
     "series_deleted",
     "kv_latest",
+    "kv_stale",
     "records_expired",
     "dedupe",
     "device_seqs",

@@ -14,3 +14,12 @@ CREATE TABLE IF NOT EXISTS kv_latest (
     PRIMARY KEY (tenant_id, space_id, coll, kv_key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS kv_latest_by_lapse ON kv_latest (tenant_id, space_id, lapses_ms);
+-- A change that lost to a key's kept one but was its commit's last stays while it is the head; it is dropped once a
+-- later change follows.
+CREATE TABLE IF NOT EXISTS kv_stale (
+    tenant_id  BLOB    NOT NULL,
+    space_id   BLOB    NOT NULL,
+    change_seq INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, space_id, change_seq)
+) WITHOUT ROWID;
