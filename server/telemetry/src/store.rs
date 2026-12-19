@@ -503,12 +503,26 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("notify_lease", self.0.notify_lease(now_ms, lease_ms, limit)).await
     }
 
-    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
-        timed("notify_finish", self.0.notify_finish(id)).await
+    async fn notify_finish(
+        &self,
+        id: u64,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("notify_finish", self.0.notify_finish(id, tenant, space, events)).await
     }
 
-    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
-        timed("notify_retry", self.0.notify_retry(id, due_ms, payload)).await
+    async fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("notify_retry", self.0.notify_retry(id, due_ms, payload, tenant, space, events)).await
     }
 
     async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {

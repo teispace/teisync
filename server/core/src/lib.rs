@@ -73,7 +73,7 @@ pub use keys::{
 pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use membership::{Asked, EXPIRED};
-pub use notify::{Notice, NotifyClass, NotifyRequest, Recipients};
+pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
@@ -1142,6 +1142,8 @@ impl<S: SyncStore> Server<S> {
             disclosed: req.disclosed,
             created_ms: now_ms,
             done: Vec::new(),
+            scheduled: firing,
+            reach: Vec::new(),
         })
     }
 

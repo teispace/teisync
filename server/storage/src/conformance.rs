@@ -116,6 +116,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
+    notify_events_commit_with_the_job(&*store).await;
     scheduled_notify_fires_once(&*store).await;
     scheduled_notify_hears_its_channel(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
@@ -1085,17 +1086,36 @@ pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
     // Finished jobs go; a retried one comes back when due, with its new payload and attempts counted.
     let (first, second) = (ids[0], ids[1]);
     for &id in &ids[2..] {
-        assert!(store.notify_finish(id).await.unwrap());
+        assert!(store.notify_finish(id, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
     }
-    assert!(!store.notify_finish(ids[2]).await.unwrap(), "already gone");
-    assert!(store.notify_finish(second).await.unwrap());
-    assert!(store.notify_retry(first, now + 5_000, vec![9, 9]).await.unwrap());
-    assert!(!store.notify_retry(second, now, vec![]).await.unwrap(), "gone jobs aren't retried");
+    assert!(!store.notify_finish(ids[2], TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap(), "already gone");
+    assert!(store.notify_finish(second, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+    assert!(store.notify_retry(first, now + 5_000, vec![9, 9], TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+    assert!(
+        !store.notify_retry(second, now, vec![], TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap(),
+        "gone jobs aren't retried"
+    );
     assert_eq!(mine(store.notify_lease(now + 4_999, 60_000, 100).await.unwrap()), vec![]);
     let again = mine(store.notify_lease(now + 5_000, 60_000, 100).await.unwrap());
     assert_eq!(again.len(), 1);
     assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
-    assert!(store.notify_finish(first).await.unwrap());
+    assert!(store.notify_finish(first, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+}
+
+/// A notification's events (what became of it) are written with its finish or retry, carrying its space's head,
+/// and only when the job was there: a second finish, or a retry of a finished job, writes none.
+pub async fn notify_events_commit_with_the_job<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let f = feed("notify");
+    let head = store.space(t, s).await.unwrap().unwrap().seq;
+    let job = store.notify_enqueue(t, vec![1], NOW_MS).await.unwrap();
+    assert!(store.notify_retry(job, NOW_MS + 5_000, vec![2], t, s, vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(store.notify_finish(job, t, s, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(!store.notify_finish(job, t, s, vec![ev(&f, None, 3)]).await.unwrap(), "already finished");
+    assert!(!store.notify_retry(job, NOW_MS, vec![], t, s, vec![ev(&f, None, 4)]).await.unwrap(), "gone");
+    let all = pending(store, &f).await;
+    assert_eq!(payloads(&all), vec![1, 2]);
+    assert!(all.iter().all(|e| (e.tenant, e.space, e.seq) == (t, s, head)));
 }
 
 /// The notify backlog counts queued notifications and armed timers across tenants, with the oldest queued and the
@@ -1129,7 +1149,7 @@ pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
         "{during:?}"
     );
     assert_eq!((during.timers, during.next_timer_ms), (before.timers + 1, Some(9)), "{during:?}");
-    assert!(store.notify_finish(job).await.unwrap());
+    assert!(store.notify_finish(job, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
     assert!(store.scheduled_cancel(t, a, "stats").await.unwrap());
     assert_eq!(store.notify_stats().await.unwrap(), before);
 }
@@ -1212,7 +1232,7 @@ pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
     let jobs: Vec<_> =
         store.notify_lease(now + 1_000, 60_000, 1000).await.unwrap().into_iter().filter(|j| j.tenant == t).collect();
     assert_eq!(jobs.iter().map(|j| (j.payload.clone(), j.created_ms)).collect::<Vec<_>>(), [(vec![8, 8], now + 1_000)]);
-    assert!(store.notify_finish(jobs[0].id).await.unwrap());
+    assert!(store.notify_finish(jobs[0].id, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
 
     // Cancelled once.
     assert!(store.scheduled_put(&timer(a, "c", k, now + 1_000), 3).await.unwrap());

@@ -2651,21 +2651,47 @@ impl SyncStore for PgStore {
         Ok(jobs)
     }
 
-    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client.execute("DELETE FROM notify_jobs WHERE job_id = $1", &[&sql_u64(id)]).await.pg()?;
+    async fn notify_finish(
+        &self,
+        id: u64,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let n = tx.execute("DELETE FROM notify_jobs WHERE job_id = $1", &[&sql_u64(id)]).await.pg()?;
+        if n > 0 && !events.is_empty() {
+            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.pg()?;
         Ok(n > 0)
     }
 
-    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
+    async fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let n = tx
             .execute(
                 "UPDATE notify_jobs SET due_ms = $2, payload = $3 WHERE job_id = $1",
                 &[&sql_u64(id), &due_ms, &payload],
             )
             .await
             .pg()?;
+        if n > 0 && !events.is_empty() {
+            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.pg()?;
         Ok(n > 0)
     }
 

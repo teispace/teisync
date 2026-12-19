@@ -20,7 +20,8 @@
 //! metadata only; a franked message adds `record` and `franking`: hex `commitment` and `tag`), `member.changed`
 //! (`member`: account, role, state; `by`: the acting account, when one acted; `cause`), `space.created`,
 //! `space.deleted` (`cause`: `admin`, `member` or `account.erased`; `by`),
-//! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
+//! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`),
+//! `notify.sent` and `notify.failed` (`notice`, `recipient`, `platform`, `class`, `targets`, `tries`, `reason`). `fields` is the record as of the commit, only in readable and server
 //! spaces, only for collections the feed lists in `values`, never for collections marked private. Sensitive, secret and
 //! server-encrypted fields (design §5.1) are left out and named in `fields_withheld`: the outbox keeps events in clear.
 
@@ -42,6 +43,7 @@ use teisync_storage::{
 
 use crate::CoreError;
 use crate::json::{hex, value_json};
+use crate::notify::{Notice, Reach};
 
 /// How a feed is consumed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -740,6 +742,48 @@ impl Events {
             extra,
             values: None,
         };
+        self.emit(&d, None, now_ms)
+    }
+
+    /// What became of `notice` for one recipient on one platform (`reach`): `notify.sent` when a push there went
+    /// through, else `notify.failed` with its `reason`. It names the notification, the recipient, the platform,
+    /// the class, how many of the recipient's targets are on that platform and the attempts so far; never the
+    /// payload, the disclosed fields, a token or a target. The actor is the sender: a member (`device`), the app's
+    /// backend (`admin`), or the server firing a member's scheduled notification (`server`, with its account).
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify(
+        &self,
+        tenant: TenantId,
+        space: &SpaceRef,
+        notice: &Notice,
+        reach: &Reach,
+        targets: usize,
+        attempts: u32,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source = match (notice.scheduled, notice.from) {
+            (true, _) => "server",
+            (false, Some(_)) => "device",
+            (false, None) => "admin",
+        };
+        let actor = Actor { source, account: notice.from, device: None, cause: None };
+        let mut extra = Map::new();
+        extra.insert("notice".into(), notice.id.clone().into());
+        extra.insert("recipient".into(), reach.account.to_string().into());
+        if !reach.platform.is_empty() {
+            extra.insert("platform".into(), reach.platform.clone().into());
+        }
+        extra.insert("class".into(), notice.class.as_str().into());
+        extra.insert("targets".into(), targets.into());
+        extra.insert("tries".into(), attempts.into());
+        if !reach.sent {
+            extra.insert("reason".into(), reach.reason.clone().unwrap_or_else(|| "refused".into()).into());
+        }
+        let kind = if reach.sent { "notify.sent" } else { "notify.failed" };
+        let d = Draft { kind, tenant, space: Some(space), actor, collection: None, extra, values: None };
         self.emit(&d, None, now_ms)
     }
 

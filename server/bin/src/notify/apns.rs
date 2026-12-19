@@ -204,6 +204,8 @@ mod tests {
             disclosed: disclosed.and_then(|d| d.as_object().cloned()),
             created_ms: 1_800_000_000_000,
             done: vec![],
+            scheduled: false,
+            reach: vec![],
         }
     }
 
