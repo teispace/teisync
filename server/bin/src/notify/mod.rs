@@ -3,8 +3,8 @@
 //! targets the platform says are gone. Background notifications reach a device at most once every 15 minutes.
 //!
 //! Every node runs one; leases are exclusive, so nodes share the work. A notification's payload stays sealed: the
-//! worker forwards it as it is. Senders: APNs ([`apns`]), FCM ([`fcm`]) and a relay to the app's backend
-//! ([`relay`]) for every platform without its own.
+//! worker forwards it as it is. Senders: APNs ([`apns`]), FCM ([`fcm`]), Web Push ([`webpush`]) and a relay to the
+//! app's backend ([`relay`]) for every platform without its own.
 //!
 //! Metrics (#193, docs/metrics.md): every push attempt by sender, class and outcome with its latency, the time from
 //! queued to sent, pushes given up on and background pushes held back; with the metrics listener on, the backlog
@@ -24,7 +24,7 @@ use teisync_server_core::notify::BACKGROUND_EVERY_MS;
 use teisync_server_core::{Notice, NotifyClass};
 use teisync_storage::{NotifyJob, NotifyStats, PushTarget, SyncStore};
 use teisync_telemetry::{NotifyBacklog, metrics};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::BoxError;
 use crate::config::NotifyConfig;
@@ -32,6 +32,7 @@ use crate::config::NotifyConfig;
 mod apns;
 mod fcm;
 mod relay;
+mod webpush;
 
 /// Notifications leased at once.
 const BATCH: u32 = 32;
@@ -84,7 +85,7 @@ pub(crate) trait Pusher: Send + Sync {
     /// Sends one push.
     fn send<'a>(&'a self, push: &'a Push<'a>) -> BoxFuture<'a, Outcome>;
 
-    /// Which sender takes pushes to `platform`, for the metrics: `apns`, `fcm`, `relay`, or `none`.
+    /// Which sender takes pushes to `platform`, for the metrics: `apns`, `fcm`, `webpush`, `relay`, or `none`.
     fn sender(&self, platform: &str) -> &'static str;
 }
 
@@ -155,6 +156,7 @@ fn transport(e: reqwest::Error) -> Outcome {
 pub(crate) struct Senders {
     apns: Option<apns::Apns>,
     fcm: Option<fcm::Fcm>,
+    webpush: Option<webpush::WebPush>,
     relay: Option<relay::Relay>,
 }
 
@@ -164,6 +166,17 @@ impl Senders {
         Ok(Self {
             apns: c.apns.as_ref().map(|a| apns::Apns::new(a, &c.placeholder, timeout)).transpose()?,
             fcm: c.fcm.as_ref().map(|f| fcm::Fcm::new(f, timeout)).transpose()?,
+            webpush: match &c.webpush {
+                Some(w) => {
+                    let sender = webpush::WebPush::new(w, timeout)?;
+                    info!(
+                        public_key = sender.public_key(),
+                        "notify: Web Push on; browsers subscribe with this VAPID key"
+                    );
+                    Some(sender)
+                }
+                None => None,
+            },
             relay: c.relay.as_ref().map(|r| relay::Relay::new(&r.url, r.secret()?, timeout)).transpose()?,
         })
     }
@@ -172,6 +185,7 @@ impl Senders {
         let native: Option<&dyn Pusher> = match platform {
             "apns" | "apns_sandbox" => self.apns.as_ref().map(|a| a as &dyn Pusher),
             "fcm" => self.fcm.as_ref().map(|f| f as &dyn Pusher),
+            "webpush" => self.webpush.as_ref().map(|w| w as &dyn Pusher),
             _ => None,
         };
         native.or_else(|| self.relay.as_ref().map(|r| r as &dyn Pusher))

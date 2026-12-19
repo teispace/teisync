@@ -106,7 +106,9 @@ async fn apns_and_fcm_get_their_own_pushes() {
     push_device(&addr, &cy, json!({ "platform": "fcm", "token": "cy-token" })).await;
     let dee_phone =
         push_device(&addr, &dee, json!({ "platform": "apns_sandbox", "token": "0bad", "topic": topic })).await;
-    let sub = json!({ "endpoint": "https://push.example/x", "keys": { "p256dh": "k", "auth": "a" } }).to_string();
+    let point = format!("BA{}", "A".repeat(85));
+    let sub = json!({ "endpoint": "https://push.example/x", "keys": { "p256dh": point, "auth": "A".repeat(22) } })
+        .to_string();
     push_device(&addr, &eve, json!({ "platform": "webpush", "token": sub })).await;
 
     let sealed = common::hex(&[9; 64]);

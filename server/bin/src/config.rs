@@ -992,8 +992,10 @@ pub(crate) struct NotifyConfig {
     pub apns: Option<ApnsConfig>,
     /// Firebase Cloud Messaging (HTTP v1), for `fcm` targets.
     pub fcm: Option<FcmConfig>,
-    /// The app's backend, which sends pushes with its own credentials: every target no adapter above takes
-    /// (`webpush`, and all of them when it is the only one).
+    /// Web Push (RFC 8030, encrypted per RFC 8291, VAPID), for `webpush` targets.
+    pub webpush: Option<WebPushConfig>,
+    /// The app's backend, which sends pushes with its own credentials: every target no adapter above takes (all
+    /// of them when it is the only one).
     pub relay: Option<RelayConfig>,
     /// The alert text of an APNs notification that discloses no `body`, shown if the app's notification service
     /// extension can't open the sealed payload in time.
@@ -1052,6 +1054,30 @@ pub(crate) struct FcmConfig {
     pub url: String,
 }
 
+/// Web Push, with the server's VAPID key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WebPushConfig {
+    /// Who runs this server, for push services to reach (RFC 8292): `mailto:` or `https:`.
+    pub subject: String,
+    /// The VAPID key: a P-256 private key as PEM (PKCS#8 or SEC1), from a file or the environment variable holding
+    /// it. Browsers subscribe with its public key (`applicationServerKey`), so keep it for as long as subscriptions
+    /// made with it should work.
+    pub key_file: Option<PathBuf>,
+    pub key_env: Option<String>,
+    /// Lets endpoints on this machine or a private network, and plain `http`, through; for tests and closed networks.
+    #[serde(default)]
+    pub allow_private_endpoints: bool,
+}
+
+impl WebPushConfig {
+    /// The VAPID key (PEM).
+    pub(crate) fn key(&self) -> Result<String, ConfigError> {
+        file_or_env("key", self.key_file.as_ref(), self.key_env.as_ref())
+            .map_err(|why| ConfigError::Invalid(format!("notify.webpush: {why}")))
+    }
+}
+
 impl ApnsConfig {
     /// The provider key (PEM).
     pub(crate) fn key(&self) -> Result<String, ConfigError> {
@@ -1099,8 +1125,8 @@ const fn default_notify_attempts() -> u32 {
 impl NotifyConfig {
     fn check(&self) -> Result<(), ConfigError> {
         let bad = |why: &str| Err(ConfigError::Invalid(format!("notify: {why}")));
-        if self.apns.is_none() && self.fcm.is_none() && self.relay.is_none() {
-            return bad("give a way to send: [notify.apns], [notify.fcm] or [notify.relay]");
+        if self.apns.is_none() && self.fcm.is_none() && self.webpush.is_none() && self.relay.is_none() {
+            return bad("give a way to send: [notify.apns], [notify.fcm], [notify.webpush] or [notify.relay]");
         }
         let http = |u: &str| u.starts_with("https://") || u.starts_with("http://");
         if let Some(relay) = &self.relay {
@@ -1117,6 +1143,17 @@ impl NotifyConfig {
             }
             if !http(&apns.url) || !http(&apns.sandbox_url) {
                 return bad("apns.url and apns.sandbox_url must be http(s) URLs");
+            }
+        }
+        if let Some(w) = &self.webpush {
+            w.key()?;
+            let subject_ok = w.subject.len() <= 256
+                && (w.subject.strip_prefix("mailto:").is_some_and(|m| m.contains('@'))
+                    || w.subject.strip_prefix("https://").is_some_and(|h| !h.is_empty()));
+            if !subject_ok {
+                return bad(
+                    "webpush.subject is a mailto: address or an https: URL where the push service can reach you",
+                );
             }
         }
         if let Some(fcm) = &self.fcm {
@@ -1535,6 +1572,26 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "deploy/teisync.example.toml doesn't name: {missing:?}");
+    }
+
+    #[test]
+    fn web_push_needs_a_subject_and_a_key() {
+        let key = std::env::temp_dir().join(format!("teisync-vapid-config-{}.pem", std::process::id()));
+        std::fs::write(&key, "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n").unwrap();
+        let n = |subject: &str, key_line: &str| {
+            toml::from_str::<NotifyConfig>(&format!("[webpush]\nsubject = \"{subject}\"\n{key_line}\n"))
+                .unwrap()
+                .check()
+        };
+        let file = format!("key_file = \"{}\"", key.display());
+        assert!(n("mailto:ops@example.com", &file).is_ok(), "a way to send on its own");
+        assert!(n("https://example.com/contact", &file).is_ok());
+        for bad in ["", "ops@example.com", "mailto:nobody", "http://example.com", "https://"] {
+            assert!(n(bad, &file).is_err(), "{bad:?}");
+        }
+        assert!(n("mailto:ops@example.com", "").is_err(), "no key");
+        assert!(n("mailto:ops@example.com", "key_env = \"TEISYNC_TEST_NO_SUCH_VAR\"").is_err());
+        let _ = std::fs::remove_file(key);
     }
 
     #[test]
