@@ -106,6 +106,39 @@ pub struct Notice {
     /// The targets it reached (or gave up on) already, as `(device, target id)`: a retry skips them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done: Vec<(DeviceId, String)>,
+    /// A scheduled notification firing, not one asked for at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled: bool,
+    /// What became of it per recipient and platform, for the `notify.sent` and `notify.failed` events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reach: Vec<Reach>,
+    /// Leases spent only waiting for a full event feed to take its events: they don't count as attempts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// What became of a notification for one recipient on one platform: what its `notify.sent` or `notify.failed`
+/// event says, once every push there is final.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reach {
+    /// The recipient.
+    pub account: AccountId,
+    /// The platform (`apns`, `apns_sandbox`, `fcm`, `webpush`); empty for a recipient with no push target.
+    pub platform: String,
+    /// Whether a push there went through.
+    pub sent: bool,
+    /// Why the last push there that didn't go through didn't: `gone`, `refused`, `gave_up`, `no_sender` or
+    /// `no_targets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Whether its event was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reported: bool,
 }
 
 impl Notice {
@@ -209,8 +242,25 @@ mod tests {
             disclosed: None,
             created_ms: 5,
             done: vec![(DeviceId::new_random(), "app".into())],
+            scheduled: true,
+            held: 2,
+            reach: vec![Reach {
+                account: AccountId::new_random(),
+                platform: "fcm".into(),
+                sent: false,
+                reason: Some("gone".into()),
+                reported: true,
+            }],
         };
-        assert_eq!(Notice::from_bytes(&n.to_bytes()), Some(n));
+        assert_eq!(Notice::from_bytes(&n.to_bytes()), Some(n.clone()));
         assert_eq!(Notice::from_bytes(b"not json"), None);
+        // One stored before these fields existed still reads.
+        let mut old: serde_json::Value = serde_json::from_slice(&n.to_bytes()).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.remove("scheduled");
+        o.remove("reach");
+        o.remove("held");
+        let read = Notice::from_bytes(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!((read.scheduled, read.reach.len(), read.held), (false, 0, 0));
     }
 }

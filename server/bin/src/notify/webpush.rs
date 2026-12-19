@@ -551,6 +551,9 @@ mod tests {
             disclosed: json!({ "title": "Ride" }).as_object().cloned(),
             created_ms: 1_800_000_000_000,
             done: vec![],
+            scheduled: false,
+            reach: vec![],
+            held: 0,
         };
         let target = |path: &str| teisync_storage::PushTarget {
             device: DeviceId::from_bytes([2; 16]),
@@ -694,6 +697,9 @@ mod tests {
             disclosed: Some(disclosed),
             created_ms: u64::MAX,
             done: vec![],
+            scheduled: false,
+            reach: vec![],
+            held: 0,
         };
         let target = teisync_storage::PushTarget {
             device: DeviceId::from_bytes([2; 16]),

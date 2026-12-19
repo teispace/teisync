@@ -1337,21 +1337,48 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
+    async fn notify_finish(
+        &self,
+        id: u64,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
-            Ok(conn.execute("DELETE FROM notify_jobs WHERE job_id = ?1", params![sql_u64(id)]).db()? > 0)
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let gone = tx.execute("DELETE FROM notify_jobs WHERE job_id = ?1", params![sql_u64(id)]).db()? > 0;
+            if gone && !events.is_empty() {
+                let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head)?;
+            }
+            tx.commit().db()?;
+            Ok(gone)
         })
         .await
     }
 
-    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
+    async fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
-            let n = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
                 .execute(
                     "UPDATE notify_jobs SET due_ms = ?2, payload = ?3 WHERE job_id = ?1",
                     params![sql_u64(id), due_ms, payload],
                 )
                 .db()?;
+            if n > 0 && !events.is_empty() {
+                let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head)?;
+            }
+            tx.commit().db()?;
             Ok(n > 0)
         })
         .await

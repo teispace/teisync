@@ -12,17 +12,18 @@
 //! earliest is) is sampled every
 //! [`SAMPLE_EVERY`]. Labels are words the server chooses, never ids, tokens or what a platform answered.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use serde_json::json;
-use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
+use teisync_foundation::{AccountId, Clock, DeviceId, SpaceId, TenantId};
+use teisync_server_core::events::{Events, SpaceRef};
 use teisync_server_core::notify::BACKGROUND_EVERY_MS;
-use teisync_server_core::{Notice, NotifyClass};
-use teisync_storage::{NotifyJob, NotifyStats, PushTarget, SyncStore};
+use teisync_server_core::{Notice, NotifyClass, Reach};
+use teisync_storage::{NewOutboxEvent, NotifyJob, NotifyStats, PushTarget, SyncStore};
 use teisync_telemetry::{NotifyBacklog, metrics};
 use tracing::{debug, info, warn};
 
@@ -44,6 +45,8 @@ const LEASE: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(600);
 /// Devices remembered for the background limit before old entries are dropped.
 const MAX_REMEMBERED: usize = 100_000;
+/// How long a notification waits for a full event feed before it tries to write its events again.
+const HOLD: Duration = Duration::from_secs(5);
 /// How often the backlog is sampled for the metrics.
 const SAMPLE_EVERY: Duration = Duration::from_secs(15);
 
@@ -218,6 +221,8 @@ pub(crate) struct Worker<S> {
     store: Arc<S>,
     clock: Arc<dyn Clock>,
     pusher: Arc<dyn Pusher>,
+    /// The event feeds, for `notify.sent` and `notify.failed`.
+    events: Arc<Events>,
     s: Settings,
     /// When each device last got a background notification (Unix milliseconds), per node.
     woken: Mutex<HashMap<(TenantId, DeviceId), u64>>,
@@ -265,12 +270,33 @@ pub(crate) fn sample<S: SyncStore>(store: Arc<S>, clock: Arc<dyn Clock>) {
 pub(crate) fn start<S: SyncStore>(
     store: Arc<S>,
     clock: Arc<dyn Clock>,
+    events: Arc<Events>,
     config: &NotifyConfig,
 ) -> Result<tokio::task::JoinHandle<()>, BoxError> {
     let pusher: Arc<dyn Pusher> = Arc::new(Senders::new(config)?);
     let s = Settings { poll: Duration::from_millis(config.poll_ms), max_attempts: config.max_attempts };
-    let w = Arc::new(Worker { store, clock, pusher, s, woken: Mutex::new(HashMap::new()) });
+    let w = Arc::new(Worker { store, clock, pusher, events, s, woken: Mutex::new(HashMap::new()) });
     Ok(tokio::spawn(w.run()))
+}
+
+/// A recipient reported as having no push target hears nothing more of the notification, even if it registers a
+/// target before a retry reaches it: its later entries count as reported, so the backend never gets a contradicting
+/// answer.
+fn settle_no_targets(reach: &mut [Reach]) {
+    let none: HashSet<AccountId> =
+        reach.iter().filter(|r| r.platform.is_empty() && r.reported).map(|r| r.account).collect();
+    for r in reach.iter_mut().filter(|r| !r.platform.is_empty() && none.contains(&r.account)) {
+        r.reported = true;
+    }
+}
+
+/// The entry of `reach` for `account` on `platform`, added when it isn't there yet.
+fn reach_of<'a>(reach: &'a mut Vec<Reach>, account: AccountId, platform: &str) -> &'a mut Reach {
+    let i = reach.iter().position(|r| r.account == account && r.platform == platform).unwrap_or_else(|| {
+        reach.push(Reach { account, platform: platform.to_owned(), sent: false, reason: None, reported: false });
+        reach.len() - 1
+    });
+    &mut reach[i]
 }
 
 /// How long to wait before attempt `n + 1`: 2 s, doubling, at most [`MAX_BACKOFF`].
@@ -304,26 +330,45 @@ impl<S: SyncStore> Worker<S> {
         }
     }
 
-    /// Sends what is left of one notification, then finishes it or puts it back for what failed.
+    /// Sends what is left of one notification, then finishes it or puts it back for what failed, with the
+    /// `notify.sent` and `notify.failed` events of every recipient and platform whose pushes are final.
+    #[allow(clippy::too_many_lines)] // one pass: targets, sends, outcomes, events
     async fn handle(&self, job: NotifyJob) {
         let Some(mut notice) = Notice::from_bytes(&job.payload) else {
             warn!(job = job.id, "notify: a queued notification doesn't parse; dropping it");
-            let _ = self.store.notify_finish(job.id).await;
+            let _ = self.store.notify_finish(job.id, job.tenant, SpaceId::nil(), Vec::new()).await;
             return;
         };
+        // Background wake-ups are throttled by design: nothing to tell the backend about them.
+        let track = notice.class != NotifyClass::Background;
         let mut pushes = Vec::new();
+        let mut on_platform: HashMap<(AccountId, String), usize> = HashMap::new();
         for &account in &notice.accounts {
             match self.store.push_targets(job.tenant, account).await {
-                Ok(targets) => pushes.extend(targets.into_iter().map(|t| (account, t))),
+                Ok(targets) => {
+                    if track && targets.is_empty() && !notice.reach.iter().any(|r| r.account == account) {
+                        notice.reach.push(Reach {
+                            account,
+                            platform: String::new(),
+                            sent: false,
+                            reason: Some("no_targets".into()),
+                            reported: false,
+                        });
+                    }
+                    for t in &targets {
+                        *on_platform.entry((account, t.platform.clone())).or_default() += 1;
+                    }
+                    pushes.extend(targets.into_iter().map(|t| (account, t)));
+                }
                 Err(e) => {
                     warn!(job = job.id, "notify: couldn't read push targets: {e}");
-                    self.retry(&job, &notice, None).await;
+                    self.retry(&job, &notice, None, Vec::new()).await;
                     return;
                 }
             }
         }
         pushes.retain(|(_, t)| !notice.done.iter().any(|(d, id)| *d == t.device && *id == t.id));
-        if notice.class == NotifyClass::Background {
+        if !track {
             let before = pushes.len();
             pushes.retain(|(_, t)| self.may_wake(job.tenant, t.device));
             metrics().notify_throttled((before - pushes.len()) as u64);
@@ -338,61 +383,139 @@ impl<S: SyncStore> Worker<S> {
             .buffer_unordered(PARALLEL)
             .collect()
             .await;
+        let results_were_empty = results.is_empty();
         let class = notice.class.as_str();
         let mut wait: Option<Duration> = None;
         let mut failed: Vec<&'static str> = Vec::new();
+        let mut pending: HashSet<(AccountId, String)> = HashSet::new();
         for (account, target, outcome, took) in results {
             let sender = self.pusher.sender(&target.platform);
             metrics().notify_push(sender, class, outcome.label(), took);
+            let reach = if track { Some(reach_of(&mut notice.reach, account, &target.platform)) } else { None };
             match outcome {
                 Outcome::Sent => {
                     let after = self.now().saturating_sub(notice.created_ms);
                     metrics().notify_delivered(class, Duration::from_millis(after));
+                    if let Some(r) = reach {
+                        r.sent = true;
+                    }
                 }
                 Outcome::Gone => {
                     debug!(device = %target.device, "notify: a push target is gone; removing it");
                     let _ = self.store.push_target_delete(tenant, account, target.device, &target.id).await;
+                    if let Some(r) = reach {
+                        r.reason = Some("gone".into());
+                    }
                 }
                 Outcome::Retry(why, after) => {
                     failed.push(sender);
+                    pending.insert((account, target.platform.clone()));
                     debug!(job = job.id, device = %target.device, "notify: will retry: {why}");
                     wait = Some(wait.unwrap_or_default().max(after.unwrap_or_default()));
                     continue;
                 }
                 Outcome::Failed(why) => {
                     warn!(job = job.id, device = %target.device, platform = target.platform, "notify: refused: {why}");
+                    if let Some(r) = reach {
+                        r.reason = Some(if sender == "none" { "no_sender" } else { "refused" }.into());
+                    }
                 }
             }
             notice.done.push((target.device, target.id));
         }
-        if failed.is_empty() || job.attempts >= self.s.max_attempts {
+        // Leases that only waited for a full feed don't count against the pushes.
+        let attempts = job.attempts.saturating_sub(notice.held);
+        let sent_any = !results_were_empty;
+        let finished = failed.is_empty() || attempts >= self.s.max_attempts;
+        if finished && !failed.is_empty() {
+            for r in notice.reach.iter_mut().filter(|r| pending.contains(&(r.account, r.platform.clone()))) {
+                r.reason = Some("gave_up".into());
+            }
+            pending.clear();
+        }
+        let events = match self.reach_events(&job, &mut notice, &pending, &on_platform, attempts).await {
+            Ok(events) => events,
+            Err(e) => {
+                // A feed that blocks when full (or storage that failed): keep the job, with what this lease sent,
+                // and write its events once the feed drains. A lease that sent nothing doesn't count as an attempt.
+                debug!(job = job.id, "notify: holding the notification for its events: {e}");
+                if sent_any {
+                    self.retry(&job, &notice, wait, Vec::new()).await;
+                } else {
+                    notice.held = notice.held.saturating_add(1);
+                    self.put_back(&job, &notice, HOLD, Vec::new()).await;
+                }
+                return;
+            }
+        };
+        if finished {
             if !failed.is_empty() {
                 let n = failed.len();
-                warn!(
-                    job = job.id,
-                    failed = n,
-                    attempts = job.attempts,
-                    "notify: giving up on pushes that kept failing"
-                );
+                warn!(job = job.id, failed = n, attempts, "notify: giving up on pushes that kept failing");
                 failed.sort_unstable();
                 for sender in failed.chunk_by(|a, b| a == b) {
                     metrics().notify_given_up(sender[0], class, sender.len() as u64);
                 }
             }
-            if let Err(e) = self.store.notify_finish(job.id).await {
+            if let Err(e) = self.store.notify_finish(job.id, job.tenant, notice.space, events).await {
                 warn!(job = job.id, "notify: couldn't finish a notification: {e}");
             }
         } else {
-            self.retry(&job, &notice, wait).await;
+            self.retry(&job, &notice, wait, events).await;
         }
     }
 
-    /// Puts a notification back with what is left to send, due after its backoff (or the platform's wait).
-    async fn retry(&self, job: &NotifyJob, notice: &Notice, after: Option<Duration>) {
-        let wait = backoff(job.attempts).max(after.unwrap_or_default()).min(MAX_BACKOFF);
+    /// The events of every recipient and platform whose pushes are final (none `pending`), marked reported in
+    /// `notice`; none when no feed takes events or the space is gone.
+    async fn reach_events(
+        &self,
+        job: &NotifyJob,
+        notice: &mut Notice,
+        pending: &HashSet<(AccountId, String)>,
+        on_platform: &HashMap<(AccountId, String), usize>,
+        attempts: u32,
+    ) -> Result<Vec<NewOutboxEvent>, String> {
+        settle_no_targets(&mut notice.reach);
+        let ready = |r: &Reach| !r.reported && !pending.contains(&(r.account, r.platform.clone()));
+        if self.events.is_empty() || !notice.reach.iter().any(ready) {
+            for r in notice.reach.iter_mut().filter(|r| ready(r)) {
+                r.reported = true;
+            }
+            return Ok(Vec::new());
+        }
+        let space = match self.store.space(job.tenant, notice.space).await {
+            Ok(Some(info)) => SpaceRef::from(&info),
+            Ok(None) => return Ok(Vec::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let now = self.now();
+        let mut out = Vec::new();
+        for r in notice.reach.iter().filter(|r| ready(r)) {
+            let targets = on_platform.get(&(r.account, r.platform.clone())).copied().unwrap_or(0);
+            out.extend(
+                self.events.notify(job.tenant, &space, notice, r, targets, attempts, now).map_err(|e| e.to_string())?,
+            );
+        }
+        for r in notice.reach.iter_mut().filter(|r| ready(r)) {
+            r.reported = true;
+        }
+        Ok(out)
+    }
+
+    /// Puts a notification back with what is left to send, due after its backoff (or the platform's wait), with
+    /// the events of what became final.
+    async fn retry(&self, job: &NotifyJob, notice: &Notice, after: Option<Duration>, events: Vec<NewOutboxEvent>) {
+        let attempts = job.attempts.saturating_sub(notice.held).max(1);
+        let wait = backoff(attempts).max(after.unwrap_or_default()).min(MAX_BACKOFF);
+        self.put_back(job, notice, wait, events).await;
+    }
+
+    /// Puts a notification back, due after `wait`, with the events of what became final.
+    async fn put_back(&self, job: &NotifyJob, notice: &Notice, wait: Duration, events: Vec<NewOutboxEvent>) {
         let due = self.now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         let due = i64::try_from(due).unwrap_or(i64::MAX);
-        if let Err(e) = self.store.notify_retry(job.id, due, notice.to_bytes()).await {
+        let (tenant, space) = (job.tenant, notice.space);
+        if let Err(e) = self.store.notify_retry(job.id, due, notice.to_bytes(), tenant, space, events).await {
             warn!(job = job.id, "notify: couldn't put a notification back: {e}");
         }
     }
@@ -434,6 +557,31 @@ mod tests {
         let b = backlog(early, 100_500);
         assert_eq!((b.overdue_secs, b.timer_overdue_secs), (0, 0), "not due yet");
         assert_eq!(backlog(NotifyStats::default(), 100_500), NotifyBacklog::default(), "nothing waits");
+    }
+
+    #[test]
+    fn a_recipient_without_targets_gets_one_answer() {
+        let (eve, bo) = (AccountId::from_bytes([1; 16]), AccountId::from_bytes([2; 16]));
+        let none = Reach {
+            account: eve,
+            platform: String::new(),
+            sent: false,
+            reason: Some("no_targets".into()),
+            reported: true,
+        };
+        let mut reach = vec![none.clone()];
+        reach_of(&mut reach, eve, "fcm").sent = true;
+        reach_of(&mut reach, bo, "fcm").sent = true;
+        assert_eq!(reach.len(), 3);
+        reach_of(&mut reach, bo, "fcm").reason = Some("x".into());
+        assert_eq!(reach.len(), 3, "found, not added again");
+        settle_no_targets(&mut reach);
+        assert!(reach[1].reported, "Eve's later target says nothing");
+        assert!(!reach[2].reported, "Bo's is still to report");
+        let mut unreported = vec![Reach { reported: false, ..none }, reach[1].clone()];
+        unreported[1].reported = false;
+        settle_no_targets(&mut unreported);
+        assert!(!unreported[1].reported, "only once no_targets went out");
     }
 
     #[test]

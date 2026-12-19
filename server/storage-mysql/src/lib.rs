@@ -2698,21 +2698,47 @@ impl SyncStore for MyStore {
         rows.iter().map(row::notify_job).collect()
     }
 
-    async fn notify_finish(&self, id: u64) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop("DELETE FROM notify_jobs WHERE job_id = ?", (int(sql_u64(id)),)).await.my()?;
-        Ok(c.affected_rows() > 0)
+    async fn notify_finish(
+        &self,
+        id: u64,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.tx(TxOpts::default()).await?;
+        tx.exec_drop("DELETE FROM notify_jobs WHERE job_id = ?", (int(sql_u64(id)),)).await.my()?;
+        let gone = tx.affected_rows() > 0;
+        if gone && !events.is_empty() {
+            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&mut tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(gone)
     }
 
-    async fn notify_retry(&self, id: u64, due_ms: i64, payload: Vec<u8>) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
+    async fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+        t: TenantId,
+        s: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.tx(TxOpts::default()).await?;
+        tx.exec_drop(
             "UPDATE notify_jobs SET due_ms = ?, payload = ? WHERE job_id = ?",
             (int(due_ms), b(&payload), int(sql_u64(id))),
         )
         .await
         .my()?;
-        Ok(c.affected_rows() > 0)
+        let found = tx.affected_rows() > 0;
+        if found && !events.is_empty() {
+            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+            insert_events(&mut tx, t, s, &events, |_| head).await?;
+        }
+        tx.commit().await.my()?;
+        Ok(found)
     }
 
     async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {

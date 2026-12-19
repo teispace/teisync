@@ -465,15 +465,26 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<NotifyJob>, StoreError>> + Send;
 
-    /// Removes a notification: sent, or given up on. Whether it was there.
-    fn notify_finish(&self, id: u64) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Removes a notification: sent, or given up on. Whether it was there; only then are `events` (what became of
+    /// it, about `space` of `tenant`, carrying the space's head) written, in the same transaction.
+    fn notify_finish(
+        &self,
+        id: u64,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
-    /// Puts a notification back, due at `due_ms`, with `payload` (what is left to send). Whether it was there.
+    /// Puts a notification back, due at `due_ms`, with `payload` (what is left to send). Whether it was there; only
+    /// then are `events` written, as [`SyncStore::notify_finish`] writes them.
     fn notify_retry(
         &self,
         id: u64,
         due_ms: i64,
         payload: Vec<u8>,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Arms or re-arms the account's scheduled notification `s.name` (design §14.2 B6, dead-man alerts) with
