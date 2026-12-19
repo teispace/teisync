@@ -62,6 +62,39 @@ impl Field {
     }
 }
 
+/// A field type as both SDK runtimes build and read its values: a scalar has a constructor and a reader of one name
+/// (Kotlin's `Values.int` and `RecordValue.int`, Swift's `Value.int` and `RecordValue.int`), and lists, sets and maps
+/// go element by element.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Shape<'a> {
+    /// A scalar: the name of its constructor and reader.
+    Scalar(&'static str),
+    /// Already a value (`blob`, `any`), so nothing builds it: the name of its reader.
+    Value(&'static str),
+    /// A list or set of this.
+    List(&'a FieldType),
+    /// A map from text to this.
+    Map(&'a FieldType),
+}
+
+impl<'a> Shape<'a> {
+    /// The shape of `t`.
+    pub(crate) fn of(t: &'a FieldType) -> Self {
+        match t {
+            FieldType::Bool => Self::Scalar("bool"),
+            FieldType::I64 => Self::Scalar("int"),
+            FieldType::F64 => Self::Scalar("double"),
+            FieldType::Text => Self::Scalar("text"),
+            FieldType::Bytes => Self::Scalar("bytes"),
+            FieldType::Uuid | FieldType::Ref(_) => Self::Scalar("uuid"),
+            FieldType::Blob => Self::Value("blob"),
+            FieldType::Any => Self::Value("any"),
+            FieldType::List(t) | FieldType::Set(t) => Self::List(t),
+            FieldType::Map(t) => Self::Map(t),
+        }
+    }
+}
+
 /// One table collection as a record type.
 #[derive(Debug)]
 pub(crate) struct Record {
