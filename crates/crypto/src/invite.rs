@@ -21,7 +21,7 @@ use crate::CryptoError;
 use crate::code;
 use crate::delivery::{AccountCard, open_at_rest, seal_at_rest};
 use crate::keys::EpochKey;
-use crate::prim::{Secret32, derive, hmac16, open, random, seal, sha256};
+use crate::prim::{Secret32, derive, hmac16, open_framed, seal_framed, sha256};
 
 /// How a claim stored in a key log starts: claims aren't `KeyPayload`s (only the server writes them).
 const CLAIM_TAG: &[u8] = b"teisync/v1/invite-claim\0";
@@ -32,24 +32,9 @@ pub type InviteId = [u8; 16];
 /// An invite code. Zeroised on drop; printed only through [`InviteCode::display`].
 pub struct InviteCode([u8; 10]);
 
-impl Drop for InviteCode {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
-    }
-}
-
-impl std::fmt::Debug for InviteCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("InviteCode(…)")
-    }
-}
+code::secret_code!(InviteCode, 10);
 
 impl InviteCode {
-    /// A new random code.
-    pub fn generate() -> Result<Self, CryptoError> {
-        random::<10>().map(Self)
-    }
-
     /// The code as people share it: `XXXX-XXXX-XXXX-XXXX`.
     pub fn display(&self) -> String {
         let mut b = [0u8; 16];
@@ -106,14 +91,12 @@ impl InviteKey {
     /// Seals `offer` for invitation `id`: `nonce ‖ ciphertext`.
     pub fn seal_offer(&self, id: &InviteId, offer: &Offer) -> Result<Vec<u8>, CryptoError> {
         let msg = postcard::to_stdvec(offer).map_err(|_| CryptoError::Malformed("offer"))?;
-        let nonce = random::<24>()?;
-        Ok([nonce.as_slice(), &seal(&self.0, &nonce, &aad("offer", id), &msg)?].concat())
+        seal_framed(&self.0, &aad("offer", id), &msg)
     }
 
     /// Opens [`InviteKey::seal_offer`].
     pub fn open_offer(&self, id: &InviteId, sealed: &[u8]) -> Result<Offer, CryptoError> {
-        let (nonce, ct) = sealed.split_first_chunk::<24>().ok_or(CryptoError::Malformed("offer"))?;
-        let msg = open(&self.0, nonce, &aad("offer", id), ct)?;
+        let msg = open_framed(&self.0, &aad("offer", id), sealed, "offer")?;
         postcard::from_bytes(&msg).map_err(|_| CryptoError::Malformed("offer"))
     }
 

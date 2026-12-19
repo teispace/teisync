@@ -110,17 +110,28 @@ public struct TeisyncError: Error, Sendable, CustomStringConvertible {
     public let code: ErrorCode
     /// For logs; not for people.
     public let message: String
+    /// How long the server asked to wait before trying again, in milliseconds, when it said (a rate-limited request's
+    /// refusal does); 0 otherwise.
+    public let retryAfterMs: UInt64
 
     public var description: String { "teisync \(code): \(message)" }
 
     init(_ e: Teisync_Client_V1_Error) {
         code = e.code
         message = e.message
+        retryAfterMs = e.retryAfterMs
     }
 
-    init(_ code: ErrorCode, _ message: String) {
+    init(_ code: ErrorCode, _ message: String, retryAfterMs: UInt64 = 0) {
         self.code = code
         self.message = message
+        self.retryAfterMs = retryAfterMs
+    }
+
+    /// The engine's encoded client.v1 `Error`, or an internal error when it doesn't decode.
+    init(encoded data: Data) {
+        self = (try? Teisync_Client_V1_Error(serializedBytes: data)).map(TeisyncError.init)
+            ?? TeisyncError(.internal, "undecodable error")
     }
 }
 
@@ -186,9 +197,7 @@ private let callCallback: TsyncCallback = { ctx, status, data, len in
     case TSYNC_STATUS_OK.rawValue:
         box.continuation.resume(returning: bytes(data, len))
     case TSYNC_STATUS_ERROR.rawValue:
-        let e = (try? Teisync_Client_V1_Error(serializedBytes: bytes(data, len)))
-            .map(TeisyncError.init) ?? TeisyncError(.internal, "undecodable error")
-        box.continuation.resume(throwing: e)
+        box.continuation.resume(throwing: TeisyncError(encoded: bytes(data, len)))
     default:
         box.continuation.resume(throwing: CancellationError())
     }
@@ -278,9 +287,7 @@ final class StreamState<Element: Sendable>: @unchecked Sendable {
         case TSYNC_STATUS_END.rawValue:
             end = .success(())
         case TSYNC_STATUS_ERROR.rawValue:
-            let e = (try? Teisync_Client_V1_Error(serializedBytes: data))
-                .map(TeisyncError.init) ?? TeisyncError(.internal, "undecodable error")
-            end = .failure(e)
+            end = .failure(TeisyncError(encoded: data))
         default:
             end = .failure(CancellationError())
         }

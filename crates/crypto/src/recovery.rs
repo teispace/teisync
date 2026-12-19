@@ -13,24 +13,9 @@ use crate::prim::{Secret32, derive, open, random, seal, sha256};
 /// A recovery code. Zeroised on drop; printed only through [`RecoveryCode::display`].
 pub struct RecoveryCode([u8; 16]);
 
-impl Drop for RecoveryCode {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
-    }
-}
-
-impl std::fmt::Debug for RecoveryCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RecoveryCode(…)")
-    }
-}
+code::secret_code!(RecoveryCode, 16);
 
 impl RecoveryCode {
-    /// A new random code.
-    pub fn generate() -> Result<Self, CryptoError> {
-        random::<16>().map(Self)
-    }
-
     /// The code as the user writes it down: `XXXX-XXXX-…` (26 characters in groups of 4).
     pub fn display(&self) -> String {
         code::display(u128::from_be_bytes(self.0), 26)
@@ -126,8 +111,7 @@ impl Envelope {
 
     /// Opens with the code and returns the account keys, checking they match the signed account.
     pub fn open(&self, code: &RecoveryCode) -> Result<AccountKeys, CryptoError> {
-        let bytes = postcard::to_stdvec(&self.body).map_err(|_| CryptoError::Malformed("envelope"))?;
-        verify(&self.body.account, "recovery", &bytes, &self.sig)?;
+        self.verify()?;
         let k = derive(&code.0, "recovery", &self.body.salt);
         open_root(&k, &self.body.nonce, &aad(&self.body.account), &self.body.ct, &self.body.account)
     }

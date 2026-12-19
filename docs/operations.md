@@ -115,7 +115,9 @@ follow the unit's comments for the key and for ports below 1024.
 5. **Pool size**: `[storage] max_connections` at about pushes per second × commit time × 3 per node (64 served
    10,000 devices at 200 pushes/s; see [benchmarks](benchmarks.md)). Put PgBouncer (transaction mode) in front of
    Postgres when several nodes share it.
-6. **Limits**: the defaults are safe; raise per-tenant rates for large tenants. The app's backend sets per-space
+6. **Limits**: the defaults are safe; raise rates for large tenants with `[[limits.tenant]]`. Behind a load balancer,
+   list it in `[limits] trusted_proxies` before turning on any `ip` scope (off by default): otherwise every request
+   has the balancer's address and one limit holds everyone. See [Rate limits](#rate-limits). The app's backend sets per-space
    plan limits through `PUT /v1/admin/spaces/{space}/limits`, caps summed across an account's spaces through
    `PUT /v1/admin/accounts/{account}/limits`, and per-account file quotas through
    `PUT /v1/admin/accounts/{account}/quota`. If an account's totals ever drift (a database restored in part),
@@ -185,6 +187,30 @@ Every node gets the same configuration and the same `[bus] url`. Sync connection
 balancer needs no stickiness: a device that reconnects elsewhere resumes from its cursor. Background work (event
 delivery, retention, file collection) runs on every node and is coordinated through the database, so passes are
 idempotent. Files must use `store = "s3"` once there is more than one node.
+
+### Rate limits
+
+Rates (`[limits]`, design §8.3) are GCRA buckets per client address, connection, device, account and tenant, for
+pushes, pulls, subscriptions, connects, API requests and the admin API. A request is judged narrowest first and
+refused at the first dry bucket: `429` with `Retry-After` and `{"kind": "quota", "retry_after_ms"}` over HTTP,
+`Error { kind: quota, retry_after_ms }` over sync. The sync engine closes and stays away at least that long, file
+transfers retry, and the SDKs hand the wait to the app (`Error::retry_after`, `TeisyncError.retryAfterMs`,
+`TeisyncException.retryAfterMs`).
+
+- **Across nodes.** With a Valkey bus the rates hold for the cluster: each request a node lets through is checked
+  against shared buckets in one Valkey script call (Valkey's clock, so node clocks don't matter). `cluster = false`
+  keeps them per node. If Valkey doesn't answer within `cluster_timeout_ms` (50 ms), the node's own buckets have
+  judged the request and Valkey is left alone for 5 s; limits are then per node, up to N times looser on N nodes.
+  The server logs a warning once per pause and counts each such request in `teisync_rate_limit_fallback_total`:
+  alert on it staying above zero.
+- **Addresses.** The IP scope (IPv6 per /64) is off by default. Turn it on (`ip = { … }` under `[limits.http]`,
+  `[limits.connect]`, `[limits.admin]` or the sync operations) only with `trusted_proxies` set to your proxies:
+  the server then reads `X-Forwarded-For` from the right, past every trusted hop. Untrusted peers' headers are
+  ignored. Probes and file bytes (signed URLs) are never judged per address.
+- **Watching.** `teisync_rate_limited_total{scope, route}` shows who is refused where; a rise in `scope="tenant"`
+  means a tenant's rates are too low for its traffic, and `scope="account"` or `"device"` is usually one misbehaving
+  client. The load test in [benchmarks](benchmarks.md#rate-limits-under-a-flood-serverbintestsload_limitsrs) shows a flooding account held to
+  its rate while the others keep their latency.
 
 ## Health, metrics and alerts
 

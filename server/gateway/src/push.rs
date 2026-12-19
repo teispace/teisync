@@ -33,7 +33,7 @@ use teisync_auth::{Authenticator, Principal};
 use teisync_bus::Bus;
 use teisync_foundation::DeviceId;
 use teisync_foundation::{AccountId, ErrorKind, SpaceId};
-use teisync_server_core::{CoreError, Limited, NotifyClass, NotifyRequest, Recipients};
+use teisync_server_core::{CoreError, Limited, NotifyClass, NotifyRequest, Recipients, Who};
 use teisync_storage::{PushTarget, SyncStore};
 use teisync_telemetry::metrics;
 
@@ -276,7 +276,9 @@ async fn notify<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(r) => r,
         Err(why) => return fail(StatusCode::BAD_REQUEST, why),
     };
-    if let Err(r) = gw.server.limiter().check(Limited::Notify, None, p.tenant, Some(p.account)) {
+    if let Err(r) =
+        gw.server.limiter().check(Limited::Notify, None, &Who::signed_in(p.tenant, p.account, p.device)).await
+    {
         return limited(&r);
     }
     let class = req.class.as_str();

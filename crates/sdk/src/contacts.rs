@@ -30,7 +30,7 @@ use crate::http::{hex, json, unhex};
 const POLL: Duration = Duration::from_millis(500);
 
 fn bad(why: &'static str) -> Error {
-    Error::Server { status: 502, message: why.into(), kind: None }
+    Error::Server { status: 502, message: why.into(), kind: None, retry_after_ms: None }
 }
 
 fn crypto(e: teisync_crypto::CryptoError) -> Error {

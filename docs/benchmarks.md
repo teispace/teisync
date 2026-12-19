@@ -312,6 +312,35 @@ TEISYNC_DATABASE_URL=postgres://… TEISYNC_R1_POOL=64 cargo test -p teisync-ser
 - The Mac is shared with other work (load average 13–20 during these runs), and the devices run on it too, so a real
   server node does better. Every connection stayed open in every run and no delivery was missed.
 
+### Rate limits under a flood (`server/bin/tests/load_limits.rs`)
+
+The acceptance test of #192: 500 honest devices (one account each, in groups of ten) push a note every second and
+wait for each answer, first alone for 15 s, then for 15 s while one account floods the same node: 50 connections of
+that account push as fast as they can without waiting for answers (about 50,000 pushes a second), and 8 loops request
+`GET /v1/devices` as that account (about 20,000 a second). The `[limits]` defaults hold (push: 20/s per connection
+and device, 50/s per account, 2,000/s per tenant; HTTP: 20/s per account). SQLite, one node, the devices on the
+same Mac (load average 5–6 from other work).
+
+```sh
+ulimit -n 16384
+cargo test -p teisync-server --release --test load_limits -- --ignored --nocapture
+```
+
+| Phase | Honest pushes answered | Round trip p50 / p95 / p99 / max | Server CPU |
+|---|---|---|---|
+| Alone | 7,501 (500/s) | 0.4 / 1.0 / 3.1 / 23.9 ms | 23% of a core |
+| During the flood | 7,504 (500/s) | 0.7 / 22.3 / 91.6 / 139.3 ms | 250% of a core |
+
+- **The flood was held to its account's rate:** 674 of its pushes were answered (45/s, under the 50/s account
+  rate), 749,299 were refused (730,249 at the connection scope, 19,050 at the account scope), and 399 of its API
+  requests were answered, 294,400 refused. No honest push was refused and none failed.
+- **Honest latency:** the median stayed under a millisecond and throughput didn't change; the tail rose (p95 22 ms)
+  because the node spent 2.5 cores reading and refusing 70,000 requests a second, on a Mac that also ran the
+  flooding clients. Refusing is cheap (no storage is touched) but not free: a flood that large is for a load
+  balancer or the `ip` scope (with `trusted_proxies`) to cut off before it reaches a node.
+- The test runs only by hand (it takes about 35 s in release and opens 560 sockets); CI runs the smaller
+  `server/bin/tests/rate_limits.rs` on every push, which checks the same property over HTTP with eight accounts.
+
 ## Profiling
 
 On macOS without extra tools, the built-in `sample` profiler works on a running bench:

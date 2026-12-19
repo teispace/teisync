@@ -213,6 +213,7 @@ fn due(v: &Json) -> Result<u64, Error> {
         status: 502,
         message: "the server sent no due time".into(),
         kind: None,
+        retry_after_ms: None,
     })
 }
 
@@ -256,6 +257,7 @@ impl Api {
             status: 502,
             message: "the server sent no list".into(),
             kind: None,
+            retry_after_ms: None,
         })?;
         Ok(list
             .iter()

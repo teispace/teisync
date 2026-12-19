@@ -27,6 +27,7 @@ mod ephemeral_http;
 mod files;
 mod http;
 mod invites;
+mod ip_gate;
 mod keys;
 mod lifecycle;
 mod links;
@@ -43,6 +44,7 @@ mod shares;
 mod signal;
 mod tls;
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +56,7 @@ pub use files::{
     FilePolicy, Files, GcReport, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router,
 };
 pub use http::router;
+pub use ip_gate::{ClientIp, IpGate, Peer, TrustedProxies, ip_gate};
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use links::links_router;
@@ -73,7 +76,7 @@ use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
-use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased};
+use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -265,6 +268,8 @@ struct Conn {
     reason: &'static str,
     /// This connection's rate-limit buckets.
     buckets: ConnBuckets,
+    /// The device's address, when known (for the IP scope of rate limits).
+    ip: Option<IpAddr>,
 }
 
 impl Conn {
@@ -345,6 +350,17 @@ const fn limited_op(msg: &Outgoing) -> Option<Limited> {
         // capped instead.
         Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
         _ => None,
+    }
+}
+
+/// The `route` label of a refused sync request in `teisync_rate_limited_total`.
+const fn sync_route(op: Limited) -> &'static str {
+    match op {
+        Limited::Push => "sync:push",
+        Limited::Pull => "sync:pull",
+        Limited::Subscribe => "sync:subscribe",
+        Limited::Connect => "sync:connect",
+        _ => "sync:other",
     }
 }
 
@@ -432,12 +448,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// [`outbound`] with [`Gateway::bounds`]) takes the server's. Everything it logs is inside a `conn` span with a
     /// process-unique id.
     pub async fn serve(&self, rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
+        self.serve_from(None, rx, tx).await;
+    }
+
+    /// [`Gateway::serve`] for a device at `ip` (the client's address, for the IP scope of rate limits).
+    pub async fn serve_from(&self, ip: Option<IpAddr>, rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
         let span = tracing::info_span!("conn", id = next_id());
-        self.run(rx, tx).instrument(span).await;
+        self.run(ip, rx, tx).instrument(span).await;
     }
 
     #[allow(clippy::too_many_lines)] // the connection's life, in order
-    async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
+    async fn run(&self, ip: Option<IpAddr>, mut rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let mut conn = Conn {
             codec: ServerCodec::new(),
@@ -446,6 +467,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             opened: false,
             reason: "client",
             buckets: ConnBuckets::default(),
+            ip,
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -475,6 +497,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return conn.error(e.kind(), e.to_string()).await;
             }
         };
+        // The device's connects (its address's were counted at the upgrade), before the catch-up is read: the device
+        // its token is bound to, else the one it names (counted within its account, so naming another account's
+        // device drains nothing of theirs).
+        let device = match &msg {
+            Outgoing::Hello { device, .. } => principal.device.or(Some(*device)),
+            _ => principal.device,
+        };
+        let who = Who::signed_in(principal.tenant, principal.account, device);
+        if let Err(r) = self.server.limiter().check(Limited::Connect, None, &who).await {
+            metrics().request("hello", false, start.elapsed());
+            metrics().limited(Limited::Connect.name(), r.scope);
+            metrics().rate_limited(r.scope, "sync:connect".into());
+            conn.reply_error(ErrorKind::Quota, r.message(), None, r.retry_after_ms).await;
+            return;
+        }
         let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
             Err(e) => {
@@ -880,14 +917,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(None) => return true,
             Err(()) => return conn.close("protocol", ErrorKind::Invalid, "unreadable frame").await,
         };
-        if let Some(l) = limited_op(&msg)
-            && let Err(r) =
-                self.server.limiter().check(l, Some(&mut conn.buckets), session.tenant, Some(session.account))
-        {
-            // The request is dropped, not queued; the device sends it again after the wait.
-            metrics().limited(l.name(), r.scope);
-            conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
-            return true;
+        if let Some(l) = limited_op(&msg) {
+            let who = Who::signed_in(session.tenant, session.account, Some(session.device)).from_ip(conn.ip);
+            if let Err(r) = self.server.limiter().check(l, Some(&mut conn.buckets), &who).await {
+                // The request is dropped, not queued; the device sends it again after the wait.
+                metrics().limited(l.name(), r.scope);
+                metrics().rate_limited(r.scope, sync_route(l).into());
+                conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
+                return true;
+            }
         }
         let op = op_name(&msg);
         let start = Instant::now();

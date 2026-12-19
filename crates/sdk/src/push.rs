@@ -182,7 +182,7 @@ fn bad(why: &'static str) -> Error {
 }
 
 fn no_answer(what: &'static str) -> Error {
-    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None }
+    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None, retry_after_ms: None }
 }
 
 /// The body of `PUT /v1/push/targets/{id}`.

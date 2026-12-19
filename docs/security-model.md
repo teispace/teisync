@@ -169,6 +169,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Stolen refresh token | S | Rotation on each use; reuse of a rotated token ends the whole family; only SHA-256 hashes are stored; 30 s grace for a lost answer | `sessions.rs` |
 | Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228) | `server/gateway` `principal` |
 | Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `allowed` |
+| One client floods the API or sync | D | GCRA rates per address, connection, device, account and tenant (§8.3), cluster-wide through Valkey; judged narrowest first, so a client refused at its own scope can't drain a shared bucket; `X-Forwarded-For` only from `trusted_proxies`; per-node limits (never open) when Valkey is down | `server/core/src/limits.rs`, `server/gateway/src/ip_gate.rs` |
 
 ### 6.2 Private spaces (crates/crypto, crates/client)
 

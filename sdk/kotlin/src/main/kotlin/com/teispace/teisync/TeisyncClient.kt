@@ -381,9 +381,16 @@ public data class Franking(val commitment: ByteString, val tag: ByteString)
 /** An account's card: [card] (encoded, to add the account to a space) and its [identity] key (to remove it). */
 public typealias AccountCard = AccountCardReply
 
-/** A failed call: a stable [code] and a developer-facing [detail] (for logs, not for people). */
-public class TeisyncException(public val code: ErrorCode, public val detail: String) :
-    Exception("teisync $code: $detail")
+/**
+ * A failed call: a stable [code] and a developer-facing [detail] (for logs, not for people), and [retryAfterMs]: how
+ * long the server asked to wait before trying again, in milliseconds, when it said (a rate-limited request's refusal
+ * does); 0 otherwise.
+ */
+public class TeisyncException @JvmOverloads constructor(
+    public val code: ErrorCode,
+    public val detail: String,
+    public val retryAfterMs: Long = 0,
+) : Exception("teisync $code: $detail")
 
 /** How the schema text is written. */
 public enum class SchemaFormat { TOML, JSON }
@@ -395,10 +402,10 @@ public enum class SchemaFormat { TOML, JSON }
 public data class FilesConfig(val directory: String, val url: String? = null)
 
 /** The error in an `ERROR` reply, or an `INTERNAL` one when it doesn't decode. */
-private fun decodeError(data: ByteArray): TeisyncException =
+internal fun decodeError(data: ByteArray): TeisyncException =
     try {
         val e = ErrorMessage.parseFrom(data)
-        TeisyncException(e.code, e.message)
+        TeisyncException(e.code, e.message, e.retryAfterMs)
     } catch (_: InvalidProtocolBufferException) {
         TeisyncException(ErrorCode.ERROR_CODE_INTERNAL, "undecodable error")
     }

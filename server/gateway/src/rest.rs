@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use teisync_auth::{Authenticator, Principal};
 use teisync_foundation::{Clock, ErrorKind};
-use teisync_server_core::{Limited, Limiter, Refusal};
+use teisync_server_core::{Limited, Limiter, Refusal, Who};
 use teisync_storage::SyncStore;
 use teisync_telemetry::metrics;
 
@@ -27,8 +27,14 @@ pub(crate) fn limited(r: &Refusal) -> Response {
     let body = serde_json::json!({ "error": r.message(), "kind": ErrorKind::Quota.code(), "retry_after_ms": r.retry_after_ms });
     let mut res = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
     res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(r.retry_after_ms.div_ceil(1000).max(1)));
+    // For `observe`, which knows the route.
+    res.extensions_mut().insert(RateLimited(r.scope));
     res
 }
+
+/// A response refused by a rate limit in this scope (a response extension, counted by [`crate::observe`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RateLimited(pub(crate) &'static str);
 
 /// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate. A
 /// token bound to a device that was removed is refused, even before it expires.
@@ -48,7 +54,10 @@ pub(crate) async fn principal<A: Authenticator, S: SyncStore>(
         .authenticate(token, clock.now_ms())
         .await
         .map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
-    limiter.check(Limited::Http, None, p.tenant, Some(p.account)).map_err(|r| limited(&r))?;
+    limiter
+        .check(Limited::Http, None, &Who::signed_in(p.tenant, p.account, p.device))
+        .await
+        .map_err(|r| limited(&r))?;
     if let Some(device) = p.device {
         match store.device(p.tenant, p.account, device).await {
             Ok(Some(d)) if d.revoked_ms.is_some() => {

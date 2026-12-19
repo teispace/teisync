@@ -27,7 +27,7 @@ use axum::routing::post;
 use serde::Deserialize;
 use teisync_auth::{Authenticator, RefreshToken, Sessions};
 use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
-use teisync_server_core::{Limited, Limiter};
+use teisync_server_core::{Limited, Limiter, Who};
 use teisync_storage::{NewSession, SessionRotation, SyncStore};
 
 use crate::rest::{fail, limited};
@@ -103,7 +103,7 @@ async fn exchange<S: SyncStore, A: Authenticator>(
     };
     let now = api.clock.now_ms();
     let Ok(p) = api.auth.authenticate(&body.id_token, now).await else { return signed_out() };
-    if let Err(r) = api.limiter.check(Limited::Http, None, p.tenant, Some(p.account)) {
+    if let Err(r) = api.limiter.check(Limited::Http, None, &Who::signed_in(p.tenant, p.account, p.device)).await {
         return limited(&r);
     }
     // A device the issuer named wins over one the device claims.
@@ -133,7 +133,7 @@ async fn refresh<S: SyncStore, A: Authenticator>(
 ) -> Response {
     let now = api.clock.now_ms();
     let Some((tenant, old, next)) = api.sessions.successor(&body.refresh_token, now) else { return signed_out() };
-    if let Err(r) = api.limiter.check(Limited::Http, None, tenant, None) {
+    if let Err(r) = api.limiter.check(Limited::Http, None, &Who { tenant: Some(tenant), ..Who::default() }).await {
         return limited(&r);
     }
     let grace = u64::try_from(REFRESH_GRACE.as_millis()).unwrap_or(u64::MAX);
@@ -186,7 +186,7 @@ async fn logout<S: SyncStore, A: Authenticator>(
     let Some((tenant, token)) = Sessions::parse_refresh(&body.refresh_token) else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if let Err(r) = api.limiter.check(Limited::Http, None, tenant, None) {
+    if let Err(r) = api.limiter.check(Limited::Http, None, &Who { tenant: Some(tenant), ..Who::default() }).await {
         return limited(&r);
     }
     match api.store.session_revoke(tenant, token).await {

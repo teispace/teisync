@@ -136,3 +136,40 @@ async fn watchers_are_shared_across_nodes_and_lapse_at_their_ttl() {
     node_b.unwatch(&t, "tablet/2").await.unwrap();
     assert_eq!(node_a.watchers(&t, "phone").await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn rate_buckets_are_shared_by_every_node_and_taken_all_or_none() {
+    let Some(url) = url() else { return };
+    let (node_a, node_b) = (ValkeyBus::connect(&url).await.unwrap(), ValkeyBus::connect(&url).await.unwrap());
+    let id = uuid_ish();
+    let (tight, roomy) = (format!("teisync:test:rl:{id}:tight"), format!("teisync:test:rl:{id}:roomy"));
+    // Three at once, then one a second, across both nodes.
+    let both = [(tight.as_str(), 1, 3), (roomy.as_str(), 1, 100)];
+    assert_eq!(node_a.take_rates(&both).await.unwrap(), None);
+    assert_eq!(node_b.take_rates(&both).await.unwrap(), None);
+    assert_eq!(node_a.take_rates(&both).await.unwrap(), None);
+    let (at, wait) = node_b.take_rates(&both).await.unwrap().unwrap();
+    assert_eq!(at, 0, "the tight bucket is dry");
+    assert!(wait > Duration::from_millis(900) && wait <= Duration::from_secs(1), "{wait:?}");
+    // The refusal took nothing from the roomy bucket: 97 left of 100.
+    let roomy_only = [(roomy.as_str(), 1, 100)];
+    for _ in 0..97 {
+        assert_eq!(node_a.take_rates(&roomy_only).await.unwrap(), None);
+    }
+    assert_eq!(node_a.take_rates(&roomy_only).await.unwrap().map(|(i, _)| i), Some(0));
+    // A rate of 0 never refuses; no buckets, nothing asked.
+    let off = format!("teisync:test:rl:{id}:off");
+    for _ in 0..10 {
+        assert_eq!(node_b.take_rates(&[(off.as_str(), 0, 1)]).await.unwrap(), None);
+    }
+    assert_eq!(node_b.take_rates(&[]).await.unwrap(), None);
+    // A second later the tight bucket has one again.
+    tokio::time::sleep(wait + Duration::from_millis(20)).await;
+    assert_eq!(node_b.take_rates(&[(tight.as_str(), 1, 3)]).await.unwrap(), None);
+    assert!(node_a.take_rates(&[(tight.as_str(), 1, 3)]).await.unwrap().is_some());
+}
+
+/// Keys no other run uses.
+fn uuid_ish() -> String {
+    format!("{}", TenantId::new_random())
+}
