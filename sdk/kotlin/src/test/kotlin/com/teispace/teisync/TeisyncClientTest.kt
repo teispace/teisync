@@ -540,6 +540,43 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun pushTargetsNeedAServerAndAnotherProcessOpensWithABundle() = test {
+        TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
+            val space = newSpace()
+            assertInvalid { client.setPushTarget("fcm", PushPlatform.PUSH_PLATFORM_FCM, "token") }
+            assertInvalid { client.pushTargets() }
+            assertInvalid {
+                client.notify(space, notifyClass = NotifyClass.NOTIFY_CLASS_CRITICAL, payload = ByteString.copyFromUtf8("x"), label = "test/v1/a")
+            }
+            try {
+                client.noticeBundle(listOf(space))
+                fail("a space this device doesn't know")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
+
+            // A bundle for a space whose pushes carry their payload as given, built by hand; FCM's data map opens
+            // with it on a throwaway engine.
+            val bundle = ByteString.copyFromUtf8("TSNB")
+                .concat(ByteString.copyFrom(byteArrayOf(1, 0, 1)))
+                .concat(space)
+                .concat(ByteString.copyFrom(ByteArray(4)))
+            val buf = ByteBuffer.wrap(space.toByteArray())
+            val uuid = UUID(buf.long, buf.long).toString()
+            val fields = """{"id":"n1:d:fcm","notice":"n1","space":"$uuid","class":"critical","sealed":"aGk=","created_ms":7}"""
+            val push = TeisyncClient.pushJson(mapOf("teisync" to fields, "disclosed" to """{"title":"Ride \"6\""}"""))
+            val opened = TeisyncClient.openPush(bundle, push, "test/v1/a")
+            assertEquals(ByteString.copyFromUtf8("hi"), opened.payload)
+            assertEquals(space, opened.space)
+            assertEquals(NotifyClass.NOTIFY_CLASS_CRITICAL, opened.notifyClass)
+            assertTrue(opened.sender.isEmpty)
+            assertEquals(Values.text("Ride \"6\""), opened.disclosedMap["title"])
+            assertInvalid { TeisyncClient.openPush(ByteString.copyFromUtf8("TSNB"), push, "test/v1/a") }
+            assertInvalid { client.openPush("{}".toByteArray(), "test/v1/a") }
+        }
+    }
+
+    @Test
     fun ephemeralGrantsAndRecoveryOffline() = test {
         val client = TeisyncClient(schema, windowTtlMs = 60_000)
         val space = newSpace()

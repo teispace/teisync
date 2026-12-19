@@ -54,6 +54,8 @@ mod mailbox;
 #[cfg(feature = "private")]
 mod private;
 #[cfg(feature = "http")]
+mod push;
+#[cfg(feature = "http")]
 mod scheduled;
 #[cfg(feature = "share")]
 mod share;
@@ -76,6 +78,11 @@ pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPo
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
 pub use private::{AccountDevice, CreatedInvite, OpenInvite, PrivateState, RedeemedInvite};
+#[cfg(feature = "http")]
+pub use push::{
+    MAX_BUNDLE_EPOCHS, MAX_BUNDLE_SPACES, MAX_PUSH_TARGET_ID, NoticeBundle, Notified, PushKind, PushNotice,
+    PushPlatform, PushTarget, PushTargetInfo, open_push,
+};
 #[cfg(feature = "http")]
 pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo, Scheduled};
 #[cfg(feature = "share")]
@@ -850,13 +857,7 @@ impl Client {
     ) -> Result<u64, Error> {
         let api = self.scheduled_api()?;
         scheduled::check_name(name)?;
-        let payload = if notice.payload.is_empty() || !self.space_is_private(space)? {
-            notice.payload.clone()
-        } else {
-            let purpose = keys::SealPurpose::new(&notice.label);
-            let purpose = if notice.sign_label.is_empty() { purpose } else { purpose.signed_as(&notice.sign_label) };
-            self.seal_for_space(space, &purpose, &notice.context, &notice.payload)?
-        };
+        let payload = self.notice_payload(space, notice)?;
         api.arm(name, &scheduled::arm_body(space, when, notice, &payload)?).await
     }
 
@@ -901,6 +902,124 @@ impl Client {
     fn scheduled_api(&self) -> Result<scheduled::Api, Error> {
         let http = self.http.as_deref().ok_or(Error::NotConfigured("scheduled notifications need Config::server"))?;
         Ok(http.api())
+    }
+
+    /// Registers where notifications reach this device, or updates it: the push target `id` (1 to 64 letters,
+    /// digits, `-`, `_` or `.`, chosen by the app: one per service and kind, such as `apns` and `live-1`). Setting
+    /// the same id again replaces it, so call it whenever the platform hands the app a new token. A device holds at
+    /// most 8 targets ([`ErrorKind::Conflict`] past that). Removing the device or erasing the account removes its
+    /// targets. Needs [`Config::server`] and the network; the device must be registered (a private-space account
+    /// or a server-issued session does that).
+    #[cfg(feature = "http")]
+    pub async fn set_push_target(&self, id: &str, target: &PushTarget) -> Result<(), Error> {
+        let device = self.device_id()?;
+        self.push_api()?.set_target(device, id, target).await
+    }
+
+    /// Removes this device's push target `id`. Answers whether it was there. Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn remove_push_target(&self, id: &str) -> Result<bool, Error> {
+        let device = self.device_id()?;
+        self.push_api()?.remove_target(device, id).await
+    }
+
+    /// This device's push targets, without their tokens. Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn push_targets(&self) -> Result<Vec<PushTargetInfo>, Error> {
+        let device = self.device_id()?;
+        self.push_api()?.targets(device).await
+    }
+
+    /// Notifies members of `space` now: the server pushes `notice` to every push target of each recipient's devices,
+    /// retrying what fails, and never reads a sealed payload. Answers the notification's id and how many accounts it
+    /// goes to. Needs [`Config::server`] and the network.
+    ///
+    /// The payload is sealed here in a private space, as [`Client::schedule_notify`] seals it; the recipients open
+    /// the push with [`Client::open_push`] or, in a notification extension, [`open_push`]. Fails with
+    /// [`ErrorKind::NotFound`] while this device holds no key for the space or doesn't know it yet,
+    /// [`ErrorKind::Forbidden`] when this account or a recipient isn't an active member, [`ErrorKind::Retry`] over
+    /// the account's notify rate, and [`ErrorKind::Unsupported`] when the server sends no notifications.
+    #[cfg(feature = "http")]
+    pub async fn notify(&self, space: SpaceId, notice: &Notice) -> Result<Notified, Error> {
+        let api = self.push_api()?;
+        let payload = self.notice_payload(space, notice)?;
+        api.notify(space, &scheduled::notify_body(notice, &payload)?).await
+    }
+
+    /// A notice's payload as it goes: sealed for the members of a private space, as given elsewhere.
+    #[cfg(feature = "http")]
+    fn notice_payload(&self, space: SpaceId, notice: &Notice) -> Result<Vec<u8>, Error> {
+        if notice.payload.is_empty() || !self.space_is_private(space)? {
+            return Ok(notice.payload.clone());
+        }
+        let purpose = keys::SealPurpose::new(&notice.label);
+        let purpose = if notice.sign_label.is_empty() { purpose } else { purpose.signed_as(&notice.sign_label) };
+        self.seal_for_space(space, &purpose, &notice.context, &notice.payload)
+    }
+
+    /// Opens a push that arrived for this account, with this device's keys: `push` is the push as JSON (the APNs
+    /// `userInfo`, the FCM `data` map, or a Web Push body), and `purpose` and `context` the sender's, as for
+    /// [`Client::open_sealed`]. In a private space the sender must be a member now, by the membership log on this
+    /// device; in any other space the payload is as the sender gave it. Local: no network.
+    ///
+    /// Fails as [`open_push`] does, and with [`ErrorKind::NotFound`] for a space this device doesn't know.
+    #[cfg(feature = "http")]
+    pub fn open_push(&self, push: &[u8], purpose: &keys::SealPurpose<'_>, context: &[u8]) -> Result<PushNotice, Error> {
+        let push::Arrived { mut notice, sealed } = push::parse(push)?;
+        if sealed.is_empty() || !self.space_is_private(notice.space)? {
+            notice.payload = sealed;
+            return Ok(notice);
+        }
+        let opened = self.open_sealed(notice.space, purpose, context, &sealed)?;
+        notice.payload = opened.plaintext;
+        notice.sender = Some(opened.sender);
+        notice.epoch = Some(opened.epoch);
+        Ok(notice)
+    }
+
+    /// What a notification extension needs to open pushes for `spaces` with [`open_push`], without this client:
+    /// for each private space, the notice keys of the newest `max_epochs` epochs this device holds (1 to
+    /// [`MAX_BUNDLE_EPOCHS`]) and the account identities whose notices [`Client::open_push`] accepts now; for any
+    /// other space, that its pushes carry their payload as given. Nothing else of the spaces: a notice key opens
+    /// notices and nothing more (design §6.7).
+    ///
+    /// Export it again after the device syncs, when the space's keys or members may have changed, and keep the bytes
+    /// ([`NoticeBundle::to_bytes`]) only where the app and its extensions read them (a shared keychain group).
+    /// Fails with [`ErrorKind::NotFound`] for a space this device doesn't know yet, and [`ErrorKind::Invalid`] past
+    /// [`MAX_BUNDLE_SPACES`] spaces or for `max_epochs` out of range. A private space whose key hasn't arrived yet
+    /// is in it without keys, so its pushes fail with [`ErrorKind::NotFound`] until the next export. Local.
+    #[cfg(feature = "http")]
+    pub fn notice_bundle(&self, spaces: &[SpaceId], max_epochs: usize) -> Result<NoticeBundle, Error> {
+        if !(1..=MAX_BUNDLE_EPOCHS).contains(&max_epochs) {
+            return Err(Error::NotConfigured("a notice bundle keeps 1 to 16 epochs per space"));
+        }
+        if spaces.len() > MAX_BUNDLE_SPACES {
+            return Err(Error::NotConfigured("a notice bundle holds at most 1024 spaces"));
+        }
+        let mut bundle = NoticeBundle::default();
+        for &space in spaces {
+            if bundle.spaces().contains(&space) {
+                continue;
+            }
+            if self.space_is_private(space)? {
+                let ring = self.ring()?;
+                bundle.add_private(space, ring.notice_keys(space, max_epochs), ring.notice_senders(space));
+            } else {
+                bundle.add_plain(space);
+            }
+        }
+        Ok(bundle)
+    }
+
+    #[cfg(feature = "http")]
+    fn push_api(&self) -> Result<scheduled::Api, Error> {
+        let http = self.http.as_deref().ok_or(Error::NotConfigured("push notifications need Config::server"))?;
+        Ok(http.api())
+    }
+
+    #[cfg(feature = "http")]
+    fn device_id(&self) -> Result<DeviceId, Error> {
+        self.read(|s| Ok(s.device_id()))
     }
 
     /// Watches an ephemeral channel while the guard is held (a map that is open): the devices sending on it learn

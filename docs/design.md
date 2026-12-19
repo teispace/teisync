@@ -736,6 +736,13 @@ sig = Ed25519(sender's AIK, "teisync/v1/sig/" ‖ sign label ‖ 0 ‖ aad ‖ n
   of its space and epoch and nothing else (records, files and key wraps use other subkeys, and HKDF doesn't run
   backwards). The app exports again when the space's keys or members change, passes the sender's identity from
   `Client::members`, and deletes the keys when the account leaves.
+- **Notice bundles:** for a push, `Client::notice_bundle(spaces, max_epochs)` packs each private space's notice keys
+  with the identities whose notices `open_sealed` accepts (members, and a parent's members known by certificate),
+  and marks the other spaces as carrying their payload as given; `open_push(bundle, push, purpose, context)` opens
+  the push's JSON (APNs `userInfo`, FCM `data`, a Web Push body) with nothing else. A notification extension runs it
+  on a throwaway in-memory engine (C ABI `METHOD_OPEN_PUSH` with a bundle), so it never opens the app's database. The
+  bundle is a snapshot: a newer epoch fails `NOT_FOUND` until the app exports again after a sync, and a member
+  removed since still counts for the epochs it held.
 
 ---
 
@@ -2310,6 +2317,9 @@ Frozen items are settled now. Additive ones land in the phase shown.
       moving them into `notify_jobs` in one transaction; the SDK (`Client::schedule_notify`, `extend_scheduled`,
       `cancel_scheduled`, `scheduled`; C ABI 260 to 263; `FireWhen::SilenceOn` for a channel) seals the payload for
       the members of a private space before it leaves the device;
+    - the SDK registers this device's push targets (`Client::set_push_target`, `remove_push_target`,
+      `push_targets`), notifies at once (`Client::notify`, sealed in a private space), and opens a push that arrived
+      (`Client::open_push`, or `open_push` with a notice bundle in a notification extension); C ABI 290 to 295;
     - delivery and acknowledgement receipts.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
@@ -2432,4 +2442,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-18 | §8.3: account limits: each space counts toward at most one account (`spaces.account_id`: the device that made it, the personal space's account, or the one the admin API names; a child takes its parent's; spaces from before, their only active admin). `PUT/GET /v1/admin/accounts/{account}/limits` caps bytes, spaces and live records per table collection across them; `PUT /v1/admin/spaces/{space}/account` moves a space; `POST …/usage/rebuild` recounts. Running totals in `account_usage`, kept with each space's counters under a per-account lock row (migrations 0033 on Postgres and SQLite, 0029 on MySQL); `teisync_plan_limited_total` | Plans that cap an account's total across its spaces (#265) |
 | 2026-12-18 | §14.2 B6: the SDK arms a silence timer that the account's messages on a channel extend: `FireWhen::SilenceOn { silence, channel }` (no longer `Copy`), and `Scheduled::extend_on` lists it; C ABI `ScheduleNotifyRequest.extend_on` (field 12, with `silence_ms` only) and `ScheduledNotify.extend_on` (field 6), both additive, no new method; Swift `.silenceOn(ms, channel:)`, Kotlin `FireWhen.SilenceOn` | Apps reach channel-extended timers from the device (#292, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
+| 2026-12-19 | §6.7, §14.2 B6: push in the SDK: `Client::set_push_target(id, PushTarget)` (registers or replaces one of this device's targets; the SDK names its own device), `remove_push_target`, `push_targets`; `Client::notify(space, &Notice)` (sealed in a private space as `schedule_notify` seals); `Client::open_push(push_json, purpose, context)`; `Client::notice_bundle(spaces, max_epochs)` (`NoticeBundle`: notice keys and accepted senders per private space, `"TSNB"` v1 bytes) and `open_push(bundle, …)` without a client; C ABI 290 to 295 (no new `extern` function), Swift (`TeisyncClient.openPush(bundle:push:…)` on an in-memory engine, `pushJSON(userInfo)`) and Kotlin (`TeisyncClient.openPush`, `pushJson(data)`) | Apps register for and send pushes without the HTTP API, and a notification extension opens one without the app's database (#180) |
 | 2026-12-19 | §14.2 B6: a Web Push sender (`[notify.webpush]`: a VAPID subject and P-256 key; `webpush` targets go to it instead of the relay): the message is the JSON the other senders give the app (`teisync`, `disclosed`), encrypted for the subscription in one `aes128gcm` record (RFC 8291: fresh P-256 ECDH key and salt per message, HKDF-SHA-256, AES-128-GCM; at most 3,993 bytes) with a VAPID token per push service origin (RFC 8292, ES256, 12 h, reused for an hour); `Urgency` from the class, `Topic` from the collapse key (hashed past 32 base64url characters), `TTL` a day; 403 (another VAPID key), 404 and 410 forget the target, as does a malformed subscription; endpoints that are plain `http`, `localhost`, or non-public addresses (as written, IPv6 forms that carry an IPv4 one, and every address a host name resolves to) are refused unless `allow_private_endpoints`; the gateway checks a subscription's `p256dh` is a P-256 point and `auth` 16 bytes; collapse keys are printable ASCII, so the largest notification fits one record; crypto on aws-lc-rs, not `web-push-native` | Browsers and UnifiedPush without the app's backend in the path, with no second crypto provider (#180) |

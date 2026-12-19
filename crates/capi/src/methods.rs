@@ -96,6 +96,10 @@ macro_rules! remote_methods {
             | Method::ExtendScheduled
             | Method::CancelScheduled
             | Method::Scheduled
+            | Method::SetPushTarget
+            | Method::RemovePushTarget
+            | Method::PushTargets
+            | Method::Notify
     };
 }
 
@@ -709,15 +713,10 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 },
                 _ => return Err(invalid("give one of fire_at_ms and silence_ms; extend_on goes with silence_ms")),
             };
-            let to = if r.to.is_empty() {
-                teisync::NotifyTo::Members
-            } else {
-                teisync::NotifyTo::Accounts(r.to.iter().map(|a| convert::account(a)).collect::<Result<_, _>>()?)
-            };
             let (class, space) = (notify_class(r.notify_class()), convert::space(&r.space)?);
             let purpose = r.purpose.unwrap_or_default();
             let notice = teisync::Notice {
-                to,
+                to: recipients(&r.to)?,
                 class,
                 collapse_key: Some(r.collapse_key).filter(|k| !k.is_empty()),
                 payload: r.payload,
@@ -756,6 +755,77 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 })
                 .collect();
             pb::ScheduledReply { scheduled }.encode_to_vec()
+        }
+        Method::SetPushTarget => {
+            let r: pb::SetPushTargetRequest = decode(req)?;
+            let platform = match r.platform() {
+                pb::PushPlatform::Apns => teisync::PushPlatform::Apns,
+                pb::PushPlatform::ApnsSandbox => teisync::PushPlatform::ApnsSandbox,
+                pb::PushPlatform::Fcm => teisync::PushPlatform::Fcm,
+                pb::PushPlatform::Webpush => teisync::PushPlatform::WebPush,
+                pb::PushPlatform::Unspecified => return Err(invalid("name the push target's platform")),
+            };
+            let kind = match r.kind() {
+                pb::PushKind::LiveActivity => teisync::PushKind::LiveActivity,
+                pb::PushKind::Unspecified | pb::PushKind::Device => teisync::PushKind::Device,
+            };
+            let mut target = teisync::PushTarget::new(platform, r.token).kind(kind);
+            if !r.topic.is_empty() {
+                target = target.topic(r.topic);
+            }
+            client.set_push_target(&r.id, &target).await.map_err(sdk)?;
+            pb::SetPushTargetReply {}.encode_to_vec()
+        }
+        Method::RemovePushTarget => {
+            let id = decode::<pb::RemovePushTargetRequest>(req)?.id;
+            pb::RemovePushTargetReply { removed: client.remove_push_target(&id).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::PushTargets => {
+            decode::<pb::PushTargetsRequest>(req)?;
+            let targets = client
+                .push_targets()
+                .await
+                .map_err(sdk)?
+                .into_iter()
+                .map(|t| {
+                    let platform = match t.platform {
+                        teisync::PushPlatform::Apns => pb::PushPlatform::Apns,
+                        teisync::PushPlatform::ApnsSandbox => pb::PushPlatform::ApnsSandbox,
+                        teisync::PushPlatform::Fcm => pb::PushPlatform::Fcm,
+                        teisync::PushPlatform::WebPush => pb::PushPlatform::Webpush,
+                        _ => pb::PushPlatform::Unspecified,
+                    };
+                    let kind = match t.kind {
+                        teisync::PushKind::LiveActivity => pb::PushKind::LiveActivity,
+                        _ => pb::PushKind::Device,
+                    };
+                    pb::PushTargetInfo {
+                        id: t.id,
+                        platform: platform.into(),
+                        topic: t.topic.unwrap_or_default(),
+                        kind: kind.into(),
+                        updated_ms: t.updated_ms,
+                    }
+                })
+                .collect();
+            pb::PushTargetsReply { targets }.encode_to_vec()
+        }
+        Method::Notify => {
+            let r: pb::NotifyRequest = decode(req)?;
+            let (class, space) = (notify_class(r.notify_class()), convert::space(&r.space)?);
+            let purpose = r.purpose.unwrap_or_default();
+            let notice = teisync::Notice {
+                to: recipients(&r.to)?,
+                class,
+                collapse_key: Some(r.collapse_key).filter(|k| !k.is_empty()),
+                payload: r.payload,
+                label: purpose.label,
+                sign_label: purpose.sign_label,
+                context: r.context,
+                disclosed: convert::params(r.disclosed)?,
+            };
+            let sent = client.notify(space, &notice).await.map_err(sdk)?;
+            pb::NotifyReply { id: sent.id, recipients: sent.recipients }.encode_to_vec()
         }
         Method::ReadShare => {
             let r: pb::ReadShareRequest = decode(req)?;
@@ -1097,6 +1167,29 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             pb::PendingReply { changes: pending.iter().map(|c| convert::local_change(schema, c)).collect() }
                 .encode_to_vec()
         }
+        Ok(Method::NoticeBundle) => {
+            let r: pb::NoticeBundleRequest = decode(req)?;
+            let spaces = r.spaces.iter().map(|s| convert::space(s)).collect::<Result<Vec<_>, _>>()?;
+            let epochs = if r.max_epochs == 0 { 2 } else { r.max_epochs as usize };
+            let bundle = client.notice_bundle(&spaces, epochs).map_err(sdk)?.to_bytes();
+            // The reply's own copy of the keys is wiped once encoded; the host wipes what it is handed.
+            let mut reply = pb::NoticeBundleReply { bundle: bundle.to_vec() };
+            let out = reply.encode_to_vec();
+            zeroize::Zeroize::zeroize(&mut reply.bundle);
+            out
+        }
+        Ok(Method::OpenPush) => {
+            let r: pb::OpenPushRequest = decode(req)?;
+            let p = r.purpose.unwrap_or_default();
+            let purpose = convert::purpose(&p);
+            let opened = if r.bundle.is_empty() {
+                client.open_push(&r.push, &purpose, &r.context)
+            } else {
+                let bundle = teisync::NoticeBundle::from_bytes(&r.bundle).map_err(sdk)?;
+                teisync::open_push(&bundle, &r.push, &purpose, &r.context)
+            };
+            open_push_reply(opened.map_err(sdk)?).encode_to_vec()
+        }
         Ok(Method::DeriveId) => pb::DeriveIdReply { id: derive_id(client, decode(req)?)? }.encode_to_vec(),
         Ok(m @ (Method::Open | Method::Close)) => {
             return Err(invalid(format!("{m:?} goes through tsync_v1_open and tsync_v1_close")));
@@ -1129,6 +1222,37 @@ fn notify_class(class: pb::NotifyClass) -> teisync::NotifyClass {
         pb::NotifyClass::TimeSensitive => teisync::NotifyClass::TimeSensitive,
         pb::NotifyClass::Background => teisync::NotifyClass::Background,
         pb::NotifyClass::Unspecified | pb::NotifyClass::Normal => teisync::NotifyClass::Normal,
+    }
+}
+
+/// Who a notification goes to: these accounts, or every member but the sender when none are named.
+fn recipients(to: &[Vec<u8>]) -> Result<teisync::NotifyTo, Fail> {
+    if to.is_empty() {
+        return Ok(teisync::NotifyTo::Members);
+    }
+    Ok(teisync::NotifyTo::Accounts(to.iter().map(|a| convert::account(a)).collect::<Result<_, _>>()?))
+}
+
+/// An opened push for the wire.
+fn open_push_reply(n: teisync::PushNotice) -> pb::OpenPushReply {
+    let class = match n.class {
+        teisync::NotifyClass::Critical => pb::NotifyClass::Critical,
+        teisync::NotifyClass::TimeSensitive => pb::NotifyClass::TimeSensitive,
+        teisync::NotifyClass::Background => pb::NotifyClass::Background,
+        _ => pb::NotifyClass::Normal,
+    };
+    pb::OpenPushReply {
+        id: n.id,
+        notice: n.notice,
+        space: n.space.as_bytes().to_vec(),
+        from: n.from.map(|a| a.as_bytes().to_vec()).unwrap_or_default(),
+        notify_class: class.into(),
+        collapse_key: n.collapse_key.unwrap_or_default(),
+        created_ms: n.created_ms,
+        sender: n.sender.map(|s| s.0.to_vec()).unwrap_or_default(),
+        epoch: n.epoch.unwrap_or_default(),
+        payload: n.payload,
+        disclosed: n.disclosed.into_iter().map(|(k, v)| (k, v.into())).collect(),
     }
 }
 

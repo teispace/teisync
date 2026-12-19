@@ -876,3 +876,120 @@ fn the_c_abi_schedules_cancels_and_lists_notifications() {
     drop(cleo);
     drop(server);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // one story: targets, a notification, a push opened two ways
+fn the_c_abi_registers_push_targets_notifies_and_opens_a_push_without_the_database() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let extra = "[notify]\n[notify.relay]\nurl = \"http://127.0.0.1:9/push\"\nsecret = \"a-relay-secret-for-tests\"\n";
+    let server = rt.block_on(common::start_with(SCHEMA, &common::Options { extra, ..Default::default() }));
+    let addr = server.addr.clone();
+    let who = common::subject("dara");
+    let dara = Engine::open(&pb::OpenRequest {
+        schema: SCHEMA.into(),
+        path: server.dir.join("dara.db").display().to_string(),
+        token: token(&who),
+        server_url: format!("ws://{addr}/v1/sync"),
+        api_url: format!("http://{addr}"),
+        account_root: vec![0xd1; 32],
+        ..Default::default()
+    });
+    let _: pb::StartReply = dara.ok(Method::Start, &pb::StartRequest {});
+    let ride = dara
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "ride".into() },
+        )
+        .space;
+    eventually("dara holds the ride's key", || {
+        dara.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: ride.clone() }).has_key
+    });
+
+    // Push targets: set, replaced, listed without tokens, removed.
+    let apns = pb::SetPushTargetRequest {
+        id: "apns".into(),
+        platform: pb::PushPlatform::ApnsSandbox.into(),
+        token: "a1b2".into(),
+        topic: "com.example.ride".into(),
+        kind: pb::PushKind::Unspecified.into(),
+    };
+    let _: pb::SetPushTargetReply = dara.ok(Method::SetPushTarget, &apns);
+    let fcm = pb::SetPushTargetRequest {
+        id: "fcm".into(),
+        platform: pb::PushPlatform::Fcm.into(),
+        token: "dara-phone".into(),
+        ..Default::default()
+    };
+    let _: pb::SetPushTargetReply = dara.ok(Method::SetPushTarget, &fcm);
+    let _: pb::SetPushTargetReply = dara.ok(Method::SetPushTarget, &fcm);
+    let mut listed = dara.ok::<pb::PushTargetsReply>(Method::PushTargets, &pb::PushTargetsRequest {}).targets;
+    listed.sort_by(|x, y| x.id.cmp(&y.id));
+    assert_eq!(listed.len(), 2);
+    assert_eq!(
+        (listed[0].platform(), listed[0].kind(), listed[0].topic.as_str()),
+        (pb::PushPlatform::ApnsSandbox, pb::PushKind::Device, "com.example.ride")
+    );
+    assert_eq!((listed[1].id.as_str(), listed[1].platform()), ("fcm", pb::PushPlatform::Fcm));
+    let remove = pb::RemovePushTargetRequest { id: "fcm".into() };
+    assert!(dara.ok::<pb::RemovePushTargetReply>(Method::RemovePushTarget, &remove).removed);
+    assert!(!dara.ok::<pb::RemovePushTargetReply>(Method::RemovePushTarget, &remove).removed);
+    let no_platform = pb::SetPushTargetRequest { platform: pb::PushPlatform::Unspecified.into(), ..fcm.clone() };
+    let e = dara.call::<pb::SetPushTargetReply>(Method::SetPushTarget, &no_platform).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Invalid);
+
+    // Notifying a space where she is alone: sealed and accepted, nobody to push to.
+    let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
+    let notify = pb::NotifyRequest {
+        space: ride.clone(),
+        notify_class: pb::NotifyClass::Critical.into(),
+        payload: b"rider down".to_vec(),
+        purpose: purpose.clone(),
+        context: b"sos".to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(dara.ok::<pb::NotifyReply>(Method::Notify, &notify).recipients, 0);
+    let elsewhere = pb::NotifyRequest { space: SpaceId::new_v7(1).as_bytes().to_vec(), ..notify.clone() };
+    assert_eq!(dara.call::<pb::NotifyReply>(Method::Notify, &elsewhere).unwrap_err().code(), ErrorCode::NotFound);
+
+    // A push as APNs would carry it, opened by her engine and by a throwaway in-memory one with only a bundle.
+    let seal = pb::SealForSpaceRequest {
+        space: ride.clone(),
+        purpose: purpose.clone(),
+        context: b"sos".to_vec(),
+        plaintext: b"rider down".to_vec(),
+    };
+    let sealed = dara.ok::<pb::SealForSpaceReply>(Method::SealForSpace, &seal).sealed;
+    let space = SpaceId::from_bytes(ride.as_slice().try_into().unwrap());
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sealed);
+    let push = serde_json::json!({ "aps": { "alert": { "body": "New alert" }, "mutable-content": 1 }, "teisync": {
+        "id": "n1:d:apns", "notice": "n1", "space": space.to_string(), "class": "critical", "sealed": b64,
+        "created_ms": 1 } });
+    let open = pb::OpenPushRequest {
+        bundle: Vec::new(),
+        push: serde_json::to_vec(&push).unwrap(),
+        purpose: purpose.clone(),
+        context: b"sos".to_vec(),
+    };
+    let own = dara.ok::<pb::OpenPushReply>(Method::OpenPush, &open);
+    assert_eq!(
+        (own.payload.as_slice(), own.space.as_slice(), own.notify_class()),
+        (b"rider down".as_slice(), ride.as_slice(), pb::NotifyClass::Critical)
+    );
+    assert_eq!((own.sender.len(), own.id.as_str()), (32, "n1:d:apns"));
+    let bundle = dara
+        .ok::<pb::NoticeBundleReply>(
+            Method::NoticeBundle,
+            &pb::NoticeBundleRequest { spaces: vec![ride.clone()], max_epochs: 0 },
+        )
+        .bundle;
+    let extension = Engine::open(&pb::OpenRequest { schema: "version = 1".into(), ..Default::default() });
+    let opened = extension.ok::<pb::OpenPushReply>(Method::OpenPush, &pb::OpenPushRequest { bundle, ..open.clone() });
+    assert_eq!((opened.payload.as_slice(), opened.sender), (b"rider down".as_slice(), own.sender));
+    let e = extension.call::<pb::OpenPushReply>(Method::OpenPush, &open).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound, "no bundle, and a space it doesn't know: {e:?}");
+    let junk = pb::OpenPushRequest { bundle: b"TSNB".to_vec(), ..open.clone() };
+    assert_eq!(extension.call::<pb::OpenPushReply>(Method::OpenPush, &junk).unwrap_err().code(), ErrorCode::Invalid);
+    drop(extension);
+    drop(dara);
+    drop(server);
+}
