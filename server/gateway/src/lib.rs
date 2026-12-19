@@ -497,9 +497,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return conn.error(e.kind(), e.to_string()).await;
             }
         };
-        // The device's connects (its address's were counted at the upgrade), before the catch-up is read.
+        // The device's connects (its address's were counted at the upgrade), before the catch-up is read: the device
+        // its token is bound to, else the one it names (counted within its account, so naming another account's
+        // device drains nothing of theirs).
         let device = match &msg {
-            Outgoing::Hello { device, .. } => Some(*device),
+            Outgoing::Hello { device, .. } => principal.device.or(Some(*device)),
             _ => principal.device,
         };
         let who = Who::signed_in(principal.tenant, principal.account, device);

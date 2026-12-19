@@ -85,11 +85,11 @@ impl TrustedProxies {
         self.0.iter().any(|&(block, bits)| within(ip, canonical(block), bits))
     }
 
-    /// The client's address for a request from `peer` with `headers`; `None` when a trusted proxy forwarded an
-    /// address that doesn't parse.
-    pub fn client(&self, peer: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
+    /// The client's address for a request from `peer` with `headers`. A hop that doesn't parse ends the walk at
+    /// the trusted hop before it (that proxy is then the client), so garbage in the header never removes the limit.
+    pub fn client(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
         if !self.trusts(peer) {
-            return Some(peer);
+            return peer;
         }
         let hops: Vec<&str> = headers
             .get_all("x-forwarded-for")
@@ -104,9 +104,12 @@ impl TrustedProxies {
             if !self.trusts(client) {
                 break;
             }
-            client = parse_hop(hop)?;
+            match parse_hop(hop) {
+                Some(ip) => client = ip,
+                None => break,
+            }
         }
-        Some(client)
+        client
     }
 }
 
@@ -151,7 +154,7 @@ pub struct IpGate {
 /// `into_make_service_with_connect_info::<Peer>()`; without the peer it does nothing.
 pub async fn ip_gate(State(gate): State<Arc<IpGate>>, mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0.0.ip());
-    let Some(ip) = peer.and_then(|p| gate.trusted.client(p, req.headers())) else { return next.run(req).await };
+    let Some(ip) = peer.map(|p| gate.trusted.client(p, req.headers())) else { return next.run(req).await };
     req.extensions_mut().insert(ClientIp(ip));
     if let Some(op) = op_of(req.uri().path())
         && let Err(r) = gate.limiter.check(op, None, &Who::ip(Some(ip))).await
@@ -210,19 +213,20 @@ mod tests {
         let t = TrustedProxies::parse(["10.0.0.0/8"]).unwrap();
         let proxy = ip("10.0.0.1");
         // An untrusted peer: the header is the client's to forge, so it is ignored.
-        assert_eq!(t.client(ip("198.51.100.1"), &forwarded(&["203.0.113.5"])), Some(ip("198.51.100.1")));
+        assert_eq!(t.client(ip("198.51.100.1"), &forwarded(&["203.0.113.5"])), ip("198.51.100.1"));
         // Through two trusted proxies; what the client put first doesn't count.
         let h = forwarded(&["1.2.3.4, 203.0.113.5", "10.0.0.9"]);
-        assert_eq!(t.client(proxy, &h), Some(ip("203.0.113.5")));
-        assert_eq!(t.client(proxy, &forwarded(&["203.0.113.5:4433"])), Some(ip("203.0.113.5")));
-        assert_eq!(t.client(proxy, &forwarded(&["[2001:db8::5]:443"])), Some(ip("2001:db8::5")));
+        assert_eq!(t.client(proxy, &h), ip("203.0.113.5"));
+        assert_eq!(t.client(proxy, &forwarded(&["203.0.113.5:4433"])), ip("203.0.113.5"));
+        assert_eq!(t.client(proxy, &forwarded(&["[2001:db8::5]:443"])), ip("2001:db8::5"));
         // No header, or only trusted hops: the last address seen.
-        assert_eq!(t.client(proxy, &HeaderMap::new()), Some(proxy));
-        assert_eq!(t.client(proxy, &forwarded(&["10.1.1.1"])), Some(ip("10.1.1.1")));
-        // A trusted proxy forwarded garbage: no address.
-        assert_eq!(t.client(proxy, &forwarded(&["unknown"])), None);
+        assert_eq!(t.client(proxy, &HeaderMap::new()), proxy);
+        assert_eq!(t.client(proxy, &forwarded(&["10.1.1.1"])), ip("10.1.1.1"));
+        // A trusted proxy forwarded garbage: the last hop that parsed, never no address.
+        assert_eq!(t.client(proxy, &forwarded(&["unknown"])), proxy);
+        assert_eq!(t.client(proxy, &forwarded(&["203.0.113.5, unknown", "10.0.0.9"])), ip("10.0.0.9"));
         // With nothing trusted, always the peer.
-        assert_eq!(TrustedProxies::default().client(proxy, &forwarded(&["203.0.113.5"])), Some(proxy));
+        assert_eq!(TrustedProxies::default().client(proxy, &forwarded(&["203.0.113.5"])), proxy);
     }
 
     #[test]

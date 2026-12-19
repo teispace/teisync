@@ -456,7 +456,8 @@ impl std::fmt::Debug for ConnBuckets {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Key {
     Ip(IpAddr),
-    Device(TenantId, DeviceId),
+    /// A device of an account: a device id a client merely claims (in `Hello`) can't drain another account's.
+    Device(TenantId, AccountId, DeviceId),
     Account(TenantId, AccountId),
     Tenant(TenantId),
 }
@@ -466,7 +467,7 @@ impl Key {
     fn of(scope: Scope, who: &Who) -> Option<Self> {
         match scope {
             Scope::Ip => who.ip.map(|ip| Self::Ip(per_host(ip))),
-            Scope::Device => Some(Self::Device(who.tenant?, who.device?)),
+            Scope::Device => Some(Self::Device(who.tenant?, who.account?, who.device?)),
             Scope::Account => Some(Self::Account(who.tenant?, who.account?)),
             Scope::Tenant => who.tenant.map(Self::Tenant),
             Scope::Connection => None,
@@ -477,7 +478,7 @@ impl Key {
     fn id(&self) -> String {
         match self {
             Self::Ip(ip) => ip.to_string(),
-            Self::Device(t, d) => format!("{t}:{d}"),
+            Self::Device(t, a, d) => format!("{t}:{a}:{d}"),
             Self::Account(t, a) => format!("{t}:{a}"),
             Self::Tenant(t) => t.to_string(),
         }
@@ -778,6 +779,10 @@ mod tests {
         now(l.check(Op::Push, None, &from(d1, ip("192.0.2.1")))).unwrap();
         assert_eq!(now(l.check(Op::Push, None, &from(d1, ip("192.0.2.2")))).unwrap_err().scope, "device");
         assert_eq!(now(l.check(Op::Push, None, &from(d2, ip("192.0.2.1")))).unwrap_err().scope, "ip");
+        // A device counts within its account: another account naming the same device id drains nothing of it.
+        let impostor = Who::signed_in(t, AccountId::new_random(), Some(d1));
+        now(l.check(Op::Push, None, &impostor)).unwrap();
+        assert!(now(l.check(Op::Push, None, &impostor)).is_err());
         // An IPv6 host counts per /64; an IPv4-mapped address as the IPv4 one.
         now(l.check(Op::Push, None, &from(DeviceId::new_random(), ip("2001:db8:1:2::1")))).unwrap();
         let same_64 = now(l.check(Op::Push, None, &from(DeviceId::new_random(), ip("2001:db8:1:2:ffff::9"))));
@@ -861,7 +866,7 @@ mod tests {
             assert_eq!(
                 asked,
                 vec![vec![
-                    format!("teisync:rl:push:device:{t}:{d}"),
+                    format!("teisync:rl:push:device:{t}:{a}:{d}"),
                     format!("teisync:rl:push:account:{t}:{a}"),
                     format!("teisync:rl:push:tenant:{t}"),
                 ]]

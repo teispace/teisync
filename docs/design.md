@@ -1570,7 +1570,9 @@ Change capture from an app's existing database (Postgres logical replication, My
   tenant) and refused at the first dry bucket, so a client refused at its own scope never drains a bucket others
   share (a request refused at a wider scope has spent its narrower tokens). `[[limits.tenant]]` gives a tenant its
   own rates (every scope but the address). The address is the TCP peer's, or behind `trusted_proxies` the first
-  untrusted hop of `X-Forwarded-For` from the right; IPv6 counts per /64; the address scope is off by default, as
+  untrusted hop of `X-Forwarded-For` from the right (a hop that doesn't parse stops the walk at the trusted hop
+  before it); IPv6 counts per /64; a device counts within its account (so naming another's device id in `Hello`
+  drains nothing of theirs); the address scope is off by default, as
   behind an untrusted proxy every request has one address. **Cluster-wide:** with a Valkey bus (and `cluster`, on by
   default), a request the node lets through is judged again against shared buckets of the same scopes but the
   connection, all or none, by one Lua GCRA script (Valkey's `TIME` is the clock; a key lapses once its bucket is
