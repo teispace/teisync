@@ -28,7 +28,7 @@ use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{ErrorKind, SpaceId};
-use teisync_server_core::{CoreError, Limited, NewInvite};
+use teisync_server_core::{CoreError, Limited, NewInvite, Who};
 use teisync_storage::{StoreError, SyncStore};
 
 use crate::Gateway;
@@ -154,7 +154,9 @@ async fn claim<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = gw.server.limiter().check(Limited::Invite, None, p.tenant, Some(p.account)) {
+    if let Err(r) =
+        gw.server.limiter().check(Limited::Invite, None, &Who::signed_in(p.tenant, p.account, p.device)).await
+    {
         return limited(&r);
     }
     let Some(id) = unhex::<16>(&id) else { return fail(StatusCode::BAD_REQUEST, "bad invitation id") };

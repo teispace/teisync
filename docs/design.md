@@ -1562,8 +1562,23 @@ Change capture from an app's existing database (Postgres logical replication, My
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
-  token buckets per connection, account and tenant for pushes, pulls, subscriptions, authenticated HTTP routes
-  and invite-code claims (`[limits.invite]`, one a second per account by default), held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
+  GCRA buckets (`governor`, timed by the server's clock) per client address, connection, device, account and
+  tenant for pushes, pulls, subscriptions, connects (the WebSocket upgrade per address, `Hello` per device, account
+  and tenant), API routes (per address for every route, signed in or not; the other scopes once signed in), the
+  admin API (per address), invite-code claims (`[limits.invite]`, one a second per account by default),
+  notifications and share-link reads. A request is judged narrowest first (connection, device, account, address,
+  tenant) and refused at the first dry bucket, so a client refused at its own scope never drains a bucket others
+  share (a request refused at a wider scope has spent its narrower tokens). `[[limits.tenant]]` gives a tenant its
+  own rates (every scope but the address). The address is the TCP peer's, or behind `trusted_proxies` the first
+  untrusted hop of `X-Forwarded-For` from the right; IPv6 counts per /64; the address scope is off by default, as
+  behind an untrusted proxy every request has one address. **Cluster-wide:** with a Valkey bus (and `cluster`, on by
+  default), a request the node lets through is judged again against shared buckets of the same scopes but the
+  connection, all or none, by one Lua GCRA script (Valkey's `TIME` is the clock; a key lapses once its bucket is
+  full again). The node's buckets have the same rates, so they only spare Valkey a call it would refuse. When
+  Valkey fails or takes longer than `cluster_timeout_ms` (50 ms), the node's judgement stands and Valkey is left
+  alone for 5 s: limits then hold per node, logged once per pause and counted per request in
+  `teisync_rate_limit_fallback_total` (never silently open, never an outage of the API). Refusals are counted in
+  `teisync_limited_total{op, scope}` and `teisync_rate_limited_total{scope, route}`. Also: the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
   sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
   **Space limits** are a space's plan, set by the app's backend through `PUT /v1/admin/spaces/{space}/limits`
   (`{"tenant", "bytes", "records": {"<collection>": n}}`, replaced whole; `GET` reads them with the bytes stored).
@@ -1590,9 +1605,11 @@ Change capture from an app's existing database (Postgres logical replication, My
   deadlock and no global lock. A push takes that lock when it judges only if the account has limits, so two spaces
   of one account can't both pass a cap. `POST /v1/admin/accounts/{account}/usage/rebuild` counts the totals again
   from the spaces. Refusals are counted in `teisync_plan_limited_total{scope, limit}`.
-  A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
-  refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
-  device's other changes go on. Cluster-wide limits (a Valkey script) are later.
+  A refused sync request (or `Hello`) gets `Error { kind: quota, retry_after_ms }` and the device closes and waits at
+  least that long; a refused HTTP request gets `429` with `Retry-After` and `retry_after_ms` in its body, which the
+  SDK keeps (`Error::retry_after`) and the bindings pass on (client.v1 `Error.retry_after_ms`, field 3). A refused
+  WebSocket upgrade is a `429` the engine treats as a failed connect (its backoff). Too large a change is rejected
+  for good (`too_large`) and the device's other changes go on.
 
 ### 8.4 Bounds and back-pressure
 
@@ -1619,6 +1636,8 @@ buffers.
 | Files one garbage-collection round looks at | 100, leased for 10 minutes | The next round takes the rest at once; a node that stops leaves its lease to lapse and another retries | fixed |
 | Objects per file request | 1000 | `400` | fixed |
 | Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
+| Rate buckets (address, device, account, tenant) | one per active key, operation and scope | Forgotten once full again (swept every 10 s), so memory follows active clients; in Valkey each key lapses once full | `[limits]` |
+| A cluster-wide rate check | 50 ms | The node's own buckets judge the request; Valkey is left alone for 5 s (`teisync_rate_limit_fallback_total`) | `[limits] cluster_timeout_ms` |
 
 On the device (the engine and the Rust SDK; the bindings sit on top of them):
 
@@ -2360,7 +2379,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - a sync inspector that never shows private values;
     - a deletion ledger outside the main database, re-applied after a restore;
     - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
-    - `governor` rate limits plus a Valkey script for cluster-wide limits.
+    - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.
   - **Later P2P:** iroh, with `device_seq` and `prev_hash` kept mandatory.
 - **Moving an existing app onto teisync (B3):** table by table, behind flags.
@@ -2475,3 +2494,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-19 | §14.2 B6: a Web Push sender (`[notify.webpush]`: a VAPID subject and P-256 key; `webpush` targets go to it instead of the relay): the message is the JSON the other senders give the app (`teisync`, `disclosed`), encrypted for the subscription in one `aes128gcm` record (RFC 8291: fresh P-256 ECDH key and salt per message, HKDF-SHA-256, AES-128-GCM; at most 3,993 bytes) with a VAPID token per push service origin (RFC 8292, ES256, 12 h, reused for an hour); `Urgency` from the class, `Topic` from the collapse key (hashed past 32 base64url characters), `TTL` a day; 403 (another VAPID key), 404 and 410 forget the target, as does a malformed subscription; endpoints that are plain `http`, `localhost`, or non-public addresses (as written, IPv6 forms that carry an IPv4 one, and every address a host name resolves to) are refused unless `allow_private_endpoints`; the gateway checks a subscription's `p256dh` is a P-256 point and `auth` 16 bytes; collapse keys are printable ASCII, so the largest notification fits one record; crypto on aws-lc-rs, not `web-push-native` | Browsers and UnifiedPush without the app's backend in the path, with no second crypto provider (#180) |
 | 2026-12-19 | §8.5, §14.2 B6: `notify.sent` and `notify.failed` events: once every push of a notification to a recipient on a platform is final, one event says whether one went through (`reason` otherwise: `gone`, `refused`, `gave_up`, `no_sender`; a recipient with no push target gets `notify.failed` with `no_targets` and no platform); fields `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, the sender as `account` with `source` `device`, `admin` or `server` (a scheduled one firing); never the payload, disclosed fields, tokens or targets; background wake-ups emit none. The queued notice keeps what it reported (`reach`, `scheduled`; additive JSON), and `notify_finish` / `notify_retry` take the events and write them in the same transaction, only when the job was there, carrying the space's head; a feed that blocks when full holds the job (every 5 s) until it drains, and a lease that only waited doesn't count as an attempt (`held`); a recipient reported as having no target hears nothing more of that notification | The app's backend escalates a push that didn't arrive (#180, part 4) |
 | 2026-12-19 | §14.2 B4: a share link's live part: a link names an ephemeral channel of its space (`ShareOptions::live`, `CreateShareRequest.live_channel` field 8); sending devices attach copies sealed under `HKDF(secret, "teisync/v1/link/live")` (AES-256-GCM, binding link id, channel, device and seq) in `Ephemeral.links` (field 10, `LinkCopy`) or HTTP `links`, relayed on the link's bus topic; the status says only whether a link has a live part; holders follow with `POST /v1/shares/{tenant}/{id}/live` and proof of an open (`SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`, kept in new columns `live_channel`, `live_proof`) as server-sent events; a revoke ends streams at once, a check every 5 s and the expiry otherwise; followers count as watchers; `Client::add_live_share(space, channel, url)`, `live_shares`, `drop_live_share`, `follow_share`; C ABI 300 to 302; the reader page follows | Teiride's responder and spectator links show the rider's live location without an account, and the server holds only ciphertext (#173) |
+| 2026-12-19 | §8.3, §8.4: rate limits on `governor` (GCRA over the server clock) with address and device scopes, connects (`[limits.connect]`: the upgrade per address, `Hello` per device, account and tenant) and the admin API (`[limits.admin]`, per address); narrowest scope first; `[[limits.tenant]]` rates; `trusted_proxies` for `X-Forwarded-For`; cluster-wide buckets in one Valkey Lua script when the bus is Valkey (`cluster`, `cluster_timeout_ms`), falling back to per-node buckets with a 5 s pause, a warning and `teisync_rate_limit_fallback_total`; `teisync_rate_limited_total{scope, route}`; client.v1 `Error.retry_after_ms` (field 3), `Error::retry_after` in the SDK, `retryAfterMs` in Swift and Kotlin | Abuse protection per address, device and account across a cluster (#192) |

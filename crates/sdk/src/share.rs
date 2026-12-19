@@ -190,6 +190,7 @@ pub(crate) async fn create(
             status: 502,
             message: "the server doesn't name a share link's tenant; update it".into(),
             kind: Some(crate::ErrorKind::Unsupported),
+            retry_after_ms: None,
         });
     };
     let link = format!("{url}/s/{tenant}/{}#{}", hex(&id), URL_SAFE_NO_PAD.encode(secret.expose()));

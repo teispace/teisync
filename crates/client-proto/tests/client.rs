@@ -140,3 +140,14 @@ fn roles_are_the_membership_logs() {
     assert_eq!(pb::Role::Writer as i32, 2);
     assert_eq!(pb::Role::Reader as i32, 3);
 }
+
+#[test]
+fn an_error_carries_the_servers_wait() {
+    let plain = pb::Error::new(ErrorKind::Quota, "slow down");
+    assert_eq!(plain.retry_after_ms, 0);
+    let e = plain.with_retry_after_ms(1500);
+    let back = pb::Error::decode(e.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(back.retry_after_ms, 1500);
+    assert_eq!(back.code(), ErrorCode::Quota);
+    assert_eq!(back.message, "slow down");
+}

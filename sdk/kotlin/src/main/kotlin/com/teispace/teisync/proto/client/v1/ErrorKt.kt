@@ -89,6 +89,31 @@ public object ErrorKt {
     public fun clearMessage() {
       _builder.clearMessage()
     }
+
+    /**
+     * ```
+     * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+     * ```
+     *
+     * `uint64 retry_after_ms = 3;`
+     */
+    public var retryAfterMs: kotlin.Long
+      @kotlin.jvm.JvmName("getRetryAfterMs")
+        get() = _builder.retryAfterMs
+      @kotlin.jvm.JvmName("setRetryAfterMs")
+        set(value) {
+        _builder.retryAfterMs = value
+      }
+    /**
+     * ```
+     * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+     * ```
+     *
+     * `uint64 retry_after_ms = 3;`
+     */
+    public fun clearRetryAfterMs() {
+      _builder.clearRetryAfterMs()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.Error.copy(block: `com.teispace.teisync.proto.client.v1`.ErrorKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.Error =

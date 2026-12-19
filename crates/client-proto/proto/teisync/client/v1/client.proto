@@ -333,6 +333,8 @@ message Error {
   ErrorCode code = 1;
   // For logs and developers; not for people.
   string message = 2;
+  // How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+  uint64 retry_after_ms = 3;
 }
 
 // Opens a database and the engine around it.

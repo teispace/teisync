@@ -11,6 +11,7 @@ mod admin_limits;
 mod admin_records;
 mod admin_shares;
 mod admin_subjects;
+mod cluster_limits;
 mod config;
 mod events;
 mod export;
@@ -36,12 +37,12 @@ use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
-    Files, Gateway, IdleListener, SessionApi, TlsListener, contacts_router, devices_router, ephemeral_router,
-    files_router, keys_router, links_router, members_router, observe, ops_router, push_router, records_router,
-    request_timeout, sessions_router, shares_router,
+    Files, Gateway, IdleListener, IpGate, Peer, SessionApi, TlsListener, contacts_router, devices_router,
+    ephemeral_router, files_router, ip_gate, keys_router, links_router, members_router, observe, ops_router,
+    push_router, records_router, request_timeout, sessions_router, shares_router,
 };
 use teisync_schema::Schema;
-use teisync_server_core::{DEFAULT_KEY_AGE, FieldKeys, Server};
+use teisync_server_core::{DEFAULT_KEY_AGE, FieldKeys, Server, SharedLimits};
 use teisync_storage::SyncStore;
 use teisync_storage_mysql::MyStore;
 use teisync_storage_postgres::PgStore;
@@ -182,13 +183,13 @@ async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
     let url = config.storage.url.clone();
     if let Some(file) = url.strip_prefix("sqlite:") {
         let store = SqliteStore::open(file).await?;
-        with_bus(config, schema, MeteredStore::new(store), mode).await
+        Box::pin(with_bus(config, schema, MeteredStore::new(store), mode)).await
     } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let store = PgStore::connect(&url, config.storage.max_connections)?;
-        with_bus(config, schema, MeteredStore::new(store), mode).await
+        Box::pin(with_bus(config, schema, MeteredStore::new(store), mode)).await
     } else if url.starts_with("mysql://") {
         let store = MyStore::connect(&url, config.storage.max_connections)?;
-        with_bus(config, schema, MeteredStore::new(store), mode).await
+        Box::pin(with_bus(config, schema, MeteredStore::new(store), mode)).await
     } else {
         Err("storage.url must start with postgres://, mysql:// or sqlite:".into())
     }
@@ -204,10 +205,15 @@ async fn with_bus<S: SyncStore>(
     if let Some(url) = config.bus.url.clone() {
         let options = ValkeyOptions { capacity: config.bus.capacity, ..ValkeyOptions::default() };
         let bus = ValkeyBus::connect_with(&url, options).await?;
-        run(config, schema, store, bus, mode).await
+        // Rate limits across the cluster, through the same Valkey (unless `[limits] cluster = false`).
+        let shared = config
+            .limits
+            .cluster_timeout()?
+            .map(|timeout| Arc::new(cluster_limits::ClusterLimits::new(bus.clone(), timeout)) as Arc<dyn SharedLimits>);
+        run(config, schema, store, bus, mode, shared).await
     } else {
         let bus = MemoryBus::with_capacity(config.bus.capacity);
-        run(config, schema, store, bus, mode).await
+        run(config, schema, store, bus, mode, None).await
     }
 }
 
@@ -217,9 +223,10 @@ async fn run<S: SyncStore, B: Bus>(
     store: S,
     bus: B,
     mode: Mode,
+    shared: Option<Arc<dyn SharedLimits>>,
 ) -> Result<(), BoxError> {
     match mode {
-        Mode::Serve => serve(config, schema, store, bus).await,
+        Mode::Serve => serve(config, schema, store, bus, shared).await,
         Mode::RepairMembers { dry_run } => repair_members(config, schema, store, bus, dry_run).await,
         Mode::DestroyFieldKeys => destroy_field_keys(&config, schema, store).await,
     }
@@ -310,6 +317,7 @@ async fn serve<S: SyncStore, B: Bus>(
     schema: Option<Arc<Schema>>,
     store: S,
     bus: B,
+    shared: Option<Arc<dyn SharedLimits>>,
 ) -> Result<(), BoxError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut tenants = config.tenants.iter().map(config::Tenant::auth).collect::<Result<Vec<_>, _>>()?;
@@ -400,6 +408,7 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     // JSON bodies are read whole, so they are bounded; file bytes stream through their own routes below.
     let mut app = app
+        .layer(axum::middleware::from_fn_with_state(rate_limits(&gw.server, &config.limits, shared)?, ip_gate))
         .layer(axum::extract::DefaultBodyLimit::max(body_bytes))
         .layer(axum::middleware::from_fn_with_state(timeouts.request, request_timeout));
     if let Some(objects) = objects {
@@ -414,6 +423,24 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     info!(addr = %listener.local_addr()?, "teisync-server listening");
     serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// Rate limits across the cluster through `shared` (Valkey), when given, and the gate that judges each API request
+/// per client address before its handler runs (file bytes are exempt: signed URLs).
+fn rate_limits<S: SyncStore>(
+    server: &Server<S>,
+    limits: &config::Limits,
+    shared: Option<Arc<dyn SharedLimits>>,
+) -> Result<Arc<IpGate>, BoxError> {
+    if let Some(shared) = shared {
+        server.limiter().share(shared);
+        info!("rate limits held across the cluster (Valkey)");
+    }
+    let trusted = limits.trusted_proxies()?;
+    if !trusted.is_empty() {
+        info!("the client address comes from X-Forwarded-For behind the trusted proxies");
+    }
+    Ok(Arc::new(IpGate { limiter: server.limiter().clone(), trusted }))
 }
 
 /// `/metrics` and the probes on their own address, away from the public API.
@@ -477,10 +504,11 @@ async fn serve_until_stopped<S: SyncStore, A: teisync_auth::Authenticator, B: Bu
 where
     L: Listener,
     L::Addr: std::fmt::Debug,
+    for<'a> Peer: axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
 {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut http = tokio::spawn(async move {
-        axum::serve(listener, app)
+        axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
             .with_graceful_shutdown(async {
                 let _ = stop_rx.await;
             })

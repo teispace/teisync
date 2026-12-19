@@ -22,6 +22,7 @@ type L2 = [(&'static str, &'static str); 2];
 type L3 = [(&'static str, &'static str); 3];
 type Http = [(&'static str, Cow<'static, str>); 3];
 type Route = [(&'static str, Cow<'static, str>); 1];
+type ScopeRoute = [(&'static str, Cow<'static, str>); 2];
 /// An event feed's name: the operator names feeds, a handful per deployment.
 type FeedL = [(&'static str, Cow<'static, str>); 1];
 type Timings<L> = Family<L, Histogram, fn() -> Histogram>;
@@ -57,6 +58,8 @@ pub struct Metrics {
     storage_table_bytes: Family<L1, Gauge>,
     errors: Family<L1, Counter>,
     limited: Family<L2, Counter>,
+    rate_limited: Family<ScopeRoute, Counter>,
+    rate_limit_fallback: Counter,
     plan_limited: Family<L2, Counter>,
     http_requests: Family<Http, Counter>,
     http_seconds: Timings<Route>,
@@ -134,6 +137,8 @@ impl Metrics {
             storage_table_bytes: Family::default(),
             errors: Family::default(),
             limited: Family::default(),
+            rate_limited: Family::default(),
+            rate_limit_fallback: Counter::default(),
             plan_limited: Family::default(),
             http_requests: Family::default(),
             http_seconds: Family::new_with_constructor(latency),
@@ -201,6 +206,16 @@ impl Metrics {
         );
         r.register("errors", "Errors and refusals sent to clients, by kind", m.errors.clone());
         r.register("limited", "Requests refused by a rate limit, by operation and scope", m.limited.clone());
+        r.register(
+            "rate_limited",
+            "Requests refused by a rate limit, by scope and route (an HTTP route template or sync:<operation>)",
+            m.rate_limited.clone(),
+        );
+        r.register(
+            "rate_limit_fallback",
+            "Requests judged by this node's buckets alone because the cluster's (Valkey) didn't answer in time",
+            m.rate_limit_fallback.clone(),
+        );
         r.register(
             "plan_limited",
             "Changes and spaces held back by a limit the app's backend set, by scope and limit",
@@ -426,10 +441,21 @@ impl Metrics {
         self.errors.get_or_create(&[("kind", kind.code())]).inc();
     }
 
-    /// A rate limit refused an `op` request (`push`, `pull`, `subscribe`, `http`) in `scope` (`connection`,
-    /// `account`, `tenant`).
+    /// A rate limit refused an `op` request (`push`, `pull`, `subscribe`, `http`, `connect`, `admin`…) in `scope`
+    /// (`ip`, `connection`, `device`, `account`, `tenant`).
     pub fn limited(&self, op: &'static str, scope: &'static str) {
         self.limited.get_or_create(&[("op", op), ("scope", scope)]).inc();
+    }
+
+    /// A rate limit refused a request in `scope` on `route`: an HTTP route template (`/v1/devices/{device}`), never
+    /// a path, or `sync:<operation>` for the sync protocol.
+    pub fn rate_limited(&self, scope: &'static str, route: Cow<'static, str>) {
+        self.rate_limited.get_or_create(&[("scope", Cow::Borrowed(scope)), ("route", route)]).inc();
+    }
+
+    /// The cluster's rate limits (Valkey) didn't answer in time: a request was judged by this node's alone.
+    pub fn rate_limit_fallback(&self) {
+        self.rate_limit_fallback.inc();
     }
 
     /// A limit the app's backend set held a change or a new space back: `scope` is `space` or `account`, `limit`

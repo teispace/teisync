@@ -48,4 +48,14 @@ public interface ErrorOrBuilder extends
    */
   com.google.protobuf.ByteString
       getMessageBytes();
+
+  /**
+   * <pre>
+   * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+   * </pre>
+   *
+   * <code>uint64 retry_after_ms = 3;</code>
+   * @return The retryAfterMs.
+   */
+  long getRetryAfterMs();
 }

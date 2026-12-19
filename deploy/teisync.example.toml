@@ -57,8 +57,16 @@ listen = "0.0.0.0:9464"
 # sample_ratio = 0.1                        # share of traces kept; a trace started upstream keeps its caller's choice
 
 [limits]
-# Every value has a safe default; set only what you change. Rates are token buckets held per node:
-# { per_sec, burst }, per_sec = 0 turns one off. Refusals tell the device how long to wait.
+# Every value has a safe default; set only what you change. Rates are GCRA buckets: { per_sec, burst }, per_sec = 0
+# turns one off. A request takes one from each of its scopes, narrowest first (connection, device, account, ip,
+# tenant), and is refused at the first that is dry: 429 with Retry-After over HTTP, quota with retry_after_ms over
+# sync, and the device waits that long. With a Valkey bus the rates hold across the cluster (one script call per
+# request); if Valkey doesn't answer within cluster_timeout_ms, each node holds them alone for a few seconds
+# (teisync_rate_limit_fallback_total counts those requests).
+# cluster = true                    # false: rates per node even with a Valkey bus
+# cluster_timeout_ms = 50           # 1 to 5000
+# trusted_proxies = ["10.0.0.0/8"]  # proxies whose X-Forwarded-For names the client (addresses or CIDR blocks);
+#                                   # set it before turning on an ip scope behind a load balancer
 # max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
 # max_change_bytes = 1048576        # larger changes are refused for good (too_large)
 # max_spaces_per_account = 10000    # spaces an account may be in when it creates one
@@ -69,16 +77,34 @@ listen = "0.0.0.0:9464"
 # max_account_file_bytes = 5368709120    # file bytes an account commits, unless the backend set its own
 #                                        # (PUT /v1/admin/accounts/{account}/quota)
 # max_body_bytes = 4194304         # largest JSON request body (413 above); file bytes have their own limit
-# [limits.push]
+# [limits.push]       # scopes: ip, connection, device, account, tenant (ip is off by default everywhere)
+# ip = { per_sec = 0, burst = 0 }
 # connection = { per_sec = 20, burst = 100 }
+# device = { per_sec = 20, burst = 100 }
 # account = { per_sec = 50, burst = 200 }
 # tenant = { per_sec = 2000, burst = 5000 }
-# [limits.pull]       # pulls and key pulls: 50/200, 100/400, 5000/10000
-# [limits.subscribe]  # 10/50, 20/100, 1000/2000
-# [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
+# [limits.pull]       # pulls and key pulls: connection and device 50/200, account 100/400, tenant 5000/10000
+# [limits.subscribe]  # connection and device 10/50, account 20/100, tenant 1000/2000
+# [limits.http]       # API requests: ip (every route, signed in or not), device, account 20/100, tenant 1000/2000
 # [limits.invite]     # invite-code claims, on top of http, per account and tenant: 1/10, 50/200
 # [limits.notify]     # notify requests, per account and tenant: 1/20, 500/2000
 # [limits.share]      # public share-link reads (no account), per link (the account scope) and tenant: 2/20, 200/1000
+# [limits.connect]    # sync connections: ip at the upgrade; device 2/20, account 10/100 and tenant at Hello
+# [limits.admin]      # admin API requests, per ip only (off)
+#
+# A tenant's own rates, in place of the ones above (any operation and scope but ip):
+# [[limits.tenant]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# [limits.tenant.push]
+# account = { per_sec = 100, burst = 400 }
+# [limits.tenant.pull]
+# [limits.tenant.subscribe]
+# [limits.tenant.http]
+# [limits.tenant.invite]
+# [limits.tenant.notify]
+# [limits.tenant.share]
+# [limits.tenant.connect]
+# [limits.tenant.admin]
 
 [timeouts]
 # hello_secs = 10              # from the WebSocket upgrade to Hello

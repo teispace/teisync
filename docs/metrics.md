@@ -41,7 +41,9 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `request_seconds` | histogram | `op` | Sync request latency (0.5 ms to 16 s) |
 | `push_changes_total` | counter | `outcome` | Pushed changes |
 | `errors_total` | counter | `kind` | Errors and refusals sent to clients, by error kind |
-| `limited_total` | counter | `op`, `scope` | Requests refused by a rate limit |
+| `limited_total` | counter | `op`, `scope` | Requests refused by a rate limit (`op`: `push`, `pull`, `subscribe`, `http`, `invite`, `notify`, `share`, `connect`, `admin`; `scope`: `ip`, `connection`, `device`, `account`, `tenant`) |
+| `rate_limited_total` | counter | `scope`, `route` | The same refusals by route: an HTTP route template (`/v1/devices`) or `sync:push`, `sync:pull`, `sync:subscribe`, `sync:connect`; never an id |
+| `rate_limit_fallback_total` | counter | | Requests judged by the node's own buckets because the cluster's (Valkey) didn't answer within `limits.cluster_timeout_ms`; limits then hold per node (§8.3) |
 | `plan_limited_total` | counter | `scope` (`space`, `account`), `limit` (`bytes`, `records`, `spaces`) | Changes and new spaces held back by a limit the app's backend set (§8.3): bytes wait on the device, records and spaces are refused for good |
 | `snapshot_pages_total` | counter | | Bootstrap snapshot pages sent to devices behind the floor |
 | `snapshot_records_total` | counter | | Records and kv entries in those pages |

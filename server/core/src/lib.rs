@@ -70,7 +70,10 @@ pub use keys::{
     IdentityReset, KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_IDENTITY_CHANGE_BYTES,
     MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS, SpaceErased,
 };
-pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
+pub use limits::{
+    ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates, SharedBucket, SharedFuture, SharedLimits,
+    SharedVerdict, Who,
+};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use membership::{Asked, EXPIRED};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};

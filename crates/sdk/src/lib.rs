@@ -229,6 +229,9 @@ pub enum Error {
         message: String,
         /// The kind the server named (a `403` may be `quota`, say), when it named one.
         kind: Option<ErrorKind>,
+        /// How long the server asked to wait before trying again, in milliseconds, when it said (a rate limit's
+        /// `429` does: its body's `retry_after_ms`, else its `Retry-After` header).
+        retry_after_ms: Option<u64>,
     },
     /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
     #[error("{0}")]
@@ -256,6 +259,15 @@ impl Error {
                 429 | 500.. => ErrorKind::Retry,
                 _ => ErrorKind::Invalid,
             },
+        }
+    }
+
+    /// How long the server asked to wait before trying again, when it said: a rate-limited request's refusal names
+    /// it. `None` for every other error, and for a refusal that named no wait.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Server { retry_after_ms: Some(ms), .. } => Some(std::time::Duration::from_millis(*ms)),
+            _ => None,
         }
     }
 }
