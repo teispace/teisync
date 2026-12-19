@@ -55,6 +55,18 @@ jobs:
         run: target/release/budgets measure "$RESULTS"
       - name: Live
         run: TEISYNC_BUDGETS_OUT="$RESULTS" cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - name: DIAG live on disk 1
+        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - name: DIAG live on disk 2
+        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - name: DIAG live on disk 3
+        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - name: DIAG live on disk 4
+        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - name: DIAG live on tmpfs 1
+        run: TMPDIR=/dev/shm cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - name: DIAG live on tmpfs 2
+        run: TMPDIR=/dev/shm cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
