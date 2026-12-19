@@ -2,6 +2,32 @@
 
 use crate::CryptoError;
 
+/// What every code type shares, for a tuple struct over `[u8; $len]`: its bytes are zeroised on drop and never
+/// printed (`Debug` shows only the type's name), and `generate` makes a new random code.
+macro_rules! secret_code {
+    ($name:ident, $len:literal) => {
+        impl Drop for $name {
+            fn drop(&mut self) {
+                zeroize::Zeroize::zeroize(&mut self.0);
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(…)"))
+            }
+        }
+
+        impl $name {
+            /// A new random code.
+            pub fn generate() -> Result<Self, $crate::CryptoError> {
+                $crate::prim::random::<$len>().map(Self)
+            }
+        }
+    };
+}
+pub(crate) use secret_code;
+
 /// Crockford base32: no I, L, O or U.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
