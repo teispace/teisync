@@ -113,6 +113,9 @@ async fn live_latency_p95() {
         for i in 0..TRIPS {
             times.push(trip(a, b, space, (r + 1) * 1000 + i).await);
         }
+        let slow: Vec<String> =
+            times.iter().enumerate().filter(|(_, t)| **t > 3.0).map(|(i, t)| format!("{i}:{t:.1}")).collect();
+        println!("DIAG round {r} slow trips (>3 ms): {}", slow.join(" "));
         rounds.push(quantile(&times, 0.95));
         println!("live round {r}: p50 {:.2} ms, p95 {:.2} ms", quantile(&times, 0.5), quantile(&times, 0.95));
     }
