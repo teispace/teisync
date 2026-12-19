@@ -11,6 +11,7 @@
 //! AES-128-GCM, and ES256 for the VAPID token.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use teisync_server_core::NotifyClass;
 
-use super::{Outcome, Push, Pusher, by_status, client, retry_after, transport};
+use super::{Outcome, Push, Pusher, by_status, retry_after, transport};
 use crate::BoxError;
 use crate::config::WebPushConfig;
 
@@ -65,7 +66,7 @@ impl WebPush {
             subject: c.subject.clone(),
             key,
             public,
-            client: client(timeout, false)?,
+            client: web_client(timeout, c.allow_private_endpoints)?,
             tokens: Mutex::new(HashMap::new()),
             allow_private: c.allow_private_endpoints,
         })
@@ -94,6 +95,16 @@ impl WebPush {
     }
 }
 
+/// The HTTP client for push services: no redirects, and only public addresses unless `allow_private`.
+fn web_client(timeout: Duration, allow_private: bool) -> Result<reqwest::Client, BoxError> {
+    let b = reqwest::Client::builder()
+        .user_agent(teisync_auth::USER_AGENT)
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(5)))
+        .redirect(reqwest::redirect::Policy::none());
+    Ok(if allow_private { b } else { b.dns_resolver(PublicOnly) }.build()?)
+}
+
 /// The DER inside a PEM block.
 fn pem_der(pem: &str) -> Option<Vec<u8>> {
     let body: String = pem.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("-----")).collect();
@@ -112,42 +123,79 @@ pub(crate) fn vapid_token(key: &EcdsaKeyPair, aud: &str, sub: &str, exp: u64) ->
     Ok(format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref())))
 }
 
+/// Whether an address is on the public internet: not this machine, a private or shared network, a reserved or
+/// multicast range, nor an IPv6 form that carries such an IPv4 address (mapped, compatible, NAT64, 6to4).
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            match s[0] {
+                0 if s[1..5] == [0; 4] && (s[5] == 0 || s[5] == 0xffff) => public_v4(embedded(s[6], s[7])),
+                0x64 if s[1] == 0xff9b && s[2..6] == [0; 4] => public_v4(embedded(s[6], s[7])),
+                0x64 if s[1] == 0xff9b && s[2] == 1 => false,
+                0x2002 => public_v4(embedded(s[1], s[2])),
+                0x2001 if s[1] == 0 || s[1] == 0xdb8 => false,
+                first => (first & 0xfe00) != 0xfc00 && (first & 0xffc0) != 0xfe80 && (first & 0xffc0) != 0xfec0,
+            }
+        }
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 192 && b == 0 && c == 0))
+}
+
 /// Whether the worker may post to `url`: `https` to a public host, unless `allow_private` (tests, closed networks).
-/// A device picks the endpoint, so this keeps the worker off the server's own machine and network; a host name is
-/// judged by its name only (it isn't resolved here).
+/// A device picks the endpoint, so this keeps the worker off the server's own machine and network. An address is
+/// checked here; a host name here by its name and again by every address it resolves to ([`PublicOnly`]).
 pub(crate) fn may_post(url: &reqwest::Url, allow_private: bool) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
     if allow_private {
         return matches!(url.scheme(), "https" | "http");
     }
-    let v4_private = |ip: Ipv4Addr| {
-        let [a, b, ..] = ip.octets();
-        ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_documentation()
-            || a == 0
-            || (a == 100 && (64..128).contains(&b))
-    };
     let host = url.host_str().unwrap_or_default();
-    let private = match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => v4_private(ip),
-        Ok(IpAddr::V6(ip)) => {
-            let first = ip.segments()[0];
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || ip.to_ipv4_mapped().is_some_and(v4_private)
-        }
-        Err(_) => {
+    let public = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().map_or_else(
+        |_| {
             let d = host.trim_end_matches('.').to_ascii_lowercase();
-            d.is_empty() || d == "localhost" || d.ends_with(".localhost")
-        }
-    };
-    url.scheme() == "https" && !private
+            !(d.is_empty() || d == "localhost" || d.ends_with(".localhost"))
+        },
+        is_public,
+    );
+    url.scheme() == "https" && public
+}
+
+/// Resolves push service hosts to their public addresses only, so a name that points at this machine or a private
+/// network (or comes to, between two lookups) is never connected to.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.filter(|a| is_public(a.ip())).collect();
+            if addrs.is_empty() {
+                return Err("the push service has no public address".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// A subscription's address and keys.
@@ -258,11 +306,12 @@ fn topic(key: &str) -> String {
     URL_SAFE_NO_PAD.encode(&Sha256::digest(key.as_bytes())[..24])
 }
 
-/// What a push service's answer means.
+/// What a push service's answer means. 403 is a subscription made with another VAPID key (RFC 8292 §4.2): it will
+/// never take this server's pushes, so it is forgotten too.
 pub(crate) fn outcome(status: u16, after: Option<Duration>) -> Outcome {
     match status {
         200..=299 => Outcome::Sent,
-        404 | 410 => Outcome::Gone,
+        403 | 404 | 410 => Outcome::Gone,
         _ => by_status(status, format!("the push service answered HTTP {status}"), after),
     }
 }
@@ -270,11 +319,10 @@ pub(crate) fn outcome(status: u16, after: Option<Duration>) -> Outcome {
 impl Pusher for WebPush {
     fn send<'a>(&'a self, p: &'a Push<'a>) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
-            let Some(sub) = subscription(&p.target.token) else {
-                return Outcome::Failed("a Web Push target isn't a subscription".into());
-            };
+            // A target that can never be sent to is forgotten, like one the push service says is gone.
+            let Some(sub) = subscription(&p.target.token) else { return Outcome::Gone };
             if !reqwest::Url::parse(&sub.endpoint).is_ok_and(|u| may_post(&u, self.allow_private)) {
-                return Outcome::Failed("the Web Push endpoint is not a public https address".into());
+                return Outcome::Gone;
             }
             let Ok(body) = serde_json::to_vec(&message(p)) else {
                 return Outcome::Failed("couldn't encode the push".into());
@@ -560,12 +608,12 @@ mod tests {
         assert!(matches!(sender.send(&push(&busy)).await, Outcome::Retry(_, Some(d)) if d == Duration::from_secs(7)));
         let mut not_sub = target("abc");
         not_sub.token = "{}".into();
-        assert!(matches!(sender.send(&push(&not_sub)).await, Outcome::Failed(_)));
+        assert_eq!(sender.send(&push(&not_sub)).await, Outcome::Gone, "never sendable");
 
         // Without the test switch, an endpoint on this machine is never posted to.
         let strict = WebPush::new(&config(false), Duration::from_secs(5)).unwrap();
         let before = seen.lock().unwrap().len();
-        assert!(matches!(strict.send(&push(&ok)).await, Outcome::Failed(_)));
+        assert_eq!(strict.send(&push(&ok)).await, Outcome::Gone);
         assert_eq!(seen.lock().unwrap().len(), before);
         let bad = WebPushConfig { key_file: None, key_env: Some("TEISYNC_TEST_NO_SUCH_VAR".into()), ..config(true) };
         assert!(WebPush::new(&bad, Duration::from_secs(5)).is_err());
@@ -601,11 +649,69 @@ mod tests {
             "https://[fd00::1]/x",
             "https://[fe80::1]/x",
             "https://[::ffff:10.0.0.1]/x",
+            "https://[64:ff9b::a9fe:a9fe]/x",
+            "https://[2002:a9fe:a9fe::1]/x",
+            "https://[::7f00:1]/x",
+            "https://[fec0::1]/x",
+            "https://198.18.0.1/x",
+            "https://224.0.0.1/x",
+            "https://[ff02::1]/x",
+            "https://240.0.0.1/x",
+            "https://[64:ff9b:1::1]/x",
+            "https://[2001:db8::1]/x",
         ] {
             assert!(!ok(private, false), "{private}");
         }
+        assert!(ok("https://[64:ff9b::808:808]/x", false), "NAT64 of a public address");
+        assert!(ok("https://[2002:808:808::1]/x", false), "6to4 of a public address");
         assert!(ok("http://127.0.0.1:8080/x", true), "allowed for tests");
         assert!(!ok("ftp://127.0.0.1/x", true));
+    }
+
+    #[tokio::test]
+    async fn names_resolve_to_public_addresses_only() {
+        use reqwest::dns::Resolve as _;
+        assert!(PublicOnly.resolve("localhost".parse().unwrap()).await.is_err(), "this machine only");
+        assert!(PublicOnly.resolve("127.0.0.1".parse().unwrap()).await.is_err());
+    }
+
+    #[test]
+    fn the_largest_notification_fits_one_record() {
+        use teisync_foundation::{AccountId, DeviceId, SpaceId, TenantId};
+        use teisync_server_core::notify::{MAX_COLLAPSE_KEY, MAX_DISCLOSED, MAX_SEALED};
+        let mut disclosed = serde_json::Map::new();
+        disclosed.insert("t".into(), "\"".repeat(250).into());
+        assert!(serde_json::to_vec(&disclosed).unwrap().len() <= MAX_DISCLOSED);
+        let notice = teisync_server_core::Notice {
+            id: "0193a1b2-0000-7000-8000-0000000000a1".into(),
+            space: SpaceId::from_bytes([1; 16]),
+            from: Some(AccountId::from_bytes([6; 16])),
+            accounts: vec![],
+            class: NotifyClass::TimeSensitive,
+            // The longest collapse key, every character escaped in JSON.
+            collapse_key: Some("\\".repeat(MAX_COLLAPSE_KEY)),
+            sealed: STANDARD.encode([9u8; MAX_SEALED]),
+            disclosed: Some(disclosed),
+            created_ms: u64::MAX,
+            done: vec![],
+        };
+        let target = teisync_storage::PushTarget {
+            device: DeviceId::from_bytes([2; 16]),
+            id: "x".repeat(64),
+            platform: "webpush".into(),
+            token: String::new(),
+            topic: None,
+            kind: "device".into(),
+            updated_ms: 0,
+        };
+        let p = Push {
+            tenant: TenantId::from_bytes([3; 16]),
+            account: AccountId::from_bytes([4; 16]),
+            target: &target,
+            notice: &notice,
+        };
+        let biggest = serde_json::to_vec(&message(&p)).unwrap().len();
+        assert!(biggest <= MAX_MESSAGE, "{biggest} bytes");
     }
 
     #[test]
@@ -626,6 +732,7 @@ mod tests {
         assert!(matches!(outcome(429, Some(Duration::from_secs(9))), Outcome::Retry(_, Some(_))));
         assert!(matches!(outcome(503, None), Outcome::Retry(..)));
         assert!(matches!(outcome(413, None), Outcome::Failed(_)));
-        assert!(matches!(outcome(403, None), Outcome::Failed(_)));
+        assert_eq!(outcome(403, None), Outcome::Gone, "another VAPID key");
+        assert!(matches!(outcome(401, None), Outcome::Failed(_)));
     }
 }

@@ -172,9 +172,12 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | Extra or replacement CA certificates for those requests (Linux) | The system's roots by default; the image carries Debian's |
 
 The Web Push sender posts to the endpoint each browser or UnifiedPush distributor registered. It refuses plain `http`,
-`localhost` and IP addresses on loopback, private, link-local or shared networks; a host name is judged by its name,
-not resolved, so keep the server's egress firewall in place. `[notify.webpush] allow_private_endpoints = true` lifts
-the check for tests and closed networks. At start the server logs the VAPID public key browsers subscribe with.
+`localhost`, and addresses on loopback, private, link-local, shared or reserved networks (IPv6 forms that carry one
+too), both as written and as each host name resolves when it connects. Through `HTTPS_PROXY` the proxy resolves the
+name instead, so keep the proxy's or the server's egress rules in place. A subscription that is malformed or points
+there is dropped, as is one the push service answers 403 (made with another VAPID key), 404 or 410.
+`[notify.webpush] allow_private_endpoints = true` lifts the check for tests and closed networks. At start the server
+logs the VAPID public key browsers subscribe with.
 
 ## Several nodes
 
