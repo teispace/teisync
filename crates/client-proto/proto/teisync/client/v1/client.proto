@@ -279,6 +279,22 @@ enum Method {
   METHOD_LEFT_SPACES = 280;
   // DismissLeftSpacesRequest -> DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
   METHOD_DISMISS_LEFT_SPACES = 281;
+  // SetPushTargetRequest -> SetPushTargetReply. Registers, or updates, where notifications reach this device (#180).
+  // Needs the network and OpenRequest.api_url.
+  METHOD_SET_PUSH_TARGET = 290;
+  // RemovePushTargetRequest -> RemovePushTargetReply. Removes one of this device's push targets. Needs the network.
+  METHOD_REMOVE_PUSH_TARGET = 291;
+  // PushTargetsRequest -> PushTargetsReply. This device's push targets, without their tokens. Needs the network.
+  METHOD_PUSH_TARGETS = 292;
+  // NotifyRequest -> NotifyReply. Notifies members of a space now; the payload is sealed on this device in a private
+  // space. Needs the network and OpenRequest.api_url.
+  METHOD_NOTIFY = 293;
+  // NoticeBundleRequest -> NoticeBundleReply. What a notification extension needs to open pushes for some spaces
+  // (METHOD_OPEN_PUSH with a bundle), and nothing else of them. Local.
+  METHOD_NOTICE_BUNDLE = 294;
+  // OpenPushRequest -> OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
+  // METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
+  METHOD_OPEN_PUSH = 295;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2581,4 +2597,176 @@ message ScheduledNotify {
   uint64 created_ms = 5;
   // The ephemeral channel whose messages extend it; empty for none.
   string extend_on = 6;
+}
+
+// The push service a target is reached through.
+enum PushPlatform {
+  PUSH_PLATFORM_UNSPECIFIED = 0;
+  // Apple Push Notification service, production.
+  PUSH_PLATFORM_APNS = 1;
+  // APNs' sandbox, for development builds.
+  PUSH_PLATFORM_APNS_SANDBOX = 2;
+  // Firebase Cloud Messaging.
+  PUSH_PLATFORM_FCM = 3;
+  // Web Push (RFC 8030): browsers, and UnifiedPush distributors.
+  PUSH_PLATFORM_WEBPUSH = 4;
+}
+
+// What a push target shows.
+enum PushKind {
+  // The app's notifications.
+  PUSH_KIND_UNSPECIFIED = 0;
+  // The app's notifications.
+  PUSH_KIND_DEVICE = 1;
+  // A Live Activity's updates (APNs only), with the disclosed fields as its content state.
+  PUSH_KIND_LIVE_ACTIVITY = 2;
+}
+
+// Registers where notifications reach this device, or updates it: setting the same `id` again replaces it, so set it
+// whenever the platform hands the app a new token. A device holds at most 8 targets (CONFLICT past that); removing
+// the device or erasing the account removes them. INVALID for a bad id or target.
+message SetPushTargetRequest {
+  // The target's id on this device: 1 to 64 letters, digits, `-`, `_` or `.`, chosen by the app.
+  string id = 1;
+  // The push service.
+  PushPlatform platform = 2;
+  // The APNs device token (hex), the FCM registration token, or the Web Push subscription as JSON
+  // (`{"endpoint", "keys": {"p256dh", "auth"}}`).
+  string token = 3;
+  // The APNs topic (the app's bundle id); APNs only, and needed there.
+  string topic = 4;
+  // What it shows.
+  PushKind kind = 5;
+}
+
+// Set.
+message SetPushTargetReply {}
+
+// Removes one of this device's push targets.
+message RemovePushTargetRequest {
+  // The target's id.
+  string id = 1;
+}
+
+// Removed, or not there.
+message RemovePushTargetReply {
+  // Whether it was there.
+  bool removed = 1;
+}
+
+// This device's push targets.
+message PushTargetsRequest {}
+
+// The targets, without their tokens.
+message PushTargetsReply {
+  // The targets.
+  repeated PushTargetInfo targets = 1;
+}
+
+// One of this device's push targets.
+message PushTargetInfo {
+  // Its id.
+  string id = 1;
+  // The push service.
+  PushPlatform platform = 2;
+  // The APNs topic; empty for none.
+  string topic = 3;
+  // What it shows.
+  PushKind kind = 4;
+  // When it was last set (Unix milliseconds, the server's clock).
+  uint64 updated_ms = 5;
+}
+
+// Notifies members of `space` now: the server pushes it to every push target of each recipient's devices and never
+// reads a sealed payload. Fails with NOT_FOUND while this device holds no key for a private space (or doesn't know
+// the space yet), FORBIDDEN when the account or a recipient isn't an active member, RETRY over the account's notify
+// rate, UNSUPPORTED when the server sends no notifications, INVALID for a bad notification.
+message NotifyRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The recipients' account ids (16 bytes each, at most 1000); empty for every member but this account.
+  repeated bytes to = 2;
+  // How urgent.
+  NotifyClass notify_class = 3;
+  // Replaces earlier notifications with the same key on the device (1 to 64 bytes; empty: none).
+  string collapse_key = 4;
+  // What the recipients' app opens (empty: none). Sealed on this device in a private space, with `purpose` and
+  // `context`, as METHOD_SEAL_FOR_SPACE seals; sent as given in any other space. At most 1,924 bytes.
+  bytes payload = 5;
+  // The seal's purpose, needed for a payload in a private space.
+  SealPurpose purpose = 6;
+  // What the payload is about, bound into the seal (at most 1024 bytes).
+  bytes context = 7;
+  // Plaintext fields the push itself shows (a title, a Live Activity's state): text, numbers or booleans, at most
+  // 512 bytes as JSON. The server and the push service read them.
+  map<string, teisync.sync.v1.ValueMsg> disclosed = 8;
+}
+
+// Queued.
+message NotifyReply {
+  // The notification's id: every push of it carries it.
+  string id = 1;
+  // How many accounts it goes to (0: nobody to notify; nothing was queued).
+  uint32 recipients = 2;
+}
+
+// What a notification extension needs to open pushes for `spaces` (METHOD_OPEN_PUSH with `bundle`), without the
+// app's database: for each private space the notice keys of its newest epochs and the account identities whose
+// notices it accepts, for any other space that its payloads go as given. A snapshot: make it again after the device
+// syncs, keep it only where the app and its extensions read it (a shared keychain group), delete it at sign-out.
+// Fails with NOT_FOUND for a space this device doesn't know yet, INVALID past 1024 spaces or 16 epochs.
+message NoticeBundleRequest {
+  // The spaces (16 bytes each).
+  repeated bytes spaces = 1;
+  // How many of each space's newest epochs to keep (1 to 16); 0 for 2.
+  uint32 max_epochs = 2;
+}
+
+// The bundle.
+message NoticeBundleReply {
+  // Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+  bytes bundle = 1;
+}
+
+// Opens a push that arrived: `push` is the push as JSON (the APNs `userInfo`, the FCM `data` map, or a Web Push
+// body). With `bundle` it opens with that alone, without reading the database (a notification extension can run it
+// on an in-memory engine); without, with this device's keys. Fails with INVALID when it isn't a teisync push,
+// NOT_FOUND without a key for the space or epoch it names, FORBIDDEN when the sender isn't a member, CORRUPT when it
+// doesn't open (another purpose, context or space, or changed on the way).
+message OpenPushRequest {
+  // A bundle from METHOD_NOTICE_BUNDLE; empty to use this device's keys.
+  bytes bundle = 1;
+  // The push as JSON.
+  bytes push = 2;
+  // What it is for: the sender's seal purpose.
+  SealPurpose purpose = 3;
+  // What it is about: the sender's context.
+  bytes context = 4;
+}
+
+// The push, opened.
+message OpenPushReply {
+  // The push's id: the same on every retry, so a receiver can drop duplicates.
+  string id = 1;
+  // The notification's id, shared by all its pushes.
+  string notice = 2;
+  // The space (16 bytes).
+  bytes space = 3;
+  // The sending account as the server says (16 bytes); empty for the app's backend. In a private space trust
+  // `sender`: the seal proves it.
+  bytes from = 4;
+  // How urgent.
+  NotifyClass notify_class = 5;
+  // The collapse key; empty for none.
+  string collapse_key = 6;
+  // When it was asked for (Unix milliseconds, the server's clock).
+  uint64 created_ms = 7;
+  // The account identity that sealed it (32 bytes, a member of the space); empty when nothing was sealed.
+  bytes sender = 8;
+  // The key epoch it was sealed under (with `sender`).
+  uint32 epoch = 9;
+  // What the sender sent: opened in a private space, as given elsewhere; empty for none.
+  bytes payload = 10;
+  // The plaintext fields the push carried in the app's data (FCM, Web Push; on APNs they are in `aps`).
+  map<string, teisync.sync.v1.ValueMsg> disclosed = 11;
 }

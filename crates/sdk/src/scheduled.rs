@@ -169,20 +169,27 @@ fn disclosed(fields: &BTreeMap<String, Value>) -> Result<Option<Map<String, Json
     Ok(Some(out))
 }
 
-/// The body of `PUT /v1/scheduled/{name}`, with the payload as it goes (sealed already in a private space).
-pub(crate) fn arm_body(space: SpaceId, when: FireWhen, notice: &Notice, payload: &[u8]) -> Result<Json, Error> {
+/// The body of `POST /v1/spaces/{space}/notify`, with the payload as it goes (sealed already in a private space):
+/// what a scheduled notification sends too.
+pub(crate) fn notify_body(notice: &Notice, payload: &[u8]) -> Result<Json, Error> {
     let to = match &notice.to {
         NotifyTo::Members => json!("members"),
         NotifyTo::Accounts(a) => Json::Array(a.iter().map(|a| Json::String(a.to_string())).collect()),
     };
-    let mut body =
-        json!({ "space": space.to_string(), "to": to, "class": notice.class.as_str(), "sealed": hex(payload) });
+    let mut body = json!({ "to": to, "class": notice.class.as_str(), "sealed": hex(payload) });
     if let Some(key) = &notice.collapse_key {
         body["collapse_key"] = json!(key);
     }
     if let Some(d) = disclosed(&notice.disclosed)? {
         body["disclosed"] = Json::Object(d);
     }
+    Ok(body)
+}
+
+/// The body of `PUT /v1/scheduled/{name}`, with the payload as it goes (sealed already in a private space).
+pub(crate) fn arm_body(space: SpaceId, when: FireWhen, notice: &Notice, payload: &[u8]) -> Result<Json, Error> {
+    let mut body = notify_body(notice, payload)?;
+    body["space"] = json!(space.to_string());
     match when {
         FireWhen::At(ms) => body["fire_at_ms"] = json!(ms),
         FireWhen::Silence(d) => body["silence_ms"] = json!(millis(d)),

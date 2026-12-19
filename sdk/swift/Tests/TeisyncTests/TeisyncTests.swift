@@ -390,6 +390,66 @@ final class TeisyncTests: XCTestCase {
         client.close()
     }
 
+    func testPushTargetsNeedAServerAndAnExtensionOpensWithABundle() async throws {
+        let client = try TeisyncClient(schema: schema, accountRoot: Data(repeating: 7, count: 32))
+        let space = newSpace()
+        do {
+            try await client.setPushTarget(id: "apns", platform: .apns, token: "a1b2", topic: "com.example.app")
+            XCTFail("push targets need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.pushTargets()
+            XCTFail("push targets need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.notify(space: space, notifyClass: .critical, payload: Data("x".utf8), label: "test/v1/a")
+            XCTFail("notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.noticeBundle(spaces: [space])
+            XCTFail("a space this device doesn't know")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
+
+        // A bundle for a space whose pushes carry their payload as given, built by hand: an extension opens a push
+        // with it on a throwaway engine.
+        var bundle = Data("TSNB".utf8) + Data([1, 0, 1])
+        bundle += space + Data([0, 0, 0, 0])
+        let uuid = UUID(uuid: space.withUnsafeBytes { $0.load(as: uuid_t.self) }).uuidString.lowercased()
+        let aps: [String: Any] = ["alert": ["body": "New message"], "mutable-content": 1]
+        let fields: [String: Any] = [
+            "id": "n1:d:apns", "notice": "n1", "space": uuid, "class": "time_sensitive",
+            "sealed": Data("hi".utf8).base64EncodedString(), "created_ms": 7,
+        ]
+        let userInfo: [AnyHashable: Any] = ["aps": aps, "teisync": fields]
+        let push = try TeisyncClient.pushJSON(userInfo)
+        let opened = try await TeisyncClient.openPush(bundle: bundle, push: push, label: "test/v1/a")
+        XCTAssertEqual(opened.payload, Data("hi".utf8))
+        XCTAssertEqual(opened.space, space)
+        XCTAssertEqual(opened.notifyClass, .timeSensitive)
+        XCTAssertTrue(opened.sender.isEmpty)
+        do {
+            _ = try await TeisyncClient.openPush(bundle: Data("TSNB".utf8), push: push, label: "test/v1/a")
+            XCTFail("not a bundle")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.openPush(Data("{}".utf8), label: "test/v1/a")
+            XCTFail("not a teisync push")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        client.close()
+    }
+
     func testEphemeralGrantsAndRecoveryOffline() async throws {
         let client = try TeisyncClient(schema: schema, windowTTL: 60)
         let space = newSpace()

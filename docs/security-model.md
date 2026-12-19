@@ -64,7 +64,7 @@ operator.
 5. **Host app ↔ engine (C ABI).**
    - One local RPC boundary (`crates/capi`).
    - Secrets never cross it as bytes, except to the host's `KeyStore` port and the notice keys a notification
-     extension asks for (`notice_keys`).
+     extension asks for (`notice_keys`, or a notice bundle: `METHOD_NOTICE_BUNDLE`).
 6. **Server ↔ storage and blob store.** The server trusts its database and object store. Private content in both is
    ciphertext: blobs are sealed chunks under per-file keys (`crates/blobs`).
 

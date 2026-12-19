@@ -1391,26 +1391,31 @@ impl StoreKeyring {
     ) -> Result<Unsealed, KeysError> {
         let header = notice_header(sealed)?;
         let key = self.epoch(space, header.epoch).ok_or(KeysError::NoKey)?;
-        let sender = self
-            .members(space)
-            .into_iter()
-            .map(|(m, _)| m)
-            .find(|m| m.kid() == header.sender)
-            .or_else(|| {
-                // A member of the parent, to a member from outside it: known by the certificate it posted here.
-                self.read(|s| {
-                    s.logs.get(&space).filter(|l| l.parent().is_some() && self.parent_log(s, l).is_none())?;
-                    s.certified_by
-                        .iter()
-                        .filter(|((sp, _), _)| *sp == space)
-                        .map(|(_, a)| *a)
-                        .find(|a| a.kid() == header.sender)
-                })
-                .flatten()
-            })
-            .ok_or(KeysError::NotMember)?;
+        let sender =
+            self.notice_senders(space).into_iter().find(|m| m.kid() == header.sender).ok_or(KeysError::NotMember)?;
         let plaintext = open_notice(&key, &sender, purpose, context, sealed)?;
         Ok(Unsealed { plaintext, sender, epoch: header.epoch })
+    }
+
+    /// The account identities whose notices for `space` [`StoreKeyring::open_sealed`] accepts: its members (and
+    /// its parent's, when this account is one of them) by the membership log on this device, and, to a member from
+    /// outside the parent, the parent's members known by the certificate they posted here. Empty for a space this
+    /// device has no log for.
+    pub fn notice_senders(&self, space: SpaceId) -> Vec<SignPublic> {
+        let mut all: Vec<SignPublic> = self.members(space).into_iter().map(|(m, _)| m).collect();
+        let certified = self
+            .read(|s| {
+                s.logs.get(&space).filter(|l| l.parent().is_some() && self.parent_log(s, l).is_none())?;
+                Some(s.certified_by.iter().filter(|((sp, _), _)| *sp == space).map(|(_, a)| *a).collect::<Vec<_>>())
+            })
+            .flatten()
+            .unwrap_or_default();
+        for a in certified {
+            if !all.contains(&a) {
+                all.push(a);
+            }
+        }
+        all
     }
 
     /// The notice keys ([`NoticeKey`]) of the newest `max_epochs` epochs of `space` this device holds, newest
