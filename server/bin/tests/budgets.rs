@@ -55,12 +55,18 @@ async fn trip(from: &Client, to: &Client, space: SpaceId, i: usize) -> f64 {
     let mut changed = to.changes();
     let t = Instant::now();
     let (id, _) = from.write(space, |w| w.create("note", [("body", format!("trip {i}").into())])).unwrap();
-    while to.read(|s| s.get(space, "note", id)).unwrap().is_none() {
-        // Lagged or a change to something else: look again.
-        let _ = tokio::time::timeout(Duration::from_secs(10), changed.recv())
-            .await
-            .unwrap_or_else(|_| panic!("trip {i} didn't arrive within 10 s"));
-    }
+    let arrived = async {
+        while to.read(|s| s.get(space, "note", id)).unwrap().is_none() {
+            match changed.recv().await {
+                // A change (maybe to something else), or so many that some were dropped: look again.
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("the receiving client closed"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap_or_else(|_| panic!("trip {i} didn't arrive within 10 s"));
     t.elapsed().as_secs_f64() * 1000.0
 }
 

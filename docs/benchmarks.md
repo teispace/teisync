@@ -69,20 +69,25 @@ Baselines change only on purpose, in a reviewed pull request. CI never writes th
 run when `CI` is set. When a change is meant to cost more, or the runners change:
 
 ```sh
-# The results of a budgets run on the branch (or a nightly run on main): each run uploads them as `budgets-<sha>`.
+# The results of a budgets run on the branch (or a nightly run on main): each run uploads them as
+# `budgets-linux-<sha>` (and `budgets-ios-<sha>` when the macOS job ran).
 gh run list --workflow budgets.yml --branch <branch>
+rm -rf target/budgets-ci target/budgets-new
 gh run download <run-id> --pattern 'budgets-*' --dir target/budgets-ci
-# Merge the run's files into one directory (macOS's size is in its own artifact):
-mkdir -p target/budgets && cp target/budgets-ci/*/*.json target/budgets/
-cargo run -p teisync-bench --bin budgets -- update target/budgets   # rewrites budgets.toml and the table above
-git diff crates/bench/budgets.toml docs/benchmarks.md               # say why in the PR
+# One directory with every file of that run, and nothing measured locally:
+mkdir target/budgets-new && cp target/budgets-ci/*/*.json target/budgets-new/
+cargo run -p teisync-bench --bin budgets -- update target/budgets-new   # rewrites budgets.toml and the table above
+git diff crates/bench/budgets.toml docs/benchmarks.md                   # say why in the PR
 ```
+
+`update` takes only results measured in CI: a file from a local run (its `source` isn't a CI run) is refused.
 
 To change a limit, tolerance or floor, edit `crates/bench/budgets.toml` and run
 `cargo run -p teisync-bench --bin budgets -- doc` to regenerate the table.
 
-Locally, the same measurements show where a change stands (the Mac's numbers aren't comparable to the CI baselines,
-so read `check`'s design-limit column, not its regression column):
+Locally, the same measurements show where a change stands. A relative directory is from the repository root. The
+Mac's numbers aren't comparable to the CI baselines, so a local "regressed" says little, while "over budget" still
+means over the design's limit:
 
 ```sh
 cargo run --release -p teisync-bench --bin budgets -- measure target/budgets

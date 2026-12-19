@@ -38,7 +38,7 @@ const OPENS: usize = 15;
 const WRITES: usize = 1000;
 
 const USAGE: &str = "\
-usage: budgets <command>
+usage: budgets <command>      (a relative <dir> is from the repository root)
   measure <dir>             open a 100 MiB device database and time local writes (build with --release)
   size <dir> <id> <file>    record a library's size, raw and compressed (deflate -9), as metric <id>
   check <dir>               judge every measurement in <dir> against crates/bench/budgets.toml; fails on a regression
@@ -52,11 +52,13 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // A results directory is from the repository root, as the live test (a `teisync-server` test) takes it.
+    let results = |dir: &str| repo_root().join(dir);
     let out = match args.as_slice() {
-        ["measure", dir] => measure(Path::new(dir)).map(|()| true),
-        ["size", dir, id, file] => size(Path::new(dir), id, Path::new(file)).map(|()| true),
-        ["check", dir] => check(Path::new(dir)),
-        ["update", dir] => update(Path::new(dir)).map(|()| true),
+        ["measure", dir] => measure(&results(dir)).map(|()| true),
+        ["size", dir, id, file] => size(&results(dir), id, Path::new(file)).map(|()| true),
+        ["check", dir] => check(&results(dir)),
+        ["update", dir] => update(&results(dir)).map(|()| true),
         ["doc"] => doc().map(|()| true),
         ["fixture", file] => fixture(Path::new(file)).map(|()| true),
         _ => {
@@ -262,6 +264,16 @@ fn update(dir: &Path) -> Res<()> {
     let path = budgets_path();
     let mut budgets = Budgets::read(&path)?;
     let measured = read_results(dir, &budgets)?;
+    let local: Vec<String> =
+        measured.iter().filter(|(_, m)| !m.from_ci()).map(|(id, m)| format!("{id} ({})", m.source)).collect();
+    if !local.is_empty() {
+        return Err(format!(
+            "baselines come from CI runs only; {} holds results measured elsewhere: {}",
+            dir.display(),
+            local.join(", ")
+        )
+        .into());
+    }
     let changed = budgets.update(&measured);
     if changed.is_empty() {
         return Err(format!("no measurements in {}", dir.display()).into());

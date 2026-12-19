@@ -35,7 +35,8 @@ const HEADER: &str = "\
 /// The repository root (this crate is `crates/bench`).
 #[must_use]
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.canonicalize().unwrap_or(root)
 }
 
 /// An error reading or writing budgets and results.
@@ -317,6 +318,14 @@ pub struct Measured {
     pub source: String,
 }
 
+impl Measured {
+    /// Whether it was measured in a CI run (only those become baselines).
+    #[must_use]
+    pub fn from_ci(&self) -> bool {
+        self.source.starts_with("CI ")
+    }
+}
+
 /// Where a measurement is made: the GitHub Actions run and commit, or this machine.
 #[must_use]
 pub fn source() -> String {
@@ -482,6 +491,8 @@ mod tests {
             "write_p95".to_owned(),
             Measured { value: 0.212_345, rounds: vec![], raw: None, source: "CI Linux X64 (run 1, abcdef12)".into() },
         )]);
+        assert!(measured["write_p95"].from_ci());
+        assert!(!Measured { value: 1.0, rounds: vec![], raw: None, source: "local macos-aarch64".into() }.from_ci());
         assert_eq!(b.update(&measured), ["write_p95"]);
         for (new, old) in b.metric.iter().zip(&before.metric) {
             if new.id == "write_p95" {
