@@ -58,5 +58,5 @@ budget = 1000.0
 tolerance = 0.1
 floor = 3.0
 runs_on = "Linux, every run"
-baseline = 41.696
-baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
+baseline = 1.047
+baseline_from = "CI Linux X64 (run 50474027994, 4845d2b1)"
