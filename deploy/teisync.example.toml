@@ -172,7 +172,18 @@ listen = "0.0.0.0:9464"
 # FCM (HTTP v1), with a service account allowed to send messages. Messages are data-only: the app shows them.
 # [notify.fcm]
 # credentials_file = "/run/secrets/fcm-service-account.json"   # or credentials_env = "TEISYNC_FCM_CREDENTIALS"
-# The relay takes every target no sender above takes (Web Push, or all of them when it is the only one): it posts
+# Web Push (RFC 8030): browsers and UnifiedPush distributors. Each message is encrypted for its subscription
+# (RFC 8291) and signed with the server's VAPID key (RFC 8292), a P-256 key as PEM. Make one with
+#   openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out vapid.pem
+# and give browsers its public key as applicationServerKey (the server logs it at start; or
+#   openssl ec -in vapid.pem -pubout -outform DER | tail -c 65 | base64 | tr '/+' '_-' | tr -d '=').
+# Keep the key: subscriptions made with it stop working when it changes. Endpoints on this machine or a private
+# network, and plain http, are refused unless allow_private_endpoints = true (tests and closed networks only).
+# [notify.webpush]
+# subject = "mailto:ops@example.com"         # or an https: URL; where push services can reach you
+# key_file = "/run/secrets/vapid.pem"        # or key_env = "TEISYNC_VAPID_KEY"
+# allow_private_endpoints = false
+# The relay takes every target no sender above takes (all of them when it is the only one): it posts
 # each push to your backend, which sends it with its own credentials. It is signed like webhooks
 # (teisync-signature); answer 2xx when sent, 410 when the target is gone (the server forgets it), 429 or 5xx to be
 # asked again later.
