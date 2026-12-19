@@ -8,6 +8,8 @@ use base64::Engine;
 use serde::Deserialize;
 use teisync_auth::{KeySource, StaticKey, TenantConfig};
 use teisync_foundation::TenantId;
+use teisync_server_core::Limited;
+use teisync_server_core::limits::Scope as LimitScope;
 
 /// Why the configuration can't be used.
 #[derive(Debug, thiserror::Error)]
@@ -654,6 +656,18 @@ pub(crate) struct Limits {
     pub invite: Option<ScopeRates>,
     pub notify: Option<ScopeRates>,
     pub share: Option<ScopeRates>,
+    pub connect: Option<ScopeRates>,
+    pub admin: Option<ScopeRates>,
+    /// Proxies (addresses or CIDR blocks) whose `X-Forwarded-For` names the client, for the IP scope.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// With a Valkey bus, rates hold across the cluster (default); `false` keeps them per node.
+    pub cluster: Option<bool>,
+    /// How long a cluster-wide check may take before the node's own buckets judge alone (ms).
+    pub cluster_timeout_ms: Option<u64>,
+    /// A tenant's own rates (`[[limits.tenant]]`), in place of the ones above.
+    #[serde(default)]
+    pub tenant: Vec<TenantLimits>,
     pub max_frame_bytes: Option<usize>,
     pub max_change_bytes: Option<usize>,
     pub max_spaces_per_account: Option<usize>,
@@ -678,15 +692,101 @@ impl Limits {
         }
         Ok(n)
     }
+
+    /// The proxies whose `X-Forwarded-For` is believed.
+    pub(crate) fn trusted_proxies(&self) -> Result<teisync_gateway::TrustedProxies, ConfigError> {
+        teisync_gateway::TrustedProxies::parse(self.trusted_proxies.iter().map(String::as_str))
+            .map_err(|e| ConfigError::Invalid(format!("limits.trusted_proxies: {e}")))
+    }
+
+    /// How long a cluster-wide check may take, when rates hold across the cluster (`None`: per node).
+    pub(crate) fn cluster_timeout(&self) -> Result<Option<std::time::Duration>, ConfigError> {
+        let ms = self.cluster_timeout_ms.unwrap_or(DEFAULT_CLUSTER_TIMEOUT_MS);
+        if !(1..=5000).contains(&ms) {
+            return Err(ConfigError::Invalid("limits.cluster_timeout_ms: 1 to 5000".into()));
+        }
+        Ok(self.cluster.unwrap_or(true).then(|| std::time::Duration::from_millis(ms)))
+    }
 }
+
+/// The default for `limits.cluster_timeout_ms`: a round trip within a data centre, with room.
+const DEFAULT_CLUSTER_TIMEOUT_MS: u64 = 50;
 
 /// One operation's rates; a scope left out keeps its default.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScopeRates {
+    pub ip: Option<Rate>,
     pub connection: Option<Rate>,
+    pub device: Option<Rate>,
     pub account: Option<Rate>,
     pub tenant: Option<Rate>,
+}
+
+/// `[[limits.tenant]]`: one tenant's rates; an operation or scope left out keeps the global one.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantLimits {
+    pub id: String,
+    pub push: Option<ScopeRates>,
+    pub pull: Option<ScopeRates>,
+    pub subscribe: Option<ScopeRates>,
+    pub http: Option<ScopeRates>,
+    pub invite: Option<ScopeRates>,
+    pub notify: Option<ScopeRates>,
+    pub share: Option<ScopeRates>,
+    pub connect: Option<ScopeRates>,
+    pub admin: Option<ScopeRates>,
+}
+
+impl TenantLimits {
+    fn ops(&self) -> [(Limited, &Option<ScopeRates>); 9] {
+        ops(
+            [&self.push, &self.pull, &self.subscribe, &self.http, &self.invite, &self.notify, &self.share],
+            [&self.connect, &self.admin],
+        )
+    }
+}
+
+/// Each operation with its rates, in [`Limited`]'s order.
+fn ops<'a>(
+    first: [&'a Option<ScopeRates>; 7],
+    last: [&'a Option<ScopeRates>; 2],
+) -> [(Limited, &'a Option<ScopeRates>); 9] {
+    let [push, pull, subscribe, http, invite, notify, share] = first;
+    let [connect, admin] = last;
+    [
+        (Limited::Push, push),
+        (Limited::Pull, pull),
+        (Limited::Subscribe, subscribe),
+        (Limited::Http, http),
+        (Limited::Invite, invite),
+        (Limited::Notify, notify),
+        (Limited::Share, share),
+        (Limited::Connect, connect),
+        (Limited::Admin, admin),
+    ]
+}
+
+impl ScopeRates {
+    /// Sets what is given over `into`; `at` names the table in errors.
+    fn apply(&self, at: &str, into: &mut teisync_server_core::ScopeRates) -> Result<(), ConfigError> {
+        for scope in LimitScope::ALL {
+            let given = match scope {
+                LimitScope::Ip => self.ip,
+                LimitScope::Connection => self.connection,
+                LimitScope::Device => self.device,
+                LimitScope::Account => self.account,
+                _ => self.tenant,
+            };
+            let Some(rate) = given else { continue };
+            if rate.per_sec > 0 && rate.burst == 0 {
+                return Err(ConfigError::Invalid(format!("{at}.{}: burst must be at least 1", scope.name())));
+            }
+            *into.get_mut(scope) = teisync_server_core::Rate::new(rate.per_sec, rate.burst);
+        }
+        Ok(())
+    }
 }
 
 /// `{ per_sec = 20, burst = 100 }`; `per_sec = 0` turns the limit off.
@@ -704,26 +804,34 @@ impl Limits {
     /// The limits the server enforces.
     pub(crate) fn core(&self) -> Result<teisync_server_core::Limits, ConfigError> {
         let mut l = teisync_server_core::Limits::default();
-        for (name, rates, into) in [
-            ("push", &self.push, &mut l.push),
-            ("pull", &self.pull, &mut l.pull),
-            ("subscribe", &self.subscribe, &mut l.subscribe),
-            ("http", &self.http, &mut l.http),
-            ("invite", &self.invite, &mut l.invite),
-            ("notify", &self.notify, &mut l.notify),
-            ("share", &self.share, &mut l.share),
-        ] {
-            let Some(r) = rates else { continue };
-            for (scope, rate, into) in [
-                ("connection", r.connection, &mut into.connection),
-                ("account", r.account, &mut into.account),
-                ("tenant", r.tenant, &mut into.tenant),
-            ] {
-                let Some(rate) = rate else { continue };
-                if rate.per_sec > 0 && rate.burst == 0 {
-                    return Err(ConfigError::Invalid(format!("limits.{name}.{scope}: burst must be at least 1")));
+        let global = ops(
+            [&self.push, &self.pull, &self.subscribe, &self.http, &self.invite, &self.notify, &self.share],
+            [&self.connect, &self.admin],
+        );
+        for (op, rates) in global {
+            if let Some(r) = rates {
+                r.apply(&format!("limits.{}", op.name()), l.rates_mut(op))?;
+            }
+        }
+        for t in &self.tenant {
+            let id: TenantId =
+                t.id.parse()
+                    .map_err(|_| ConfigError::Invalid(format!("limits.tenant: {:?} is not a tenant id", t.id)))?;
+            let mut own = std::collections::BTreeMap::new();
+            for (op, rates) in t.ops() {
+                let Some(r) = rates else { continue };
+                if r.ip.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "limits.tenant.{}.ip: the IP scope is the same for every tenant",
+                        op.name()
+                    )));
                 }
-                *into = teisync_server_core::Rate::new(rate.per_sec, rate.burst);
+                let mut merged = l.rates(op);
+                r.apply(&format!("limits.tenant.{}", op.name()), &mut merged)?;
+                own.insert(op, merged);
+            }
+            if l.tenants.insert(id, own).is_some() {
+                return Err(ConfigError::Invalid(format!("limits.tenant: {id} is listed twice")));
             }
         }
         if let Some(n) = self.max_frame_bytes {
@@ -1345,6 +1453,8 @@ impl Config {
         }
         let limits = c.limits.core()?;
         c.limits.body_bytes()?;
+        c.limits.trusted_proxies()?;
+        c.limits.cluster_timeout()?;
         c.connection.core(limits.max_frame_bytes)?;
         c.sync.check()?;
         if !(16..=1 << 20).contains(&c.bus.capacity) {
@@ -1543,6 +1653,7 @@ mod tests {
             ("notify.relay", keys::<RelayConfig>("")),
             ("limits", keys::<Limits>("")),
             ("limits.push", rates.clone()),
+            ("limits.tenant", keys::<TenantLimits>("")),
             ("timeouts", keys::<Timeouts>("")),
             ("connection", keys::<Connection>("")),
             ("sync", keys::<SyncSizes>("")),
@@ -1712,6 +1823,40 @@ mod tests {
             let l = Limits { max_body_bytes: Some(n), ..Limits::default() };
             assert_eq!(l.body_bytes().is_ok(), ok, "{n}");
         }
+    }
+
+    #[test]
+    fn rates_scopes_tenants_and_proxies_are_read_and_checked() {
+        let tenant = "0193a1b2-0000-7000-8000-000000000001";
+        let l: Limits = toml::from_str(&format!(
+            "trusted_proxies = [\"10.0.0.0/8\", \"192.0.2.1\"]\ncluster_timeout_ms = 20\n\
+             [push]\nip = {{ per_sec = 5, burst = 10 }}\ndevice = {{ per_sec = 1, burst = 2 }}\n\
+             [admin]\nip = {{ per_sec = 3, burst = 3 }}\n\
+             [[tenant]]\nid = \"{tenant}\"\n[tenant.push]\naccount = {{ per_sec = 100, burst = 400 }}\n"
+        ))
+        .unwrap();
+        let core = l.core().unwrap();
+        let r = teisync_server_core::Rate::new;
+        assert_eq!((core.push.ip, core.push.device, core.admin.ip), (r(5, 10), r(1, 2), r(3, 3)));
+        let t: TenantId = tenant.parse().unwrap();
+        let own = core.rates_for(Some(t), Limited::Push);
+        assert_eq!((own.account, own.device, own.ip), (r(100, 400), r(1, 2), r(5, 10)), "the rest from the global");
+        assert_eq!(core.rates_for(Some(t), Limited::Pull), core.pull);
+        assert!(l.trusted_proxies().unwrap().trusts("10.1.2.3".parse().unwrap()));
+        assert_eq!(l.cluster_timeout().unwrap(), Some(std::time::Duration::from_millis(20)));
+        assert_eq!(Limits::default().cluster_timeout().unwrap(), Some(std::time::Duration::from_millis(50)));
+        let off: Limits = toml::from_str("cluster = false").unwrap();
+        assert_eq!(off.cluster_timeout().unwrap(), None);
+        for bad in [
+            "[push]\ndevice = { per_sec = 1, burst = 0 }".to_owned(),
+            format!("[[tenant]]\nid = \"{tenant}\"\n[tenant.push]\nip = {{ per_sec = 1, burst = 1 }}"),
+            format!("[[tenant]]\nid = \"{tenant}\"\n[[tenant]]\nid = \"{tenant}\""),
+            "[[tenant]]\nid = \"nope\"".to_owned(),
+        ] {
+            assert!(toml::from_str::<Limits>(&bad).unwrap().core().is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<Limits>("trusted_proxies = [\"10.0.0.0/40\"]").unwrap().trusted_proxies().is_err());
+        assert!(toml::from_str::<Limits>("cluster_timeout_ms = 0").unwrap().cluster_timeout().is_err());
     }
 
     #[test]

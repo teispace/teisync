@@ -24,7 +24,8 @@ fn decode<M: Message + Default>(req: &[u8]) -> Result<M, Fail> {
 /// An SDK error as a reply.
 #[allow(clippy::needless_pass_by_value)] // for `map_err(sdk)`
 fn sdk(e: teisync::Error) -> Fail {
-    pb::Error::new(e.kind(), e.to_string())
+    let wait = e.retry_after().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    pb::Error::new(e.kind(), e.to_string()).with_retry_after_ms(wait)
 }
 
 /// The methods that wait on the server, as a pattern.

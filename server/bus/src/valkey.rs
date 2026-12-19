@@ -83,7 +83,61 @@ impl ValkeyBus {
     pub fn topic_count(&self) -> usize {
         self.hub.len()
     }
+
+    /// Takes one request from every rate bucket in `buckets` (`(key, per_sec, burst)`), or from none, shared by
+    /// every node: a GCRA bucket holds `burst` requests and gains `per_sec` a second (`per_sec` 0: no limit). One
+    /// round trip; Valkey's own clock times it, so the nodes' clocks don't matter. `Ok(None)` when each had room;
+    /// `Ok(Some((i, wait)))` when the bucket at index `i` was dry for `wait` more (nothing was taken). A bucket's key
+    /// lapses once it would be full again.
+    pub async fn take_rates(&self, buckets: &[(&str, u32, u32)]) -> Result<Option<(usize, Duration)>, BusError> {
+        if buckets.is_empty() {
+            return Ok(None);
+        }
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(TAKE_RATES).arg(buckets.len());
+        for (key, _, _) in buckets {
+            cmd.arg(*key);
+        }
+        for (_, per_sec, burst) in buckets {
+            // The microseconds between requests: 0 never refuses.
+            let interval = if *per_sec == 0 { 0 } else { 1_000_000 / u64::from(*per_sec) };
+            cmd.arg(interval).arg((*burst).max(1));
+        }
+        let mut conn = self.publisher.clone();
+        let (at, wait_us): (i64, i64) = cmd.query_async(&mut conn).await?;
+        Ok(usize::try_from(at)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .map(|i| (i, Duration::from_micros(u64::try_from(wait_us).unwrap_or(0)))))
+    }
 }
+
+/// GCRA over every bucket in `KEYS` (`ARGV`: each one's interval in microseconds, then its burst), all or none:
+/// `{0, 0}` when each had room and gave one, else `{i, wait}` for the first dry one (1-based; microseconds).
+/// A bucket's key holds its theoretical arrival time, written with `%.0f` (a Lua number would lose digits).
+const TAKE_RATES: &str = r"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+local tats = {}
+for i = 1, #KEYS do
+  local interval = tonumber(ARGV[2 * i - 1])
+  local burst = tonumber(ARGV[2 * i])
+  local tat = tonumber(redis.call('GET', KEYS[i]) or now) or now
+  if tat < now then tat = now end
+  local next_tat = tat + interval
+  local allow_at = next_tat - interval * burst
+  if allow_at > now then
+    return {i, allow_at - now}
+  end
+  tats[i] = next_tat
+end
+for i = 1, #KEYS do
+  if tats[i] > now then
+    redis.call('SET', KEYS[i], string.format('%.0f', tats[i]), 'PX', math.ceil((tats[i] - now) / 1000) + 1)
+  end
+end
+return {0, 0}
+";
 
 impl Bus for ValkeyBus {
     async fn publish(&self, ev: BusEvent) -> Result<(), BusError> {

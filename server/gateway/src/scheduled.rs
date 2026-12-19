@@ -34,7 +34,7 @@ use serde::Deserialize;
 use teisync_auth::{Authenticator, Principal};
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceId, TenantId};
-use teisync_server_core::{CoreError, Limited, NotifyClass, ScheduleRequest, When};
+use teisync_server_core::{CoreError, Limited, NotifyClass, ScheduleRequest, When, Who};
 use teisync_storage::SyncStore;
 use tracing::warn;
 
@@ -129,7 +129,9 @@ async fn arm<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(r) => r,
         Err(why) => return fail(StatusCode::BAD_REQUEST, why),
     };
-    if let Err(r) = gw.server.limiter().check(Limited::Notify, None, p.tenant, Some(p.account)) {
+    if let Err(r) =
+        gw.server.limiter().check(Limited::Notify, None, &Who::signed_in(p.tenant, p.account, p.device)).await
+    {
         return limited(&r);
     }
     let extend_on = body.extend_on.map(|e| e.channel);

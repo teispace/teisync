@@ -51,6 +51,8 @@ ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 fastcdc = { version = "5.0.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
+# Rate limits (GCRA); the server's own clock drives it, so no quanta.
+governor = { version = "0.10.4", default-features = false, features = ["std", "dashmap"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }

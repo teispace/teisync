@@ -212,7 +212,7 @@ pub(crate) async fn follow<S: SyncStore, A: Authenticator, B: Bus>(
         return public(fail(StatusCode::NOT_FOUND, "no such share link"));
     };
     // The account scope holds one bucket per link, as for the link's other public routes.
-    if let Err(r) = gw.server.limiter().check_account(Limited::Share, tenant, AccountId::from_bytes(id)) {
+    if let Err(r) = gw.server.limiter().check_account(Limited::Share, tenant, AccountId::from_bytes(id)).await {
         return public(limited(&r));
     }
     let Some(proof) = serde_json::from_slice::<FollowIn>(&body).ok().and_then(|f| unhex::<32>(&f.proof)) else {
@@ -223,7 +223,7 @@ pub(crate) async fn follow<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => return public(share_refusal(&e)),
     };
     // Charged only for links that exist, so made-up ids can't use up a tenant's reads.
-    if let Err(r) = gw.server.limiter().check_tenant(Limited::Share, tenant) {
+    if let Err(r) = gw.server.limiter().check_tenant(Limited::Share, tenant).await {
         return public(limited(&r));
     }
     let Some(channel) = link.live.map(|l| l.channel) else {

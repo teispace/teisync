@@ -213,6 +213,7 @@ pub(crate) async fn status(p: &Parsed) -> Result<u64, Error> {
             status: 404,
             message: "this share link has no live part".into(),
             kind: Some(crate::ErrorKind::NotFound),
+            retry_after_ms: None,
         }),
     }
 }
@@ -350,6 +351,7 @@ pub async fn follow_share(link: &str, pin: Option<&str>) -> Result<(crate::Share
         status: 404,
         message: "this share link has no live part".into(),
         kind: Some(crate::ErrorKind::NotFound),
+        retry_after_ms: None,
     })?;
     let proof = teisync_crypto::share_proof::live_proof(&p.id, &sealed);
     let http = crate::http::client()?;

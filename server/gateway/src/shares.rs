@@ -144,7 +144,7 @@ async fn preflight() -> Response {
 }
 
 /// The tenant and link id of a public route, within the link's rate.
-fn public_link<S: SyncStore, A, B>(
+async fn public_link<S: SyncStore, A, B>(
     gw: &Gateway<S, A, B>,
     tenant: &str,
     id: &str,
@@ -153,7 +153,11 @@ fn public_link<S: SyncStore, A, B>(
         return Err(fail(StatusCode::NOT_FOUND, "no such share link"));
     };
     // The account scope holds one bucket per link: nobody is signed in here.
-    gw.server.limiter().check_account(Limited::Share, tenant, AccountId::from_bytes(id)).map_err(|r| limited(&r))?;
+    gw.server
+        .limiter()
+        .check_account(Limited::Share, tenant, AccountId::from_bytes(id))
+        .await
+        .map_err(|r| limited(&r))?;
     Ok((tenant, id))
 }
 
@@ -165,7 +169,7 @@ async fn live_link<S: SyncStore, A, B>(
     id: [u8; 16],
 ) -> Result<ShareStatus, Response> {
     let status = gw.server.share_status(tenant, id).await.map_err(|e| share_refusal(&e))?;
-    gw.server.limiter().check_tenant(Limited::Share, tenant).map_err(|r| limited(&r))?;
+    gw.server.limiter().check_tenant(Limited::Share, tenant).await.map_err(|r| limited(&r))?;
     Ok(status)
 }
 
@@ -259,7 +263,7 @@ async fn status<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((tenant, id)): Path<(String, String)>,
 ) -> Response {
-    let (tenant, id) = match public_link(&gw, &tenant, &id) {
+    let (tenant, id) = match public_link(&gw, &tenant, &id).await {
         Ok(v) => v,
         Err(r) => return public(r),
     };
@@ -280,7 +284,7 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     Path((tenant, id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let (tenant, id) = match public_link(&gw, &tenant, &id) {
+    let (tenant, id) = match public_link(&gw, &tenant, &id).await {
         Ok(v) => v,
         Err(r) => return public(r),
     };

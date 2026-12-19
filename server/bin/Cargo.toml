@@ -69,7 +69,7 @@ teisync-client-proto.workspace = true
 teisync-merge.workspace = true
 teisync-wire.workspace = true
 teisync.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 uuid.workspace = true
 

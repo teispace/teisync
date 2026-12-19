@@ -334,6 +334,7 @@ impl Keys {
                     status: 502,
                     message: "the server sent no box".into(),
                     kind: None,
+                    retry_after_ms: None,
                 })?;
                 Ok(Some(AccountBox::from_bytes(&bytes).map_err(keys_err)?))
             }
@@ -895,7 +896,12 @@ impl Keys {
         let body = json!({ "card": hex(&card), "mac": hex(&key.mac(&id, &card)) });
         let url = format!("{}/v1/invites/{}/claim", self.url, hex(&id));
         let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
-        let bad = || Error::Server { status: 502, message: "the server sent no offer".into(), kind: None };
+        let bad = || Error::Server {
+            status: 502,
+            message: "the server sent no offer".into(),
+            kind: None,
+            retry_after_ms: None,
+        };
         let sealed = out.get("offer").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(bad)?;
         let offer = key.open_offer(&id, &sealed).map_err(keys_err)?;
         Ok(RedeemedInvite { space: offer.space, role: offer.role, history: offer.history })
@@ -1030,6 +1036,7 @@ impl Keys {
             status: 502,
             message: "the server sent no card".into(),
             kind: None,
+            retry_after_ms: None,
         })?;
         AccountCard::from_bytes(&bytes).map_err(keys_err)
     }
@@ -1054,7 +1061,7 @@ async fn reconnected(status: &mut watch::Receiver<SyncStatus>) -> bool {
 }
 
 fn no_field(what: &str) -> Error {
-    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None }
+    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None, retry_after_ms: None }
 }
 
 /// Gets an account back with a passkey: fetches the wrap for `credential_id` and opens it with `prf`.
@@ -1097,6 +1104,7 @@ pub(crate) async fn account_has_keys(url: &str, token: &str) -> Result<bool, Err
         status: 502,
         message: "the server sent no answer".into(),
         kind: None,
+        retry_after_ms: None,
     })
 }
 
@@ -1113,6 +1121,7 @@ pub(crate) async fn recover(
         status: 502,
         message: "the server sent no envelope".into(),
         kind: None,
+        retry_after_ms: None,
     })?;
     Envelope::from_bytes(&bytes).and_then(|e| e.open(code)).map_err(keys_err)
 }
@@ -1155,7 +1164,7 @@ mod tests {
     }
 
     fn conflict() -> Error {
-        Error::Server { status: 409, message: "the membership log moved on".into(), kind: None }
+        Error::Server { status: 409, message: "the membership log moved on".into(), kind: None, retry_after_ms: None }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1212,7 +1221,7 @@ mod tests {
         let r = keys
             .caught_up(|| async {
                 tries.fetch_add(1, Ordering::Relaxed);
-                Err(Error::Server { status: 403, message: "not an admin".into(), kind: None })
+                Err(Error::Server { status: 403, message: "not an admin".into(), kind: None, retry_after_ms: None })
             })
             .await;
         assert!(matches!(r, Err(Error::Server { status: 403, .. })));
