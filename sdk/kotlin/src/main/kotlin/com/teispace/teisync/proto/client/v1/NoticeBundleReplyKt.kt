@@ -35,7 +35,7 @@ public object NoticeBundleReplyKt {
 
     /**
      * ```
-     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
      * ```
      *
      * `bytes bundle = 1;`
@@ -49,7 +49,7 @@ public object NoticeBundleReplyKt {
       }
     /**
      * ```
-     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
      * ```
      *
      * `bytes bundle = 1;`

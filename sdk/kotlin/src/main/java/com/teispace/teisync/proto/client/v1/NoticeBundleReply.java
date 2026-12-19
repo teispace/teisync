@@ -25,7 +25,7 @@ public  final class NoticeBundleReply extends
   private com.google.protobuf.ByteString bundle_;
   /**
    * <pre>
-   * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+   * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
    * </pre>
    *
    * <code>bytes bundle = 1;</code>
@@ -37,7 +37,7 @@ public  final class NoticeBundleReply extends
   }
   /**
    * <pre>
-   * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+   * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
    * </pre>
    *
    * <code>bytes bundle = 1;</code>
@@ -50,7 +50,7 @@ public  final class NoticeBundleReply extends
   }
   /**
    * <pre>
-   * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+   * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
    * </pre>
    *
    * <code>bytes bundle = 1;</code>
@@ -163,7 +163,7 @@ public  final class NoticeBundleReply extends
 
     /**
      * <pre>
-     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
      * </pre>
      *
      * <code>bytes bundle = 1;</code>
@@ -175,7 +175,7 @@ public  final class NoticeBundleReply extends
     }
     /**
      * <pre>
-     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
      * </pre>
      *
      * <code>bytes bundle = 1;</code>
@@ -189,7 +189,7 @@ public  final class NoticeBundleReply extends
     }
     /**
      * <pre>
-     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+     * Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
      * </pre>
      *
      * <code>bytes bundle = 1;</code>

@@ -7070,7 +7070,7 @@ public nonisolated struct Teisync_Client_V1_NoticeBundleReply: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// Opaque bytes for METHOD_OPEN_PUSH; they hold keys, so keep them as secret as the database key.
+  /// Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
   public var bundle: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()

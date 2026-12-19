@@ -1171,8 +1171,12 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let r: pb::NoticeBundleRequest = decode(req)?;
             let spaces = r.spaces.iter().map(|s| convert::space(s)).collect::<Result<Vec<_>, _>>()?;
             let epochs = if r.max_epochs == 0 { 2 } else { r.max_epochs as usize };
-            let bundle = client.notice_bundle(&spaces, epochs).map_err(sdk)?;
-            pb::NoticeBundleReply { bundle: bundle.to_bytes().to_vec() }.encode_to_vec()
+            let bundle = client.notice_bundle(&spaces, epochs).map_err(sdk)?.to_bytes();
+            // The reply's own copy of the keys is wiped once encoded; the host wipes what it is handed.
+            let mut reply = pb::NoticeBundleReply { bundle: bundle.to_vec() };
+            let out = reply.encode_to_vec();
+            zeroize::Zeroize::zeroize(&mut reply.bundle);
+            out
         }
         Ok(Method::OpenPush) => {
             let r: pb::OpenPushRequest = decode(req)?;
