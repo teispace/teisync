@@ -60,6 +60,18 @@ public typealias NotifyClass = Teisync_Client_V1_NotifyClass
 /// One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
 /// `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
 public typealias ScheduledNotify = Teisync_Client_V1_ScheduledNotify
+/// The push service a target is reached through: `.apns`, `.apnsSandbox`, `.fcm` or `.webpush`.
+public typealias PushPlatform = Teisync_Client_V1_PushPlatform
+/// What a push target shows: `.device` (the app's notifications) or `.liveActivity` (APNs only).
+public typealias PushKind = Teisync_Client_V1_PushKind
+/// One of this device's push targets: `id`, `platform`, `topic`, `kind`, `updatedMs` (never its token).
+public typealias PushTargetInfo = Teisync_Client_V1_PushTargetInfo
+/// A notification the server took: its `id` (every push of it carries it) and how many `recipients` it goes to.
+public typealias Notified = Teisync_Client_V1_NotifyReply
+/// A push, opened: `id` (the same on every retry), `notice`, `space`, `from` (as the server says), `notifyClass`,
+/// `collapseKey`, `createdMs`, `sender` (the identity the seal proves; empty when nothing was sealed), `epoch`,
+/// `payload` (opened, or as given outside a private space) and `disclosed`.
+public typealias PushNotice = Teisync_Client_V1_OpenPushReply
 
 /// When a scheduled notification fires.
 public enum FireWhen: Sendable, Equatable {
@@ -1686,6 +1698,139 @@ public final class TeisyncClient: @unchecked Sendable {
     public func scheduled() async throws -> [ScheduledNotify] {
         let reply: Teisync_Client_V1_ScheduledReply = try await call(.scheduled, Teisync_Client_V1_ScheduledRequest())
         return reply.scheduled
+    }
+
+    // MARK: Push notifications
+
+    /// Registers where notifications reach this device, or updates it: the push target `id` (1 to 64 letters,
+    /// digits, `-`, `_` or `.`, such as `apns`), set again with the same id whenever the platform hands the app a new
+    /// token. `token` is the APNs device token as hex, the FCM registration token, or a Web Push subscription as JSON;
+    /// `topic` is the app's bundle id, for APNs only. At most 8 per device (`.conflict` past that). Needs `apiURL`.
+    public func setPushTarget(
+        id: String, platform: PushPlatform, token: String, topic: String = "", kind: PushKind = .device
+    ) async throws {
+        var req = Teisync_Client_V1_SetPushTargetRequest()
+        req.id = id
+        req.platform = platform
+        req.token = token
+        req.topic = topic
+        req.kind = kind
+        let _: Teisync_Client_V1_SetPushTargetReply = try await call(.setPushTarget, req)
+    }
+
+    /// Registers this device's APNs token (`deviceToken` from `didRegisterForRemoteNotificationsWithDeviceToken`)
+    /// as push target `id`. `sandbox` for development builds; `topic` is the app's bundle id. Needs `apiURL`.
+    public func setAPNsTarget(
+        id: String = "apns", deviceToken: Data, topic: String, sandbox: Bool = false, kind: PushKind = .device
+    ) async throws {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        try await setPushTarget(
+            id: id, platform: sandbox ? .apnsSandbox : .apns, token: hex, topic: topic, kind: kind
+        )
+    }
+
+    /// Removes this device's push target `id`. Returns whether it was there. Needs `apiURL`.
+    @discardableResult
+    public func removePushTarget(id: String) async throws -> Bool {
+        var req = Teisync_Client_V1_RemovePushTargetRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_RemovePushTargetReply = try await call(.removePushTarget, req)
+        return reply.removed
+    }
+
+    /// This device's push targets, without their tokens. Needs `apiURL`.
+    public func pushTargets() async throws -> [PushTargetInfo] {
+        let reply: Teisync_Client_V1_PushTargetsReply =
+            try await call(.pushTargets, Teisync_Client_V1_PushTargetsRequest())
+        return reply.targets
+    }
+
+    /// Notifies members of `space` now (`to`: these account ids instead, 16 bytes each): the server pushes it to every
+    /// push target of each recipient's devices. In a private space `payload` is sealed here for the space's members
+    /// with `label`, `context` and `signLabel`, as `sealForSpace` seals; in any other space it goes as given.
+    /// `disclosed` holds plaintext fields the push itself shows (a `title`, a Live Activity's state). Throws
+    /// `.notFound` while this device holds no key for a private space or doesn't know the space, `.forbidden` when
+    /// this account or a recipient isn't an active member, `.retry` over the account's notify rate and
+    /// `.unsupported` when the server sends no notifications. Needs `apiURL`.
+    @discardableResult
+    public func notify(
+        space: Data, to: [Data] = [], notifyClass: NotifyClass = .normal, collapseKey: String = "",
+        payload: Data = Data(), label: String = "", context: Data = Data(), disclosed: [String: Value] = [:],
+        signLabel: String = ""
+    ) async throws -> Notified {
+        var req = Teisync_Client_V1_NotifyRequest()
+        req.space = space
+        req.to = to
+        req.notifyClass = notifyClass
+        req.collapseKey = collapseKey
+        req.payload = payload
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.disclosed = disclosed
+        return try await call(.notify, req)
+    }
+
+    /// What the app's notification service extension needs to open pushes for `spaces` with
+    /// `TeisyncClient.openPush(bundle:push:label:context:signLabel:)`, without the app's database: the notice keys of
+    /// each private space's newest `maxEpochs` epochs and the identities allowed to send there, and nothing else of
+    /// the spaces. Store it in a keychain group the app and the extension share (after first unlock), make it again
+    /// whenever the client syncs (keys and members change), and delete it at sign-out. Local.
+    public func noticeBundle(spaces: [Data], maxEpochs: UInt32 = 2) async throws -> Data {
+        var req = Teisync_Client_V1_NoticeBundleRequest()
+        req.spaces = spaces
+        req.maxEpochs = maxEpochs
+        let reply: Teisync_Client_V1_NoticeBundleReply = try await call(.noticeBundle, req)
+        return reply.bundle
+    }
+
+    /// Opens a push that arrived for this account with this device's keys: `push` is the notification's `userInfo`
+    /// as JSON (`TeisyncClient.pushJSON(_:)`), and `label`, `context` and `signLabel` the sender's. Local. Throws
+    /// `.invalid` when it isn't a teisync push, `.notFound` without the key it needs, `.forbidden` when the sender
+    /// isn't a member and `.corrupt` when it doesn't open.
+    public func openPush(
+        _ push: Data, label: String, context: Data = Data(), signLabel: String = ""
+    ) async throws -> PushNotice {
+        try await call(.openPush, Self.openPushRequest(bundle: Data(), push: push, label, context, signLabel))
+    }
+
+    /// Opens a push in a notification service extension, with a bundle the app exported (`noticeBundle(spaces:)`)
+    /// and without the app's database: it runs on a throwaway in-memory engine with no file, no account and no
+    /// network. `push` is the notification's `userInfo` as JSON (`pushJSON(_:)`). Throws as `openPush(_:label:)`;
+    /// `.notFound` means the bundle is older than the push (show the placeholder; the app exports again when it next
+    /// syncs).
+    public static func openPush(
+        bundle: Data, push: Data, label: String, context: Data = Data(), signLabel: String = ""
+    ) async throws -> PushNotice {
+        guard !bundle.isEmpty else { throw TeisyncError(.invalid, "an extension opens pushes with a bundle") }
+        let scratch = try TeisyncClient(schema: "version = 1")
+        defer { scratch.close() }
+        return try await scratch.call(.openPush, openPushRequest(bundle: bundle, push: push, label, context, signLabel))
+    }
+
+    /// A notification's `userInfo` as JSON, for `openPush`.
+    public static func pushJSON(_ userInfo: [AnyHashable: Any]) throws -> Data {
+        var object: [String: Any] = [:]
+        for (key, value) in userInfo {
+            guard let key = key as? String else { continue }
+            object[key] = value
+        }
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw TeisyncError(.invalid, "the notification's userInfo isn't JSON")
+        }
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    private static func openPushRequest(
+        bundle: Data, push: Data, _ label: String, _ context: Data, _ signLabel: String
+    ) -> Teisync_Client_V1_OpenPushRequest {
+        var req = Teisync_Client_V1_OpenPushRequest()
+        req.bundle = bundle
+        req.push = push
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        return req
     }
 
     /// Redeems an invite code (case, spaces and dashes don't matter): claims it for this account, once, and says

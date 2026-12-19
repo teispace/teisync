@@ -141,6 +141,12 @@ import com.teispace.teisync.proto.client.v1.sharesRequest
 import com.teispace.teisync.proto.client.v1.cancelScheduledRequest
 import com.teispace.teisync.proto.client.v1.extendScheduledRequest
 import com.teispace.teisync.proto.client.v1.scheduleNotifyRequest
+import com.teispace.teisync.proto.client.v1.noticeBundleRequest
+import com.teispace.teisync.proto.client.v1.notifyRequest
+import com.teispace.teisync.proto.client.v1.openPushRequest
+import com.teispace.teisync.proto.client.v1.pushTargetsRequest
+import com.teispace.teisync.proto.client.v1.removePushTargetRequest
+import com.teispace.teisync.proto.client.v1.setPushTargetRequest
 import com.teispace.teisync.proto.client.v1.scheduledRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
@@ -278,6 +284,25 @@ public typealias NotifyClass = com.teispace.teisync.proto.client.v1.NotifyClass
  * `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
  */
 public typealias ScheduledNotify = com.teispace.teisync.proto.client.v1.ScheduledNotify
+
+/** The push service a target is reached through: APNs, its sandbox, FCM or Web Push. */
+public typealias PushPlatform = com.teispace.teisync.proto.client.v1.PushPlatform
+
+/** What a push target shows: the app's notifications, or a Live Activity's updates (APNs only). */
+public typealias PushKind = com.teispace.teisync.proto.client.v1.PushKind
+
+/** One of this device's push targets: `id`, `platform`, `topic`, `kind`, `updatedMs` (never its token). */
+public typealias PushTargetInfo = com.teispace.teisync.proto.client.v1.PushTargetInfo
+
+/** A notification the server took: its `id` (every push of it carries it) and how many `recipients` it goes to. */
+public typealias Notified = com.teispace.teisync.proto.client.v1.NotifyReply
+
+/**
+ * A push, opened: `id` (the same on every retry), `notice`, `space`, `from` (as the server says), `notifyClass`,
+ * `collapseKey`, `createdMs`, `sender` (the identity the seal proves; empty when nothing was sealed), `epoch`,
+ * `payload` (opened, or as given outside a private space) and `disclosed`.
+ */
+public typealias PushNotice = com.teispace.teisync.proto.client.v1.OpenPushReply
 
 /** When a scheduled notification fires. */
 public sealed class FireWhen {
@@ -452,6 +477,52 @@ public class TeisyncClient(
         @JvmStatic
         public val version: String
             get() = NativeBridge.version()
+
+        /**
+         * Opens a push with a [bundle] the app exported ([noticeBundle]), without the app's database: on a throwaway
+         * in-memory engine with no file, no account and no network, for a process that doesn't run the client.
+         * [push] is the push as JSON ([pushJson] for FCM's `RemoteMessage.data`); [label], [context] and [signLabel]
+         * are the sender's. Fails as the instance [openPush]; NOT_FOUND means the bundle is older than the push (the
+         * app exports again when it next syncs).
+         */
+        public suspend fun openPush(
+            bundle: ByteString,
+            push: ByteArray,
+            label: String,
+            context: ByteString = ByteString.EMPTY,
+            signLabel: String = "",
+        ): PushNotice {
+            if (bundle.isEmpty) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "open pushes here with a bundle")
+            return TeisyncClient("version = 1").use { scratch ->
+                scratch.openPushWith(bundle, push, label, context, signLabel)
+            }
+        }
+
+        /** FCM's `RemoteMessage.data` as the JSON [openPush] reads. */
+        @JvmStatic
+        public fun pushJson(data: Map<String, String>): ByteArray {
+            val out = StringBuilder("{")
+            data.entries.forEachIndexed { i, (k, v) ->
+                if (i > 0) out.append(',')
+                jsonString(out, k)
+                out.append(':')
+                jsonString(out, v)
+            }
+            return out.append('}').toString().toByteArray(Charsets.UTF_8)
+        }
+
+        private fun jsonString(out: StringBuilder, s: String) {
+            out.append('"')
+            for (c in s) {
+                when {
+                    c == '"' -> out.append("\\\"")
+                    c == '\\' -> out.append("\\\\")
+                    c < ' ' -> out.append("\\u%04x".format(c.code))
+                    else -> out.append(c)
+                }
+            }
+            out.append('"')
+        }
     }
 
     /** Closes the engine; calls and streams in flight end with a [CancellationException]. Idempotent. */
@@ -1763,6 +1834,126 @@ public class TeisyncClient(
         com.teispace.teisync.proto.client.v1.ScheduledReply
             .parseFrom(call(Method.METHOD_SCHEDULED, scheduledRequest {}))
             .scheduledList
+
+    /**
+     * Registers where notifications reach this device, or updates it: the push target [id] (1 to 64 letters, digits,
+     * `-`, `_` or `.`, such as `fcm`), set again with the same id whenever the platform hands the app a new token
+     * (`FirebaseMessagingService.onNewToken`). [token] is the FCM registration token, the APNs device token as hex, or
+     * a Web Push subscription as JSON; [topic] is the app's bundle id, for APNs only. At most 8 per device (CONFLICT
+     * past that). Needs `apiUrl`.
+     */
+    public suspend fun setPushTarget(
+        id: String,
+        platform: PushPlatform,
+        token: String,
+        topic: String = "",
+        kind: PushKind = PushKind.PUSH_KIND_DEVICE,
+    ) {
+        val request = setPushTargetRequest {
+            this.id = id
+            this.platform = platform
+            this.token = token
+            this.topic = topic
+            this.kind = kind
+        }
+        call(Method.METHOD_SET_PUSH_TARGET, request)
+    }
+
+    /** Removes this device's push target [id]. Returns whether it was there. Needs `apiUrl`. */
+    public suspend fun removePushTarget(id: String): Boolean =
+        com.teispace.teisync.proto.client.v1.RemovePushTargetReply
+            .parseFrom(call(Method.METHOD_REMOVE_PUSH_TARGET, removePushTargetRequest { this.id = id }))
+            .removed
+
+    /** This device's push targets, without their tokens. Needs `apiUrl`. */
+    public suspend fun pushTargets(): List<PushTargetInfo> =
+        com.teispace.teisync.proto.client.v1.PushTargetsReply
+            .parseFrom(call(Method.METHOD_PUSH_TARGETS, pushTargetsRequest {}))
+            .targetsList
+
+    /**
+     * Notifies members of [space] now ([to]: these account ids instead, 16 bytes each): the server pushes it to every
+     * push target of each recipient's devices. In a private space [payload] is sealed here for the space's members
+     * with [label], [context] and [signLabel], as [sealForSpace] seals; in any other space it goes as given.
+     * [disclosed] holds plaintext fields the push itself shows (a `title`, a Live Activity's state). Fails with
+     * NOT_FOUND while this device holds no key for a private space or doesn't know the space, FORBIDDEN when this
+     * account or a recipient isn't an active member, RETRY over the account's notify rate and UNSUPPORTED when the
+     * server sends no notifications. Needs `apiUrl`.
+     */
+    public suspend fun notify(
+        space: ByteString,
+        to: List<ByteString> = emptyList(),
+        notifyClass: NotifyClass = NotifyClass.NOTIFY_CLASS_NORMAL,
+        collapseKey: String = "",
+        payload: ByteString = ByteString.EMPTY,
+        label: String = "",
+        context: ByteString = ByteString.EMPTY,
+        disclosed: Map<String, Value> = emptyMap(),
+        signLabel: String = "",
+    ): Notified {
+        val request = notifyRequest {
+            this.space = space
+            this.to.addAll(to)
+            this.notifyClass = notifyClass
+            this.collapseKey = collapseKey
+            this.payload = payload
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.disclosed.putAll(disclosed)
+        }
+        return com.teispace.teisync.proto.client.v1.NotifyReply.parseFrom(call(Method.METHOD_NOTIFY, request))
+    }
+
+    /**
+     * What a process that doesn't run the client needs to open pushes for [spaces] with the companion [openPush]: the
+     * notice keys of each private space's newest [maxEpochs] epochs and the identities allowed to send there, and
+     * nothing else of the spaces. Keep it as secret as the database key, make it again whenever the client syncs
+     * (keys and members change), and delete it at sign-out. Local.
+     */
+    public suspend fun noticeBundle(spaces: List<ByteString>, maxEpochs: Int = 2): ByteString {
+        val request = noticeBundleRequest {
+            this.spaces.addAll(spaces)
+            this.maxEpochs = maxEpochs
+        }
+        return com.teispace.teisync.proto.client.v1.NoticeBundleReply
+            .parseFrom(call(Method.METHOD_NOTICE_BUNDLE, request))
+            .bundle
+    }
+
+    /**
+     * Opens a push that arrived for this account with this device's keys, in the app's process (a
+     * `FirebaseMessagingService`): [push] is the push as JSON ([pushJson] for `RemoteMessage.data`), and [label],
+     * [context] and [signLabel] the sender's. Local. Fails with INVALID when it isn't a teisync push, NOT_FOUND
+     * without the key it needs, FORBIDDEN when the sender isn't a member and CORRUPT when it doesn't open.
+     */
+    public suspend fun openPush(
+        push: ByteArray,
+        label: String,
+        context: ByteString = ByteString.EMPTY,
+        signLabel: String = "",
+    ): PushNotice = openPushWith(ByteString.EMPTY, push, label, context, signLabel)
+
+    internal suspend fun openPushWith(
+        bundle: ByteString,
+        push: ByteArray,
+        label: String,
+        context: ByteString,
+        signLabel: String,
+    ): PushNotice {
+        val request = openPushRequest {
+            this.bundle = bundle
+            this.push = ByteString.copyFrom(push)
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+        }
+        return com.teispace.teisync.proto.client.v1.OpenPushReply.parseFrom(call(Method.METHOD_OPEN_PUSH, request))
+    }
 
     /**
      * Redeems an invite [code] (case, spaces and dashes don't matter): claims it for this account, once, and says what

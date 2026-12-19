@@ -1004,6 +1004,58 @@ public enum Method
    * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
    */
   METHOD_DISMISS_LEFT_SPACES(281),
+  /**
+   * <pre>
+   * SetPushTargetRequest -&gt; SetPushTargetReply. Registers, or updates, where notifications reach this device (#180).
+   * Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SET_PUSH_TARGET = 290;</code>
+   */
+  METHOD_SET_PUSH_TARGET(290),
+  /**
+   * <pre>
+   * RemovePushTargetRequest -&gt; RemovePushTargetReply. Removes one of this device's push targets. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REMOVE_PUSH_TARGET = 291;</code>
+   */
+  METHOD_REMOVE_PUSH_TARGET(291),
+  /**
+   * <pre>
+   * PushTargetsRequest -&gt; PushTargetsReply. This device's push targets, without their tokens. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_PUSH_TARGETS = 292;</code>
+   */
+  METHOD_PUSH_TARGETS(292),
+  /**
+   * <pre>
+   * NotifyRequest -&gt; NotifyReply. Notifies members of a space now; the payload is sealed on this device in a private
+   * space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_NOTIFY = 293;</code>
+   */
+  METHOD_NOTIFY(293),
+  /**
+   * <pre>
+   * NoticeBundleRequest -&gt; NoticeBundleReply. What a notification extension needs to open pushes for some spaces
+   * (METHOD_OPEN_PUSH with a bundle), and nothing else of them. Local.
+   * </pre>
+   *
+   * <code>METHOD_NOTICE_BUNDLE = 294;</code>
+   */
+  METHOD_NOTICE_BUNDLE(294),
+  /**
+   * <pre>
+   * OpenPushRequest -&gt; OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
+   * METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PUSH = 295;</code>
+   */
+  METHOD_OPEN_PUSH(295),
   UNRECOGNIZED(-1),
   ;
 
@@ -1995,6 +2047,58 @@ public enum Method
    * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
    */
   public static final int METHOD_DISMISS_LEFT_SPACES_VALUE = 281;
+  /**
+   * <pre>
+   * SetPushTargetRequest -&gt; SetPushTargetReply. Registers, or updates, where notifications reach this device (#180).
+   * Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SET_PUSH_TARGET = 290;</code>
+   */
+  public static final int METHOD_SET_PUSH_TARGET_VALUE = 290;
+  /**
+   * <pre>
+   * RemovePushTargetRequest -&gt; RemovePushTargetReply. Removes one of this device's push targets. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REMOVE_PUSH_TARGET = 291;</code>
+   */
+  public static final int METHOD_REMOVE_PUSH_TARGET_VALUE = 291;
+  /**
+   * <pre>
+   * PushTargetsRequest -&gt; PushTargetsReply. This device's push targets, without their tokens. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_PUSH_TARGETS = 292;</code>
+   */
+  public static final int METHOD_PUSH_TARGETS_VALUE = 292;
+  /**
+   * <pre>
+   * NotifyRequest -&gt; NotifyReply. Notifies members of a space now; the payload is sealed on this device in a private
+   * space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_NOTIFY = 293;</code>
+   */
+  public static final int METHOD_NOTIFY_VALUE = 293;
+  /**
+   * <pre>
+   * NoticeBundleRequest -&gt; NoticeBundleReply. What a notification extension needs to open pushes for some spaces
+   * (METHOD_OPEN_PUSH with a bundle), and nothing else of them. Local.
+   * </pre>
+   *
+   * <code>METHOD_NOTICE_BUNDLE = 294;</code>
+   */
+  public static final int METHOD_NOTICE_BUNDLE_VALUE = 294;
+  /**
+   * <pre>
+   * OpenPushRequest -&gt; OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
+   * METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PUSH = 295;</code>
+   */
+  public static final int METHOD_OPEN_PUSH_VALUE = 295;
 
 
   @java.lang.Override
@@ -2138,6 +2242,12 @@ public enum Method
       case 263: return METHOD_SCHEDULED;
       case 280: return METHOD_LEFT_SPACES;
       case 281: return METHOD_DISMISS_LEFT_SPACES;
+      case 290: return METHOD_SET_PUSH_TARGET;
+      case 291: return METHOD_REMOVE_PUSH_TARGET;
+      case 292: return METHOD_PUSH_TARGETS;
+      case 293: return METHOD_NOTIFY;
+      case 294: return METHOD_NOTICE_BUNDLE;
+      case 295: return METHOD_OPEN_PUSH;
       default: return null;
     }
   }
