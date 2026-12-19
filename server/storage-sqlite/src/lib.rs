@@ -68,6 +68,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0031_kv_latest_by_change.sql"),
     include_str!("0032_scheduled_channel.sql"),
     include_str!("0033_account_limits.sql"),
+    include_str!("0034_share_live.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -2203,8 +2204,8 @@ impl SyncStore for SqliteStore {
                 .execute(
                     "INSERT OR IGNORE INTO share_links
                        (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                        pin_failures, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        pin_failures, body, live_channel, live_proof)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         t.as_bytes(),
                         l.id,
@@ -2216,7 +2217,9 @@ impl SyncStore for SqliteStore {
                         i64::from(l.opens),
                         l.pin_check.as_ref().map(|p| &p[..]),
                         i64::from(l.pin_failures),
-                        body
+                        body,
+                        l.live_channel_column(),
+                        l.live_proof_column()
                     ],
                 )
                 .db()?;

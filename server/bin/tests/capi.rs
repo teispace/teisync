@@ -476,6 +476,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         ttl_ms: 3_600_000,
         max_opens: 3,
         pin: "2468".into(),
+        live_channel: String::new(),
     };
     let shared = alice.ok::<pb::CreateShareReply>(Method::CreateShare, &share);
     assert_eq!(shared.id.len(), 16);
@@ -494,6 +495,32 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let _: pb::RevokeShareReply =
         alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: shared.id });
     assert_eq!(bob.call::<pb::ReadShareReply>(Method::ReadShare, &read).unwrap_err().code(), ErrorCode::NotFound);
+    // A live part: Alice's engine seals for it from now on, another engine can be handed the link to seal too, and
+    // a revoke stops Alice's.
+    let undeclared = pb::CreateShareRequest { live_channel: "nowhere".into(), ..share.clone() };
+    assert_eq!(
+        alice.call::<pb::CreateShareReply>(Method::CreateShare, &undeclared).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let live = alice.ok::<pb::CreateShareReply>(
+        Method::CreateShare,
+        &pb::CreateShareRequest { live_channel: "location".into(), ..share.clone() },
+    );
+    let mine = alice.ok::<pb::LiveSharesReply>(Method::LiveShares, &pb::LiveSharesRequest {}).shares;
+    assert_eq!((mine.len(), mine[0].id.as_slice(), mine[0].channel.as_str()), (1, live.id.as_slice(), "location"));
+    let add = pb::AddLiveShareRequest { space: trip.clone(), url: live.url.clone(), channel: "location".into() };
+    let added = bob.ok::<pb::AddLiveShareReply>(Method::AddLiveShare, &add).share.unwrap();
+    assert_eq!(
+        (added.id, added.space.as_slice(), added.expires_ms),
+        (live.id.clone(), trip.as_slice(), live.expires_ms as u64)
+    );
+    let stop = pb::DropLiveShareRequest { id: live.id.clone() };
+    assert!(bob.ok::<pb::DropLiveShareReply>(Method::DropLiveShare, &stop).dropped);
+    assert!(!bob.ok::<pb::DropLiveShareReply>(Method::DropLiveShare, &stop).dropped);
+    let _: pb::RevokeShareReply =
+        alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: live.id.clone() });
+    assert_eq!(alice.ok::<pb::LiveSharesReply>(Method::LiveShares, &pb::LiveSharesRequest {}).shares, vec![]);
+    assert_eq!(bob.call::<pb::AddLiveShareReply>(Method::AddLiveShare, &add).unwrap_err().code(), ErrorCode::NotFound);
 
     // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
     let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;

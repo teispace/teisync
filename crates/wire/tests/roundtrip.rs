@@ -447,7 +447,14 @@ fn watches_watcher_counts_and_seqs_survive_the_wire() {
     for m in [
         Outgoing::Watch { space, channel: "location".into() },
         Outgoing::Unwatch { space, channel: "location".into() },
-        Outgoing::Ephemeral { space, channel: "location".into(), payload: vec![1], ttl_ms: 9, seq: 1_700_000_000_123 },
+        Outgoing::Ephemeral {
+            space,
+            channel: "location".into(),
+            payload: vec![1],
+            ttl_ms: 9,
+            seq: 1_700_000_000_123,
+            links: vec![([7; 16], vec![1, 2, 3])],
+        },
     ] {
         assert_eq!(to_server(&mut c, &mut s, m.clone()), ClientFrame::Msg(m));
     }

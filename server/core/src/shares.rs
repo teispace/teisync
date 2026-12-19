@@ -13,9 +13,14 @@
 //!   compute. The reader sends it, and the server compares it in constant time. The server never learns the PIN,
 //!   and without the key it can't guess it either.
 //! - **Lapsed links are purged** with their bodies ([`Server::purge_shares`], run by the server's share sweep).
+//! - **A live part** (optional): the link names an ephemeral channel of its space. Devices sending there also seal
+//!   a copy of each message for the link, which the gateway relays to the link's followers. A follower proves it
+//!   opened the link ([`teisync_crypto::share_proof::live_proof`] of the sealed body, kept here when the link is
+//!   made), so max opens caps who follows; a stream ends once the link would no longer open for anyone but its
+//!   spent opens ([`Server::follow_share`]).
 
 use teisync_foundation::{AccountId, ErrorKind, SpaceId, TenantId};
-use teisync_storage::{MemberState, ShareLink, ShareOpen, StoreError, SyncStore};
+use teisync_storage::{MemberState, ShareLink, ShareLive, ShareOpen, StoreError, SyncStore};
 
 use crate::{CoreError, ROLE_ADMIN, Server};
 
@@ -43,6 +48,8 @@ pub struct NewShare {
     pub max_opens: Option<u32>,
     /// The PIN check, when the link has a PIN.
     pub pin_check: Option<[u8; 32]>,
+    /// The ephemeral channel of the space its holders follow (its live part), when it has one.
+    pub live: Option<String>,
 }
 
 /// What a reader learns before opening a link ([`Server::share_status`]).
@@ -54,6 +61,8 @@ pub struct ShareStatus {
     pub expires_ms: i64,
     /// Opens left (`None`: no cap).
     pub opens_left: Option<u32>,
+    /// Whether it has a live part. Not which channel: that is in the sealed body, for holders only.
+    pub live: bool,
 }
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
@@ -104,8 +113,17 @@ impl<S: SyncStore> Server<S> {
         if share.max_opens == Some(0) {
             return Err(refused(ErrorKind::Invalid, "max_opens is at least 1 (leave it out for no cap)"));
         }
+        if let Some(channel) = &share.live
+            && !self.schema.as_ref().is_some_and(|s| s.channels.contains_key(channel))
+        {
+            return Err(refused(ErrorKind::Invalid, format!("a share link follows a declared channel; no {channel}")));
+        }
         self.share_admin(tenant, account, space).await?;
         let now = self.share_now();
+        let live = share.live.map(|channel| ShareLive {
+            channel,
+            proof: teisync_crypto::share_proof::live_proof(&share.id, &share.body),
+        });
         let link = ShareLink {
             id: share.id,
             space,
@@ -116,6 +134,7 @@ impl<S: SyncStore> Server<S> {
             opens: 0,
             pin_check: share.pin_check,
             pin_failures: 0,
+            live,
         };
         // Any link under the id, lapsed or not, is somebody's: never take it over.
         if self.store.share(tenant, link.id, i64::MIN).await?.is_some() {
@@ -158,8 +177,18 @@ impl<S: SyncStore> Server<S> {
     /// A link that can still open: live, with opens left, not locked, and its maker still an admin. Otherwise
     /// `NotFound`. A link whose maker lost the role is deleted here.
     async fn openable(&self, tenant: TenantId, id: [u8; 16]) -> Result<ShareLink, CoreError> {
+        let link = self.standing(tenant, id).await?;
+        if link.max_opens.is_some_and(|max| link.opens >= max) {
+            return Err(gone());
+        }
+        Ok(link)
+    }
+
+    /// A link that stands: not lapsed, revoked or locked, and its maker still an admin (its opens may be spent).
+    /// Otherwise `NotFound`. A link whose maker lost the role is deleted here.
+    async fn standing(&self, tenant: TenantId, id: [u8; 16]) -> Result<ShareLink, CoreError> {
         let link = self.store.share(tenant, id, self.share_now()).await?.ok_or_else(gone)?;
-        if link.max_opens.is_some_and(|max| link.opens >= max) || link.pin_failures >= MAX_PIN_FAILURES {
+        if link.pin_failures >= MAX_PIN_FAILURES {
             return Err(gone());
         }
         if !self.is_share_admin(tenant, link.space, link.created_by).await? {
@@ -169,13 +198,44 @@ impl<S: SyncStore> Server<S> {
         Ok(link)
     }
 
-    /// What a reader needs before opening `id`; nothing is counted. `NotFound` when it can't be opened.
+    /// Checks that `proof` lets its holder follow `id`'s live part: the link has one and still stands
+    /// ([`Server::share_live`]), and `proof` is [`teisync_crypto::share_proof::live_proof`] of its sealed body,
+    /// which only an open gives. Returns the link, to follow its channel. `NotFound` as for an open, `Forbidden`
+    /// for a wrong proof.
+    pub async fn follow_share(&self, tenant: TenantId, id: [u8; 16], proof: &[u8; 32]) -> Result<ShareLink, CoreError> {
+        let link = self.share_live(tenant, id).await?;
+        let want = link.live.as_ref().map_or([0; 32], |l| l.proof);
+        if want.iter().zip(proof).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+            return Err(refused(ErrorKind::Forbidden, "that isn't this link's proof of an open"));
+        }
+        Ok(link)
+    }
+
+    /// `id` if it has a live part and still stands: not lapsed, revoked or locked, and its maker still an admin.
+    /// Its opens may be spent, since a holder who opened it keeps following. `NotFound` otherwise. A stream checks
+    /// it again while it lasts, to end once the link stops standing.
+    pub async fn share_live(&self, tenant: TenantId, id: [u8; 16]) -> Result<ShareLink, CoreError> {
+        let link = self.standing(tenant, id).await?;
+        if link.live.is_none() {
+            return Err(gone());
+        }
+        Ok(link)
+    }
+
+    /// What a reader needs before opening `id`; nothing is counted. `NotFound` when it can't be opened, except a
+    /// link with a live part whose opens are spent: it still stands for those who opened it (and the devices that
+    /// feed it), so its status says no opens are left.
     pub async fn share_status(&self, tenant: TenantId, id: [u8; 16]) -> Result<ShareStatus, CoreError> {
-        let link = self.openable(tenant, id).await?;
+        let link = self.standing(tenant, id).await?;
+        let opens_left = link.max_opens.map(|max| max.saturating_sub(link.opens));
+        if opens_left == Some(0) && link.live.is_none() {
+            return Err(gone());
+        }
         Ok(ShareStatus {
             pin: link.pin_check.is_some(),
             expires_ms: link.expires_ms,
-            opens_left: link.max_opens.map(|max| max.saturating_sub(link.opens)),
+            opens_left,
+            live: link.live.is_some(),
         })
     }
 

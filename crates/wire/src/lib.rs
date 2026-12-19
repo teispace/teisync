@@ -218,6 +218,7 @@ fn ephemeral_to_pb(
         request_id: 0,
         watchers,
         seq,
+        links: Vec::new(),
     }
 }
 
@@ -422,7 +423,7 @@ impl ClientCodec {
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
-            Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq } => Body::Ephemeral(pb::Ephemeral {
+            Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links } => Body::Ephemeral(pb::Ephemeral {
                 request_id: self.request(About::Ephemeral(space)),
                 space_id: space.as_bytes().to_vec(),
                 channel,
@@ -432,6 +433,7 @@ impl ClientCodec {
                 account_id: Vec::new(),
                 watchers: None,
                 seq,
+                links: links.into_iter().map(|(id, payload)| pb::LinkCopy { link_id: id.to_vec(), payload }).collect(),
             }),
             Outgoing::Watch { space, channel } => {
                 Body::Watch(pb::Watch { space_id: space.as_bytes().to_vec(), channel })
@@ -642,12 +644,18 @@ impl ServerCodec {
             Body::Ephemeral(e) => {
                 let space = SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?);
                 self.requests.insert(About::Ephemeral(space), e.request_id);
+                let links = e
+                    .links
+                    .into_iter()
+                    .map(|l| Ok((id16(&l.link_id, "ephemeral.links.link_id")?, l.payload)))
+                    .collect::<Result<Vec<_>, ProtoError>>()?;
                 ClientFrame::Msg(Outgoing::Ephemeral {
                     space,
                     channel: e.channel,
                     payload: e.payload,
                     ttl_ms: e.ttl_ms,
                     seq: e.seq,
+                    links,
                 })
             }
             Body::Watch(w) => ClientFrame::Msg(Outgoing::Watch {

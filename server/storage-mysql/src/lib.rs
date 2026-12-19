@@ -70,6 +70,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0027_kv_latest_by_change.sql"),
     include_str!("migrations/0028_scheduled_channel.sql"),
     include_str!("migrations/0029_account_limits.sql"),
+    include_str!("migrations/0030_share_live.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1766,9 +1767,9 @@ impl SyncStore for MyStore {
         tx.exec_drop(
             "INSERT IGNORE INTO share_links
                (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                pin_failures, body)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
+                pin_failures, body, live_channel, live_proof)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
                 tb,
                 b(&l.id),
                 sb,
@@ -1780,7 +1781,9 @@ impl SyncStore for MyStore {
                 pin,
                 int(l.pin_failures),
                 Value::Bytes(body),
-            ),
+                l.live_channel_column().map_or(Value::NULL, Value::from),
+                opt_b(l.live_proof_column()),
+            ],
         )
         .await
         .my()?;

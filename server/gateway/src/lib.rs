@@ -38,6 +38,7 @@ mod records;
 mod rest;
 mod scheduled;
 mod sessions;
+mod share_live;
 mod shares;
 mod signal;
 mod tls;
@@ -63,6 +64,7 @@ pub use queue::{Bounds, OutRx, OutTx, outbound};
 pub use records::{read_refusal, records_router};
 pub use scheduled::{armed_topic, listen_armed};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
+pub use share_live::{MAX_COPIES, MAX_COPY_BYTES, MAX_FOLLOWERS, MAX_FOLLOWERS_PER_LINK};
 pub use shares::{shares_json, shares_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
@@ -107,6 +109,15 @@ pub struct Gateway<S, A, B> {
     pub bounds: Bounds,
     /// The channel rates of accounts sending ephemeral messages over HTTP.
     ephemeral_rates: ephemeral_http::HttpRates,
+    /// The streams following share links' live parts on this node.
+    followers: share_live::Followers,
+}
+
+impl<S, A, B: Bus> Gateway<S, A, B> {
+    /// Ends at once the streams following share link `id` of `space` (it was revoked), on every node.
+    pub async fn share_revoked(&self, tenant: TenantId, space: SpaceId, id: [u8; 16]) {
+        share_live::end(&*self.bus, tenant, space, &id).await;
+    }
 }
 
 impl<S, A, B> Gateway<S, A, B> {
@@ -121,6 +132,7 @@ impl<S, A, B> Gateway<S, A, B> {
             drain: Drain::default(),
             bounds: Bounds::default(),
             ephemeral_rates: ephemeral_http::HttpRates::default(),
+            followers: share_live::Followers::default(),
         }
     }
 
@@ -879,13 +891,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let op = op_name(&msg);
         let start = Instant::now();
-        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq } = msg {
+        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links } = msg {
             let result = self.server.ephemeral(session, space, &channel, (payload, ttl_ms, seq)).await;
             metrics().request(op, result.is_ok(), start.elapsed());
             return match result {
                 Ok((out, declared)) => {
                     // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
                     if eph.allow(space, &channel, declared.per_second) {
+                        share_live::relay(&*self.bus, session.tenant, (&out, declared.max_bytes), links).await;
                         eph.fan_out(space, out).await;
                     }
                     // The first time it speaks there, the device hears at once how many watch.

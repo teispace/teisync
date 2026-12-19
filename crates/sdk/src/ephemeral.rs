@@ -269,6 +269,14 @@ impl Watches {
     }
 }
 
+/// Copies of a message sealed for share links: `(link id, sealed copy)`.
+pub(crate) type Copies = Vec<([u8; 16], Vec<u8>)>;
+
+/// One message of an HTTP batch as it goes: its seq, its payload (an `Err` is its answer already, and it isn't
+/// sent), and its copies for share links.
+#[cfg(feature = "http")]
+pub(crate) type Sending = (EphemeralOut, u64, Result<Vec<u8>, Published>, Copies);
+
 /// `POST /v1/ephemeral`: the server's base URL and the current token, shared by every clone of the client.
 #[cfg(feature = "http")]
 #[derive(Debug)]
@@ -301,21 +309,28 @@ impl Http {
 
     /// Sends the payloads (an `Err` is this message's answer already, and it isn't sent) and reads one answer per
     /// message.
-    pub(crate) async fn post(
-        &self,
-        out: Vec<(EphemeralOut, u64, Result<Vec<u8>, Published>)>,
-    ) -> Result<Vec<Published>, crate::Error> {
+    pub(crate) async fn post(&self, out: Vec<Sending>) -> Result<Vec<Published>, crate::Error> {
         let sent: Vec<serde_json::Value> = out
             .iter()
-            .filter_map(|(m, seq, p)| p.as_ref().ok().map(|p| (m, seq, p)))
-            .map(|(m, seq, payload)| {
-                serde_json::json!({
+            .filter_map(|(m, seq, p, links)| p.as_ref().ok().map(|p| (m, seq, p, links)))
+            .map(|(m, seq, payload, links)| {
+                let mut msg = serde_json::json!({
                     "space": m.space.to_string(),
                     "channel": m.channel,
                     "payload": crate::http::hex(payload),
                     "ttl_ms": m.ttl_ms,
                     "seq": seq,
-                })
+                });
+                // Only with a live share link: a server from before them refuses the field.
+                if !links.is_empty() {
+                    msg["links"] = links
+                        .iter()
+                        .map(
+                            |(id, p)| serde_json::json!({ "id": crate::http::hex(id), "payload": crate::http::hex(p) }),
+                        )
+                        .collect();
+                }
+                msg
             })
             .collect();
         let mut answers = if sent.is_empty() {
@@ -341,7 +356,7 @@ impl Http {
         // As many answers as messages sent (checked above), so `Dropped` is never reached.
         Ok(out
             .into_iter()
-            .map(|(_, _, p)| p.err().or_else(|| answers.next()).unwrap_or(Published::new(Delivery::Dropped)))
+            .map(|(_, _, p, _)| p.err().or_else(|| answers.next()).unwrap_or(Published::new(Delivery::Dropped)))
             .collect())
     }
 }

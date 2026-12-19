@@ -5,7 +5,7 @@
 //! - `GET /v1/admin/spaces/{space}/shares?tenant=…`: the live links, oldest first, as members list them
 //!   (`{"shares": [{"id", "created_by", "created_ms", "expires_ms", "max_opens", "opens", "pin", "locked"}]}`).
 //! - `DELETE /v1/admin/spaces/{space}/shares/{id}?tenant=…`: revokes one (204; 404 when there is none). The link
-//!   and its body are deleted, and the next open is a 404.
+//!   and its body are deleted, the next open is a 404, and streams following its live part end at once.
 //!
 //! Revokes go to the audit log (`share.revoke`).
 
@@ -96,6 +96,7 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     };
     match a.store.share_delete(tenant, space, link).await {
         Ok(true) => {
+            a.gw.share_revoked(tenant, space, link).await;
             a.audit(rid, Some(tenant), "share.revoke", space, serde_json::json!({ "id": id.to_ascii_lowercase() }))
                 .await;
             StatusCode::NO_CONTENT.into_response()

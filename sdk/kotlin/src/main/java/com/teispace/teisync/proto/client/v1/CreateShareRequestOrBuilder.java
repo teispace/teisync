@@ -109,4 +109,26 @@ public interface CreateShareRequestOrBuilder extends
    */
   com.google.protobuf.ByteString
       getPinBytes();
+
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   * @return The liveChannel.
+   */
+  java.lang.String getLiveChannel();
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   * @return The bytes for liveChannel.
+   */
+  com.google.protobuf.ByteString
+      getLiveChannelBytes();
 }

@@ -432,6 +432,18 @@ message Ephemeral {
   // than the last when that is ahead), so a receiver drops a message older than the last it kept from that device;
   // batches over HTTP can arrive out of order. 0: no order (a device that predates it, or the server's "left").
   uint64 seq = 9;
+  // C to S: copies of this message sealed for share links that follow the channel (#173), each relayed only to that
+  // link's followers. The server drops them before the message goes to the space's devices.
+  repeated LinkCopy links = 10;
+}
+
+// A copy of an ephemeral message sealed for one share link's holders (#173): they open it with the link's live key,
+// not the space's.
+message LinkCopy {
+  // The share link (16 bytes).
+  bytes link_id = 1;
+  // The sealed copy.
+  bytes payload = 2;
 }
 
 // C to S: this device shows the channel (a map that is open), so devices sending on it learn someone watches. Held

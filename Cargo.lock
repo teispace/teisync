@@ -3872,6 +3872,7 @@ dependencies = [
  "teisync-blobstore",
  "teisync-bus",
  "teisync-client",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
  "teisync-proto",

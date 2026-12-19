@@ -3,22 +3,27 @@
 //!
 //! Space admins, with the same bearer token as sync:
 //! - `POST /v1/spaces/{space}/shares` `{"id": "<hex16>", "body": "<base64>", "ttl_ms": n, "max_opens": n?,
-//!   "pin_check": "<hex32>"?}` stores a link. The body is the sealed snapshot, 1 MiB at most. The link lasts
+//!   "pin_check": "<hex32>"?, "live": "<channel>"?}` stores a link. The body is the sealed snapshot, 1 MiB at most. The link lasts
 //!   `ttl_ms` (a minute to 30 days) and opens at most `max_opens` times (left out: no cap). With `pin_check` set,
 //!   an open must send the same check. 201 `{"expires_ms": n, "tenant": "<uuid>"}` (the tenant goes in the
-//!   link). 403 when not an admin, 409 when the id is taken, 403 `kind: quota` when the space has 32 live links,
-//!   413 for a larger body.
+//!   link). With `live`, its holders also follow that ephemeral channel of the space (see
+//!   [`crate::share_live`]); 400 when the schema declares no such channel. 403 when not an admin, 409 when the id
+//!   is taken, 403 `kind: quota` when the space has 32 live links, 413 for a larger body.
 //! - `GET /v1/spaces/{space}/shares` lists the live links, oldest first: `{"shares": [{"id", "created_by",
 //!   "created_ms", "expires_ms", "max_opens", "opens", "pin", "locked"}]}`.
 //! - `DELETE /v1/spaces/{space}/shares/{id}` revokes a link: the link and its body are deleted, and the next open is
-//!   a 404. 204, or 404 when there is none.
+//!   a 404; streams following its live part end at once. 204, or 404 when there is none.
 //!
 //! Anyone holding the link, without an account:
-//! - `GET /v1/shares/{tenant}/{id}` `{"pin": bool, "expires_ms": n, "opens_left": n | null}`. Counts nothing.
+//! - `GET /v1/shares/{tenant}/{id}` `{"pin": bool, "expires_ms": n, "opens_left": n | null, "live": bool}`. Counts
+//!   nothing. A link with a live part answers while it stands, with `opens_left` 0 once its opens are spent (its
+//!   holders still follow it); which channel it follows is only in the sealed body.
 //! - `POST /v1/shares/{tenant}/{id}/open` with an optional `{"pin_check": "<hex32>"}` counts one open and returns
 //!   the sealed body (`application/octet-stream`). It is a POST so link previews in chat apps don't spend an open.
 //!   401 when the link needs its PIN check and none came; 403 for a wrong one (counted: 5 and the link stops
 //!   opening).
+//! - `POST /v1/shares/{tenant}/{id}/live` follows the link's live part, as server-sent events (see
+//!   [`crate::share_live`]).
 //!
 //! The reader, for browsers: `GET /s/{tenant}/{id}` serves one static page (with `/s/reader.js` and
 //! `/s/reader.css`) whatever the link. The page reads the secret from the fragment, checks the id against it, asks
@@ -60,6 +65,8 @@ struct ShareIn {
     max_opens: Option<u32>,
     #[serde(default)]
     pin_check: Option<String>,
+    #[serde(default)]
+    live: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -76,6 +83,7 @@ pub fn shares_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, 
         .route("/v1/spaces/{space}/shares/{id}", delete(revoke::<S, A, B>))
         .route("/v1/shares/{tenant}/{id}", get(status::<S, A, B>).options(preflight))
         .route("/v1/shares/{tenant}/{id}/open", post(open::<S, A, B>).options(preflight))
+        .route("/v1/shares/{tenant}/{id}/live", post(crate::share_live::follow::<S, A, B>).options(preflight))
         .route("/s/reader.js", get(|| async { asset("text/javascript; charset=utf-8", READER_JS) }))
         .route("/s/reader.css", get(|| async { asset("text/css; charset=utf-8", READER_CSS) }))
         .route("/s/{tenant}/{id}", get(|| async { asset("text/html; charset=utf-8", READER_HTML) }))
@@ -104,7 +112,7 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
     res
 }
 
-fn share_refusal(e: &CoreError) -> Response {
+pub(crate) fn share_refusal(e: &CoreError) -> Response {
     match e {
         CoreError::Refused(ErrorKind::Conflict, why) => fail(StatusCode::CONFLICT, why),
         CoreError::Refused(ErrorKind::NotFound, why) => fail(StatusCode::NOT_FOUND, why),
@@ -117,7 +125,7 @@ fn share_refusal(e: &CoreError) -> Response {
 }
 
 /// The headers every public answer carries: never cached, readable from any origin, no referrer.
-fn public(mut res: Response) -> Response {
+pub(crate) fn public(mut res: Response) -> Response {
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -181,7 +189,8 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
         Some(Some(c)) => Some(c),
         None => None,
     };
-    let share = NewShare { id, body: sealed, ttl_ms: body.ttl_ms, max_opens: body.max_opens, pin_check };
+    let share =
+        NewShare { id, body: sealed, ttl_ms: body.ttl_ms, max_opens: body.max_opens, pin_check, live: body.live };
     match gw.server.create_share(p.tenant, p.account, space, share).await {
         Ok(link) => {
             let out = serde_json::json!({ "expires_ms": link.expires_ms, "tenant": p.tenant.to_string() });
@@ -237,7 +246,10 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
     let Some(id) = unhex::<16>(&id) else { return fail(StatusCode::BAD_REQUEST, "bad share link id") };
     match gw.server.revoke_share(p.tenant, p.account, space, id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            crate::share_live::end(&*gw.bus, p.tenant, space, &id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => fail(StatusCode::NOT_FOUND, "no such share link"),
         Err(e) => share_refusal(&e),
     }
@@ -252,8 +264,13 @@ async fn status<S: SyncStore, A: Authenticator, B: Bus>(
         Err(r) => return public(r),
     };
     public(match live_link(&gw, tenant, id).await {
-        Ok(s) => Json(serde_json::json!({ "pin": s.pin, "expires_ms": s.expires_ms, "opens_left": s.opens_left }))
-            .into_response(),
+        Ok(s) => Json(serde_json::json!({
+            "pin": s.pin,
+            "expires_ms": s.expires_ms,
+            "opens_left": s.opens_left,
+            "live": s.live,
+        }))
+        .into_response(),
         Err(r) => r,
     })
 }

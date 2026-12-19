@@ -14,13 +14,31 @@
 //! code. Each link has a fresh secret that seals one body, so a random 96-bit nonce is safe. The id is one-way from
 //! the secret. The server can't learn the key from the id, and it can't brute-force a PIN from the check without
 //! the secret. The id is bound as associated data, so a body moved to another link fails to open.
+//!
+//! A link may follow an ephemeral channel (its live part). Each device that sends on the channel while the link
+//! lives also seals a copy of each message for the link's holders, under a key of its own ([`LiveKey`]):
+//!
+//! ```text
+//! live key   HKDF(secret, "teisync/v1/link/live")
+//! copy       0x01 ‖ nonce (12) ‖ AES-256-GCM(live key, nonce, plaintext, aad)
+//! aad        "teisync/v1/link/live" ‖ id (16) ‖ channel ‖ 0 ‖ device (16) ‖ seq (8, big-endian)
+//! ```
+//!
+//! The holder never gets a key that opens anything else: not the space's, not another channel's (the channel is
+//! bound), not another link's. The server stamps the sending device and passes the `seq` on, as for the message
+//! itself, and can't move a copy to another link, channel or device, or change its order. One key seals many copies
+//! with random nonces: a link lasts 30 days at most, far inside AES-GCM's bounds for random 96-bit nonces even at
+//! several messages a second from several devices.
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+use teisync_foundation::DeviceId;
+
 use crate::CryptoError;
 use crate::prim::{Secret32, derive, random, unreachable_hmac};
+use crate::share_proof::LIVE_LABEL;
 
 /// The body's format version.
 const VERSION: u8 = 1;
@@ -28,6 +46,9 @@ const VERSION: u8 = 1;
 const AAD_LABEL: &[u8] = b"teisync/v1/link";
 /// What a sealed body adds to the payload: version, nonce and tag.
 pub const SHARE_OVERHEAD: usize = 1 + NONCE_LEN + 16;
+
+/// What a sealed live copy adds to its plaintext: version, nonce and tag.
+pub const LIVE_OVERHEAD: usize = 1 + NONCE_LEN + 16;
 
 /// A link's secret. Zeroised on drop; never printed.
 pub struct ShareSecret(Secret32);
@@ -94,6 +115,15 @@ impl ShareSecret {
         Ok(sealed)
     }
 
+    /// The key this link's live copies are sealed with.
+    pub fn live_key(&self) -> Result<LiveKey, CryptoError> {
+        let key = derive(self.0.expose(), "link/live", b"");
+        let key = UnboundKey::new(&AES_256_GCM, key.expose())
+            .map(LessSafeKey::new)
+            .map_err(|_| CryptoError::Malformed("key"))?;
+        Ok(LiveKey { id: self.id(), key })
+    }
+
     /// Opens a body sealed for this link. `Decrypt` for a wrong secret or any change.
     pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let (&version, rest) = sealed.split_first().ok_or(CryptoError::Malformed("share body"))?;
@@ -108,6 +138,73 @@ impl ShareSecret {
         let mut buf = ct.to_vec();
         let plain =
             self.key()?.open_in_place(nonce, Aad::from(self.aad()), &mut buf).map_err(|_| CryptoError::Decrypt)?;
+        Ok(plain.to_vec())
+    }
+}
+
+/// The key a link's live copies are sealed with ([`ShareSecret::live_key`]), derived once for the many messages a
+/// sending device seals. Never printed.
+pub struct LiveKey {
+    id: [u8; 16],
+    key: LessSafeKey,
+}
+
+impl std::fmt::Debug for LiveKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveKey(…)")
+    }
+}
+
+fn live_aad(id: &[u8; 16], channel: &str, device: DeviceId, seq: u64) -> Vec<u8> {
+    let mut a = Vec::with_capacity(LIVE_LABEL.len() + 16 + channel.len() + 1 + 16 + 8);
+    a.extend_from_slice(LIVE_LABEL);
+    a.extend_from_slice(id);
+    a.extend_from_slice(channel.as_bytes());
+    a.push(0);
+    a.extend_from_slice(device.as_bytes());
+    a.extend_from_slice(&seq.to_be_bytes());
+    a
+}
+
+impl LiveKey {
+    /// The link's id.
+    pub fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    /// Seals a copy of the message `device` sends on `channel` with `seq`, for the link's holders.
+    pub fn seal(&self, channel: &str, device: DeviceId, seq: u64, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let nonce = random::<NONCE_LEN>()?;
+        let mut sealed = Vec::with_capacity(LIVE_OVERHEAD + plaintext.len());
+        sealed.push(VERSION);
+        sealed.extend_from_slice(&nonce);
+        let mut ct = plaintext.to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(live_aad(&self.id, channel, device, seq)),
+                &mut ct,
+            )
+            .map_err(|_| CryptoError::Malformed("live copy"))?;
+        sealed.extend_from_slice(&ct);
+        Ok(sealed)
+    }
+
+    /// Opens a copy `device` sealed on `channel` with `seq`. `Decrypt` for another link, channel, device or seq,
+    /// or any change.
+    pub fn open(&self, channel: &str, device: DeviceId, seq: u64, sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let (&version, rest) = sealed.split_first().ok_or(CryptoError::Malformed("live copy"))?;
+        if version != VERSION {
+            return Err(CryptoError::Malformed("live copy version"));
+        }
+        if rest.len() < NONCE_LEN + 16 {
+            return Err(CryptoError::Malformed("live copy"));
+        }
+        let (nonce, ct) = rest.split_at(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::Malformed("nonce"))?;
+        let mut buf = ct.to_vec();
+        let aad = Aad::from(live_aad(&self.id, channel, device, seq));
+        let plain = self.key.open_in_place(nonce, aad, &mut buf).map_err(|_| CryptoError::Decrypt)?;
         Ok(plain.to_vec())
     }
 }
@@ -173,6 +270,40 @@ mod tests {
         assert_eq!(hex(&s.pin_check("1234")), "bddc4b5a5f937009a83a1bd4b7ad22e4cdee9cf694515b7abb3ac1874a327d93");
         let key = derive(s.expose(), "link/body", b"");
         assert_eq!(hex(key.expose()), "38adb0a3adb1b54547420ddb8526fcbde9c2e78d119fbf84bfccc966e45e0ef2");
+        let live = derive(s.expose(), "link/live", b"");
+        assert_eq!(hex(live.expose()), "facc3cd953d9c70f48ba030ec65f3af1d8e28029a141e7f8c731131b33ef4cc3");
+    }
+
+    #[test]
+    fn a_live_copy_opens_only_for_its_link_channel_device_and_seq() {
+        let s = ShareSecret::generate().unwrap();
+        let k = s.live_key().unwrap();
+        assert_eq!(k.id(), s.id());
+        let me = DeviceId::new_random();
+        let copy = k.seal("location", me, 1_700, b"{\"lat\":27.7}").unwrap();
+        assert_eq!(copy.len(), LIVE_OVERHEAD + 12);
+        assert_eq!(k.open("location", me, 1_700, &copy).unwrap(), b"{\"lat\":27.7}");
+        assert_eq!(
+            ShareSecret::from_bytes(*s.expose()).live_key().unwrap().open("location", me, 1_700, &copy).unwrap().len(),
+            12
+        );
+        assert_eq!(k.open("typing", me, 1_700, &copy), Err(CryptoError::Decrypt), "another channel");
+        assert_eq!(
+            k.open("location", DeviceId::new_random(), 1_700, &copy),
+            Err(CryptoError::Decrypt),
+            "another device"
+        );
+        assert_eq!(k.open("location", me, 1_701, &copy), Err(CryptoError::Decrypt), "another seq");
+        let other = ShareSecret::generate().unwrap().live_key().unwrap();
+        assert_eq!(other.open("location", me, 1_700, &copy), Err(CryptoError::Decrypt), "another link");
+        assert!(s.open(&copy).is_err(), "the body key doesn't open it");
+        for i in 0..copy.len() {
+            let mut bad = copy.clone();
+            bad[i] ^= 0x01;
+            assert!(k.open("location", me, 1_700, &bad).is_err(), "byte {i} changed");
+        }
+        assert!(k.open("location", me, 1_700, &copy[..LIVE_OVERHEAD - 1]).is_err());
+        assert!(format!("{k:?}").contains('…'), "never printed");
     }
 
     fn hex(b: &[u8]) -> String {

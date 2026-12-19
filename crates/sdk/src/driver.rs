@@ -133,8 +133,8 @@ impl Driver {
                     for space in wrote {
                         self.step(Event::LocalWrite(space)).await;
                     }
-                    for Waiting { space, channel, payload, ttl_ms, seq } in ephemeral {
-                        self.step(Event::Ephemeral { space, channel, payload, ttl_ms, seq }).await;
+                    for Waiting { space, channel, payload, ttl_ms, seq, links } in ephemeral {
+                        self.step(Event::Ephemeral { space, channel, payload, ttl_ms, seq, links }).await;
                     }
                     None
                 }
