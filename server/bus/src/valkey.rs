@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+use redis::IntoConnectionInfo as _;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig, PubSubSink, PubSubStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -65,7 +66,7 @@ impl ValkeyBus {
     /// Connects to `url` with `options`. Needs a tokio runtime: the pub/sub connection runs in a spawned task that
     /// lives until this bus and all its subscriptions are dropped.
     pub async fn connect_with(url: &str, options: ValkeyOptions) -> Result<Self, BusError> {
-        let client = redis::Client::open(url).map_err(|e| BusError::Connection(e.to_string()))?;
+        let client = client(url)?;
         // The pub/sub connection first: it tries once, so an unreachable server fails fast.
         let (sink, stream) = open_pubsub(&client, options.command_timeout).await?;
         let config = ConnectionManagerConfig::new()
@@ -350,10 +351,28 @@ impl Task {
     }
 }
 
+/// A client for `url` whose connections have Nagle's algorithm off (`TCP_NODELAY`): a PUBLISH or a rate-limit
+/// check leaves when it is written, rather than waiting for Valkey's delayed ACK of the command before it.
+fn client(url: &str) -> Result<redis::Client, BusError> {
+    let info = url.into_connection_info().map_err(|e| BusError::Connection(e.to_string()))?;
+    let tcp = info.tcp_settings().clone().set_nodelay(true);
+    redis::Client::open(info.set_tcp_settings(tcp)).map_err(|e| BusError::Connection(e.to_string()))
+}
+
 /// A new pub/sub connection, or a [`BusError::Connection`] if it takes longer than `limit`.
 async fn open_pubsub(client: &redis::Client, limit: Duration) -> Result<(PubSubSink, PubSubStream), BusError> {
     let pubsub = timeout(limit, client.get_async_pubsub())
         .await
         .map_err(|_| BusError::Connection("connecting to the bus timed out".into()))??;
     Ok(pubsub.split())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn connections_turn_nagle_off() {
+        let client = super::client("redis://127.0.0.1:6379").unwrap();
+        assert!(client.get_connection_info().tcp_settings().nodelay());
+        assert!(super::client("not a url").is_err());
+    }
 }
