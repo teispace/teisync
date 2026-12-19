@@ -782,24 +782,28 @@ impl Client {
     /// to go (a slow connection) is replaced by the next one on the same channel.
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
         let seq = self.seq(0);
-        let links = self.live_copies(space, channel, seq, &value);
+        let links = self.live_copies(space, channel, (seq, 0), &value);
         let payload = ephemeral::encode(value);
         self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq, links });
     }
 
-    /// Copies of a message for the share links that follow its channel (#173): none without a live link.
+    /// Copies of a message (its `seq`, and when the app made it: `at_ms`, 0 for now) for the share links that follow
+    /// its channel (#173): none without a live link.
     #[allow(clippy::unused_self)] // without share links
-    fn live_copies(&self, space: SpaceId, channel: &str, seq: u64, value: &Value) -> ephemeral::Copies {
+    fn live_copies(&self, space: SpaceId, channel: &str, (seq, at_ms): (u64, u64), value: &Value) -> ephemeral::Copies {
         #[cfg(feature = "share")]
         {
             let now = self.clock.0.now_ms();
             if self.live.any(space, channel, now) {
-                let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
-                return self.live.copies(space, channel, (device, seq, now), value);
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let (device, schema) = (store.device_id(), store.schema());
+                let Some(max_bytes) = schema.channels.get(channel).map(|c| c.max_bytes) else { return Vec::new() };
+                let at_ms = if at_ms == 0 { now } else { at_ms };
+                return self.live.copies((space, channel, max_bytes), (device, seq, at_ms, now), value);
             }
         }
         #[cfg(not(feature = "share"))]
-        let _ = (space, channel, seq, value);
+        let _ = (space, channel, seq, at_ms, value);
         Vec::new()
     }
 
@@ -829,7 +833,7 @@ impl Client {
             .into_iter()
             .map(|m| {
                 let seq = self.seq(m.at_ms);
-                let links = self.live_copies(m.space, &m.channel, seq, &m.value);
+                let links = self.live_copies(m.space, &m.channel, (seq, m.at_ms), &m.value);
                 let payload = ephemeral::encode(m.value.clone());
                 let payload = match self.ring.as_deref() {
                     Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
@@ -1386,16 +1390,17 @@ impl Client {
         Ok(made)
     }
 
-    /// Seals copies for another device's share link with a live part from now on: what this device sends on the
-    /// link's channel in `space` reaches the link's holders too, until the link lapses (a group's spectator link,
-    /// which every rider's phone feeds). `link` is the URL the app got from the device that made it (over the space,
-    /// say); its live part's channel and expiry come from the server, which counts nothing for asking. `NotFound`
-    /// when the link can't be opened or has no live part. Needs the network.
+    /// Seals copies for another device's share link with a live part from now on: what this device sends on
+    /// `channel` in `space` reaches the link's holders too, until the link lapses (a group's spectator link, which
+    /// every rider's phone feeds). `link` is the URL the app got from the device that made it (over the space, say),
+    /// and `channel` the one the link follows (the server doesn't say which to anyone; copies on another channel
+    /// reach nobody). Its expiry comes from the server, which counts nothing for asking. `NotFound` when the link
+    /// doesn't stand or has no live part. Needs the network.
     #[cfg(feature = "share")]
-    pub async fn add_live_share(&self, space: SpaceId, link: &str) -> Result<LiveShare, Error> {
+    pub async fn add_live_share(&self, space: SpaceId, channel: &str, link: &str) -> Result<LiveShare, Error> {
         let p = share_live::parse(link)?;
-        let (channel, expires_ms) = share_live::status(&p).await?;
-        let share = LiveShare { id: p.id, space, channel, expires_ms };
+        let expires_ms = share_live::status(&p).await?;
+        let share = LiveShare { id: p.id, space, channel: channel.to_owned(), expires_ms };
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         self.live.add(&mut store, share.clone(), &p.secret)?;
         Ok(share)

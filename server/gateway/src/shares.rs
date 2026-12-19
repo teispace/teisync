@@ -15,8 +15,9 @@
 //!   a 404; streams following its live part end at once. 204, or 404 when there is none.
 //!
 //! Anyone holding the link, without an account:
-//! - `GET /v1/shares/{tenant}/{id}` `{"pin": bool, "expires_ms": n, "opens_left": n | null, "live": "<channel>" |
-//!   null}`. Counts nothing.
+//! - `GET /v1/shares/{tenant}/{id}` `{"pin": bool, "expires_ms": n, "opens_left": n | null, "live": bool}`. Counts
+//!   nothing. A link with a live part answers while it stands, with `opens_left` 0 once its opens are spent (its
+//!   holders still follow it); which channel it follows is only in the sealed body.
 //! - `POST /v1/shares/{tenant}/{id}/open` with an optional `{"pin_check": "<hex32>"}` counts one open and returns
 //!   the sealed body (`application/octet-stream`). It is a POST so link previews in chat apps don't spend an open.
 //!   401 when the link needs its PIN check and none came; 403 for a wrong one (counted: 5 and the link stops

@@ -144,7 +144,8 @@ The server and anyone with its database learn:
 - **Share links (#173):** which space a link was made from and by whom, its expiry, opens, PIN failures and sealed
   size, and when it is opened. The body is sealed under a key that lives only in the URL's fragment. For a link
   with a live part: the channel it follows; the time, size and sending device and account of each copy relayed
-  (which it sees for the message itself anyway); how many follow it, from which addresses, and when. The copies
+  (which it sees for the message itself anyway); how many follow it, from which addresses, and when. Its public
+  status says only whether a link has a live part, not which channel. The copies
   are sealed under the link's live key, which also lives only in the fragment.
 - **Traffic:** IP addresses and timing, as any server does.
 
@@ -213,7 +214,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Someone with only the link's path follows it | S | Following takes proof of an open (SHA-256 of the sealed body, which only a counted open returns, with the PIN when there is one); max opens caps who follows | `server/core/src/shares.rs` (`follow_share`) |
 | A revoked, lapsed or locked link keeps streaming | E | A revoke (members' or admin API) ends its streams at once over the bus; each stream checks the link every 5 s and ends at its expiry | `server/gateway/src/share_live.rs` |
 | Server reorders, replays or misattributes live copies | T | The seal binds the device and its seq; the reader drops a copy not newer than the last from that device and shows the sealed send time, so a replayed copy shows its age. The server can still drop or delay copies | `crates/crypto/src/share.rs`, `server/gateway/src/reader/reader.js` |
-| Followers exhaust a node | D | Connects share the link's and tenant's `[limits.share]` rate; at most 32 streams per link and 10,000 per node; at most 8 copies of 3.5 KiB per message, only for messages within the channel's rate | `server/gateway/src/share_live.rs` |
+| Followers exhaust a node | D | Connects share the link's and tenant's `[limits.share]` rate; at most 32 streams per link and 10,000 per node; at most 8 copies per message, each within twice the channel's `max_bytes` plus 160 bytes (3.5 KiB at most), only for messages within the channel's rate | `server/gateway/src/share_live.rs` |
 
 ### 6.4 Device linking and recovery
 

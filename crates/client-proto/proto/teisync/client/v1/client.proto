@@ -2414,6 +2414,8 @@ message AddLiveShareRequest {
   bytes space = 1;
   // The link, with its fragment.
   string url = 2;
+  // The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+  string channel = 3;
 }
 
 // The link this device now seals for.

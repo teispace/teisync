@@ -82,6 +82,31 @@ public object AddLiveShareRequestKt {
     public fun clearUrl() {
       _builder.clearUrl()
     }
+
+    /**
+     * ```
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * ```
+     *
+     * `string channel = 3;`
+     */
+    public var channel: kotlin.String
+      @kotlin.jvm.JvmName("getChannel")
+        get() = _builder.channel
+      @kotlin.jvm.JvmName("setChannel")
+        set(value) {
+        _builder.channel = value
+      }
+    /**
+     * ```
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * ```
+     *
+     * `string channel = 3;`
+     */
+    public fun clearChannel() {
+      _builder.clearChannel()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.AddLiveShareRequest.copy(block: `com.teispace.teisync.proto.client.v1`.AddLiveShareRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.AddLiveShareRequest =

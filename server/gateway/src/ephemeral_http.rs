@@ -208,7 +208,7 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
                 let mut result = if gw.ephemeral_rates.allow(key, declared.per_second, gw.clock.now_ms()) {
                     // Copies that aren't hex are dropped, as any copy the followers couldn't use.
                     let copies = m.links.iter().filter_map(|l| Some((unhex::<16>(&l.id)?, unhex_vec(&l.payload)?)));
-                    crate::share_live::relay(&*gw.bus, p.tenant, &out, copies.collect()).await;
+                    crate::share_live::relay(&*gw.bus, p.tenant, (&out, declared.max_bytes), copies.collect()).await;
                     if let Some(ev) = crate::ephemeral::event(p.tenant, space, out, epoch) {
                         // Lossy by design, as on a socket: a lost message is replaced by the next one or expires.
                         let _ = gw.bus.publish(ev).await;

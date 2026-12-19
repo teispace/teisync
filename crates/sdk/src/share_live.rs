@@ -22,8 +22,6 @@ use teisync_foundation::{AccountId, DeviceId, SpaceId, Value};
 use crate::Error;
 use crate::http::{hex, unhex};
 
-/// The largest copy the server relays; a larger value isn't copied (the message itself still goes).
-const MAX_COPY_BYTES: usize = 3584;
 /// The most live links one message carries copies for (the server relays no more).
 const MAX_COPIES: usize = 8;
 
@@ -133,13 +131,13 @@ impl LiveLinks {
             .any(|l| l.share.space == space && l.share.channel == channel && l.share.expires_ms > now_ms)
     }
 
-    /// The copies of a message `device` sends on `channel` in `space` with `seq`, one per live link that follows
-    /// it: `(link id, sealed copy)`. None for a value too large to copy.
+    /// The copies of a message `device` sends on `channel` in `space` with `seq`, made at `at_ms`, one per live link
+    /// that follows it at `now_ms`: `(link id, sealed copy)`. None for a value too large to copy on a channel that
+    /// declares `max_bytes` (the message itself still goes).
     pub(crate) fn copies(
         &self,
-        space: SpaceId,
-        channel: &str,
-        (device, seq, now_ms): (DeviceId, u64, u64),
+        (space, channel, max_bytes): (SpaceId, &str, u32),
+        (device, seq, at_ms, now_ms): (DeviceId, u64, u64, u64),
         value: &Value,
     ) -> Vec<([u8; 16], Vec<u8>)> {
         let links = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -150,9 +148,9 @@ impl LiveLinks {
                 continue;
             }
             let plain = plain.get_or_insert_with(|| {
-                serde_json::json!({ "v": 1, "at_ms": now_ms, "value": to_json(value) }).to_string().into_bytes()
+                serde_json::json!({ "v": 1, "at_ms": at_ms, "value": to_json(value) }).to_string().into_bytes()
             });
-            if plain.len() + LIVE_OVERHEAD > MAX_COPY_BYTES {
+            if plain.len() + LIVE_OVERHEAD > teisync_crypto::share_proof::max_copy_bytes(max_bytes) {
                 return Vec::new();
             }
             if let Ok(sealed) = l.key.seal(channel, device, seq, plain) {
@@ -202,16 +200,15 @@ pub(crate) fn parse(link: &str) -> Result<Parsed, Error> {
     Ok(Parsed { server: server.to_owned(), tenant: tenant.to_owned(), id: secret.id(), secret })
 }
 
-/// What a live link's public status says: its channel and expiry. `NotFound` when it can't be opened or has no
-/// live part.
-pub(crate) async fn status(p: &Parsed) -> Result<(String, u64), Error> {
+/// When a live link lapses, as its public status says. `NotFound` when it doesn't stand or has no live part.
+pub(crate) async fn status(p: &Parsed) -> Result<u64, Error> {
     let http = crate::http::client()?;
     let url = format!("{}/v1/shares/{}/{}", p.server, p.tenant, hex(&p.id));
     let out = crate::http::json(http.get(url).send().await).await?;
-    let channel = out.get("live").and_then(|c| c.as_str()).map(str::to_owned);
+    let live = out.get("live").and_then(serde_json::Value::as_bool);
     let expires_ms = out.get("expires_ms").and_then(serde_json::Value::as_u64);
-    match (channel, expires_ms) {
-        (Some(c), Some(e)) => Ok((c, e)),
+    match (live, expires_ms) {
+        (Some(true), Some(e)) => Ok(e),
         _ => Err(Error::Server {
             status: 404,
             message: "this share link has no live part".into(),
@@ -413,16 +410,18 @@ mod tests {
         links.add(store, share.clone(), &secret).unwrap();
         let me = DeviceId::new_random();
         let value = Value::Map([("lat".to_owned(), Value::F64(27.7))].into());
-        assert!(links.copies(space, "typing", (me, 1, 5_000), &value).is_empty(), "another channel");
-        assert!(links.copies(other, "location", (me, 1, 5_000), &value).is_empty(), "another space");
-        assert!(links.copies(space, "location", (me, 1, 10_000), &value).is_empty(), "lapsed");
-        let copies = links.copies(space, "location", (me, 7, 5_000), &value);
+        assert!(links.copies((space, "typing", 64), (me, 1, 5_000, 5_000), &value).is_empty(), "another channel");
+        assert!(links.copies((other, "location", 64), (me, 1, 5_000, 5_000), &value).is_empty(), "another space");
+        assert!(links.copies((space, "location", 64), (me, 1, 9_000, 10_000), &value).is_empty(), "lapsed");
+        // A message made earlier (sent over HTTP from the background) carries the time it was made.
+        let copies = links.copies((space, "location", 64), (me, 7, 4_000, 5_000), &value);
         assert_eq!(copies.len(), 1);
         let plain = secret.live_key().unwrap().open("location", me, 7, &copies[0].1).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
-        assert_eq!(v, serde_json::json!({ "v": 1, "at_ms": 5_000, "value": { "lat": 27.7 } }));
-        let big = Value::Text("x".repeat(MAX_COPY_BYTES));
-        assert!(links.copies(space, "location", (me, 8, 5_000), &big).is_empty(), "too large to copy");
+        assert_eq!(v, serde_json::json!({ "v": 1, "at_ms": 4_000, "value": { "lat": 27.7 } }));
+        let big = Value::Text("x".repeat(300));
+        assert!(links.copies((space, "location", 64), (me, 8, 5_000, 5_000), &big).is_empty(), "too large to copy");
+        assert_eq!(links.copies((space, "location", 512), (me, 8, 5_000, 5_000), &big).len(), 1, "a larger channel");
 
         // Kept in the store, and dropped from it.
         let again = LiveLinks::load(store).unwrap();

@@ -21,6 +21,7 @@ public  final class AddLiveShareRequest extends
   private AddLiveShareRequest() {
     space_ = com.google.protobuf.ByteString.EMPTY;
     url_ = "";
+    channel_ = "";
   }
   public static final int SPACE_FIELD_NUMBER = 1;
   private com.google.protobuf.ByteString space_;
@@ -125,6 +126,73 @@ public  final class AddLiveShareRequest extends
       com.google.protobuf.ByteString value) {
     checkByteStringIsUtf8(value);
     url_ = value.toStringUtf8();
+
+  }
+
+  public static final int CHANNEL_FIELD_NUMBER = 3;
+  private java.lang.String channel_;
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   * @return The channel.
+   */
+  @java.lang.Override
+  public java.lang.String getChannel() {
+    return channel_;
+  }
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   * @return The bytes for channel.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getChannelBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(channel_);
+  }
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   * @param value The channel to set.
+   */
+  private void setChannel(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    channel_ = value;
+  }
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   */
+  private void clearChannel() {
+
+    channel_ = getDefaultInstance().getChannel();
+  }
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   * @param value The bytes for channel to set.
+   */
+  private void setChannelBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    channel_ = value.toStringUtf8();
 
   }
 
@@ -338,6 +406,75 @@ public  final class AddLiveShareRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * </pre>
+     *
+     * <code>string channel = 3;</code>
+     * @return The channel.
+     */
+    @java.lang.Override
+    public java.lang.String getChannel() {
+      return instance.getChannel();
+    }
+    /**
+     * <pre>
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * </pre>
+     *
+     * <code>string channel = 3;</code>
+     * @return The bytes for channel.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getChannelBytes() {
+      return instance.getChannelBytes();
+    }
+    /**
+     * <pre>
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * </pre>
+     *
+     * <code>string channel = 3;</code>
+     * @param value The channel to set.
+     * @return This builder for chaining.
+     */
+    public Builder setChannel(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setChannel(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * </pre>
+     *
+     * <code>string channel = 3;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearChannel() {
+      copyOnWrite();
+      instance.clearChannel();
+      return this;
+    }
+    /**
+     * <pre>
+     * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+     * </pre>
+     *
+     * <code>string channel = 3;</code>
+     * @param value The bytes for channel to set.
+     * @return This builder for chaining.
+     */
+    public Builder setChannelBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setChannelBytes(value);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.AddLiveShareRequest)
   }
   @java.lang.Override
@@ -356,10 +493,11 @@ public  final class AddLiveShareRequest extends
           java.lang.Object[] objects = new java.lang.Object[] {
             "space_",
             "url_",
+            "channel_",
           };
           java.lang.String info =
-              "\u0000\u0002\u0000\u0000\u0001\u0002\u0002\u0000\u0000\u0000\u0001\n\u0002\u0208" +
-              "";
+              "\u0000\u0003\u0000\u0000\u0001\u0003\u0003\u0000\u0000\u0000\u0001\n\u0002\u0208" +
+              "\u0003\u0208";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

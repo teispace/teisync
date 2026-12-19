@@ -1611,13 +1611,14 @@ public final class TeisyncClient: @unchecked Sendable {
         return try await call(.createShare, req)
     }
 
-    /// Seals copies of what this device sends on a share link's live channel in `space` for the link's holders,
-    /// from now on until the link lapses: for a link another device made (a group's spectator link that every
-    /// rider's phone feeds), handed over by the app. Fails with `.notFound` when the link can't be opened or has no
-    /// live part. Needs the network.
-    public func addLiveShare(space: Data, url: String) async throws -> LiveShare {
+    /// Seals copies of what this device sends on `channel` in `space` for a share link's holders, from now on until
+    /// the link lapses: for a link another device made (a group's spectator link that every rider's phone feeds),
+    /// handed over by the app with the channel it follows. Fails with `.notFound` when the link doesn't stand or has
+    /// no live part. Needs the network.
+    public func addLiveShare(space: Data, channel: String, url: String) async throws -> LiveShare {
         var req = Teisync_Client_V1_AddLiveShareRequest()
         req.space = space
+        req.channel = channel
         req.url = url
         let reply: Teisync_Client_V1_AddLiveShareReply = try await call(.addLiveShare, req)
         return reply.share

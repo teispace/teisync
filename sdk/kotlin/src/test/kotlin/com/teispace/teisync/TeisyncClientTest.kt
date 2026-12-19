@@ -449,7 +449,7 @@ class TeisyncClientTest {
             assertTrue(client.liveShares().isEmpty())
             assertFalse(client.dropLiveShare(ByteString.copyFrom(ByteArray(16))))
             try {
-                client.addLiveShare(space, "https://example.com/s/no-fragment")
+                client.addLiveShare(space, "location", "https://example.com/s/no-fragment")
                 fail("not a share link")
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)

@@ -831,7 +831,7 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         }
         Method::AddLiveShare => {
             let r: pb::AddLiveShareRequest = decode(req)?;
-            let share = client.add_live_share(convert::space(&r.space)?, &r.url).await.map_err(sdk)?;
+            let share = client.add_live_share(convert::space(&r.space)?, &r.channel, &r.url).await.map_err(sdk)?;
             pb::AddLiveShareReply { share: Some(live_share(share)) }.encode_to_vec()
         }
         Method::ReadShare => {

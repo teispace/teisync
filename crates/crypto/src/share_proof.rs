@@ -9,6 +9,13 @@ use crate::prim::sha256;
 /// The label the proof and the live copies' associated data start with.
 pub const LIVE_LABEL: &[u8] = b"teisync/v1/link/live";
 
+/// The largest sealed copy of a message relayed for a link, on a channel that declares `max_bytes`: room for the
+/// value as JSON (up to twice its size as sent), the copy's wrapper (`{"v": 1, "at_ms", "value"}`) and its seal,
+/// and never more than fits the bus inline (3.5 KiB). Devices don't seal larger ones; the server drops them.
+pub fn max_copy_bytes(max_bytes: u32) -> usize {
+    usize::try_from(max_bytes).unwrap_or(usize::MAX).saturating_mul(2).saturating_add(160).min(3584)
+}
+
 /// The proof of having opened link `id`, whose sealed body is `body`.
 pub fn live_proof(id: &[u8; 16], body: &[u8]) -> [u8; 32] {
     sha256(&[LIVE_LABEL, id, body])
@@ -32,6 +39,7 @@ mod tests {
         assert_eq!(hex, KNOWN);
         assert_ne!(live_proof(&id, b"\x01sealee"), proof, "bound to the body");
         assert_ne!(live_proof(&[1; 16], b"\x01sealed"), proof, "and to the id");
+        assert_eq!((max_copy_bytes(64), max_copy_bytes(3072)), (288, 3584));
     }
 
     const KNOWN: &str = "0fa863bacf1b57fa0ac47173c665119c44c3b812b3b28df052b5f6c424f460e6";

@@ -39,4 +39,24 @@ public interface AddLiveShareRequestOrBuilder extends
    */
   com.google.protobuf.ByteString
       getUrlBytes();
+
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   * @return The channel.
+   */
+  java.lang.String getChannel();
+  /**
+   * <pre>
+   * The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+   * </pre>
+   *
+   * <code>string channel = 3;</code>
+   * @return The bytes for channel.
+   */
+  com.google.protobuf.ByteString
+      getChannelBytes();
 }

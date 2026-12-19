@@ -53,7 +53,7 @@ pub struct NewShare {
 }
 
 /// What a reader learns before opening a link ([`Server::share_status`]).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ShareStatus {
     /// Whether opening needs the PIN check.
     pub pin: bool,
@@ -61,8 +61,8 @@ pub struct ShareStatus {
     pub expires_ms: i64,
     /// Opens left (`None`: no cap).
     pub opens_left: Option<u32>,
-    /// The channel its holders follow, when it has a live part.
-    pub live: Option<String>,
+    /// Whether it has a live part. Not which channel: that is in the sealed body, for holders only.
+    pub live: bool,
 }
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
@@ -222,14 +222,20 @@ impl<S: SyncStore> Server<S> {
         Ok(link)
     }
 
-    /// What a reader needs before opening `id`; nothing is counted. `NotFound` when it can't be opened.
+    /// What a reader needs before opening `id`; nothing is counted. `NotFound` when it can't be opened, except a
+    /// link with a live part whose opens are spent: it still stands for those who opened it (and the devices that
+    /// feed it), so its status says no opens are left.
     pub async fn share_status(&self, tenant: TenantId, id: [u8; 16]) -> Result<ShareStatus, CoreError> {
-        let link = self.openable(tenant, id).await?;
+        let link = self.standing(tenant, id).await?;
+        let opens_left = link.max_opens.map(|max| max.saturating_sub(link.opens));
+        if opens_left == Some(0) && link.live.is_none() {
+            return Err(gone());
+        }
         Ok(ShareStatus {
             pin: link.pin_check.is_some(),
             expires_ms: link.expires_ms,
-            opens_left: link.max_opens.map(|max| max.saturating_sub(link.opens)),
-            live: link.live.map(|l| l.channel),
+            opens_left,
+            live: link.live.is_some(),
         })
     }
 

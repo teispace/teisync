@@ -165,8 +165,17 @@ async fn a_responder_with_only_the_link_follows_the_riders_location_until_revoke
     // Max opens caps who follows: the one open is spent, so nobody else opens it or follows it.
     assert_eq!(read_share(&link.url, None).await.unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(follow_share(&link.url, None).await.unwrap_err().kind(), ErrorKind::NotFound);
-    // Following takes proof of an open: the link's path alone isn't enough.
+    // The link still stands for its follower: its status says so (and not which channel), and another device can
+    // still be handed it to feed.
     let path = link.url.split_once('#').unwrap().0.replace(&format!("http://{addr}/s/"), "/v1/shares/");
+    let (status, _, said) = http_full(&addr, "GET", &path, &[], "").await;
+    assert_eq!(status, 200, "{said}");
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!((said["live"].clone(), said["opens_left"].clone()), (serde_json::json!(true), serde_json::json!(0)));
+    assert!(!said.to_string().contains("location"), "{said}");
+    assert_eq!(rider.add_live_share(space, "location", &link.url).await.unwrap().id, link.id);
+    assert_eq!(rider.live_shares().unwrap().len(), 1);
+    // Following takes proof of an open: the link's path alone isn't enough.
     let guess = serde_json::json!({ "proof": "00".repeat(32) }).to_string();
     assert_eq!(http_full(&addr, "POST", &format!("{path}/live"), &[], &guess).await.0, 403);
     assert_eq!(http_full(&addr, "POST", &format!("{path}/live"), &[], "{}").await.0, 400);

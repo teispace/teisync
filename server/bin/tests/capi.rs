@@ -508,7 +508,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     );
     let mine = alice.ok::<pb::LiveSharesReply>(Method::LiveShares, &pb::LiveSharesRequest {}).shares;
     assert_eq!((mine.len(), mine[0].id.as_slice(), mine[0].channel.as_str()), (1, live.id.as_slice(), "location"));
-    let add = pb::AddLiveShareRequest { space: trip.clone(), url: live.url.clone() };
+    let add = pb::AddLiveShareRequest { space: trip.clone(), url: live.url.clone(), channel: "location".into() };
     let added = bob.ok::<pb::AddLiveShareReply>(Method::AddLiveShare, &add).share.unwrap();
     assert_eq!(
         (added.id, added.space.as_slice(), added.expires_ms),

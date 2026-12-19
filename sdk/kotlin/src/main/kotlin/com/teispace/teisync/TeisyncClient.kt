@@ -1728,17 +1728,18 @@ public class TeisyncClient(
         )
 
     /**
-     * Seals copies of what this device sends on a share link's live channel in [space] for the link's holders, from
-     * now on until the link lapses: for a link another device made (a group's spectator link that every rider's phone
-     * feeds), handed over by the app. Fails with `NOT_FOUND` when the link can't be opened or has no live part. Needs
-     * the network.
+     * Seals copies of what this device sends on [channel] in [space] for a share link's holders, from now on until the
+     * link lapses: for a link another device made (a group's spectator link that every rider's phone feeds), handed
+     * over by the app with the channel it follows. Fails with `NOT_FOUND` when the link doesn't stand or has no live
+     * part. Needs the network.
      */
-    public suspend fun addLiveShare(space: ByteString, url: String): LiveShare =
+    public suspend fun addLiveShare(space: ByteString, channel: String, url: String): LiveShare =
         AddLiveShareReply.parseFrom(
             call(
                 Method.METHOD_ADD_LIVE_SHARE,
                 addLiveShareRequest {
                     this.space = space
+                    this.channel = channel
                     this.url = url
                 },
             ),

@@ -898,7 +898,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 Ok((out, declared)) => {
                     // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
                     if eph.allow(space, &channel, declared.per_second) {
-                        share_live::relay(&*self.bus, session.tenant, &out, links).await;
+                        share_live::relay(&*self.bus, session.tenant, (&out, declared.max_bytes), links).await;
                         eph.fan_out(space, out).await;
                     }
                     // The first time it speaks there, the device hears at once how many watch.

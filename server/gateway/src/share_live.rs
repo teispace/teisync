@@ -60,7 +60,9 @@ pub const MAX_FOLLOWERS_PER_LINK: u32 = 32;
 pub const MAX_FOLLOWERS: u32 = 10_000;
 /// The most copies one message carries; more are dropped.
 pub const MAX_COPIES: usize = 8;
-/// The largest sealed copy relayed; a larger one is dropped. Keeps the bus event inline (4 KiB).
+/// The largest sealed copy relayed on any channel; a larger one is dropped. Keeps the bus event inline (4 KiB). A
+/// channel's own cap is smaller when it declares a small `max_bytes`
+/// ([`teisync_crypto::share_proof::max_copy_bytes`]).
 pub const MAX_COPY_BYTES: usize = 3584;
 
 /// A copy on the bus: `1 ‖ device (16) ‖ account (16) ‖ seq (8) ‖ ttl_ms (4) ‖ channel length (1) ‖ channel ‖
@@ -74,14 +76,21 @@ fn topic(tenant: TenantId, space: SpaceId, id: &[u8; 16]) -> Topic {
     Topic::bucket(tenant, space, format!("share:{}", hex(id)))
 }
 
-/// Relays the copies `msg` carried (an `Ephemeral` the server stamped with its sender) to the followers of each
-/// link they name: at most [`MAX_COPIES`], each at most [`MAX_COPY_BYTES`]; others are dropped, as a radio drops a
-/// packet.
-pub(crate) async fn relay<B: Bus>(bus: &B, tenant: TenantId, msg: &Incoming, copies: Vec<([u8; 16], Vec<u8>)>) {
+/// Relays the copies `msg` carried (an `Ephemeral` the server stamped with its sender, on a channel that declares
+/// `max_bytes`) to the followers of each link they name: at most [`MAX_COPIES`], each within the channel's size
+/// ([`teisync_crypto::share_proof::max_copy_bytes`], at most [`MAX_COPY_BYTES`]); others are dropped, as a radio
+/// drops a packet.
+pub(crate) async fn relay<B: Bus>(
+    bus: &B,
+    tenant: TenantId,
+    (msg, max_bytes): (&Incoming, u32),
+    copies: Vec<([u8; 16], Vec<u8>)>,
+) {
     let Incoming::Ephemeral { space, channel, device, account, ttl_ms, seq, .. } = msg else { return };
     let Ok(len) = u8::try_from(channel.len()) else { return };
+    let room = teisync_crypto::share_proof::max_copy_bytes(max_bytes).min(MAX_COPY_BYTES);
     for (id, sealed) in copies.into_iter().take(MAX_COPIES) {
-        if sealed.is_empty() || sealed.len() > MAX_COPY_BYTES {
+        if sealed.is_empty() || sealed.len() > room {
             continue;
         }
         let mut frame = Vec::with_capacity(46 + channel.len() + sealed.len());
@@ -360,8 +369,8 @@ mod tests {
         let (device, account) = (teisync_foundation::DeviceId::new_random(), AccountId::new_random());
         let (payload, channel) = (Vec::new(), "location".to_owned());
         let m = Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms: 30_000, seq: 1_700 };
-        let too_big = vec![1; MAX_COPY_BYTES + 1];
-        relay(&bus, tenant, &m, vec![([1; 16], too_big), ([1; 16], vec![9, 8, 7]), ([2; 16], vec![5])]).await;
+        let too_big = vec![1; teisync_crypto::share_proof::max_copy_bytes(64) + 1];
+        relay(&bus, tenant, (&m, 64), vec![([1; 16], too_big), ([1; 16], vec![9, 8, 7]), ([2; 16], vec![5])]).await;
         let Some(Delivery::Event(ev)) = sub.next().await else { panic!("a copy") };
         let Some(Event::Copy(c)) = ev.payload.as_deref().and_then(decode) else { panic!("decodes") };
         assert_eq!((c.device, c.account, c.seq, c.ttl_ms), (*device.as_bytes(), *account.as_bytes(), 1_700, 30_000));

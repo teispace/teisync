@@ -20,6 +20,7 @@ getrandom.workspace = true
 teisync-auth.workspace = true
 teisync-bus.workspace = true
 teisync-client.workspace = true
+teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-proto.workspace = true
 teisync-server-core.workspace = true

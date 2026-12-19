@@ -6500,6 +6500,9 @@ public nonisolated struct Teisync_Client_V1_AddLiveShareRequest: Sendable {
   /// The link, with its fragment.
   public var url: String = String()
 
+  /// The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+  public var channel: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -16174,7 +16177,7 @@ nonisolated extension Teisync_Client_V1_RevokeShareReply: SwiftProtobuf.Message,
 
 nonisolated extension Teisync_Client_V1_AddLiveShareRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AddLiveShareRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}url\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}url\0\u{1}channel\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16184,6 +16187,7 @@ nonisolated extension Teisync_Client_V1_AddLiveShareRequest: SwiftProtobuf.Messa
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularBytesField(value: &self.space) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.url) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.channel) }()
       default: break
       }
     }
@@ -16196,12 +16200,16 @@ nonisolated extension Teisync_Client_V1_AddLiveShareRequest: SwiftProtobuf.Messa
     if !self.url.isEmpty {
       try visitor.visitSingularStringField(value: self.url, fieldNumber: 2)
     }
+    if !self.channel.isEmpty {
+      try visitor.visitSingularStringField(value: self.channel, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Teisync_Client_V1_AddLiveShareRequest, rhs: Teisync_Client_V1_AddLiveShareRequest) -> Bool {
     if lhs.space != rhs.space {return false}
     if lhs.url != rhs.url {return false}
+    if lhs.channel != rhs.channel {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

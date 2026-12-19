@@ -325,7 +325,7 @@ final class TeisyncTests: XCTestCase {
         let dropped = try await client.dropLiveShare(id: Data(count: 16))
         XCTAssertFalse(dropped)
         do {
-            _ = try await client.addLiveShare(space: space, url: "https://example.com/s/no-fragment")
+            _ = try await client.addLiveShare(space: space, channel: "location", url: "https://example.com/s/no-fragment")
             XCTFail("not a share link")
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
