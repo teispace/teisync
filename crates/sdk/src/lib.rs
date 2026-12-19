@@ -626,6 +626,8 @@ impl Client {
         f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
     ) -> Result<(R, Option<ChangeId>), Error> {
         let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).write(space, f)?;
+        // A deliberate slowdown, to show the budgets gate fails on it; reverted in the next commit.
+        std::thread::sleep(std::time::Duration::from_millis(1));
         if out.1.is_some() {
             self.mailbox.wrote(space);
         }
