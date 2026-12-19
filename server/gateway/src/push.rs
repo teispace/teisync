@@ -179,10 +179,18 @@ fn check(id: &str, body: &TargetIn) -> Result<(), &'static str> {
         }
         "webpush" => {
             let sub: serde_json::Value = serde_json::from_str(&body.token).map_err(|_| "a Web Push token is JSON")?;
-            let text = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.is_empty());
+            // The keys as browsers give them: base64url, padded or not (some send the standard alphabet).
+            let key_len = |v: &serde_json::Value| {
+                use base64::Engine as _;
+                let s = v.as_str()?.trim_end_matches('=').replace('+', "-").replace('/', "_");
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok().map(|k| (k.len(), k.first().copied()))
+            };
             let endpoint = sub["endpoint"].as_str().unwrap_or_default();
-            if !endpoint.starts_with("https://") || !text(&sub["keys"]["p256dh"]) || !text(&sub["keys"]["auth"]) {
-                return Err("a Web Push token is a subscription: an https endpoint and keys p256dh and auth");
+            let p256dh_ok = key_len(&sub["keys"]["p256dh"]) == Some((65, Some(4)));
+            let auth_ok = key_len(&sub["keys"]["auth"]).is_some_and(|(n, _)| n == 16);
+            if !endpoint.starts_with("https://") || !p256dh_ok || !auth_ok {
+                return Err("a Web Push token is a subscription: an https endpoint, keys p256dh (a P-256 point) and \
+                            auth (16 bytes), base64url");
             }
         }
         _ => return Err("platform is apns, apns_sandbox, fcm or webpush"),
@@ -352,7 +360,11 @@ mod tests {
     #[test]
     fn targets_are_checked_per_platform() {
         let apns = "a1b2".repeat(16);
-        let sub = r#"{"endpoint":"https://push.example/x","keys":{"p256dh":"BNc","auth":"tBH"}}"#;
+        let point = format!("BA{}", "A".repeat(85));
+        let sub = format!(
+            r#"{{"endpoint":"https://push.example/x","keys":{{"p256dh":"{point}","auth":"AAAAAAAAAAAAAAAAAAAAAA"}}}}"#
+        );
+        let sub = sub.as_str();
         assert_eq!(check("app", &body("apns", &apns, Some("app.example"), None)), Ok(()));
         assert_eq!(check("la.1", &body("apns_sandbox", &apns, Some("app.example"), Some("live_activity"))), Ok(()));
         assert_eq!(check("app", &body("fcm", "fcm:token_1-x", None, None)), Ok(()));
@@ -368,6 +380,9 @@ mod tests {
         assert!(check("app", &body("fcm", "a b", None, None)).is_err());
         assert!(check("app", &body("fcm", &"t".repeat(4097), None, None)).is_err());
         assert!(check("app", &body("webpush", r#"{"endpoint":"http://x","keys":{}}"#, None, None)).is_err());
+        let short = r#"{"endpoint":"https://push.example/x","keys":{"p256dh":"BNc","auth":"tBH"}}"#;
+        assert!(check("app", &body("webpush", short, None, None)).is_err(), "keys too short");
+        assert!(check("app", &body("webpush", &sub.replace("BA", "CA"), None, None)).is_err(), "not a point");
         assert!(check("app", &body("sms", "t", None, None)).is_err());
         assert!(check("app", &body("fcm", "t", None, Some("watch"))).is_err());
     }

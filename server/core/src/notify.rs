@@ -162,8 +162,10 @@ pub(crate) fn check(r: &NotifyRequest) -> Result<(), CoreError> {
     if r.sealed.is_empty() && r.class != NotifyClass::Background && r.disclosed.is_none() {
         return bad("a notification carries a sealed payload or disclosed fields");
     }
-    if r.collapse_key.as_ref().is_some_and(|k| k.is_empty() || k.len() > MAX_COLLAPSE_KEY) {
-        return bad("the collapse key is 1 to 64 bytes");
+    // Printable ASCII: it goes in APNs and Web Push headers, and in JSON without growing past what a push holds.
+    let key_ok = |k: &String| (1..=MAX_COLLAPSE_KEY).contains(&k.len()) && k.bytes().all(|b| (0x20..0x7f).contains(&b));
+    if r.collapse_key.as_ref().is_some_and(|k| !key_ok(k)) {
+        return bad("the collapse key is 1 to 64 printable ASCII characters");
     }
     if let Some(d) = &r.disclosed {
         if d.values().any(|v| !(v.is_string() || v.is_number() || v.is_boolean())) {
@@ -208,6 +210,11 @@ mod tests {
     fn requests_are_checked() {
         assert!(check(&req()).is_ok());
         assert!(check(&NotifyRequest { sealed: vec![0; MAX_SEALED + 1], ..req() }).is_err());
+        for key in ["", "a\u{1}b", "ride\n", "é", &"k".repeat(MAX_COLLAPSE_KEY + 1)] {
+            assert!(check(&NotifyRequest { collapse_key: Some(key.into()), ..req() }).is_err(), "{key:?}");
+        }
+        let printable = "ride 12: \"sos\" \\ ~".to_owned();
+        assert!(check(&NotifyRequest { collapse_key: Some(printable), ..req() }).is_ok());
         assert!(check(&NotifyRequest { sealed: vec![], ..req() }).is_err(), "nothing to show");
         assert!(check(&NotifyRequest { sealed: vec![], class: NotifyClass::Background, ..req() }).is_ok());
         let shown: Map<String, Json> = serde_json::from_str(r#"{"eta_min": 4, "title": "Arriving"}"#).unwrap();

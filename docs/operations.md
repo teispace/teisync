@@ -156,6 +156,7 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `TEISYNC_OPENBAO_TOKEN` | The OpenBao token (`[field_keys] store = "openbao"`), instead of `token_file` | Secret. teisync doesn't renew it: use a periodic token, or an agent writing `token_file` |
 | `TEISYNC_FIELD_MASTER_KEY` | `[field_keys] master_key` (`store = "local"`) | Secret; 32 bytes as base64. Keep a copy apart from the server: without it nothing encrypted can be read |
 | Any name a `secret_env` gives | `[[events.feeds]] secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET` and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
+| Any name a `key_env` or `credentials_env` gives | `[notify.apns] key_env` (the `.p8` provider key, PEM), `[notify.fcm] credentials_env` (the service account's JSON key), `[notify.webpush] key_env` (the VAPID key, P-256 PEM) | Secrets. The examples use `TEISYNC_APNS_KEY`, `TEISYNC_FCM_CREDENTIALS` and `TEISYNC_VAPID_KEY`; give the `_file` form or the `_env` one, not both; a name that is unset stops the start. Changing the VAPID key ends every Web Push subscription made with the old one |
 | `TEISYNC_ALLOW_DEV_SECRETS` | `1` allows a tenant's `hs256_dev_secret` | Development and CI only; never in production |
 | `RUST_LOG` | `[log] level` | A `tracing` filter (`info`, `info,teisync_gateway=debug`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `[otel] endpoint` | Only with `[otel]` set, in a server built with `--features otel` |
@@ -170,8 +171,13 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | A proxy for outbound requests: JWKS, event webhooks, the push relay | Leave unset for direct connections |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | Extra or replacement CA certificates for those requests (Linux) | The system's roots by default; the image carries Debian's |
 
-Push senders from [#253](https://github.com/teispace/teisync/pull/253) (`[notify.apns]`, `[notify.fcm]`,
-`TEISYNC_APNS_KEY`, `TEISYNC_FCM_CREDENTIALS`) aren't merged yet; that change adds its rows here.
+The Web Push sender posts to the endpoint each browser or UnifiedPush distributor registered. It refuses plain `http`,
+`localhost`, and addresses on loopback, private, link-local, shared or reserved networks (IPv6 forms that carry one
+too), both as written and as each host name resolves when it connects. Through `HTTPS_PROXY` the proxy resolves the
+name instead, so keep the proxy's or the server's egress rules in place. A subscription that is malformed or points
+there is dropped, as is one the push service answers 403 (made with another VAPID key), 404 or 410.
+`[notify.webpush] allow_private_endpoints = true` lifts the check for tests and closed networks. At start the server
+logs the VAPID public key browsers subscribe with.
 
 ## Several nodes
 
