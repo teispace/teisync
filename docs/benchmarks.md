@@ -21,7 +21,7 @@ the table below is generated from that file.
 | `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.83 MB | 4.00 MB | macOS, nightly and `full-ci` |
 | `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | 0.624 ms | 1.62 ms | Linux, every run |
 | `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | 0.093 ms | 0.193 ms | Linux, every run |
-| `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite, p95 of 100 a round | 1000 ms | 41.7 ms | 45.9 ms | Linux, every run |
+| `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite (databases on tmpfs), p95 of 100 a round | 1000 ms | 41.7 ms | 45.9 ms | Linux, every run |
 
 <!-- budgets:end -->
 
@@ -43,7 +43,14 @@ of every `budgets` run shows what it measured against the baselines.
     database. Each round takes the p95 of 1,000 writes.
   - **Live** (`server/bin/tests/budgets.rs`, a release build): the `teisync-server` binary on SQLite and two SDK
     clients with stores on files, connected over WebSocket on localhost. Each round takes the p95 of 100 round
-    trips, each one a note written on one device until the other holds it.
+    trips, each one a note written on one device until the other holds it. The databases are on tmpfs
+    (`TMPDIR=/dev/shm`; see "Noise"). The trips push back to back, far faster than a device writes, so the test
+    lifts the push rate limits: at the default 20 a second per connection, about one trip in 20 waited ~1 s for its
+    retry-after.
+    Every socket on the way turns Nagle's algorithm off (`TCP_NODELAY`): the server's listeners, the SDK's WebSocket,
+    and the server's Valkey connections. Before #322 none did, and this p95 was a flat ~42 ms on Linux: a small frame
+    written while the one before it was unacknowledged waited for the peer's delayed ACK (40 ms on Linux). With it
+    off the same run measures about 1 ms.
 - **macOS job** (`macos-latest`; nightly, on demand, and on pull requests labelled `full-ci`, because macOS runners
   are scarce): **iOS size**. The C ABI is built for `aarch64-apple-ios` with `release-small` and SQLite3 Multiple
   Ciphers, and its dylib is compressed with deflate at level 9. Every exported function stays in a dylib, so this is
@@ -60,6 +67,10 @@ GitHub's runners are shared VMs on varying hardware, so a single timing can be o
 - compares only against baselines measured on the same runner type (never on a laptop), with a per-metric noise floor
   in the metric's unit: a regression has to be over 10% *and* over the floor (0.1 ms for a write, 1 ms for an open,
   3 ms for a round trip) to fail. Sizes are deterministic and have no floor.
+- keeps the live round trip off the runner's disk. The server fsyncs every commit, and the disk alone moved that
+  p95 between 1.5 ms and 9 ms on the same code; on tmpfs it stays near 1 ms. The SQLite code path is the same (the
+  files and the fsync calls are real), so a slower engine, server or transport still shows; a real disk's fsync
+  time adds to it in production.
 
 A metric with no baseline yet is checked against its design limit only. A metric that is over its design limit
 when measured can carry `over_budget_accepted` in `budgets.toml`, set by hand in review with the reason and where

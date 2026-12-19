@@ -53,20 +53,12 @@ jobs:
         run: target/release/budgets size "$RESULTS" size_android_arm64 sdk/kotlin/src/main/jniLibs/arm64-v8a/libteisync_jni.so
       - name: Open and write
         run: target/release/budgets measure "$RESULTS"
+      # The server and device databases on tmpfs: the server fsyncs every commit, and a runner's disk alone moved
+      # this p95 between 1.5 ms and 9 ms on the same code (docs/benchmarks.md, "Noise").
       - name: Live
-        run: TEISYNC_BUDGETS_OUT="$RESULTS" cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - name: DIAG live on disk 1
-        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - name: DIAG live on disk 2
-        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - name: DIAG live on disk 3
-        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - name: DIAG live on disk 4
-        run: cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - name: DIAG live on tmpfs 1
-        run: TMPDIR=/dev/shm cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - name: DIAG live on tmpfs 2
-        run: TMPDIR=/dev/shm cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+        run: |
+          TMPDIR=/dev/shm TEISYNC_BUDGETS_OUT="$RESULTS" \
+            cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
