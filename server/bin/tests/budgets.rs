@@ -14,7 +14,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{ADMIN, TENANT, http, token};
+use common::{ADMIN, Options, TENANT, http, token};
 use teisync::{Client, Config, Schema, SpaceId, SyncStatus, WsTransport};
 
 const SCHEMA: &str = r#"
@@ -23,6 +23,16 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" } }
 "#;
+
+/// The trips push back to back, far faster than a device writes, and the default push rate (20 a second per
+/// connection after a burst of 100) would hold one in every ~20 back for its retry-after (~1 s). What is measured is
+/// how long a change takes to arrive, so this test lifts the push rates.
+const NO_PUSH_LIMITS: &str = "
+[limits.push]
+connection = { per_sec = 1000000, burst = 1000000 }
+device = { per_sec = 1000000, burst = 1000000 }
+account = { per_sec = 1000000, burst = 1000000 }
+";
 
 /// Rounds; the gate judges the median of their p95s.
 const ROUNDS: usize = 5;
@@ -73,7 +83,7 @@ async fn trip(from: &Client, to: &Client, space: SpaceId, i: usize) -> f64 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement for the budgets gate: run it with --release (see the file's docs)"]
 async fn live_latency_p95() {
-    let server = common::start(SCHEMA).await;
+    let server = common::start_with(SCHEMA, &Options { extra: NO_PUSH_LIMITS, ..Options::default() }).await;
     let addr = server.addr.clone();
     let users = [common::subject("budget-a"), common::subject("budget-b")];
     let body = format!(
@@ -114,7 +124,12 @@ async fn live_latency_p95() {
             times.push(trip(a, b, space, (r + 1) * 1000 + i).await);
         }
         rounds.push(quantile(&times, 0.95));
-        println!("live round {r}: p50 {:.2} ms, p95 {:.2} ms", quantile(&times, 0.5), quantile(&times, 0.95));
+        println!(
+            "live round {r}: p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+            quantile(&times, 0.5),
+            quantile(&times, 0.95),
+            quantile(&times, 1.0)
+        );
     }
     let median = quantile(&rounds, 0.5);
     println!("live_p95: {median:.3} ms (rounds {rounds:.3?})");

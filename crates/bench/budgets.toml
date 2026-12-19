@@ -52,11 +52,11 @@ baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
 
 [[metric]]
 id = "live_p95"
-what = "Live: a write on one device until another holds it, WebSocket through a local server on SQLite, p95 of 100 a round"
+what = "Live: a write on one device until another holds it, WebSocket through a local server on SQLite (databases on tmpfs), p95 of 100 a round"
 unit = "ms"
 budget = 1000.0
 tolerance = 0.1
 floor = 3.0
 runs_on = "Linux, every run"
-baseline = 41.696
-baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
+baseline = 1.047
+baseline_from = "CI Linux X64 (run 50474027994, 4845d2b1)"
