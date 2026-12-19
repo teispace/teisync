@@ -1144,6 +1144,7 @@ impl<S: SyncStore> Server<S> {
             done: Vec::new(),
             scheduled: firing,
             reach: Vec::new(),
+            held: 0,
         })
     }
 

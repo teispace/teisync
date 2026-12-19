@@ -112,6 +112,14 @@ pub struct Notice {
     /// What became of it per recipient and platform, for the `notify.sent` and `notify.failed` events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reach: Vec<Reach>,
+    /// Leases spent only waiting for a full event feed to take its events: they don't count as attempts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What became of a notification for one recipient on one platform: what its `notify.sent` or `notify.failed`
@@ -228,6 +236,7 @@ mod tests {
             created_ms: 5,
             done: vec![(DeviceId::new_random(), "app".into())],
             scheduled: true,
+            held: 2,
             reach: vec![Reach {
                 account: AccountId::new_random(),
                 platform: "fcm".into(),
@@ -243,7 +252,8 @@ mod tests {
         let o = old.as_object_mut().unwrap();
         o.remove("scheduled");
         o.remove("reach");
+        o.remove("held");
         let read = Notice::from_bytes(&serde_json::to_vec(&old).unwrap()).unwrap();
-        assert_eq!((read.scheduled, read.reach.len()), (false, 0));
+        assert_eq!((read.scheduled, read.reach.len(), read.held), (false, 0, 0));
     }
 }

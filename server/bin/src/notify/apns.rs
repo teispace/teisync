@@ -206,6 +206,7 @@ mod tests {
             done: vec![],
             scheduled: false,
             reach: vec![],
+            held: 0,
         }
     }
 
