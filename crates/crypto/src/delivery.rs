@@ -34,7 +34,7 @@ use crate::keys::{
 };
 use crate::membership::Entry;
 use crate::pq::PqPublic;
-use crate::prim::{Secret32, open, random, seal};
+use crate::prim::{Secret32, open_framed, seal_framed};
 use crate::wrap::{Recipient, Sealed, Wrap, open_wrap, seal_wrap, unwrap_epoch, unwrap_epoch_box, wrap_epoch};
 
 fn bytes_of<T: Serialize>(v: &T, what: &'static str) -> Result<Vec<u8>, CryptoError> {
@@ -599,15 +599,12 @@ fn aad(purpose: &str, ctx: &[u8]) -> Vec<u8> {
 /// Seals a secret for storage on this device under `vault` (the account's vault key): `nonce ‖ ciphertext`.
 /// `purpose` and `ctx` (such as the space and epoch) are bound in, so a sealed value can't be moved elsewhere.
 pub fn seal_at_rest(vault: &Secret32, purpose: &str, ctx: &[u8], secret: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let nonce = random::<24>()?;
-    let ct = seal(vault, &nonce, &aad(purpose, ctx), secret)?;
-    Ok([nonce.as_slice(), &ct].concat())
+    seal_framed(vault, &aad(purpose, ctx), secret)
 }
 
 /// Opens [`seal_at_rest`].
 pub fn open_at_rest(vault: &Secret32, purpose: &str, ctx: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let (nonce, ct) = sealed.split_first_chunk::<24>().ok_or(CryptoError::Malformed("sealed secret"))?;
-    open(vault, nonce, &aad(purpose, ctx), ct)
+    open_framed(vault, &aad(purpose, ctx), sealed, "sealed secret")
 }
 
 #[cfg(test)]
