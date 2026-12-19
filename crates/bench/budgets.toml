@@ -13,6 +13,9 @@ budget = 4000000.0
 tolerance = 0.1
 floor = 0.0
 runs_on = "Linux, every run"
+baseline = 4447340.0
+baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
+over_budget_accepted = "4.45 MB when the gate landed. Shrinking it is open on #207; until then a growth of over 10% still fails."
 
 [[metric]]
 id = "size_ios_arm64"
@@ -22,6 +25,8 @@ budget = 4000000.0
 tolerance = 0.1
 floor = 0.0
 runs_on = "macOS, nightly and `full-ci`"
+baseline = 3833629.0
+baseline_from = "CI macOS ARM64 (run 50463094685, 03bd81bd)"
 
 [[metric]]
 id = "open_100mb"
@@ -29,8 +34,10 @@ what = "Open a 100 MiB device database (`Client::open` and one read), median of 
 unit = "ms"
 budget = 150.0
 tolerance = 0.1
-floor = 3.0
+floor = 1.0
 runs_on = "Linux, every run"
+baseline = 0.624
+baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
 
 [[metric]]
 id = "write_p95"
@@ -38,8 +45,10 @@ what = "A local write (`Client::write`, a note in its own transaction, 100 MiB d
 unit = "ms"
 budget = 5.0
 tolerance = 0.1
-floor = 0.25
+floor = 0.1
 runs_on = "Linux, every run"
+baseline = 0.093
+baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
 
 [[metric]]
 id = "live_p95"
@@ -49,3 +58,5 @@ budget = 1000.0
 tolerance = 0.1
 floor = 3.0
 runs_on = "Linux, every run"
+baseline = 41.696
+baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"

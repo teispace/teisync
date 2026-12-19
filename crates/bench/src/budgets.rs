@@ -74,6 +74,9 @@ impl Unit {
     /// `v` for people: `0.214 ms`, `2.85 MB`.
     #[must_use]
     pub fn show(self, v: f64) -> String {
+        if v.is_infinite() {
+            return "no limit".to_owned();
+        }
         match self {
             Self::Ms if v >= 100.0 => format!("{v:.0} ms"),
             Self::Ms if v >= 10.0 => format!("{v:.1} ms"),
@@ -117,26 +120,31 @@ pub struct Metric {
     /// Where the baseline came from (runner, run, commit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_from: Option<String>,
+    /// Why being over the design limit is accepted for now, and where its fix is tracked. While set, a measurement
+    /// over the limit doesn't fail; one over the baseline's tolerance still does. Set by hand, in review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_budget_accepted: Option<String>,
 }
 
 impl Metric {
-    /// The highest measurement that passes: under the budget, and within the tolerance or the floor of the
-    /// baseline.
+    /// The highest measurement that passes: under the budget (unless being over it is accepted), and within the
+    /// tolerance or the floor of the baseline. Infinite with neither a budget to keep nor a baseline.
     #[must_use]
     pub fn limit(&self) -> f64 {
-        match self.baseline {
-            Some(b) => self.budget.min((b * (1.0 + self.tolerance)).max(b + self.floor)),
-            None => self.budget,
-        }
+        let regression = self.baseline.map_or(f64::INFINITY, |b| (b * (1.0 + self.tolerance)).max(b + self.floor));
+        if self.over_budget_accepted.is_some() { regression } else { regression.min(self.budget) }
     }
 
     /// How `value` fares.
     #[must_use]
     pub fn judge(&self, value: f64) -> Verdict {
-        if value > self.budget {
+        let accepted = self.over_budget_accepted.is_some();
+        if value > self.budget && !accepted {
             Verdict::OverBudget
         } else if value > self.limit() {
             Verdict::Regressed
+        } else if value > self.budget {
+            Verdict::OverBudgetAccepted
         } else {
             match self.baseline {
                 None => Verdict::NoBaseline,
@@ -160,6 +168,8 @@ pub enum Verdict {
     Regressed,
     /// Over the design's budget.
     OverBudget,
+    /// Over the design's budget, which the budgets file accepts for now, and within the baseline's tolerance.
+    OverBudgetAccepted,
 }
 
 impl Verdict {
@@ -176,6 +186,7 @@ impl Verdict {
             Self::NoBaseline => "ok, no baseline yet",
             Self::Regressed => "**FAIL: regressed**",
             Self::OverBudget => "**FAIL: over budget**",
+            Self::OverBudgetAccepted => "over budget (accepted for now), within the baseline",
         }
     }
 }
@@ -225,6 +236,9 @@ impl Budgets {
             if let Some(from) = &m.baseline_from {
                 let _ = writeln!(s, "baseline_from = {}", quote(from));
             }
+            if let Some(why) = &m.over_budget_accepted {
+                let _ = writeln!(s, "over_budget_accepted = {}", quote(why));
+            }
         }
         s
     }
@@ -250,9 +264,11 @@ impl Budgets {
              |---|---|---|---|---|---|\n",
         );
         for m in &self.metric {
+            let accepted =
+                m.over_budget_accepted.as_ref().map_or_else(String::new, |why| format!(" **Over the limit:** {why}"));
             let _ = writeln!(
                 s,
-                "| `{}` | {} | {} | {} | {} | {} |",
+                "| `{}` | {}{accepted} | {} | {} | {} | {} |",
                 m.id,
                 m.what,
                 m.unit.show(m.budget),
@@ -288,11 +304,16 @@ impl Budgets {
             };
             let v = m.judge(r.value);
             failed |= v.fails();
+            let stale = if m.over_budget_accepted.is_some() && r.value <= m.budget {
+                " (under the design limit again: remove `over_budget_accepted`)"
+            } else {
+                ""
+            };
             let rounds = r.rounds.iter().map(|x| u.show(*x)).collect::<Vec<_>>().join(", ");
             let raw = r.raw.map_or_else(String::new, |b| format!(" ({} raw)", u.show(b)));
             let _ = writeln!(
                 s,
-                "| `{}` | {}{raw} | {rounds} | {baseline} | {} | {} |",
+                "| `{}` | {}{raw} | {rounds} | {baseline} | {} | {}{stale} |",
                 m.id,
                 u.show(r.value),
                 u.show(m.limit()),
@@ -417,6 +438,7 @@ mod tests {
             runs_on: "Linux".into(),
             baseline,
             baseline_from: None,
+            over_budget_accepted: None,
         }
     }
 
@@ -449,6 +471,23 @@ mod tests {
         let m = metric(Some(3.0));
         assert_eq!(m.judge(2.0), Verdict::Improved);
         assert!(!Verdict::Improved.fails());
+    }
+
+    #[test]
+    fn an_accepted_breach_still_fails_on_a_regression() {
+        let mut m = metric(Some(6.0));
+        assert_eq!(m.judge(6.2), Verdict::OverBudget);
+        m.over_budget_accepted = Some("tracked on #1".into());
+        assert!((m.limit() - 6.6).abs() < 1e-9);
+        assert_eq!(m.judge(6.2), Verdict::OverBudgetAccepted);
+        assert!(!Verdict::OverBudgetAccepted.fails());
+        assert_eq!(m.judge(6.7), Verdict::Regressed);
+        assert_eq!(m.judge(4.0), Verdict::Improved);
+        // With no baseline, nothing to regress from.
+        m.baseline = None;
+        assert_eq!(m.limit(), f64::INFINITY);
+        assert_eq!(m.judge(9.0), Verdict::OverBudgetAccepted);
+        assert_eq!(Unit::Ms.show(m.limit()), "no limit");
     }
 
     #[test]

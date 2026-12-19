@@ -17,11 +17,11 @@ the table below is generated from that file.
 
 | Budget | What CI measures | Design limit | CI baseline | Fails above | Where CI runs it |
 |---|---|---|---|---|---|
-| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | none yet | 4.00 MB | Linux, every run |
-| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | none yet | 4.00 MB | macOS, nightly and `full-ci` |
-| `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | none yet | 150 ms | Linux, every run |
-| `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | none yet | 5.00 ms | Linux, every run |
-| `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite, p95 of 100 a round | 1000 ms | none yet | 1000 ms | Linux, every run |
+| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 **Over the limit:** 4.45 MB when the gate landed. Shrinking it is open on #207; until then a growth of over 10% still fails. | 4.00 MB | 4.45 MB | 4.89 MB | Linux, every run |
+| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.83 MB | 4.00 MB | macOS, nightly and `full-ci` |
+| `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | 0.624 ms | 1.62 ms | Linux, every run |
+| `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | 0.093 ms | 0.193 ms | Linux, every run |
+| `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite, p95 of 100 a round | 1000 ms | 41.7 ms | 45.9 ms | Linux, every run |
 
 <!-- budgets:end -->
 
@@ -58,10 +58,13 @@ GitHub's runners are shared VMs on varying hardware, so a single timing can be o
 - uses a statistic per round that is itself stable: the median for opens, the p95 over 1,000 writes or 100 round
   trips for the p95 budgets;
 - compares only against baselines measured on the same runner type (never on a laptop), with a per-metric noise floor
-  in the metric's unit: a regression has to be over 10% *and* over the floor (0.25 ms for a write, 3 ms for an open
-  or a round trip) to fail. Sizes are deterministic and have no floor.
+  in the metric's unit: a regression has to be over 10% *and* over the floor (0.1 ms for a write, 1 ms for an open,
+  3 ms for a round trip) to fail. Sizes are deterministic and have no floor.
 
-A metric with no baseline yet is checked against its design limit only.
+A metric with no baseline yet is checked against its design limit only. A metric that is over its design limit
+when measured can carry `over_budget_accepted` in `budgets.toml`, set by hand in review with the reason and where
+the fix is tracked. The table shows it, and the gate then fails it only on a regression from its baseline. The
+Android library is the one case today.
 
 ### Updating the baselines
 

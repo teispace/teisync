@@ -246,7 +246,7 @@ fn check(dir: &Path) -> Res<bool> {
          tolerance and the noise floor. If the change is meant to cost this, update the baselines (docs/benchmarks.md, \
          \"Updating the baselines\")."
     } else {
-        "Every measurement is within its budget and its baseline's tolerance."
+        "No measurement failed: each is within its baseline's tolerance, and within its design limit unless the budgets file accepts the breach (see Result)."
     };
     let text = format!("## Budgets\n\n{table}\n{verdict}\n");
     say(&text);
