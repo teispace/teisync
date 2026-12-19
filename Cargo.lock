@@ -3678,6 +3678,10 @@ name = "teisync-bench"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "flate2",
+ "serde",
+ "serde_json",
+ "teisync",
  "teisync-blobs",
  "teisync-client",
  "teisync-foundation",
@@ -3689,7 +3693,9 @@ dependencies = [
  "teisync-storage-sqlite",
  "teisync-store",
  "teisync-wire",
+ "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]

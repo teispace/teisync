@@ -4,6 +4,140 @@ Numbers for the parts of teisync that run on every write and every sync: the dev
 and the server core on SQLite, plus load tests of the real server binary (up to 10,000 devices). They are here to catch regressions and to
 show where time goes, not to compare with other engines.
 
+## Budgets (the CI gate)
+
+The design promises four numbers (`docs/design.md` §1): a client library under 4 MB compressed per platform, a
+100 MB database open in under 150 ms, a local write applied in under 5 ms p95, and a change visible on another online
+device in under 1 s p95. The `budgets` workflow (`.github/workflows/budgets.yml`) measures each one on a GitHub
+runner. It fails when a measurement is over its design limit, or more than 10% over its baseline *and* over it by more
+than the metric's noise floor. The budgets, baselines, tolerances and floors are in `crates/bench/budgets.toml`, and
+the table below is generated from that file.
+
+<!-- budgets:begin (generated from crates/bench/budgets.toml by `budgets doc`) -->
+
+| Budget | What CI measures | Design limit | CI baseline | Fails above | Where CI runs it |
+|---|---|---|---|---|---|
+| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | none yet | 4.00 MB | Linux, every run |
+| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | none yet | 4.00 MB | macOS, nightly and `full-ci` |
+| `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | none yet | 150 ms | Linux, every run |
+| `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | none yet | 5.00 ms | Linux, every run |
+| `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite, p95 of 100 a round | 1000 ms | none yet | 1000 ms | Linux, every run |
+
+<!-- budgets:end -->
+
+A `teisync-bench` test fails when this table and `budgets.toml` disagree, so the table can't drift. The job summary
+of every `budgets` run shows what it measured against the baselines.
+
+### What runs where
+
+- **Linux job** (`ubuntu-latest`): on pull requests that change `crates/**`, `server/**`, `Cargo.toml`,
+  `Cargo.lock`, `rust-toolchain.toml`, the workflow or this file; nightly on `main`; and on demand
+  (`gh workflow run budgets.yml`). It runs next to `ci`, so it doesn't make a PR's other checks slower. It measures:
+  - **Android size:** `sdk/kotlin/scripts/build-android.sh` for arm64-v8a with the `release-small` profile, as the
+    AAR ships it. The result is `libteisync_jni.so` compressed with deflate at level 9, which is how zip
+    compresses it in an APK or AAB.
+  - **Open and write** (`budgets measure`, a release build): a device database filled to 100 MiB with notes another
+    device wrote (1 KB bodies, applied as the server delivers them). *Open* is `Client::open` plus one read by id,
+    as an app does at launch, with the file in the OS page cache. Each round takes the median of 15 opens.
+    *Write* is `Client::write` creating a note (a title and a 200-byte body) in its own transaction in that
+    database. Each round takes the p95 of 1,000 writes.
+  - **Live** (`server/bin/tests/budgets.rs`, a release build): the `teisync-server` binary on SQLite and two SDK
+    clients with stores on files, connected over WebSocket on localhost. Each round takes the p95 of 100 round
+    trips, each one a note written on one device until the other holds it.
+- **macOS job** (`macos-latest`; nightly, on demand, and on pull requests labelled `full-ci`, because macOS runners
+  are scarce): **iOS size**. The C ABI is built for `aarch64-apple-ios` with `release-small` and SQLite3 Multiple
+  Ciphers, and its dylib is compressed with deflate at level 9. Every exported function stays in a dylib, so this is
+  an upper bound on what the static library in the XCFramework adds to an app, whose linker drops what the app
+  doesn't call.
+
+### Noise
+
+GitHub's runners are shared VMs on varying hardware, so a single timing can be off by tens of percent. The gate:
+
+- runs every timing in 5 rounds and judges their median, so one slow round doesn't fail the build;
+- uses a statistic per round that is itself stable: the median for opens, the p95 over 1,000 writes or 100 round
+  trips for the p95 budgets;
+- compares only against baselines measured on the same runner type (never on a laptop), with a per-metric noise floor
+  in the metric's unit: a regression has to be over 10% *and* over the floor (0.25 ms for a write, 3 ms for an open
+  or a round trip) to fail. Sizes are deterministic and have no floor.
+
+A metric with no baseline yet is checked against its design limit only.
+
+### Updating the baselines
+
+Baselines change only on purpose, in a reviewed pull request. CI never writes them, and `budgets update` refuses to
+run when `CI` is set. When a change is meant to cost more, or the runners change:
+
+```sh
+# The results of a budgets run on the branch (or a nightly run on main): each run uploads them as `budgets-<sha>`.
+gh run list --workflow budgets.yml --branch <branch>
+gh run download <run-id> --pattern 'budgets-*' --dir target/budgets-ci
+# Merge the run's files into one directory (macOS's size is in its own artifact):
+mkdir -p target/budgets && cp target/budgets-ci/*/*.json target/budgets/
+cargo run -p teisync-bench --bin budgets -- update target/budgets   # rewrites budgets.toml and the table above
+git diff crates/bench/budgets.toml docs/benchmarks.md               # say why in the PR
+```
+
+To change a limit, tolerance or floor, edit `crates/bench/budgets.toml` and run
+`cargo run -p teisync-bench --bin budgets -- doc` to regenerate the table.
+
+Locally, the same measurements show where a change stands (the Mac's numbers aren't comparable to the CI baselines,
+so read `check`'s design-limit column, not its regression column):
+
+```sh
+cargo run --release -p teisync-bench --bin budgets -- measure target/budgets
+TEISYNC_BUDGETS_OUT=target/budgets cargo test -p teisync-server --release --test budgets -- --ignored --nocapture
+cargo run -p teisync-bench --bin budgets -- check target/budgets
+```
+
+### Needs devices
+
+CI runs on servers, so it can't measure the budgets on a phone. The numbers below are measured on a device and
+written down here by hand, with the device, OS version, build and date. **None have been measured yet.**
+
+| Measurement | iPhone | Android phone |
+|---|---|---|
+| Library download size, compressed | not measured | not measured |
+| Open a 100 MiB database | not measured | not measured |
+| Local write p95 | not measured | not measured |
+| Live p95 (phone ↔ phone through a server) | not measured | not measured |
+| Battery, idle with the socket open, per hour | not measured | not measured |
+
+How to measure each one:
+
+1. **Library size as the store delivers it.**
+   - *iOS:* build the release XCFramework (`sdk/swift/scripts/release.sh`). Archive a minimal app twice in Xcode,
+     once with the `Teisync` package and once without. For each archive, choose Distribute App, then Ad Hoc with
+     "App Thinning: All compatible device variants". The difference between the two `App Thinning Size Report.txt`
+     files' "compressed" sizes for a current iPhone is the library's download size.
+   - *Android:* build the release AAR (`sdk/kotlin/scripts/release.sh`). Build a minimal app's release AAB with
+     and without it, and run `bundletool get-size total --apks=<apks> --dimensions=ABI` on `bundletool build-apks`
+     output for each. The difference in the arm64-v8a download size is the library's.
+2. **Open a 100 MiB database.** `cargo run --release -p teisync-bench --bin budgets -- fixture device.db` writes the
+   database the Linux job opens and prints a space id and note id. Copy it into the test app's sandbox (Xcode's
+   Devices window, or `adb push` to the app's files directory). In the app, time `TeisyncClient(schema:path:)`
+   with the bench schema (`SCHEMA` in `crates/bench/src/lib.rs`) plus one `get` of that note: 15 times, closing
+   the client in between, and take the median. Then reboot the phone and time the first open alone (cold flash),
+   and record both. For a keyed store, have the app write its own 100 MiB of notes with `storeKey` set, and time
+   the same way.
+3. **Local write p95.** In the same app, on that database, time 1,000 `write`s that each create a note (a title and
+   a 200-byte body), after 100 untimed ones. Record the p95 and the device's thermal state.
+4. **Live p95.** Run a `teisync-server` on a machine on the same Wi-Fi, or a deployed one, and sign two phones in
+   to one space. On a shared trigger (one phone writes a note whose body is its `Date()`/`System.currentTimeMillis()`),
+   the other notes when its change listener sees the note. Use 100 round trips, with phone clocks synced by NTP or
+   by timing a round trip from one phone (write, then wait for the other phone's reply note) and halving it. Record
+   p50 and p95, the network, and whether either app was in the background.
+5. **Battery while idle on an open socket.** Compare the app connected and idle (no writes, only the 30 s heartbeat)
+   with the same app offline, one hour each, at the same brightness and on the same network.
+   - *iOS:* iOS suspends a backgrounded app and closes its socket, so keep the app in the foreground at the lowest
+     brightness. Record with Instruments' Power Profiler on the device (or the Energy Log): the app's CPU and
+     networking power, and its wake-ups a minute.
+   - *Android:* run `adb shell dumpsys batterystats --reset`, leave the phone idle for an hour, then run
+     `adb shell dumpsys batterystats <package>` (or load a bug report into Battery Historian). Keep the screen off
+     if the app holds its socket in a foreground service, otherwise on at the lowest brightness. Record the app's
+     estimated mAh and its wake-ups.
+   - Record mAh (or percent) an hour, the network (Wi-Fi or cellular) and the OS version.
+
 ## Machine
 
 Apple M2 Pro (10 cores: 6 performance, 4 efficiency), 16 GB, macOS, internal SSD. Rust stable, the `bench` profile
@@ -33,7 +167,8 @@ TEISYNC_LOAD_DEVICES=100 TEISYNC_LOAD_WRITES=50 TEISYNC_LOAD_ROUNDS=50 \
 
 The benches live in `crates/bench` (`benches/store.rs`, `merge.rs`, `codec.rs`, `server.rs`); their shared fixtures
 (one schema, change sets shaped like an app's) are in `crates/bench/src/lib.rs`. `cargo test` doesn't build or run
-them, and CI only type-checks them (`cargo clippy --all-targets`), so they cost nothing in the default test run.
+them, and CI only type-checks them (`cargo clippy --all-targets`), so they cost nothing in the default test run. The
+budgets gate above is separate and measures the design's budgets, not these benchmarks.
 
 Every change set in the fixtures creates a note with a title, a body of prose (100 to 1000 bytes), a max field, a
 counter add, a set add and a map put: six field writes in four ops.

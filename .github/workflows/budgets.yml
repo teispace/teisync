@@ -1,0 +1,94 @@
+name: budgets
+
+# The design's budgets (docs/design.md §1) as a gate: client library size per platform, opening a 100 MiB device
+# database, a local write p95, and live latency p95 through a local server. Each is judged against its design limit
+# and its CI baseline in crates/bench/budgets.toml (docs/benchmarks.md, "Budgets"). Baselines are never written here:
+# every run uploads its results, and `budgets update` turns a run's results into new baselines in a reviewed PR.
+on:
+  # On pull requests that change what it measures. It runs next to `ci`, so it doesn't slow a PR's other checks.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "crates/**"
+      - "server/**"
+      - "sdk/kotlin/scripts/build-android.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "docs/benchmarks.md"
+      - ".github/workflows/budgets.yml"
+  # Nightly on main: the macOS size, and drift that no single PR caused (a runner image, a toolchain).
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: budgets-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RESULTS: ${{ github.workspace }}/target/budgets
+
+jobs:
+  # Android size, open, write and live, on Linux.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk@4.1.2
+      # Fat LTO, as the AAR ships it (sdk/kotlin/scripts/release.sh).
+      - name: Android library (arm64-v8a, release-small)
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" PROFILE=release-small ABIS=arm64-v8a sdk/kotlin/scripts/build-android.sh
+      - name: Build the gate and the server (release)
+        run: |
+          cargo build --release -p teisync-bench --bin budgets
+          cargo test --release -p teisync-server --test budgets --no-run
+      - name: Android size
+        run: target/release/budgets size "$RESULTS" size_android_arm64 sdk/kotlin/src/main/jniLibs/arm64-v8a/libteisync_jni.so
+      - name: Open and write
+        run: target/release/budgets measure "$RESULTS"
+      - name: Live
+        run: TEISYNC_BUDGETS_OUT="$RESULTS" cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: budgets-linux-${{ github.sha }}
+          path: target/budgets/
+          retention-days: 30
+      - name: Check against the budgets and baselines
+        run: target/release/budgets check "$RESULTS"
+
+  # iOS size: macOS runners are scarce, so nightly, on demand, and on pull requests labelled `full-ci`.
+  ios:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      # As sdk/swift/scripts/release.sh builds it (release-small, SQLite3 Multiple Ciphers), as a dylib.
+      - name: C ABI for iOS (arm64, release-small)
+        run: |
+          cargo build -p teisync-capi -p teisync-sqlite-sys --features teisync-sqlite-sys/cipher \
+            --profile release-small --target aarch64-apple-ios --lib
+      - name: iOS size
+        run: |
+          cargo run -p teisync-bench --bin budgets -- size "$RESULTS" size_ios_arm64 \
+            target/aarch64-apple-ios/release-small/libteisync_capi.dylib
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: budgets-ios-${{ github.sha }}
+          path: target/budgets/
+          retention-days: 30
+      - name: Check against the budgets and baselines
+        run: cargo run -p teisync-bench --bin budgets -- check "$RESULTS"

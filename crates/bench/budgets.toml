@@ -1,0 +1,51 @@
+# The design's budgets (docs/design.md §1) and their CI baselines, read by the `budgets` gate
+# (crates/bench/src/bin/budgets.rs). `budgets update` rewrites this file from a CI run's results; edit a
+# budget, tolerance or floor by hand. docs/benchmarks.md shows it as a table (`budgets doc`).
+#
+# A metric fails when it is over `budget`, or when it is more than `tolerance` over `baseline` and more than
+# `floor` (in the metric's unit) over it too.
+
+[[metric]]
+id = "size_android_arm64"
+what = "Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9"
+unit = "bytes"
+budget = 4000000.0
+tolerance = 0.1
+floor = 0.0
+runs_on = "Linux, every run"
+
+[[metric]]
+id = "size_ios_arm64"
+what = "iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9"
+unit = "bytes"
+budget = 4000000.0
+tolerance = 0.1
+floor = 0.0
+runs_on = "macOS, nightly and `full-ci`"
+
+[[metric]]
+id = "open_100mb"
+what = "Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round"
+unit = "ms"
+budget = 150.0
+tolerance = 0.1
+floor = 3.0
+runs_on = "Linux, every run"
+
+[[metric]]
+id = "write_p95"
+what = "A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round"
+unit = "ms"
+budget = 5.0
+tolerance = 0.1
+floor = 0.25
+runs_on = "Linux, every run"
+
+[[metric]]
+id = "live_p95"
+what = "Live: a write on one device until another holds it, WebSocket through a local server on SQLite, p95 of 100 a round"
+unit = "ms"
+budget = 1000.0
+tolerance = 0.1
+floor = 3.0
+runs_on = "Linux, every run"
