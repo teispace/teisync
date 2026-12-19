@@ -88,6 +88,7 @@ macro_rules! remote_methods {
             | Method::Shares
             | Method::RevokeShare
             | Method::ReadShare
+            | Method::AddLiveShare
             | Method::SendEphemeralHttp
             | Method::AskToJoin
             | Method::Watch
@@ -670,6 +671,7 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 ttl: std::time::Duration::from_millis(r.ttl_ms),
                 max_opens: Some(r.max_opens).filter(|&n| n > 0),
                 pin: Some(r.pin).filter(|p| !p.is_empty()),
+                live: Some(r.live_channel).filter(|c| !c.is_empty()),
             };
             let made = client.create_share(convert::space(&r.space)?, &content, &options).await.map_err(sdk)?;
             pb::CreateShareReply { url: made.url.clone(), id: made.id.to_vec(), expires_ms: made.expires_ms }
@@ -826,6 +828,11 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             };
             let sent = client.notify(space, &notice).await.map_err(sdk)?;
             pb::NotifyReply { id: sent.id, recipients: sent.recipients }.encode_to_vec()
+        }
+        Method::AddLiveShare => {
+            let r: pb::AddLiveShareRequest = decode(req)?;
+            let share = client.add_live_share(convert::space(&r.space)?, &r.url).await.map_err(sdk)?;
+            pb::AddLiveShareReply { share: Some(live_share(share)) }.encode_to_vec()
         }
         Method::ReadShare => {
             let r: pb::ReadShareRequest = decode(req)?;
@@ -1122,6 +1129,16 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 .collect();
             pb::CouldntSyncReply { changes }.encode_to_vec()
         }
+        Ok(Method::LiveShares) => {
+            decode::<pb::LiveSharesRequest>(req)?;
+            let shares = client.live_shares().map_err(sdk)?;
+            pb::LiveSharesReply { shares: shares.into_iter().map(live_share).collect() }.encode_to_vec()
+        }
+        Ok(Method::DropLiveShare) => {
+            let r: pb::DropLiveShareRequest = decode(req)?;
+            let id: [u8; 16] = convert::array(&r.id, "id")?;
+            pb::DropLiveShareReply { dropped: client.drop_live_share(id).map_err(sdk)? }.encode_to_vec()
+        }
         Ok(Method::LeftSpaces) => {
             decode::<pb::LeftSpacesRequest>(req)?;
             let left = client.left_spaces().map_err(sdk)?;
@@ -1234,6 +1251,15 @@ fn recipients(to: &[Vec<u8>]) -> Result<teisync::NotifyTo, Fail> {
 }
 
 /// An opened push for the wire.
+fn live_share(l: teisync::LiveShare) -> pb::LiveShare {
+    pb::LiveShare {
+        id: l.id.to_vec(),
+        space: l.space.as_bytes().to_vec(),
+        channel: l.channel,
+        expires_ms: l.expires_ms,
+    }
+}
+
 fn open_push_reply(n: teisync::PushNotice) -> pb::OpenPushReply {
     let class = match n.class {
         teisync::NotifyClass::Critical => pb::NotifyClass::Critical,

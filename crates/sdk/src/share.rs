@@ -38,6 +38,9 @@ pub struct ShareOptions {
     pub max_opens: Option<u32>,
     /// A PIN the reader must type (4 to 64 characters), given to them apart from the link.
     pub pin: Option<String>,
+    /// An ephemeral channel of the space the link's holders also follow, live, while it lasts (a rider's
+    /// location): this device then seals a copy of each message it sends there for them ([`crate::share_live`]).
+    pub live: Option<String>,
 }
 
 /// A link just made.
@@ -66,6 +69,7 @@ impl std::fmt::Debug for ShareOptions {
             .field("ttl", &self.ttl)
             .field("max_opens", &self.max_opens)
             .field("pin", &self.pin.is_some())
+            .field("live", &self.live)
             .finish()
     }
 }
@@ -105,19 +109,22 @@ fn invalid(why: &'static str) -> Error {
     Error::NotConfigured(why)
 }
 
-fn payload(content: &ShareContent, created_ms: u64) -> Vec<u8> {
-    json!({
+fn payload(content: &ShareContent, created_ms: u64, live: Option<&str>) -> Vec<u8> {
+    let mut p = json!({
         "v": 1,
         "type": content.content_type,
         "title": content.title,
         "created_ms": created_ms,
         "body": STANDARD.encode(&content.body),
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if let Some(channel) = live {
+        p["live"] = json!({ "channel": channel });
+    }
+    p.to_string().into_bytes()
 }
 
-fn content(plain: &[u8]) -> Result<ShareContent, Error> {
+/// The content of an opened payload, and the channel its holders follow when the link has a live part.
+pub(crate) fn content(plain: &[u8]) -> Result<(ShareContent, Option<String>), Error> {
     let bad =
         || Error::Keys(teisync_client::KeysError::Crypto(teisync_crypto::CryptoError::Malformed("share payload")));
     let v: serde_json::Value = serde_json::from_slice(plain).map_err(|_| bad())?;
@@ -125,14 +132,17 @@ fn content(plain: &[u8]) -> Result<ShareContent, Error> {
         return Err(bad());
     }
     let text = |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_owned);
-    Ok(ShareContent {
+    let live = v.get("live").and_then(|l| l.get("channel")?.as_str()).map(str::to_owned);
+    let content = ShareContent {
         content_type: text("type").ok_or_else(bad)?,
         title: text("title").unwrap_or_default(),
         body: text("body").and_then(|b| STANDARD.decode(b).ok()).ok_or_else(bad)?,
-    })
+    };
+    Ok((content, live))
 }
 
-/// Makes a link: seals `content`, posts it for `space`, and returns the URL with the secret in its fragment.
+/// Makes a link: seals `content`, posts it for `space`, and returns the URL with the secret in its fragment, and the
+/// secret (to seal live copies with).
 pub(crate) async fn create(
     http: &reqwest::Client,
     url: &str,
@@ -141,7 +151,7 @@ pub(crate) async fn create(
     content: &ShareContent,
     options: &ShareOptions,
     now_ms: u64,
-) -> Result<CreatedShare, Error> {
+) -> Result<(CreatedShare, ShareSecret), Error> {
     if !TTL.contains(&options.ttl) {
         return Err(invalid("a share link lasts from a minute to 30 days"));
     }
@@ -153,7 +163,7 @@ pub(crate) async fn create(
     }
     let secret = ShareSecret::generate().map_err(|e| Error::Keys(e.into()))?;
     let id = secret.id();
-    let sealed = secret.seal(&payload(content, now_ms)).map_err(|e| Error::Keys(e.into()))?;
+    let sealed = secret.seal(&payload(content, now_ms, options.live.as_deref())).map_err(|e| Error::Keys(e.into()))?;
     let mut body = json!({
         "id": hex(&id),
         "body": STANDARD.encode(&sealed),
@@ -164,6 +174,9 @@ pub(crate) async fn create(
     }
     if let Some(pin) = &options.pin {
         body["pin_check"] = json!(hex(&secret.pin_check(pin)));
+    }
+    if let Some(channel) = &options.live {
+        body["live"] = json!(channel);
     }
     let out =
         json(http.post(format!("{url}/v1/spaces/{space}/shares")).bearer_auth(token).json(&body).send().await).await?;
@@ -180,7 +193,7 @@ pub(crate) async fn create(
         });
     };
     let link = format!("{url}/s/{tenant}/{}#{}", hex(&id), URL_SAFE_NO_PAD.encode(secret.expose()));
-    Ok(CreatedShare { url: link, id, expires_ms })
+    Ok((CreatedShare { url: link, id, expires_ms }, secret))
 }
 
 /// A space's live links (admins only).
@@ -225,22 +238,21 @@ pub(crate) async fn revoke(
 /// Needs no account. `NotFound` when it can't be opened (lapsed, spent, revoked or locked), `Unauthorized` when
 /// it needs a PIN, `Forbidden` for a wrong one (counted).
 pub async fn read_share(link: &str, pin: Option<&str>) -> Result<ShareContent, Error> {
-    let bad = || invalid("a share link looks like https://…/s/<tenant>/<id>#<secret>");
-    let (base, fragment) = link.split_once('#').ok_or_else(bad)?;
-    let secret: [u8; 32] = URL_SAFE_NO_PAD.decode(fragment).ok().and_then(|b| b.try_into().ok()).ok_or_else(bad)?;
-    let secret = ShareSecret::from_bytes(secret);
-    let (server, path) = base.split_once("/s/").ok_or_else(bad)?;
-    let (tenant, id) = path.split_once('/').ok_or_else(bad)?;
-    if unhex(id).as_deref() != Some(&secret.id()[..]) {
-        return Err(invalid("this share link's id doesn't match its secret"));
-    }
+    let p = crate::share_live::parse(link)?;
+    let sealed = open_sealed(&p, pin).await?;
+    let plain = p.secret.open(&sealed).map_err(|e| Error::Keys(e.into()))?;
+    content(&plain).map(|(c, _)| c)
+}
+
+/// One counted open of a parsed link: its sealed body.
+pub(crate) async fn open_sealed(p: &crate::share_live::Parsed, pin: Option<&str>) -> Result<Vec<u8>, Error> {
     let body = match pin {
-        Some(pin) => json!({ "pin_check": hex(&secret.pin_check(pin)) }).to_string(),
+        Some(pin) => json!({ "pin_check": hex(&p.secret.pin_check(pin)) }).to_string(),
         None => String::new(),
     };
     let http = crate::http::client()?;
     let r = http
-        .post(format!("{server}/v1/shares/{tenant}/{id}/open"))
+        .post(format!("{}/v1/shares/{}/{}/open", p.server, p.tenant, hex(&p.id)))
         .body(body)
         .send()
         .await
@@ -248,9 +260,7 @@ pub async fn read_share(link: &str, pin: Option<&str>) -> Result<ShareContent, E
     if !r.status().is_success() {
         return Err(json(Ok(r)).await.err().unwrap_or(Error::Network("unexpected answer".into())));
     }
-    let sealed = r.bytes().await.map_err(|e| Error::Network(e.to_string()))?;
-    let plain = secret.open(&sealed).map_err(|e| Error::Keys(e.into()))?;
-    content(&plain)
+    Ok(r.bytes().await.map_err(|e| Error::Network(e.to_string()))?.to_vec())
 }
 
 #[cfg(test)]
@@ -262,7 +272,8 @@ mod tests {
     #[test]
     fn the_payload_round_trips() {
         let c = ShareContent { content_type: "image/jpeg".into(), title: "Crash".into(), body: vec![0, 255, 7] };
-        assert_eq!(content(&payload(&c, 5)).unwrap(), c);
+        assert_eq!(content(&payload(&c, 5, None)).unwrap(), (c.clone(), None));
+        assert_eq!(content(&payload(&c, 5, Some("location"))).unwrap(), (c, Some("location".into())));
         assert!(content(b"{\"v\":2}").is_err());
         assert!(content(b"not json").is_err());
     }

@@ -53,8 +53,12 @@ async fn the_reader_page_opens_a_link_in_the_browser() {
         title: "Crash alert".into(),
         body: "rider down near km 12".as_bytes().to_vec(),
     };
-    let opts =
-        |pin: Option<&str>| ShareOptions { ttl: Duration::from_secs(3600), max_opens: None, pin: pin.map(Into::into) };
+    let opts = |pin: Option<&str>| ShareOptions {
+        ttl: Duration::from_secs(3600),
+        max_opens: None,
+        pin: pin.map(Into::into),
+        live: None,
+    };
     let plain = c.create_share(space, &content, &opts(None)).await.unwrap();
     let pinned = c.create_share(space, &content, &opts(Some("4821"))).await.unwrap();
 

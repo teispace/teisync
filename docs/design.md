@@ -707,6 +707,8 @@ connected members and are never stored, logged or replayed: a device that is off
   `Client::presence(space, channel)` gives each device's latest unexpired message. Presence clears when the
   connection drops, since it can no longer be kept current.
 - **Limits:** a sealed, framed message stays under the bus's 4 KiB inline limit, hence the 3 KiB cap.
+- **Share links:** a share link may follow a channel (its live part, §14.2 B4): the sending device attaches copies
+  sealed for the link's holders, who follow without an account and count as watchers.
 
 ### 6.7 Sealed notices: payloads an app relays
 
@@ -2296,6 +2298,29 @@ Frozen items are settled now. Additive ones land in the phase shown.
       the page drops the fragment from the address bar. The page loads its assets by relative path, so it also
       works under a path prefix. A strict CSP applies: its own script and style, `connect-src 'self'`, no
       framing, no referrer.
+    - A live part (optional): the link names an ephemeral channel of its space (`ShareOptions::live`), and its
+      holders follow it without an account while the link stands:
+      - Each device that sends there for the link (the maker; another member's device the app hands the URL,
+        `Client::add_live_share`) attaches a copy of each message, sealed for the link's holders:
+        `0x01 ‖ nonce (12) ‖ AES-256-GCM(HKDF(secret, "teisync/v1/link/live"), nonce, {"v": 1, "at_ms",
+        "value"}, "teisync/v1/link/live" ‖ id ‖ channel ‖ 0 ‖ device (16) ‖ seq (8, BE))`. On a socket in
+        `Ephemeral.links` (field 10, `LinkCopy`), over HTTP in `links`; at most 8 per message, 3.5 KiB each. With
+        no live link nothing is sealed or sent. A device stops at expiry, on its own revoke, or when it lists the
+        space's links and the link is gone.
+      - The server relays a copy only once the message passed its checks and the channel's rate, on the link's
+        bus topic in the sender's space; a stream keeps only its link's channel.
+      - The payload names the channel (`"live": {"channel"}`) and the status says it (`"live"`).
+        `POST /v1/shares/{tenant}/{id}/live` `{"proof"}` follows, as server-sent events (`live`, `message`,
+        `end` with `revoked`, `expired`, `gone` or `restart`). The proof is `SHA-256("teisync/v1/link/live" ‖ id ‖
+        sealed body)`, which only an open gives, so max opens caps who follows; the server keeps it (new columns
+        `live_channel`, `live_proof`).
+      - A revoke ends the streams at once (an end event on the bus); each also checks the link every 5 s and ends
+        at its expiry. Each stream counts as a watcher of the channel (§6.6). At most 32 streams per link and
+        10,000 per node; connects share `[limits.share]`.
+      - SDK `follow_share(url, pin)` follows from Rust as the reader does; `live_shares`, `drop_live_share`; C ABI
+        `CreateShareRequest.live_channel` (field 8), `AddLiveShare` (300), `LiveShares` (301), `DropLiveShare`
+        (302). The reader page shows each device's latest message and how old it is, and reconnects until the
+        link ends.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.
 - **B5 (files):** append chunks that compact into one sealed file (GPS tracks).
@@ -2446,3 +2471,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-19 | §6.7, §14.2 B6: push in the SDK: `Client::set_push_target(id, PushTarget)` (registers or replaces one of this device's targets; the SDK names its own device), `remove_push_target`, `push_targets`; `Client::notify(space, &Notice)` (sealed in a private space as `schedule_notify` seals); `Client::open_push(push_json, purpose, context)`; `Client::notice_bundle(spaces, max_epochs)` (`NoticeBundle`: notice keys and accepted senders per private space, `"TSNB"` v1 bytes) and `open_push(bundle, …)` without a client; C ABI 290 to 295 (no new `extern` function), Swift (`TeisyncClient.openPush(bundle:push:…)` on an in-memory engine, `pushJSON(userInfo)`) and Kotlin (`TeisyncClient.openPush`, `pushJson(data)`) | Apps register for and send pushes without the HTTP API, and a notification extension opens one without the app's database (#180) |
 | 2026-12-19 | §14.2 B6: a Web Push sender (`[notify.webpush]`: a VAPID subject and P-256 key; `webpush` targets go to it instead of the relay): the message is the JSON the other senders give the app (`teisync`, `disclosed`), encrypted for the subscription in one `aes128gcm` record (RFC 8291: fresh P-256 ECDH key and salt per message, HKDF-SHA-256, AES-128-GCM; at most 3,993 bytes) with a VAPID token per push service origin (RFC 8292, ES256, 12 h, reused for an hour); `Urgency` from the class, `Topic` from the collapse key (hashed past 32 base64url characters), `TTL` a day; 403 (another VAPID key), 404 and 410 forget the target, as does a malformed subscription; endpoints that are plain `http`, `localhost`, or non-public addresses (as written, IPv6 forms that carry an IPv4 one, and every address a host name resolves to) are refused unless `allow_private_endpoints`; the gateway checks a subscription's `p256dh` is a P-256 point and `auth` 16 bytes; collapse keys are printable ASCII, so the largest notification fits one record; crypto on aws-lc-rs, not `web-push-native` | Browsers and UnifiedPush without the app's backend in the path, with no second crypto provider (#180) |
 | 2026-12-19 | §8.5, §14.2 B6: `notify.sent` and `notify.failed` events: once every push of a notification to a recipient on a platform is final, one event says whether one went through (`reason` otherwise: `gone`, `refused`, `gave_up`, `no_sender`; a recipient with no push target gets `notify.failed` with `no_targets` and no platform); fields `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, the sender as `account` with `source` `device`, `admin` or `server` (a scheduled one firing); never the payload, disclosed fields, tokens or targets; background wake-ups emit none. The queued notice keeps what it reported (`reach`, `scheduled`; additive JSON), and `notify_finish` / `notify_retry` take the events and write them in the same transaction, only when the job was there, carrying the space's head; a feed that blocks when full holds the job (every 5 s) until it drains, and a lease that only waited doesn't count as an attempt (`held`); a recipient reported as having no target hears nothing more of that notification | The app's backend escalates a push that didn't arrive (#180, part 4) |
+| 2026-12-19 | §14.2 B4: a share link's live part: a link names an ephemeral channel of its space (`ShareOptions::live`, `CreateShareRequest.live_channel` field 8); sending devices attach copies sealed under `HKDF(secret, "teisync/v1/link/live")` (AES-256-GCM, binding link id, channel, device and seq) in `Ephemeral.links` (field 10, `LinkCopy`) or HTTP `links`, relayed on the link's bus topic; holders follow with `POST /v1/shares/{tenant}/{id}/live` and proof of an open (`SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`, kept in new columns `live_channel`, `live_proof`) as server-sent events; a revoke ends streams at once, a check every 5 s and the expiry otherwise; followers count as watchers; `Client::add_live_share`, `live_shares`, `drop_live_share`, `follow_share`; C ABI 300 to 302; the reader page follows | Teiride's responder and spectator links show the rider's live location without an account, and the server holds only ciphertext (#173) |

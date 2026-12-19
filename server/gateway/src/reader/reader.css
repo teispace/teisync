@@ -8,6 +8,9 @@ img { max-width: 100%; border-radius: 6px; display: block; margin: 0 0 1rem; }
 form { display: flex; gap: 0.5rem; align-items: center; margin: 1rem 0; }
 input { font-size: 1.1rem; padding: 0.4rem 0.6rem; width: 10rem; }
 button, a { font-size: 1rem; }
+h2 { font-size: 1.2rem; margin: 1.5rem 0 0.25rem; }
+#live-list { list-style: none; padding: 0; margin: 0; }
+#live-list p { color: #666; margin: 0.75rem 0 0.25rem; font-size: 0.9rem; }
 @media (prefers-color-scheme: dark) {
   body { background: #161616; color: #eee; }
   pre { background: #1f1f1f; border-color: #333; }

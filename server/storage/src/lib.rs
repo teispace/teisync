@@ -79,8 +79,8 @@ pub use types::{
     KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate,
     PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize, feed_stats,
-    outbox_error, storage_size, window_ids, window_ids_from,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareLive, ShareOpen, SnapshotPage, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize,
+    feed_stats, outbox_error, storage_size, window_ids, window_ids_from,
 };

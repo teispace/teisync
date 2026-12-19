@@ -319,6 +319,17 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Live share links: none sealed for yet, and a malformed link is refused before anything is sent.
+        let none = try await client.liveShares()
+        XCTAssertTrue(none.isEmpty)
+        let dropped = try await client.dropLiveShare(id: Data(count: 16))
+        XCTAssertFalse(dropped)
+        do {
+            _ = try await client.addLiveShare(space: space, url: "https://example.com/s/no-fragment")
+            XCTFail("not a share link")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         // Scheduled notifications need the server; a bad name is refused before anything is sent.
         do {
             _ = try await client.scheduleNotify(

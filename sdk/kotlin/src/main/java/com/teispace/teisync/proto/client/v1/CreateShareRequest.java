@@ -26,6 +26,7 @@ public  final class CreateShareRequest extends
     title_ = "";
     body_ = com.google.protobuf.ByteString.EMPTY;
     pin_ = "";
+    liveChannel_ = "";
   }
   public static final int SPACE_FIELD_NUMBER = 1;
   private com.google.protobuf.ByteString space_;
@@ -379,6 +380,78 @@ public  final class CreateShareRequest extends
       com.google.protobuf.ByteString value) {
     checkByteStringIsUtf8(value);
     pin_ = value.toStringUtf8();
+
+  }
+
+  public static final int LIVE_CHANNEL_FIELD_NUMBER = 8;
+  private java.lang.String liveChannel_;
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   * @return The liveChannel.
+   */
+  @java.lang.Override
+  public java.lang.String getLiveChannel() {
+    return liveChannel_;
+  }
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   * @return The bytes for liveChannel.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getLiveChannelBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(liveChannel_);
+  }
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   * @param value The liveChannel to set.
+   */
+  private void setLiveChannel(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    liveChannel_ = value;
+  }
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   */
+  private void clearLiveChannel() {
+
+    liveChannel_ = getDefaultInstance().getLiveChannel();
+  }
+  /**
+   * <pre>
+   * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+   * then seals a copy of each message it sends there for them.
+   * </pre>
+   *
+   * <code>string live_channel = 8;</code>
+   * @param value The bytes for liveChannel to set.
+   */
+  private void setLiveChannelBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    liveChannel_ = value.toStringUtf8();
 
   }
 
@@ -852,6 +925,80 @@ public  final class CreateShareRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * </pre>
+     *
+     * <code>string live_channel = 8;</code>
+     * @return The liveChannel.
+     */
+    @java.lang.Override
+    public java.lang.String getLiveChannel() {
+      return instance.getLiveChannel();
+    }
+    /**
+     * <pre>
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * </pre>
+     *
+     * <code>string live_channel = 8;</code>
+     * @return The bytes for liveChannel.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getLiveChannelBytes() {
+      return instance.getLiveChannelBytes();
+    }
+    /**
+     * <pre>
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * </pre>
+     *
+     * <code>string live_channel = 8;</code>
+     * @param value The liveChannel to set.
+     * @return This builder for chaining.
+     */
+    public Builder setLiveChannel(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setLiveChannel(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * </pre>
+     *
+     * <code>string live_channel = 8;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearLiveChannel() {
+      copyOnWrite();
+      instance.clearLiveChannel();
+      return this;
+    }
+    /**
+     * <pre>
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * </pre>
+     *
+     * <code>string live_channel = 8;</code>
+     * @param value The bytes for liveChannel to set.
+     * @return This builder for chaining.
+     */
+    public Builder setLiveChannelBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setLiveChannelBytes(value);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.CreateShareRequest)
   }
   @java.lang.Override
@@ -875,10 +1022,11 @@ public  final class CreateShareRequest extends
             "ttlMs_",
             "maxOpens_",
             "pin_",
+            "liveChannel_",
           };
           java.lang.String info =
-              "\u0000\u0007\u0000\u0000\u0001\u0007\u0007\u0000\u0000\u0000\u0001\n\u0002\u0208" +
-              "\u0003\u0208\u0004\n\u0005\u0003\u0006\u000b\u0007\u0208";
+              "\u0000\b\u0000\u0000\u0001\b\b\u0000\u0000\u0000\u0001\n\u0002\u0208\u0003\u0208" +
+              "\u0004\n\u0005\u0003\u0006\u000b\u0007\u0208\b\u0208";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

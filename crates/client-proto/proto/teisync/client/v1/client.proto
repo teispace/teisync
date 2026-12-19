@@ -295,6 +295,15 @@ enum Method {
   // OpenPushRequest -> OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
   // METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
   METHOD_OPEN_PUSH = 295;
+  // AddLiveShareRequest -> AddLiveShareReply. Seals copies of what this device sends on a share link's live channel
+  // for the link's holders from now on (another device made the link; #173). Needs the network.
+  METHOD_ADD_LIVE_SHARE = 300;
+  // LiveSharesRequest -> LiveSharesReply. The share links this device seals live copies for, without their secrets.
+  // Local.
+  METHOD_LIVE_SHARES = 301;
+  // DropLiveShareRequest -> DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
+  // stays). Local.
+  METHOD_DROP_LIVE_SHARE = 302;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2343,6 +2352,9 @@ message CreateShareRequest {
   uint32 max_opens = 6;
   // A PIN the reader must type (4 to 64 characters; empty: none). Hand it out apart from the link.
   string pin = 7;
+  // An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+  // then seals a copy of each message it sends there for them.
+  string live_channel = 8;
 }
 
 // A share link just made.
@@ -2395,6 +2407,53 @@ message RevokeShareRequest {
 
 // Nothing: the link is revoked.
 message RevokeShareReply {}
+
+// Seals live copies for a share link another device made, from now on.
+message AddLiveShareRequest {
+  // The space whose channel the link follows (16 bytes).
+  bytes space = 1;
+  // The link, with its fragment.
+  string url = 2;
+}
+
+// The link this device now seals for.
+message AddLiveShareReply {
+  // The link.
+  LiveShare share = 1;
+}
+
+// A share link this device seals live copies for.
+message LiveShare {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // The space whose channel it follows (16 bytes).
+  bytes space = 2;
+  // The channel.
+  string channel = 3;
+  // When it lapses (Unix milliseconds).
+  uint64 expires_ms = 4;
+}
+
+// The share links this device seals live copies for.
+message LiveSharesRequest {}
+
+// The links, without their secrets.
+message LiveSharesReply {
+  // The links.
+  repeated LiveShare shares = 1;
+}
+
+// Stops sealing live copies for a share link on this device.
+message DropLiveShareRequest {
+  // The link's id (16 bytes).
+  bytes id = 1;
+}
+
+// Whether this device sealed for it.
+message DropLiveShareReply {
+  // False when it didn't.
+  bool dropped = 1;
+}
 
 // Opens a share link from its URL and counts one open.
 message ReadShareRequest {

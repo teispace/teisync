@@ -1368,6 +1368,18 @@ pub struct ShareLink {
     pub pin_check: Option<[u8; 32]>,
     /// Wrong PINs so far.
     pub pin_failures: u32,
+    /// The ephemeral channel its holders follow, when it has a live part.
+    pub live: Option<ShareLive>,
+}
+
+/// A share link's live part (#173): the ephemeral channel of its space whose messages its holders follow, as copies
+/// the sending devices seal for the link.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ShareLive {
+    /// The channel, as the schema declares it.
+    pub channel: String,
+    /// `SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`: what a holder who opened the link sends to follow it.
+    pub proof: [u8; 32],
 }
 
 impl ShareLink {
@@ -1398,7 +1410,35 @@ impl ShareLink {
             opens: count(opens, "opens")?,
             pin_check: pin_check.map(|p| p.try_into().map_err(|_| bad("pin check"))).transpose()?,
             pin_failures: count(pin_failures, "pin failures")?,
+            live: None,
         })
+    }
+
+    /// The live part from its stored columns (for backends): both or neither.
+    pub fn with_live_columns(
+        mut self,
+        channel: Option<String>,
+        proof: Option<&[u8]>,
+    ) -> Result<Self, crate::StoreError> {
+        self.live = match (channel, proof) {
+            (None, None) => None,
+            (Some(channel), Some(proof)) => Some(ShareLive {
+                channel,
+                proof: proof.try_into().map_err(|_| crate::StoreError::Corrupt("bad share link live proof".into()))?,
+            }),
+            _ => return Err(crate::StoreError::Corrupt("half a share link's live part".into())),
+        };
+        Ok(self)
+    }
+
+    /// The live channel as stored (`NULL` without a live part).
+    pub fn live_channel_column(&self) -> Option<&str> {
+        self.live.as_ref().map(|l| l.channel.as_str())
+    }
+
+    /// The live proof as stored (`NULL` without a live part).
+    pub fn live_proof_column(&self) -> Option<&[u8]> {
+        self.live.as_ref().map(|l| &l.proof[..])
     }
 
     /// `max_opens` as stored: 0 for no cap.

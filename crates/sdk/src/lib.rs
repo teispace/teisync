@@ -59,6 +59,8 @@ mod push;
 mod scheduled;
 #[cfg(feature = "share")]
 mod share;
+#[cfg(feature = "share")]
+mod share_live;
 mod signout;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
@@ -87,6 +89,8 @@ pub use push::{
 pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo, Scheduled};
 #[cfg(feature = "share")]
 pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
+#[cfg(feature = "share")]
+pub use share_live::{LiveEvent, LiveFollow, LiveMessage, LiveShare, follow_share};
 pub use signout::Unsynced;
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
@@ -456,6 +460,9 @@ pub struct Client {
     keys: Option<Arc<private::Keys>>,
     #[cfg(feature = "http")]
     http: Option<Arc<ephemeral::Http>>,
+    /// The share links this device seals live copies for.
+    #[cfg(feature = "share")]
+    live: Arc<share_live::LiveLinks>,
 }
 
 impl Client {
@@ -539,18 +546,19 @@ impl Client {
             Some(url) => Some(Arc::new(ephemeral::Http::new(url, &config.token)?)),
             None => None,
         };
-        let watches = ephemeral::Watches::new(&cmds);
         let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
+            #[cfg(feature = "share")]
+            live: share_live::LiveLinks::open(&store)?,
             store,
+            watches: ephemeral::Watches::new(&cmds),
             cmds,
             mailbox,
             status,
             changes,
             ephemeral: eph_tx,
-            watches,
             seqs,
             presence,
             clock: ephemeral::Now(config.clock.clone()),
@@ -773,9 +781,26 @@ impl Client {
     /// `ttl_ms` 0 uses the channel's own. The server enforces the channel's size and rate. A message still waiting
     /// to go (a slow connection) is replaced by the next one on the same channel.
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
-        let payload = ephemeral::encode(value);
         let seq = self.seq(0);
-        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq });
+        let links = self.live_copies(space, channel, seq, &value);
+        let payload = ephemeral::encode(value);
+        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq, links });
+    }
+
+    /// Copies of a message for the share links that follow its channel (#173): none without a live link.
+    #[allow(clippy::unused_self)] // without share links
+    fn live_copies(&self, space: SpaceId, channel: &str, seq: u64, value: &Value) -> ephemeral::Copies {
+        #[cfg(feature = "share")]
+        {
+            let now = self.clock.0.now_ms();
+            if self.live.any(space, channel, now) {
+                let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
+                return self.live.copies(space, channel, (device, seq, now), value);
+            }
+        }
+        #[cfg(not(feature = "share"))]
+        let _ = (space, channel, seq, value);
+        Vec::new()
     }
 
     /// Asks to join `space`, a readable or server space (a club, a team): the app's backend decides, through the admin
@@ -804,6 +829,7 @@ impl Client {
             .into_iter()
             .map(|m| {
                 let seq = self.seq(m.at_ms);
+                let links = self.live_copies(m.space, &m.channel, seq, &m.value);
                 let payload = ephemeral::encode(m.value.clone());
                 let payload = match self.ring.as_deref() {
                     Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
@@ -820,10 +846,10 @@ impl Client {
                     },
                     _ => Ok(payload),
                 };
-                (m, seq, payload)
+                (m, seq, payload, links)
             })
             .collect();
-        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _, _)| (m.space, m.channel.clone())).collect();
+        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _, _, _)| (m.space, m.channel.clone())).collect();
         let results = http.post(out).await?;
         // While live the connection says when a count changes; an answer here would only go stale under it.
         if *self.status.borrow() != SyncStatus::Live {
@@ -1346,14 +1372,61 @@ impl Client {
     ) -> Result<CreatedShare, Error> {
         let k = self.keys()?;
         let (http, url, token) = k.http_parts();
-        share::create(&http, &url, &token, space, content, options, k.now_ms()).await
+        let (made, secret) = share::create(&http, &url, &token, space, content, options, k.now_ms()).await?;
+        if let Some(channel) = &options.live {
+            let share = LiveShare {
+                id: made.id,
+                space,
+                channel: channel.clone(),
+                expires_ms: u64::try_from(made.expires_ms).unwrap_or(0),
+            };
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.live.add(&mut store, share, &secret)?;
+        }
+        Ok(made)
     }
 
-    /// The live share links of `space`, oldest first (admins only). Needs the network.
+    /// Seals copies for another device's share link with a live part from now on: what this device sends on the
+    /// link's channel in `space` reaches the link's holders too, until the link lapses (a group's spectator link,
+    /// which every rider's phone feeds). `link` is the URL the app got from the device that made it (over the space,
+    /// say); its live part's channel and expiry come from the server, which counts nothing for asking. `NotFound`
+    /// when the link can't be opened or has no live part. Needs the network.
+    #[cfg(feature = "share")]
+    pub async fn add_live_share(&self, space: SpaceId, link: &str) -> Result<LiveShare, Error> {
+        let p = share_live::parse(link)?;
+        let (channel, expires_ms) = share_live::status(&p).await?;
+        let share = LiveShare { id: p.id, space, channel, expires_ms };
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.add(&mut store, share.clone(), &p.secret)?;
+        Ok(share)
+    }
+
+    /// The share links this device seals live copies for, without their secrets; lapsed ones are dropped first.
+    #[cfg(feature = "share")]
+    pub fn live_shares(&self) -> Result<Vec<LiveShare>, Error> {
+        let now = self.clock.0.now_ms();
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.expires_ms <= now)?;
+        Ok(self.live.list())
+    }
+
+    /// Stops sealing copies for share link `id` on this device (the link itself stays; see
+    /// [`Client::revoke_share`]). `false` when this device didn't seal for it.
+    #[cfg(feature = "share")]
+    pub fn drop_live_share(&self, id: [u8; 16]) -> Result<bool, Error> {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.id == id)
+    }
+
+    /// The live share links of `space`, oldest first (admins only). This device stops sealing copies for the
+    /// space's links that aren't listed (revoked or lapsed). Needs the network.
     #[cfg(feature = "share")]
     pub async fn shares(&self, space: SpaceId) -> Result<Vec<ShareLinkInfo>, Error> {
         let (http, url, token) = self.keys()?.http_parts();
-        share::list(&http, &url, &token, space).await
+        let list = share::list(&http, &url, &token, space).await?;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.space == space && !list.iter().any(|s| s.id == l.id))?;
+        Ok(list)
     }
 
     /// Revokes a share link by its id ([`CreatedShare::id`], [`ShareLinkInfo::id`]): its next open fails (admins
@@ -1361,7 +1434,10 @@ impl Client {
     #[cfg(feature = "share")]
     pub async fn revoke_share(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
         let (http, url, token) = self.keys()?.http_parts();
-        share::revoke(&http, &url, &token, space, id).await
+        share::revoke(&http, &url, &token, space, id).await?;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.id == id)?;
+        Ok(())
     }
 
     /// Declines the invitation to `space`. Needs the network.

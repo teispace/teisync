@@ -73,6 +73,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0031_kv_latest_by_change.sql"),
     include_str!("migrations/0032_scheduled_channel.sql"),
     include_str!("migrations/0033_account_limits.sql"),
+    include_str!("migrations/0034_share_live.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1917,8 +1918,8 @@ impl SyncStore for PgStore {
             .execute(
                 "INSERT INTO share_links
                    (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                    pin_failures, body)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
+                    pin_failures, body, live_channel, live_proof)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
                 &[
                     &tb,
                     &&l.id[..],
@@ -1931,6 +1932,8 @@ impl SyncStore for PgStore {
                     &pin,
                     &i64::from(l.pin_failures),
                     &body,
+                    &l.live_channel_column(),
+                    &l.live_proof_column(),
                 ],
             )
             .await

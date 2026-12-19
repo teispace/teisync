@@ -445,6 +445,15 @@ class TeisyncClientTest {
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
+            // Live share links: none sealed for yet, and a malformed link is refused before anything is sent.
+            assertTrue(client.liveShares().isEmpty())
+            assertFalse(client.dropLiveShare(ByteString.copyFrom(ByteArray(16))))
+            try {
+                client.addLiveShare(space, "https://example.com/s/no-fragment")
+                fail("not a share link")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
             // Scheduled notifications need the server; a bad name is refused before anything is sent.
             try {
                 client.scheduleNotify(

@@ -1,7 +1,7 @@
 //! Ephemeral messages over HTTP (design §6.6), for a device the system keeps in the background, where it can't
 //! hold a socket open (live location from a phone in a pocket):
 //!
-//! - `POST /v1/ephemeral` `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"?, "seq"?}]}`: sends a batch of
+//! - `POST /v1/ephemeral` `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms"?, "seq"?, "links"?}]}`: sends a batch of
 //!   at most [`MAX_BATCH`] messages to the members connected to each space, as `Ephemeral` frames stamped with the
 //!   token's device and account. Answers `200 {"results": [{"status", "watchers"?, "kind"?, "error"?}]}`, one per
 //!   message in the order sent; `watchers` (on `sent` and `dropped`) is how many other devices watch the channel
@@ -12,6 +12,9 @@
 //!   - `dropped`: over the channel's rate, dropped as on a socket (the next one replaces it);
 //!   - `refused`: the message is wrong (`kind` and `error` say how): an undeclared channel, a payload over the
 //!     channel's size or not sealed in a private space, or a space the account isn't an active member of.
+//!
+//! `links` (`[{"id": "<hex16>", "payload": "<hex>"}]`) carries copies of the message sealed for the share links
+//! that follow the channel; a message that goes relays them to those links' followers ([`crate::share_live`]).
 //!
 //! The token must be bound to a device (server-issued sessions are), since the server stamps the sending device
 //! and a receiver keys presence by it; a token without one gets `403`, and one bound to a removed device `401`.
@@ -38,7 +41,7 @@ use teisync_storage::SyncStore;
 use teisync_telemetry::metrics;
 
 use crate::Gateway;
-use crate::rest::{fail, fail_kind, principal, unhex_vec};
+use crate::rest::{fail, fail_kind, principal, unhex, unhex_vec};
 
 /// The most messages one batch carries.
 pub const MAX_BATCH: usize = 64;
@@ -65,6 +68,16 @@ struct MessageIn {
     ttl_ms: u32,
     #[serde(default)]
     seq: u64,
+    #[serde(default)]
+    links: Vec<LinkIn>,
+}
+
+/// A copy of the message sealed for a share link that follows the channel.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkIn {
+    id: String,
+    payload: String,
 }
 
 type Key = (TenantId, AccountId, SpaceId, String);
@@ -193,6 +206,9 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
                 let watching = crate::ephemeral::watch_topic(p.tenant, space, &m.channel);
                 let key = (p.tenant, p.account, space, m.channel);
                 let mut result = if gw.ephemeral_rates.allow(key, declared.per_second, gw.clock.now_ms()) {
+                    // Copies that aren't hex are dropped, as any copy the followers couldn't use.
+                    let copies = m.links.iter().filter_map(|l| Some((unhex::<16>(&l.id)?, unhex_vec(&l.payload)?)));
+                    crate::share_live::relay(&*gw.bus, p.tenant, &out, copies.collect()).await;
                     if let Some(ev) = crate::ephemeral::event(p.tenant, space, out, epoch) {
                         // Lossy by design, as on a socket: a lost message is replaced by the next one or expires.
                         let _ = gw.bus.publish(ev).await;

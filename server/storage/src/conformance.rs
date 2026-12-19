@@ -25,8 +25,8 @@ use crate::{
     CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, KvKey,
     KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareOpen, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
+    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -2639,6 +2639,7 @@ pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
         opens: 0,
         pin_check: n.is_multiple_of(2).then_some([n; 32]),
         pin_failures: 0,
+        live: (n == 3).then(|| ShareLive { channel: "location".into(), proof: [n; 32] }),
     };
     let body = |n: u8| vec![n; 100 + usize::from(n)];
     let opened = |n: u8| ShareOpen::Opened(body(n));
@@ -2656,8 +2657,11 @@ pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
     assert_eq!(ids(store.shares(t, s, now + 20).await.unwrap()), vec![1], "a lapsed link is gone");
     assert_eq!(store.share(t, [2; 16], now + 10).await.unwrap(), None, "lapsed at its expiry");
     assert_eq!(store.share_open(t, [2; 16], Some([2; 32]), 5, now + 10).await.unwrap(), ShareOpen::Gone);
-    // A lapsed one makes room for a new one.
+    // A lapsed one makes room for a new one. A live part is kept as given.
     assert!(store.share_create(t, link(3, other, now + 1000, None), body(3), 2, now + 20).await.unwrap());
+    assert_eq!(store.share(t, [3; 16], now).await.unwrap(), Some(link(3, other, now + 1000, None)));
+    assert_eq!(store.shares(t, s, now + 20).await.unwrap()[1].live, link(3, other, now, None).live);
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap().unwrap().live, None);
 
     // Opens count, and the last one takes the body with it.
     assert_eq!(store.share_open(t, [1; 16], None, 5, now).await.unwrap(), opened(1));
@@ -2723,6 +2727,7 @@ pub async fn share_links_open_once_under_races<S: SyncStore>(store: Arc<S>) {
         opens: 0,
         pin_check,
         pin_failures: 0,
+        live: None,
     };
     assert!(store.share_create(t, link(7, Some(1), None), vec![7; 64], 5, NOW_MS).await.unwrap());
     assert!(store.share_create(t, link(8, None, Some([8; 32])), vec![8; 64], 5, NOW_MS).await.unwrap());

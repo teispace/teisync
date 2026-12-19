@@ -209,6 +209,33 @@ public object CreateShareRequestKt {
     public fun clearPin() {
       _builder.clearPin()
     }
+
+    /**
+     * ```
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * ```
+     *
+     * `string live_channel = 8;`
+     */
+    public var liveChannel: kotlin.String
+      @kotlin.jvm.JvmName("getLiveChannel")
+        get() = _builder.liveChannel
+      @kotlin.jvm.JvmName("setLiveChannel")
+        set(value) {
+        _builder.liveChannel = value
+      }
+    /**
+     * ```
+     * An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+     * then seals a copy of each message it sends there for them.
+     * ```
+     *
+     * `string live_channel = 8;`
+     */
+    public fun clearLiveChannel() {
+      _builder.clearLiveChannel()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.CreateShareRequest.copy(block: `com.teispace.teisync.proto.client.v1`.CreateShareRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.CreateShareRequest =

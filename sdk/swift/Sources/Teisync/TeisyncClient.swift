@@ -55,6 +55,8 @@ public typealias CreatedShare = Teisync_Client_V1_CreateShareReply
 public typealias ShareLinkInfo = Teisync_Client_V1_ShareLinkInfo
 /// What a share link shows: `contentType`, `title`, `body`.
 public typealias SharedContent = Teisync_Client_V1_ReadShareReply
+/// A share link this device seals live copies for: `id`, `space`, `channel`, `expiresMs`.
+public typealias LiveShare = Teisync_Client_V1_LiveShare
 /// How urgent a notification is: `.critical`, `.timeSensitive`, `.normal` or `.background`.
 public typealias NotifyClass = Teisync_Client_V1_NotifyClass
 /// One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
@@ -1590,10 +1592,12 @@ public final class TeisyncClient: @unchecked Sendable {
     /// under a new random secret that only the returned URL's fragment carries. Anyone holding the URL opens it in
     /// a browser without an account, for `ttlMs` (a minute to 30 days; a day by default), at most `maxOpens` times
     /// (0: no cap), and with `pin` when one is given (4 to 64 characters; hand it out apart from the link). The
-    /// server never sees the secret or the content. Admins only. Needs the network.
+    /// server never sees the secret or the content. With `liveChannel`, the link's holders also follow that
+    /// ephemeral channel of the space live while the link lasts (a rider's location): this device seals a copy of
+    /// each message it sends there for them. Admins only. Needs the network.
     public func createShare(
         space: Data, contentType: String, title: String, body: Data, ttlMs: UInt64 = 24 * 3600 * 1000,
-        maxOpens: UInt32 = 0, pin: String = ""
+        maxOpens: UInt32 = 0, pin: String = "", liveChannel: String = ""
     ) async throws -> CreatedShare {
         var req = Teisync_Client_V1_CreateShareRequest()
         req.space = space
@@ -1603,7 +1607,36 @@ public final class TeisyncClient: @unchecked Sendable {
         req.ttlMs = ttlMs
         req.maxOpens = maxOpens
         req.pin = pin
+        req.liveChannel = liveChannel
         return try await call(.createShare, req)
+    }
+
+    /// Seals copies of what this device sends on a share link's live channel in `space` for the link's holders,
+    /// from now on until the link lapses: for a link another device made (a group's spectator link that every
+    /// rider's phone feeds), handed over by the app. Fails with `.notFound` when the link can't be opened or has no
+    /// live part. Needs the network.
+    public func addLiveShare(space: Data, url: String) async throws -> LiveShare {
+        var req = Teisync_Client_V1_AddLiveShareRequest()
+        req.space = space
+        req.url = url
+        let reply: Teisync_Client_V1_AddLiveShareReply = try await call(.addLiveShare, req)
+        return reply.share
+    }
+
+    /// The share links this device seals live copies for, without their secrets. Local.
+    public func liveShares() async throws -> [LiveShare] {
+        let reply: Teisync_Client_V1_LiveSharesReply = try await call(.liveShares, Teisync_Client_V1_LiveSharesRequest())
+        return reply.shares
+    }
+
+    /// Stops sealing live copies for share link `id` on this device (the link stays); `false` when it didn't.
+    /// Local.
+    @discardableResult
+    public func dropLiveShare(id: Data) async throws -> Bool {
+        var req = Teisync_Client_V1_DropLiveShareRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_DropLiveShareReply = try await call(.dropLiveShare, req)
+        return reply.dropped
     }
 
     /// The live share links of `space`, oldest first (admins only). Needs the network.

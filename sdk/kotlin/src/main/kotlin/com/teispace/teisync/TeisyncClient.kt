@@ -9,6 +9,7 @@ import com.google.protobuf.MessageLite
 import com.teispace.teisync.proto.client.v1.AccountCardReply
 import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
+import com.teispace.teisync.proto.client.v1.AddLiveShareReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.AttachReply
@@ -19,6 +20,7 @@ import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
 import com.teispace.teisync.proto.client.v1.DevicesReply
+import com.teispace.teisync.proto.client.v1.DropLiveShareReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
@@ -38,6 +40,7 @@ import com.teispace.teisync.proto.client.v1.LinkFinishReply
 import com.teispace.teisync.proto.client.v1.LinkRequestReply
 import com.teispace.teisync.proto.client.v1.LinkRequestsReply
 import com.teispace.teisync.proto.client.v1.ListReply
+import com.teispace.teisync.proto.client.v1.LiveSharesReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OpenReply
@@ -64,6 +67,7 @@ import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
 import com.teispace.teisync.proto.client.v1.accountHasKeysRequest
 import com.teispace.teisync.proto.client.v1.accountRequest
+import com.teispace.teisync.proto.client.v1.addLiveShareRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
 import com.teispace.teisync.proto.client.v1.appendSeriesRequest
 import com.teispace.teisync.proto.client.v1.askToJoinRequest
@@ -82,6 +86,7 @@ import com.teispace.teisync.proto.client.v1.detachSpaceRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.dismissLeftSpacesRequest
+import com.teispace.teisync.proto.client.v1.dropLiveShareRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
@@ -108,6 +113,7 @@ import com.teispace.teisync.proto.client.v1.linkFinishRequest
 import com.teispace.teisync.proto.client.v1.linkRequestRequest
 import com.teispace.teisync.proto.client.v1.linkRequestsRequest
 import com.teispace.teisync.proto.client.v1.listRequest
+import com.teispace.teisync.proto.client.v1.liveSharesRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.openPrivateSpaceRequest
@@ -275,6 +281,9 @@ public typealias ShareLinkInfo = com.teispace.teisync.proto.client.v1.ShareLinkI
 
 /** What a share link shows: `contentType`, `title`, `body`. */
 public typealias SharedContent = com.teispace.teisync.proto.client.v1.ReadShareReply
+
+/** A share link this device seals live copies for: `id`, `space`, `channel`, `expiresMs`. */
+public typealias LiveShare = com.teispace.teisync.proto.client.v1.LiveShare
 
 /** How urgent a notification is: critical, time-sensitive, normal or background. */
 public typealias NotifyClass = com.teispace.teisync.proto.client.v1.NotifyClass
@@ -1688,7 +1697,9 @@ public class TeisyncClient(
      * new random secret that only the returned URL's fragment carries. Anyone holding the URL opens it in a browser
      * without an account, for [ttlMs] (a minute to 30 days; a day by default), at most [maxOpens] times (0: no cap),
      * and with [pin] when one is given (4 to 64 characters; hand it out apart from the link). The server never sees
-     * the secret or the content. Admins only. Needs the network.
+     * the secret or the content. With [liveChannel], the link's holders also follow that ephemeral channel of the
+     * space live while the link lasts (a rider's location): this device seals a copy of each message it sends there
+     * for them. Admins only. Needs the network.
      */
     public suspend fun createShare(
         space: ByteString,
@@ -1698,6 +1709,7 @@ public class TeisyncClient(
         ttlMs: Long = 24L * 3600 * 1000,
         maxOpens: Int = 0,
         pin: String = "",
+        liveChannel: String = "",
     ): CreatedShare =
         CreateShareReply.parseFrom(
             call(
@@ -1710,9 +1722,35 @@ public class TeisyncClient(
                     this.ttlMs = ttlMs
                     this.maxOpens = maxOpens
                     this.pin = pin
+                    this.liveChannel = liveChannel
                 },
             ),
         )
+
+    /**
+     * Seals copies of what this device sends on a share link's live channel in [space] for the link's holders, from
+     * now on until the link lapses: for a link another device made (a group's spectator link that every rider's phone
+     * feeds), handed over by the app. Fails with `NOT_FOUND` when the link can't be opened or has no live part. Needs
+     * the network.
+     */
+    public suspend fun addLiveShare(space: ByteString, url: String): LiveShare =
+        AddLiveShareReply.parseFrom(
+            call(
+                Method.METHOD_ADD_LIVE_SHARE,
+                addLiveShareRequest {
+                    this.space = space
+                    this.url = url
+                },
+            ),
+        ).share
+
+    /** The share links this device seals live copies for, without their secrets. Local. */
+    public suspend fun liveShares(): List<LiveShare> =
+        LiveSharesReply.parseFrom(call(Method.METHOD_LIVE_SHARES, liveSharesRequest {})).sharesList
+
+    /** Stops sealing live copies for share link [id] on this device (the link stays); `false` when it didn't. Local. */
+    public suspend fun dropLiveShare(id: ByteString): Boolean =
+        DropLiveShareReply.parseFrom(call(Method.METHOD_DROP_LIVE_SHARE, dropLiveShareRequest { this.id = id })).dropped
 
     /** The live share links of [space], oldest first (admins only). Needs the network. */
     public suspend fun shares(space: ByteString): List<ShareLinkInfo> =

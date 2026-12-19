@@ -221,6 +221,34 @@ impl Store {
         set_meta(&self.conn, "ephemeral_seq", &floor.to_le_bytes())
     }
 
+    /// The share links this device seals live copies for (#173), as [`Store::set_live_share`] kept them, by id.
+    pub fn live_shares(&self) -> Result<Vec<LiveShareRecord>, StoreError> {
+        self.conn
+            .prepare("SELECT k, v FROM _ts_meta WHERE k >= ?1 AND k < ?2 ORDER BY k")?
+            .query_map([LIVE_SHARE, LIVE_SHARE_END], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+            .map(|r| {
+                let (k, v) = r?;
+                let id = k
+                    .get(LIVE_SHARE.len()..)
+                    .and_then(|h| u128::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| StoreError::Corrupt("live share id".into()))?
+                    .to_be_bytes();
+                Ok((id, v))
+            })
+            .collect()
+    }
+
+    /// Keeps what this device needs to seal live copies for share link `id` (the caller's encoding; it holds the
+    /// link's secret, so it stays in this database only).
+    pub fn set_live_share(&mut self, id: [u8; 16], record: &[u8]) -> Result<(), StoreError> {
+        set_meta(&self.conn, &live_share_key(id), record)
+    }
+
+    /// Forgets share link `id`'s live record; `false` when there was none.
+    pub fn drop_live_share(&mut self, id: [u8; 16]) -> Result<bool, StoreError> {
+        Ok(self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [live_share_key(id)])? > 0)
+    }
+
     /// Learns the server's time (sent with every server response) so local stamps stay within the drift bound.
     pub fn set_server_time(&mut self, server_ms: u64) {
         self.clock.set_server_time(server_ms, self.wall.now_ms());
@@ -559,6 +587,17 @@ impl Store {
 
 pub(crate) fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
     set_meta(conn, "hlc", &enc(&(clock.last().as_u64(), clock.offset_ms()))?)
+}
+
+/// A share link's id and its live record as the SDK encoded it ([`Store::live_shares`]).
+pub type LiveShareRecord = ([u8; 16], Vec<u8>);
+
+/// Where share links' live records are kept in `_ts_meta`: the prefix, then the id in hex.
+const LIVE_SHARE: &str = "share_live:";
+const LIVE_SHARE_END: &str = "share_live;";
+
+fn live_share_key(id: [u8; 16]) -> String {
+    format!("{LIVE_SHARE}{:032x}", u128::from_be_bytes(id))
 }
 
 pub(crate) fn meta(conn: &Connection, k: &str) -> Result<Option<Vec<u8>>, StoreError> {

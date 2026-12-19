@@ -1056,6 +1056,33 @@ public enum Method
    * <code>METHOD_OPEN_PUSH = 295;</code>
    */
   METHOD_OPEN_PUSH(295),
+  /**
+   * <pre>
+   * AddLiveShareRequest -&gt; AddLiveShareReply. Seals copies of what this device sends on a share link's live channel
+   * for the link's holders from now on (another device made the link; #173). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ADD_LIVE_SHARE = 300;</code>
+   */
+  METHOD_ADD_LIVE_SHARE(300),
+  /**
+   * <pre>
+   * LiveSharesRequest -&gt; LiveSharesReply. The share links this device seals live copies for, without their secrets.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LIVE_SHARES = 301;</code>
+   */
+  METHOD_LIVE_SHARES(301),
+  /**
+   * <pre>
+   * DropLiveShareRequest -&gt; DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
+   * stays). Local.
+   * </pre>
+   *
+   * <code>METHOD_DROP_LIVE_SHARE = 302;</code>
+   */
+  METHOD_DROP_LIVE_SHARE(302),
   UNRECOGNIZED(-1),
   ;
 
@@ -2099,6 +2126,33 @@ public enum Method
    * <code>METHOD_OPEN_PUSH = 295;</code>
    */
   public static final int METHOD_OPEN_PUSH_VALUE = 295;
+  /**
+   * <pre>
+   * AddLiveShareRequest -&gt; AddLiveShareReply. Seals copies of what this device sends on a share link's live channel
+   * for the link's holders from now on (another device made the link; #173). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ADD_LIVE_SHARE = 300;</code>
+   */
+  public static final int METHOD_ADD_LIVE_SHARE_VALUE = 300;
+  /**
+   * <pre>
+   * LiveSharesRequest -&gt; LiveSharesReply. The share links this device seals live copies for, without their secrets.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LIVE_SHARES = 301;</code>
+   */
+  public static final int METHOD_LIVE_SHARES_VALUE = 301;
+  /**
+   * <pre>
+   * DropLiveShareRequest -&gt; DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
+   * stays). Local.
+   * </pre>
+   *
+   * <code>METHOD_DROP_LIVE_SHARE = 302;</code>
+   */
+  public static final int METHOD_DROP_LIVE_SHARE_VALUE = 302;
 
 
   @java.lang.Override
@@ -2248,6 +2302,9 @@ public enum Method
       case 293: return METHOD_NOTIFY;
       case 294: return METHOD_NOTICE_BUNDLE;
       case 295: return METHOD_OPEN_PUSH;
+      case 300: return METHOD_ADD_LIVE_SHARE;
+      case 301: return METHOD_LIVE_SHARES;
+      case 302: return METHOD_DROP_LIVE_SHARE;
       default: return null;
     }
   }

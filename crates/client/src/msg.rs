@@ -157,6 +157,9 @@ pub enum Outgoing {
         ttl_ms: u32,
         /// Rising per device and channel, so receivers drop late messages; 0 for no order.
         seq: u64,
+        /// Copies sealed for the share links that follow the channel (#173): `(link id, sealed copy)`, each relayed
+        /// only to that link's followers.
+        links: Vec<([u8; 16], Vec<u8>)>,
     },
     /// This device shows an ephemeral channel (a map that is open): devices sending on it learn someone watches.
     /// Held while the connection lasts, until [`Outgoing::Unwatch`].

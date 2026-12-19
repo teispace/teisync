@@ -61,6 +61,8 @@ pub enum Event {
         ttl_ms: u32,
         /// Rising per channel on this device, so receivers drop late messages.
         seq: u64,
+        /// Copies already sealed for the share links that follow the channel: `(link id, sealed copy)`.
+        links: Vec<([u8; 16], Vec<u8>)>,
     },
     /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
     /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
@@ -305,7 +307,7 @@ impl SyncEngine {
                 }
             }
             Event::KeysChanged => self.keys_changed(store, &mut out)?,
-            Event::Ephemeral { space, channel, payload, ttl_ms, seq } => {
+            Event::Ephemeral { space, channel, payload, ttl_ms, seq, links } => {
                 if self.conn == Conn::Live {
                     let payload = if self.keyring.is_private(space) {
                         // No key yet: nothing to say to members we can't reach.
@@ -318,7 +320,7 @@ impl SyncEngine {
                     } else {
                         payload
                     };
-                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq }));
+                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links }));
                 }
             }
             Event::Watch { space, channel } => {

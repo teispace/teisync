@@ -15,7 +15,9 @@
 //! - [`identity`]: a new account root key ("lock everything"): identity links and the new key for kept devices.
 //! - [`invite`]: invite codes for private spaces, claimed through the server without exposing account ids.
 //! - [`field`]: server-side field encryption: values sealed in the server's own database (design §5.1).
-//! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment.
+//! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment, and
+//!   the copies of live messages sealed for a link's holders.
+//! - [`share_proof`]: the proof a link's holder gives that it opened the link, to follow its live part.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
@@ -40,6 +42,7 @@ pub mod recovery;
 pub mod sealed;
 #[cfg(feature = "share")]
 pub mod share;
+pub mod share_proof;
 pub mod wrap;
 
 pub use error::CryptoError;
