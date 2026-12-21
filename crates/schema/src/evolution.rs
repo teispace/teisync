@@ -186,6 +186,11 @@ const UNKNOWN_TAG: &str = "Apps already installed still write it, and the server
                            (`invalid`); the tag must also stay taken. Retire it instead (`retired = true`).";
 const NEW_FIELD: &str = "Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and \
      server spaces, by the app in private ones), and retire this one.";
+const FIELD_KEYS: &str = "Configure `[field_keys]` on every server node and roll that out first (docs/operations.md, \
+                          \"Turning `server_encrypt` on\").";
+/// Starts with a space: it follows another sentence, or is trimmed.
+const FIELD_KEYS_WHY: &str = " Every node needs `[field_keys]` first: a node without it refuses writes to encrypted \
+                              fields, and can't open what the others seal.";
 const DEPLOY: &str = "Deploy the new schema to every server node before releasing apps built with it: a node \
                       refuses a device whose schema version is newer than its own (`upgrade_required`), and that \
                       device stops syncing until it is let in.";
@@ -223,6 +228,16 @@ impl Checker<'_> {
 
     fn step(&mut self, phase: Phase, text: impl Into<String>) {
         self.steps.insert((phase, text.into()));
+    }
+
+    /// For a field the server newly encrypts: when the old schema encrypted nothing, the nodes may have no field
+    /// keys yet, so configuring them comes first. What to add to the change's why (with a leading space), or "".
+    fn field_keys(&mut self) -> &'static str {
+        if self.old.server_encrypts() {
+            return "";
+        }
+        self.step(Phase::Before, FIELD_KEYS);
+        FIELD_KEYS_WHY
     }
 
     fn into_report(self) -> Report {
@@ -305,11 +320,13 @@ impl Checker<'_> {
         for (id, n) in &new_ids {
             if !old_ids.contains_key(id) && !self.old.collections.contains_key(&n.name) {
                 let kind = kind_name(n.kind);
-                self.push(
-                    Verdict::Compatible,
+                let why = if n.server_encrypts() { self.field_keys() } else { "" };
+                self.care(
+                    if why.is_empty() { Verdict::Compatible } else { Verdict::NeedsCare },
                     "collection_added",
                     format!("collection {}", n.name),
                     format!("added ({kind}, id {})", n.id.0),
+                    why.trim_start(),
                 );
             }
         }
@@ -562,26 +579,7 @@ impl Checker<'_> {
         if os == ns {
             return;
         }
-        let why = match (o.restricted(), n.restricted()) {
-            (false, true) => format!(
-                "`{c}` leaves its spaces' logs and travels in `@visible/{c}` buckets. Devices on the new schema drop \
-                 records they may no longer see at their next StreamStatus. Apps on the old schema don't subscribe \
-                 to `@visible/{c}`, so they stop receiving its changes until they update.",
-                c = n.name
-            ),
-            (true, false) => format!(
-                "`{c}` is back in its spaces' logs. Devices on the new schema ask once for a snapshot of each \
-                 readable or server space, since the changes they read meanwhile came without its ops; apps on the \
-                 old schema don't, so records written while it was restricted stay incomplete on them until they \
-                 update.",
-                c = n.name
-            ),
-            _ => format!(
-                "`@visible/{}` gets new buckets (the declarations are in the rule id), which devices read from the \
-                 start.",
-                n.name
-            ),
-        };
+        let why = visibility_why(o, n);
         self.care(Verdict::NeedsCare, "visibility_changed", at, format!("visibility {os} -> {ns}"), &why);
     }
 
@@ -612,14 +610,24 @@ impl Checker<'_> {
             }
         }
         for (tag, nf) in &new_tags {
-            if !old_tags.contains_key(tag) && !o.fields.contains_key(&nf.name) {
-                self.push(
-                    Verdict::Compatible,
-                    "field_added",
-                    format!("{}.{}", n.name, nf.name),
-                    format!("added (tag {}, {})", nf.tag.0, type_name(&nf.ty)),
-                );
+            if old_tags.contains_key(tag) || o.fields.contains_key(&nf.name) {
+                continue;
             }
+            // A field visible to fewer members restricts its whole collection; an encrypted one may need field keys.
+            let mut why = String::new();
+            if nf.visibility.is_restricted() {
+                why = visibility_why(o, n);
+            }
+            if nf.server_encrypt.is_some() {
+                why.push_str(self.field_keys());
+            }
+            self.care(
+                if why.is_empty() { Verdict::Compatible } else { Verdict::NeedsCare },
+                "field_added",
+                format!("{}.{}", n.name, nf.name),
+                format!("added (tag {}, {}{})", nf.tag.0, type_name(&nf.ty), traits(nf)),
+                why.trim_start(),
+            );
         }
     }
 
@@ -776,18 +784,16 @@ impl Checker<'_> {
         match (of.server_encrypt, nf.server_encrypt) {
             (a, b) if a == b => {}
             (None, Some(_)) => {
+                let keys = self.field_keys();
                 self.care(
                     Verdict::NeedsCare,
                     "server_encrypt_added",
                     at,
                     format!("server_encrypt none -> {}", key(nf.server_encrypt)),
-                    "The server seals its values from now on; values already stored stay plain until written again. \
-                     Every node needs `[field_keys]` first: a node without it can't open what the others seal.",
-                );
-                self.step(
-                    Phase::Before,
-                    "Configure `[field_keys]` on every server node and roll that out first (docs/operations.md, \
-                     \"Turning `server_encrypt` on\").",
+                    &format!(
+                        "The server seals its values from now on; values already stored stay plain until written \
+                         again.{keys}"
+                    ),
                 );
                 self.step(
                     Phase::After,
@@ -948,6 +954,37 @@ impl Checker<'_> {
             self.push(Verdict::Compatible, "channel_added", format!("channel {name}"), "added");
         }
     }
+}
+
+/// What a change of visibility in collection `o` (now `n`) does to devices.
+fn visibility_why(o: &Collection, n: &Collection) -> String {
+    match (o.restricted(), n.restricted()) {
+        (false, true) => format!(
+            "`{c}` leaves its spaces' logs and travels in `@visible/{c}` buckets. Devices on the new schema drop \
+             records they may no longer see at their next StreamStatus. Apps on the old schema don't subscribe \
+             to `@visible/{c}`, so they stop receiving its changes until they update.",
+            c = n.name
+        ),
+        (true, false) => format!(
+            "`{c}` is back in its spaces' logs. Devices on the new schema ask once for a snapshot of each \
+             readable or server space, since the changes they read meanwhile came without its ops; apps on the \
+             old schema don't, so records written while it was restricted stay incomplete on them until they \
+             update.",
+            c = n.name
+        ),
+        _ => format!(
+            "`@visible/{}` gets new buckets (the declarations are in the rule id), which devices read from the \
+             start.",
+            n.name
+        ),
+    }
+}
+
+/// What an added field declares beyond its type that matters to the rollout: visibility and encryption.
+fn traits(f: &Field) -> String {
+    let visibility = f.visibility.is_restricted().then(|| format!(", visibility {}", f.visibility));
+    let encrypt = f.server_encrypt.map(|k| format!(", server_encrypt {}", name_of(k)));
+    visibility.unwrap_or_default() + &encrypt.unwrap_or_default()
 }
 
 /// The parameters a stream's keys take from the device.

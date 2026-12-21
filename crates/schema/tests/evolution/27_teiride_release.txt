@@ -68,7 +68,7 @@ needs care [kv_log_latest] collection position: log history -> latest
   The server and devices on the new schema refuse a change that writes several keys of it, or other ops with one (`invalid`). Keys last written before the switch in such a change leave bootstraps and exports once the history window passes them (#309).
 
 needs care [server_encrypt_added] rider.emergency_phone: server_encrypt none -> subject_key
-  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it can't open what the others seal.
+  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
 
 needs care [stream_added] stream recent_rides: added
   Its buckets are built at start-up from a scan of its collection.

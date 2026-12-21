@@ -305,7 +305,7 @@ app's CI against the schema of the last release.
 
 | | Changes |
 |---|---|
-| Compatible | add a collection, field, index, channel or a collection's `subject`; retire a field; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
+| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
 | Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a space kind from `rules` to `full` |
 | Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection or field renamed; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
 

@@ -21,10 +21,10 @@ phone = { tag = 3, type = "text", class = "c3", server_encrypt = "space_key" }
 schema 1 -> 2: 0 breaking, 2 needing care, 0 compatible
 
 needs care [server_encrypt_added] profile.birth: server_encrypt none -> subject_key
-  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it can't open what the others seal.
+  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
 
 needs care [server_encrypt_added] profile.phone: server_encrypt none -> space_key
-  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it can't open what the others seal.
+  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
 
 rollout:
 1. (before) Configure `[field_keys]` on every server node and roll that out first (docs/operations.md, "Turning `server_encrypt` on").
