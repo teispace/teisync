@@ -193,7 +193,6 @@ impl Permits {
 #[derive(Clone, Copy, Debug)]
 pub struct KindRules<'a> {
     schema: &'a Schema,
-    kind: &'a str,
     write_roles: &'a [u16],
 }
 
@@ -221,7 +220,8 @@ impl<'a> KindRules<'a> {
             return Err("this role can't write here".into());
         }
         let Some(coll) = self.schema.by_id(op.collection()) else { return Ok(()) };
-        let input = |act: Act| self.input(coll, op, act, role);
+        let built = std::cell::OnceCell::new();
+        let input = || built.get_or_init(|| Self::input(coll, op, role));
         if let Op::Create { fields, .. } = op {
             if exists {
                 return fields.iter().try_for_each(|(tag, _)| check(coll, role, Act::Update, Some(*tag), &input));
@@ -242,7 +242,7 @@ impl<'a> KindRules<'a> {
     /// `Create` gives its fields; `Set`, `Resolve`, `Add` (the delta), `SetAdd` and `SetRemove` (the element), `Put`
     /// (`{key: value}`), `Del` (`{key: null}`) and `Text` (the update's bytes) the one field they write; `Append`
     /// `items`; `KvPut` `key` (bytes) and `value`; `KvDel` `key`; the rest nothing. Ids read as text, files as null.
-    fn input(&self, coll: &Collection, op: &Op, act: Act, role: u16) -> Input {
+    fn input(coll: &Collection, op: &Op, role: u16) -> Input {
         let name = |tag: FieldTag| coll.field_by_tag(tag).map_or_else(|| tag.0.to_string(), |f| f.name.clone());
         let mut new = BTreeMap::new();
         match op {
@@ -279,13 +279,7 @@ impl<'a> KindRules<'a> {
             }
             _ => {}
         }
-        Input {
-            op: act.name().into(),
-            role,
-            kind: self.kind.into(),
-            record: op.record().map(|r| r.to_string()).unwrap_or_default(),
-            new,
-        }
+        Input::new(role, op.record().map(|r| r.to_string()).unwrap_or_default(), new)
     }
 
     /// Whether `role` may make every op of a change; the first refusal says why. `exists` says which records were
@@ -329,12 +323,12 @@ impl<'a> KindRules<'a> {
     }
 }
 
-fn check(
+fn check<'i>(
     coll: &Collection,
     role: u16,
     act: Act,
     tag: Option<FieldTag>,
-    input: &dyn Fn(Act) -> Input,
+    input: &dyn Fn() -> &'i Input,
 ) -> Result<(), String> {
     let (list, expr, group) = coll.permits.decides(act, tag);
     let what = || match group {
@@ -345,7 +339,7 @@ fn check(
         return Err(format!("this role can't {} {}", act.name(), what()));
     }
     if let Some(r) = expr {
-        match r.program.eval(&input(act)) {
+        match r.program.eval(act.name(), input()) {
             Ok(true) => {}
             Ok(false) => return Err(format!("{} {} refused by `{}`", act.name(), what(), r.source)),
             Err(e) => return Err(format!("{} {} refused by `{}`: {e}", act.name(), what(), r.source)),
@@ -372,9 +366,9 @@ fn val(v: &Value) -> Val {
 impl Schema {
     /// The write rules of spaces of `kind` (`None`: a space whose kind isn't known yet, with the default
     /// `write_roles`).
-    pub fn kind_rules<'a>(&'a self, kind: Option<&'a str>) -> KindRules<'a> {
+    pub fn kind_rules(&self, kind: Option<&str>) -> KindRules<'_> {
         let write_roles = kind.map_or(DEFAULT_WRITE_ROLES, |k| self.write_roles(k));
-        KindRules { schema: self, kind: kind.unwrap_or_default(), write_roles }
+        KindRules { schema: self, write_roles }
     }
 
     /// Whether members of spaces of `kind` may hold `role`: 1-3, and the roles the kind declares. A kind that
@@ -520,6 +514,7 @@ max_speed = { tag = 2, type = "i64" }
             ("[collections.c]\nid = 1\naccess = { creat = [1] }", "unknown field"),
             ("[collections.c]\nid = 1\nedit_restores = true\naccess = { delete = [1] }", "edit_restores"),
             ("[collections.c]\nid = 1\naccess = { create_if = \"1 +\" }", "create_if: expression"),
+            ("[collections.c]\nid = 1\nedit_restores = true\naccess = { delete_if = \"role == 1\" }", "delete_if"),
             ("[collections.c]\nid = 1\naccess = { update_if = \"account == 'x'\" }", "unknown name `account`"),
         ];
         for (body, want) in cases {

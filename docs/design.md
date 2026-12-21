@@ -310,14 +310,15 @@ take the kind's `write_roles` as changes do.
 - **Expressions** (#166 part 2, `crates/schema/src/cel.rs`). `create_if`, `update_if` and `delete_if` on a table,
   and `create_if` and `update_if` on a field group (replacing the collection's for its fields), are CEL-syntax
   expressions an op must pass as well as the role list: `create_if = "has(new.signature) && size(new.work) > 0"`.
-  They see one op: `op`, `role`, `kind`, `record`, `new` (the values it writes, by field name) and `changed`; never
-  the stored record, which the server and each device may hold at different points, and not the account (devices
-  know a private space's authors by identity key). The subset: literals, lists and maps, arithmetic, comparisons,
+  They see one op: `op`, `role`, `record`, `new` (the values it writes, by field name) and `changed`; never the
+  stored record, which the server and each device may hold at different points, not the account (devices know a
+  private space's authors by identity key) and not the kind (a device may not know it yet). The subset: literals, lists and maps, arithmetic, comparisons,
   `in`, `&&`, `||` (left to right), `?:`, fields, indexing, `has`, `size`, `startsWith`, `endsWith`, `contains`; no
   macros, comprehensions or regular expressions. The schema compiles each to a versioned stack bytecode (`IR_VERSION`
   1, jumps only forward) that one interpreter runs on the server and on devices, within bounds: 1 KiB of source,
-  512 instructions, 32 levels, a stack of 64 and a cost budget of 4096 per run. Any error refuses the op. A role
-  change rotates whenever an expression reads `role`.
+  512 instructions, 32 levels, a stack of 64 (checked when it compiles and loads) and a cost budget of 4096 per run,
+  which charges what comparisons and built values read; the op's values are read in place, never copied. Any error
+  refuses the op. A role change rotates whenever an expression reads `role`. `edit_restores` takes no `delete_if`.
 - **Readable spaces.** The server checks each plain change against the author's role, the space's kind and the
   records it holds; a mutation with a handler is the handler's to judge. Devices push and the server's refusal
   goes to "Couldn't sync" (`forbidden`): the server is current on roles, a device may be a handshake behind.
@@ -2583,4 +2584,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-19 | §8.3, §8.4: rate limits on `governor` (GCRA over the server clock) with address and device scopes, connects (`[limits.connect]`: the upgrade per address, `Hello` per device, account and tenant) and the admin API (`[limits.admin]`, per address); narrowest scope first; `[[limits.tenant]]` rates; `trusted_proxies` for `X-Forwarded-For`; cluster-wide buckets in one Valkey Lua script when the bus is Valkey (`cluster`, `cluster_timeout_ms`), falling back to per-node buckets with a 5 s pause, a warning and `teisync_rate_limit_fallback_total`; `teisync_rate_limited_total{scope, route}`; client.v1 `Error.retry_after_ms` (field 3), `Error::retry_after` in the SDK, `retryAfterMs` in Swift and Kotlin | Abuse protection per address, device and account across a cluster (#192) |
 | 2026-12-21 | §5, §7.3: roles per space kind (`[spaces.<kind>] roles = { name = id }`, ids from 4; `write_roles` by name or id) and a create/update/delete table per collection and field group (`access`, `access.groups`; `read` is visibility; a create of a record that is there is an update; no `delete` list with `edit_restores`); the server checks plain changes in readable spaces (refused: "Couldn't sync", `forbidden`); in private spaces devices check every op of others' sealed changes by one role held since its epoch, and their own before sealing (by the log's role); a role change that takes a right away rotates; the admin API, the membership feed, private logs and the C ABI take a kind's declared roles; the default access policy and file uploads leave roles to `write_roles` in readable spaces too; rule cases as data (`crates/schema/conformance/rules.toml`) | Rules per role and collection, enforced on server and devices (#166, part 1) |
 | 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
-| 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `kind`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
+| 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |

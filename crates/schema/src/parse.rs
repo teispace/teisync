@@ -581,8 +581,8 @@ fn permits_of(
         *visibility = read(r, "the collection", visibility)?;
     }
     // An edit brings a deleted record back there, so whoever may edit may restore: a delete list can't hold.
-    if rc.edit_restores && ra.delete.is_some() {
-        return Err(at("edit_restores lets any edit restore a record: no delete list there".into()));
+    if rc.edit_restores && (ra.delete.is_some() || ra.delete_if.is_some()) {
+        return Err(at("edit_restores lets any edit restore a record: no delete list or delete_if there".into()));
     }
     let kind = rc.kind.as_str();
     if kind != "table" && !ra.groups.is_empty() {

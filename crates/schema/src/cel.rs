@@ -9,22 +9,26 @@
 //! ```
 //!
 //! - **What an expression sees.** One op at a time: `op` (`"create"`, `"update"` or `"delete"`), `role` (the
-//!   author's role id), `kind` (the space kind), `record` (the record id as text; empty for kv ops), `new` (the
+//!   author's role id), `record` (the record id as text; empty for kv ops), `new` (the
 //!   values the op writes, by field name: a `Create`'s fields, or the one field an update writes; see
 //!   [`crate::permits`]) and `changed` (the names of those fields). Never the record as stored: the server and each
 //!   device may hold it at different points, and the answer must not depend on that. Not the author's account
-//!   either: in private spaces devices know an author by its identity key, not its account id.
+//!   (in private spaces devices know an author by its identity key, not its account id) nor the space kind (a
+//!   device may not know it yet when the server does).
 //! - **The language.** `null`, booleans, integers, doubles, strings, bytes (`b"…"`), lists, maps; `! - * / % + -
 //!   < <= > >= == != in && || ?:`; field access (`new.work`), indexing (`list[0]`, `map['k']`); `has(new.f)`,
 //!   `size(x)` and `x.size()`, `s.startsWith(t)`, `s.endsWith(t)`, `s.contains(t)`. No macros or comprehensions, no
 //!   regular expressions, no timestamps: nothing loops. `&&` and `||` go left to right. Any error (a missing field,
 //!   a type that doesn't fit, an overflow) makes the expression refuse.
-//! - **Bounds.** Source up to [`MAX_SOURCE`] bytes, at most [`MAX_CODE`] instructions and [`MAX_DEPTH`] nesting; a
-//!   run has a cost budget ([`BUDGET`]: one per instruction, and one per 64 bytes a string or bytes operation reads)
-//!   and a stack of at most [`MAX_STACK`]. Jumps only go forward, so a program runs at most once through.
+//! - **Bounds.** Source up to [`MAX_SOURCE`] bytes, at most [`MAX_CODE`] instructions and [`MAX_DEPTH`] nesting, and
+//!   a stack that never goes over [`MAX_STACK`] (checked when it compiles and loads); a run has a cost budget
+//!   ([`BUDGET`]: one per instruction, and one per 64 bytes and per element a comparison, `in`, `size` or a built
+//!   value reads). Values from the op are read in place, never copied. Jumps only go forward, so a program runs at
+//!   most once through.
 //! - **Versions.** A program carries [`IR_VERSION`]; an interpreter refuses a version it doesn't know. Widening the
 //!   language is a new version; the meaning of an existing one never changes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -79,35 +83,23 @@ impl Val {
     }
 }
 
-/// What an expression runs against: one op of a change.
-#[derive(Clone, Debug, Default)]
+/// What an expression runs against: one op of a change, built once and read in place.
+#[derive(Clone, Debug)]
 pub struct Input {
-    /// `create`, `update` or `delete`.
-    pub op: String,
-    /// The author's role id.
-    pub role: u16,
-    /// The space kind.
-    pub kind: String,
-    /// The record id, as text (empty for kv and append ops).
-    pub record: String,
-    /// The values the op writes, by field name.
-    pub new: BTreeMap<String, Val>,
+    role: u16,
+    record: Val,
+    new: Val,
+    changed: Val,
 }
 
 /// The variables an expression can name, in the order the bytecode numbers them.
-const VARS: [&str; 6] = ["op", "role", "kind", "record", "new", "changed"];
+const VARS: [&str; 5] = ["op", "role", "record", "new", "changed"];
 
 impl Input {
-    fn var(&self, i: u8) -> Option<Val> {
-        Some(match i {
-            0 => Val::Str(self.op.clone()),
-            1 => Val::Int(i64::from(self.role)),
-            2 => Val::Str(self.kind.clone()),
-            3 => Val::Str(self.record.clone()),
-            4 => Val::Map(self.new.clone()),
-            5 => Val::List(self.new.keys().map(|k| Val::Str(k.clone())).collect()),
-            _ => return None,
-        })
+    /// An op by an author holding `role`, of record `record` (its id as text; empty for kv ops), writing `new`.
+    pub fn new(role: u16, record: String, new: BTreeMap<String, Val>) -> Self {
+        let changed = Val::List(new.keys().map(|k| Val::Str(k.clone())).collect());
+        Self { role, record: Val::Str(record), new: Val::Map(new), changed }
     }
 }
 
@@ -287,6 +279,7 @@ impl Program {
         if c.prog.code.len() > MAX_CODE {
             return Err(CelError::TooLarge("over 512 instructions"));
         }
+        stack_depth(&c.prog.code)?;
         Ok(c.prog)
     }
 
@@ -356,66 +349,82 @@ impl Program {
                 return Err(bad("an instruction out of range"));
             }
         }
+        stack_depth(&prog.code)?;
         Ok(prog)
     }
 
-    /// Runs it against `input`: `Ok(true)` lets the op, `Ok(false)` refuses it, and an error refuses it too.
-    pub fn eval(&self, input: &Input) -> Result<bool, CelError> {
-        match self.run(input)? {
-            Val::Bool(b) => Ok(b),
+    /// Runs it against `input`, for an op that does `op` (`create`, `update` or `delete`): `Ok(true)` lets the op,
+    /// `Ok(false)` refuses it, and an error refuses it too.
+    pub fn eval(&self, op: &str, input: &Input) -> Result<bool, CelError> {
+        match self.run(op, input)?.as_ref() {
+            Val::Bool(b) => Ok(*b),
             v => Err(CelError::Eval(format!("the expression is a {}, not a bool", v.type_name()))),
         }
     }
 
+    /// Runs the code. Values from the input stay borrowed; only what the program builds is new, and reading a value
+    /// costs its size ([`weight`]).
     #[allow(clippy::too_many_lines)] // one arm per instruction
-    fn run(&self, input: &Input) -> Result<Val, CelError> {
+    fn run<'i>(&'i self, op: &str, input: &'i Input) -> Result<Cow<'i, Val>, CelError> {
         let err = |m: String| CelError::Eval(m);
-        let mut stack: Vec<Val> = Vec::new();
+        let mut stack: Vec<Cow<'i, Val>> = Vec::new();
         let mut cost: u64 = 0;
         let mut pc = 0;
         while pc < self.code.len() {
             let ins = self.code[pc];
             pc += 1;
             cost += 1;
-            if stack.len() >= MAX_STACK {
-                return Err(err("the stack is too deep".into()));
-            }
             match ins {
                 Ins::Const(n) => {
-                    stack.push(self.consts.get(usize::from(n)).cloned().ok_or_else(|| err("no constant".into()))?);
+                    let c = self.consts.get(usize::from(n)).ok_or_else(|| err("no constant".into()))?;
+                    stack.push(Cow::Borrowed(c));
                 }
-                Ins::Var(n) => stack.push(input.var(n).ok_or_else(|| err("no variable".into()))?),
+                Ins::Var(n) => stack.push(match n {
+                    0 => Cow::Owned(Val::Str(op.to_string())),
+                    1 => Cow::Owned(Val::Int(i64::from(input.role))),
+                    2 => Cow::Borrowed(&input.record),
+                    3 => Cow::Borrowed(&input.new),
+                    4 => Cow::Borrowed(&input.changed),
+                    _ => return Err(err("no variable".into())),
+                }),
                 Ins::Field(n) | Ins::Has(n) => {
                     let Some(Val::Str(name)) = self.consts.get(usize::from(n)) else {
                         return Err(err("no field name".into()));
                     };
                     let v = pop(&mut stack)?;
-                    let Val::Map(m) = v else { return Err(err(format!("`.{name}` on a {}", v.type_name()))) };
-                    stack.push(match ins {
-                        Ins::Has(_) => Val::Bool(m.contains_key(name)),
-                        _ => m.get(name).cloned().ok_or_else(|| err(format!("no field `{name}`")))?,
-                    });
+                    if let Ins::Has(_) = ins {
+                        let Val::Map(m) = v.as_ref() else {
+                            return Err(err(format!("`.{name}` on a {}", v.type_name())));
+                        };
+                        stack.push(Cow::Owned(Val::Bool(m.contains_key(name))));
+                    } else {
+                        stack.push(entry(v, name).ok_or_else(|| err(format!("no field `{name}`")))?);
+                    }
                 }
                 Ins::Index => {
                     let i = pop(&mut stack)?;
                     let v = pop(&mut stack)?;
-                    stack.push(match (&v, &i) {
-                        (Val::List(l), Val::Int(n)) => usize::try_from(*n)
-                            .ok()
-                            .and_then(|n| l.get(n))
-                            .cloned()
-                            .ok_or_else(|| err("index out of range".into()))?,
-                        (Val::Map(m), Val::Str(k)) => m.get(k).cloned().ok_or_else(|| err(format!("no key `{k}`")))?,
-                        _ => return Err(err(format!("{}[{}]", v.type_name(), i.type_name()))),
-                    });
+                    let got = match (v, i.as_ref()) {
+                        (Cow::Borrowed(Val::List(l)), Val::Int(n)) => {
+                            usize::try_from(*n).ok().and_then(|n| l.get(n)).map(Cow::Borrowed)
+                        }
+                        (Cow::Owned(Val::List(mut l)), Val::Int(n)) => {
+                            usize::try_from(*n).ok().filter(|n| *n < l.len()).map(|n| Cow::Owned(l.swap_remove(n)))
+                        }
+                        (v @ (Cow::Borrowed(Val::Map(_)) | Cow::Owned(Val::Map(_))), Val::Str(k)) => entry(v, k),
+                        (v, _) => return Err(err(format!("{}[{}]", v.type_name(), i.type_name()))),
+                    };
+                    stack.push(got.ok_or_else(|| err("no such element".into()))?);
                 }
-                Ins::Not => match pop(&mut stack)? {
-                    Val::Bool(b) => stack.push(Val::Bool(!b)),
+                Ins::Not => match pop(&mut stack)?.as_ref() {
+                    Val::Bool(b) => stack.push(Cow::Owned(Val::Bool(!b))),
                     v => return Err(err(format!("!{}", v.type_name()))),
                 },
-                Ins::Neg => match pop(&mut stack)? {
-                    Val::Int(n) => stack.push(Val::Int(n.checked_neg().ok_or_else(|| err("overflow".into()))?)),
-                    Val::Double(d) => stack.push(Val::Double(-d)),
+                Ins::Neg => match pop(&mut stack)?.as_ref() {
+                    Val::Int(n) => {
+                        stack.push(Cow::Owned(Val::Int(n.checked_neg().ok_or_else(|| err("overflow".into()))?)));
+                    }
+                    Val::Double(d) => stack.push(Cow::Owned(Val::Double(-d))),
                     v => return Err(err(format!("-{}", v.type_name()))),
                 },
                 Ins::Eq | Ins::Ne => {
@@ -423,79 +432,88 @@ impl Program {
                     let a = pop(&mut stack)?;
                     cost += weight(&a) + weight(&b);
                     let same = equal(&a, &b);
-                    stack.push(Val::Bool(if ins == Ins::Eq { same } else { !same }));
+                    stack.push(Cow::Owned(Val::Bool(if ins == Ins::Eq { same } else { !same })));
                 }
                 Ins::Lt | Ins::Le | Ins::Gt | Ins::Ge => {
                     let b = pop(&mut stack)?;
                     let a = pop(&mut stack)?;
                     cost += weight(&a) + weight(&b);
                     let o = order(&a, &b).ok_or_else(|| err(format!("{} < {}", a.type_name(), b.type_name())))?;
-                    stack.push(Val::Bool(match ins {
+                    stack.push(Cow::Owned(Val::Bool(match ins {
                         Ins::Lt => o.is_lt(),
                         Ins::Le => o.is_le(),
                         Ins::Gt => o.is_gt(),
                         _ => o.is_ge(),
-                    }));
+                    })));
                 }
                 Ins::Add | Ins::Sub | Ins::Mul | Ins::Div | Ins::Mod => {
                     let b = pop(&mut stack)?;
                     let a = pop(&mut stack)?;
                     cost += weight(&a) + weight(&b);
-                    stack.push(arith(ins, a, b)?);
+                    stack.push(Cow::Owned(arith(ins, &a, &b)?));
                 }
                 Ins::In => {
                     let c = pop(&mut stack)?;
                     let v = pop(&mut stack)?;
-                    cost += weight(&c);
-                    stack.push(Val::Bool(match &c {
+                    cost += weight(&c) + weight(&v);
+                    stack.push(Cow::Owned(Val::Bool(match c.as_ref() {
                         Val::List(l) => l.iter().any(|x| equal(x, &v)),
-                        Val::Map(m) => matches!(&v, Val::Str(k) if m.contains_key(k)),
-                        _ => return Err(err(format!("in {}", c.type_name()))),
-                    }));
+                        Val::Map(m) => matches!(v.as_ref(), Val::Str(k) if m.contains_key(k)),
+                        c => return Err(err(format!("in {}", c.type_name()))),
+                    })));
                 }
                 Ins::Size => {
                     let v = pop(&mut stack)?;
-                    let n = match &v {
+                    let n = match v.as_ref() {
                         Val::Str(s) => s.chars().count(),
                         Val::Bytes(b) => b.len(),
                         Val::List(l) => l.len(),
                         Val::Map(m) => m.len(),
-                        _ => return Err(err(format!("size({})", v.type_name()))),
+                        v => return Err(err(format!("size({})", v.type_name()))),
                     };
                     cost += weight(&v);
-                    stack.push(Val::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+                    stack.push(Cow::Owned(Val::Int(i64::try_from(n).unwrap_or(i64::MAX))));
                 }
                 Ins::StartsWith | Ins::EndsWith | Ins::Contains => {
                     let b = pop(&mut stack)?;
                     let a = pop(&mut stack)?;
-                    let (Val::Str(s), Val::Str(t)) = (&a, &b) else {
+                    let (Val::Str(s), Val::Str(t)) = (a.as_ref(), b.as_ref()) else {
                         return Err(err(format!("{}.startsWith({})", a.type_name(), b.type_name())));
                     };
                     cost += weight(&a) + weight(&b);
-                    stack.push(Val::Bool(match ins {
+                    stack.push(Cow::Owned(Val::Bool(match ins {
                         Ins::StartsWith => s.starts_with(t.as_str()),
                         Ins::EndsWith => s.ends_with(t.as_str()),
                         _ => s.contains(t.as_str()),
-                    }));
+                    })));
                 }
                 Ins::List(n) => {
                     let at = stack.len().checked_sub(usize::from(n)).ok_or_else(|| err("stack".into()))?;
-                    let l = stack.split_off(at);
-                    stack.push(Val::List(l));
+                    let items = stack.split_off(at);
+                    cost += items.iter().map(|v| weight(v)).sum::<u64>();
+                    if cost > BUDGET {
+                        return Err(err("over its cost budget".into()));
+                    }
+                    stack.push(Cow::Owned(Val::List(items.into_iter().map(Cow::into_owned).collect())));
                 }
                 Ins::Map(n) => {
                     let at = stack.len().checked_sub(2 * usize::from(n)).ok_or_else(|| err("stack".into()))?;
                     let kv = stack.split_off(at);
-                    let mut m = BTreeMap::new();
-                    for pair in kv.chunks(2) {
-                        let [Val::Str(k), v] = pair else { return Err(err("map keys are strings".into())) };
-                        m.insert(k.clone(), v.clone());
+                    cost += kv.iter().map(|v| weight(v)).sum::<u64>();
+                    if cost > BUDGET {
+                        return Err(err("over its cost budget".into()));
                     }
-                    stack.push(Val::Map(m));
+                    let mut m = BTreeMap::new();
+                    let mut it = kv.into_iter();
+                    while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                        let Val::Str(k) = k.into_owned() else { return Err(err("map keys are strings".into())) };
+                        m.insert(k, v.into_owned());
+                    }
+                    stack.push(Cow::Owned(Val::Map(m)));
                 }
                 Ins::AndJump(t) | Ins::OrJump(t) => {
                     let jump_on = matches!(ins, Ins::OrJump(_));
-                    match stack.last() {
+                    match stack.last().map(AsRef::as_ref) {
                         Some(Val::Bool(b)) if *b == jump_on => pc = usize::from(t),
                         Some(Val::Bool(_)) => {
                             stack.pop();
@@ -504,17 +522,20 @@ impl Program {
                         None => return Err(err("stack".into())),
                     }
                 }
-                Ins::JumpIfFalse(t) => match pop(&mut stack)? {
+                Ins::JumpIfFalse(t) => match pop(&mut stack)?.as_ref() {
                     Val::Bool(true) => {}
                     Val::Bool(false) => pc = usize::from(t),
                     v => return Err(err(format!("{} ? :", v.type_name()))),
                 },
                 Ins::Jump(t) => pc = usize::from(t),
-                Ins::IsBool => match stack.last() {
+                Ins::IsBool => match stack.last().map(AsRef::as_ref) {
                     Some(Val::Bool(_)) => {}
                     Some(v) => return Err(err(format!("{} in && or ||", v.type_name()))),
                     None => return Err(err("stack".into())),
                 },
+            }
+            if stack.len() > MAX_STACK {
+                return Err(err("the stack is too deep".into()));
             }
             if cost > BUDGET {
                 return Err(err("over its cost budget".into()));
@@ -534,20 +555,88 @@ impl fmt::Display for Program {
     }
 }
 
-fn pop(stack: &mut Vec<Val>) -> Result<Val, CelError> {
+/// The deepest the stack gets running `code`, refusing more than [`MAX_STACK`], a pop of an empty stack, two paths
+/// that meet at different depths, and an end with other than one value. Jumps only go forward, so one pass in order
+/// sees every path into an instruction before the instruction.
+fn stack_depth(code: &[Ins]) -> Result<usize, CelError> {
+    let bad = |m: &str| CelError::Bytecode(m.into());
+    let mut at: Vec<Option<usize>> = vec![None; code.len() + 1];
+    at[0] = Some(0);
+    let mut deepest = 0;
+    let meet = |at: &mut Vec<Option<usize>>, to: usize, d: usize| -> Result<(), CelError> {
+        match at.get(to).copied().flatten() {
+            Some(e) if e != d => Err(bad("paths meet at different stack depths")),
+            _ => {
+                if let Some(slot) = at.get_mut(to) {
+                    *slot = Some(d);
+                }
+                Ok(())
+            }
+        }
+    };
+    for (pc, ins) in code.iter().enumerate() {
+        let Some(d) = at[pc] else { continue };
+        let (pops, pushes) = match *ins {
+            Ins::Const(_) | Ins::Var(_) => (0, 1),
+            Ins::Field(_) | Ins::Has(_) | Ins::Not | Ins::Neg | Ins::Size | Ins::IsBool => (1, 1),
+            Ins::List(n) => (usize::from(n), 1),
+            Ins::Map(n) => (2 * usize::from(n), 1),
+            Ins::AndJump(t) | Ins::OrJump(t) => {
+                // Taken, the value stays; else it is popped.
+                if d == 0 {
+                    return Err(bad("a jump on an empty stack"));
+                }
+                meet(&mut at, usize::from(t), d)?;
+                meet(&mut at, pc + 1, d - 1)?;
+                continue;
+            }
+            Ins::JumpIfFalse(t) => {
+                let after = d.checked_sub(1).ok_or_else(|| bad("a jump on an empty stack"))?;
+                meet(&mut at, usize::from(t), after)?;
+                meet(&mut at, pc + 1, after)?;
+                continue;
+            }
+            Ins::Jump(t) => {
+                meet(&mut at, usize::from(t), d)?;
+                continue;
+            }
+            _ => (2, 1),
+        };
+        let next = d.checked_sub(pops).ok_or_else(|| bad("a pop of an empty stack"))? + pushes;
+        deepest = deepest.max(next);
+        if deepest > MAX_STACK {
+            return Err(CelError::TooLarge("the stack would go over 64 values"));
+        }
+        meet(&mut at, pc + 1, next)?;
+    }
+    if at[code.len()] != Some(1) {
+        return Err(bad("a program that doesn't end with one value"));
+    }
+    Ok(deepest)
+}
+
+fn pop<'i>(stack: &mut Vec<Cow<'i, Val>>) -> Result<Cow<'i, Val>, CelError> {
     stack.pop().ok_or_else(|| CelError::Eval("stack".into()))
 }
 
-/// What reading a value costs: one per 64 bytes of text or bytes, one per element.
+/// A map's entry, borrowed from a borrowed map.
+fn entry<'i>(v: Cow<'i, Val>, name: &str) -> Option<Cow<'i, Val>> {
+    match v {
+        Cow::Borrowed(Val::Map(m)) => m.get(name).map(Cow::Borrowed),
+        Cow::Owned(Val::Map(mut m)) => m.remove(name).map(Cow::Owned),
+        _ => None,
+    }
+}
+
+/// What reading a value costs: one per 64 bytes of text or bytes, one per element, nested ones included.
 fn weight(v: &Val) -> u64 {
-    let n = match v {
-        Val::Str(s) => s.len() / 64,
-        Val::Bytes(b) => b.len() / 64,
-        Val::List(l) => l.len(),
-        Val::Map(m) => m.len(),
+    match v {
+        Val::Str(s) => u64::try_from(s.len() / 64).unwrap_or(u64::MAX),
+        Val::Bytes(b) => u64::try_from(b.len() / 64).unwrap_or(u64::MAX),
+        Val::List(l) => l.iter().map(|x| 1 + weight(x)).sum(),
+        Val::Map(m) => m.iter().map(|(k, x)| 1 + u64::try_from(k.len() / 64).unwrap_or(u64::MAX) + weight(x)).sum(),
         _ => 0,
-    };
-    u64::try_from(n).unwrap_or(u64::MAX)
+    }
 }
 
 /// Equality: numbers compare by value across int and double (exactly, as CEL does); other types only with their
@@ -577,26 +666,30 @@ fn order(a: &Val, b: &Val) -> Option<std::cmp::Ordering> {
     }
 }
 
-fn arith(ins: Ins, a: Val, b: Val) -> Result<Val, CelError> {
+fn arith(ins: Ins, a: &Val, b: &Val) -> Result<Val, CelError> {
     let over = || CelError::Eval("overflow or division by zero".into());
+    let long = || CelError::Eval("a value too long to build".into());
     Ok(match (ins, a, b) {
-        (Ins::Add, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_add(y).ok_or_else(over)?),
-        (Ins::Sub, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_sub(y).ok_or_else(over)?),
-        (Ins::Mul, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_mul(y).ok_or_else(over)?),
-        (Ins::Div, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_div(y).ok_or_else(over)?),
-        (Ins::Mod, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_rem(y).ok_or_else(over)?),
+        (Ins::Add, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_add(*y).ok_or_else(over)?),
+        (Ins::Sub, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_sub(*y).ok_or_else(over)?),
+        (Ins::Mul, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_mul(*y).ok_or_else(over)?),
+        (Ins::Div, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_div(*y).ok_or_else(over)?),
+        (Ins::Mod, Val::Int(x), Val::Int(y)) => Val::Int(x.checked_rem(*y).ok_or_else(over)?),
         (Ins::Add, Val::Double(x), Val::Double(y)) => Val::Double(x + y),
         (Ins::Sub, Val::Double(x), Val::Double(y)) => Val::Double(x - y),
         (Ins::Mul, Val::Double(x), Val::Double(y)) => Val::Double(x * y),
         (Ins::Div, Val::Double(x), Val::Double(y)) => Val::Double(x / y),
-        (Ins::Add, Val::Str(x), Val::Str(y)) if x.len() + y.len() <= MAX_BUILT => Val::Str(x + &y),
-        (Ins::Add, Val::Bytes(mut x), Val::Bytes(y)) if x.len() + y.len() <= MAX_BUILT => {
-            x.extend(y);
-            Val::Bytes(x)
+        (Ins::Add, Val::Str(x), Val::Str(y)) if x.len() + y.len() <= MAX_BUILT => Val::Str(format!("{x}{y}")),
+        (Ins::Add, Val::Bytes(x), Val::Bytes(y)) if x.len() + y.len() <= MAX_BUILT => {
+            Val::Bytes([&x[..], &y[..]].concat())
         }
-        (Ins::Add, Val::List(mut x), Val::List(y)) if x.len() + y.len() <= MAX_BUILT => {
-            x.extend(y);
-            Val::List(x)
+        (Ins::Add, Val::List(x), Val::List(y)) if x.len() + y.len() <= MAX_BUILT => {
+            Val::List(x.iter().chain(y).cloned().collect())
+        }
+        (Ins::Add, Val::Str(_), Val::Str(_))
+        | (Ins::Add, Val::Bytes(_), Val::Bytes(_))
+        | (Ins::Add, Val::List(_), Val::List(_)) => {
+            return Err(long());
         }
         (_, a, b) => return Err(CelError::Eval(format!("{ins:?} on {} and {}", a.type_name(), b.type_name()))),
     })
@@ -1166,11 +1259,11 @@ mod tests {
         new.insert("signature".into(), Val::Bytes(vec![7; 64]));
         new.insert("km".into(), Val::Int(120));
         new.insert("tags".into(), Val::List(vec![Val::Str("urgent".into())]));
-        Input { op: "create".into(), role: 4, kind: "workshop".into(), record: "r1".into(), new }
+        Input::new(4, "r1".into(), new)
     }
 
     fn eval(src: &str) -> Result<bool, CelError> {
-        Program::compile(src)?.eval(&input())
+        Program::compile(src)?.eval("create", &input())
     }
 
     #[test]
@@ -1188,7 +1281,7 @@ mod tests {
             ("new.km > 100.5 && -new.km < 0 && 1.5 + 1.5 == 3.0", true),
             ("'urgent' in new.tags && new.tags[0] == 'urgent' && new.tags.size() == 1", true),
             ("{'a': 1}['a'] == 1 && 'a' in {'a': 1}", true),
-            ("role == 5 ? false : kind == 'workshop'", true),
+            ("role == 5 ? false : op != 'delete'", true),
             ("role == 4 ? new.km < 100 : true", false),
             ("false && new.ghost == 1", false),
             ("true || new.ghost == 1", true),
@@ -1225,6 +1318,7 @@ mod tests {
             "matches(new.work, 'x')",
             "account == 'x'",
             "has(new)",
+            "kind == 'workshop'",
             "1 +",
             "(true",
             "'open",
@@ -1236,6 +1330,11 @@ mod tests {
         assert!(matches!(Program::compile(&"!".repeat(40).add_true()), Err(CelError::TooLarge(_))));
         assert!(matches!(Program::compile(&"1 + ".repeat(300).add_one()), Err(CelError::TooLarge(_))));
         assert!(matches!(Program::compile(&"x".repeat(MAX_SOURCE + 1)), Err(CelError::TooLarge(_))));
+        // A list literal that would need more than 64 stack slots is refused when it compiles, not at every run.
+        let list = (0..70).map(|i| format!("'a{i}'")).collect::<Vec<_>>().join(",");
+        assert!(matches!(Program::compile(&format!("new.work in [{list}]")), Err(CelError::TooLarge(_))));
+        let list = (0..60).map(|i| format!("'a{i}'")).collect::<Vec<_>>().join(",");
+        assert_eq!(Program::compile(&format!("new.work in [{list}]")).unwrap().eval("create", &input()), Ok(false));
     }
 
     trait Tail {
@@ -1254,12 +1353,22 @@ mod tests {
     #[test]
     fn a_run_is_bounded() {
         // Big values cost what they read: comparing a long string many times runs out of budget.
-        let mut i = input();
-        i.new.insert("blob".into(), Val::Str("x".repeat(8000)));
+        let mut new = BTreeMap::new();
+        new.insert("blob".into(), Val::Str("x".repeat(8000)));
+        let i = Input::new(4, String::new(), new);
         let src = vec!["new.blob == new.blob"; 40].join(" && ");
         let p = Program::compile(&src).unwrap();
-        assert!(matches!(p.eval(&i), Err(CelError::Eval(m)) if m.contains("budget")));
-        assert_eq!(Program::compile("new.blob == new.blob").unwrap().eval(&i), Ok(true));
+        assert!(matches!(p.eval("create", &i), Err(CelError::Eval(m)) if m.contains("budget")));
+        assert_eq!(Program::compile("new.blob == new.blob").unwrap().eval("create", &i), Ok(true));
+        // Reading a field in place costs nothing for its size: a large op passes a rule that doesn't read it.
+        let mut big = BTreeMap::new();
+        big.insert("blob".into(), Val::Bytes(vec![0; 4 << 20]));
+        big.insert("sig".into(), Val::Bytes(vec![1; 64]));
+        let big = Input::new(4, String::new(), big);
+        let p = Program::compile("has(new.sig) && size(new.sig) == 64 && has(new.blob) && 'blob' in changed").unwrap();
+        assert_eq!(p.eval("create", &big), Ok(true));
+        // Building a list out of it costs what it copies.
+        assert!(Program::compile("[new.blob] != []").unwrap().eval("create", &big).is_err());
     }
 
     #[test]
@@ -1279,6 +1388,11 @@ mod tests {
         let back =
             Program { version: IR_VERSION, consts: vec![Val::Bool(true)], code: vec![Ins::Const(0), Ins::Jump(0)] };
         assert!(matches!(Program::from_bytes(&back.to_bytes()), Err(CelError::Bytecode(_))));
+        // Code whose stack doesn't add up is refused when it loads.
+        let under = Program { version: IR_VERSION, consts: vec![], code: vec![Ins::Not] };
+        assert!(matches!(Program::from_bytes(&under.to_bytes()), Err(CelError::Bytecode(_))));
+        let two = Program { version: IR_VERSION, consts: vec![Val::Int(1)], code: vec![Ins::Const(0), Ins::Const(0)] };
+        assert!(matches!(Program::from_bytes(&two.to_bytes()), Err(CelError::Bytecode(_))));
         // The same source compiles to the same bytes: the server and devices run the same program.
         assert_eq!(
             Program::compile("role == 4").unwrap().to_bytes(),
