@@ -102,7 +102,7 @@ fn old_names_and_deprecations_become_deprecated_code() {
 version = 2
 [collections.ride]
 id = 1
-fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, tags = { tag = 2, type = "set<text>", aliases = ["labels"] }, speed = { tag = 3, type = "f64", deprecated = "use \"pace\": $1 a km" }, pace = { tag = 4, type = "f64", deprecated = true } }
+fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, tags = { tag = 2, type = "set<text>", aliases = ["labels"] }, speed = { tag = 3, type = "f64", deprecated = "use \"pace\": $1 a km" }, pace = { tag = 4, type = "f64", deprecated = true }, note = { tag = 5, type = "text", deprecated = "see /* notes */" } }
 "#,
     );
     let swift = teisync_codegen::swift(&s).unwrap();
@@ -129,6 +129,9 @@ fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, tags 
     ] {
         assert!(kotlin.contains(want), "kotlin lacks {want:?}\n{kotlin}");
     }
+
+    assert!(kotlin.contains("Deprecated: see / * notes * /. */"), "a reason never opens or closes a comment");
+    assert!(swift.contains("Deprecated: see / * notes * /."));
 
     let clash = schema(
         "version = 1\n[collections.ride]\nid = 1\nfields = { started_at = { tag = 1, type = \"i64\" }, begun = { tag = 2, \

@@ -85,7 +85,8 @@ pub fn renamed_columns(c: &Collection, existing: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|f| !has(&f.name))
         .filter_map(|f| {
-            let from = f.aliases.iter().find(|a| has(a))?;
+            // Never a header column (the parser refuses `id` as an alias).
+            let from = f.aliases.iter().find(|a| *a != "id" && has(a))?;
             Some(format!("ALTER TABLE {t} RENAME COLUMN {} TO {}", quote(from), quote(&f.name)))
         })
         .collect()

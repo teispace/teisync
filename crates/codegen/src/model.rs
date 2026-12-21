@@ -142,9 +142,9 @@ pub(crate) fn unescaped(prop: &str) -> &str {
     prop.trim_matches('`')
 }
 
-/// `text` inside a doc comment, on one line, never closing it.
+/// `text` inside a doc comment, on one line, never closing it or opening another (Kotlin's comments nest).
 pub(crate) fn doc_text(text: &str) -> String {
-    text.replace(['\n', '\r'], " ").replace("*/", "* /")
+    text.replace(['\n', '\r'], " ").replace("*/", "* /").replace("/*", "/ *")
 }
 
 /// `text` inside a double-quoted string literal of Swift, or of Kotlin (where `$` starts a template), on one line.

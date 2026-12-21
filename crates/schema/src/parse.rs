@@ -702,6 +702,9 @@ fn check_aliases(coll: &str, fields: &BTreeMap<String, Field>) -> Result<(), Sch
                     f.name
                 )));
             }
+            if a == "id" {
+                return Err(bad(format!("field `{coll}.{}`: alias `id` names the record's id", f.name)));
+            }
             if fields.contains_key(a) || !seen.insert(a.as_str()) {
                 return Err(bad(format!(
                     "field `{coll}.{}`: alias `{a}` is the name or an alias of another field of `{coll}`",
@@ -1180,6 +1183,7 @@ colour="red""#,
             "a = { tag = 1, type = \"text\", aliases = [\"c\", \"c\"] }",
             "a = { tag = 1, type = \"text\", aliases = [\"Not-A-Name\"] }",
             "a = { tag = 1, type = \"text\", deprecated = 3 }",
+            "a = { tag = 1, type = \"text\", aliases = [\"id\"] }",
         ] {
             assert!(
                 Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err(),

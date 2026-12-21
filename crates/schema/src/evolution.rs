@@ -621,10 +621,14 @@ impl Checker<'_> {
             if nf.server_encrypt.is_some() {
                 why.push_str(self.field_keys());
             }
+            let at = format!("{}.{}", n.name, nf.name);
+            for a in &nf.aliases {
+                self.moved(&at, o, nf, a);
+            }
             self.care(
                 if why.is_empty() { Verdict::Compatible } else { Verdict::NeedsCare },
                 "field_added",
-                format!("{}.{}", n.name, nf.name),
+                at,
                 format!("added (tag {}, {}{})", nf.tag.0, type_name(&nf.ty), traits(nf)),
                 why.trim_start(),
             );
@@ -636,7 +640,7 @@ impl Checker<'_> {
         if of.name != nf.name {
             self.renamed(at, n, of, nf);
         }
-        self.aliases(at, of, nf);
+        self.aliases(at, o, of, nf);
         match (of.retired, nf.retired) {
             (false, true) => self.care(
                 Verdict::Compatible,
@@ -688,8 +692,22 @@ impl Checker<'_> {
         );
     }
 
-    /// Aliases added or dropped, and deprecation.
-    fn aliases(&mut self, at: &str, of: &Field, nf: &Field) {
+    /// An alias added to `nf` that named another tag in the old collection `o`: breaking.
+    fn moved(&mut self, at: &str, o: &Collection, nf: &Field, a: &str) -> bool {
+        let Some(other) = o.field_named(a).filter(|f| f.tag != nf.tag) else { return false };
+        self.care(
+            Verdict::Breaking,
+            "alias_moved",
+            at,
+            format!("alias `{a}` added, which named tag {} before", other.tag.0),
+            "Backends and apps that use the name would write another field, and a device that skipped the versions \
+             between would rename that field's column into this one. A name never moves to another tag.",
+        );
+        true
+    }
+
+    /// Aliases added or dropped, and deprecation. `o` is the old collection.
+    fn aliases(&mut self, at: &str, o: &Collection, of: &Field, nf: &Field) {
         for a in of.aliases.iter().filter(|a| !nf.aliases.contains(a) && **a != nf.name) {
             self.care(
                 Verdict::NeedsCare,
@@ -703,7 +721,9 @@ impl Checker<'_> {
         }
         let renamed_from = |a: &String| *a == of.name;
         for a in nf.aliases.iter().filter(|a| !of.aliases.contains(a) && !renamed_from(a)) {
-            self.push(Verdict::Compatible, "alias_added", at, format!("alias `{a}` added"));
+            if !self.moved(at, o, nf, a) {
+                self.push(Verdict::Compatible, "alias_added", at, format!("alias `{a}` added"));
+            }
         }
         if of.deprecated != nf.deprecated {
             let show = |d: &Option<String>| match d.as_deref() {
