@@ -491,6 +491,7 @@ fn files_api<S: SyncStore, A: teisync_auth::Authenticator, B: Bus, BS: teisync_b
         limiter: gw.server.limiter().clone(),
         events: gw.server.events().clone(),
         policy,
+        schema: gw.server.schema().cloned(),
     });
     tokio::spawn(files.clone().run_gc(gc_every));
     Ok(files_router(files))

@@ -259,8 +259,16 @@ ttl_ms = 86400000           # latest only: an entry lives this long after its wr
 
 [spaces.team]               # a space kind; sync = "rules": devices hold only what their streams select (§6.3.1)
 sync = "rules"
-write_roles = [1, 2]        # member roles that write its spaces (default admin and writer); in private spaces the
-                            # server and members' devices both check it (§7.3)
+write_roles = ["admin", "writer", "coach"] # roles that write its spaces (default admin and writer), by name or id;
+                            # the server and members' devices both check it (§7.3)
+roles = { coach = 4 }       # the app's own roles (ids from 4); 1 admin, 2 writer and 3 reader are in every kind
+
+[collections.note.access]   # who creates, updates and deletes (below); read = [...] is visibility
+create = ["admin", "writer", "coach"]
+delete = ["admin"]
+[collections.note.access.groups.review]
+fields = ["review"]
+update = ["admin", "coach"] # replaces the collection's list for these fields
 # members = "external"      # its members come only from the app's identity service, through the membership feed (§8.1)
 
 [streams.my_open_notes]     # a sync rule: compiled into shared buckets on the server
@@ -286,6 +294,33 @@ value, and the retention pass drops a key's change once `ttl_ms` has passed sinc
 only shortens what devices show: a device behind may still hold an older entry for the key, which lapses on it no
 later than the newer one, so dropping at the TTL never leaves it showing a value that should be gone. Private spaces
 do the same by the key blinded in the sealed header (§7.2).
+
+**Roles and access** (design §14.1 Rules, #166). Each member holds one role in a space: 1 admin, 2 writer, 3
+reader in every kind, and the app's own roles a kind declares in `roles` (a name and an id from 4; a name means the
+same id in every kind that declares it, and an id has one name). A kind that declares roles takes only those and
+1-3 as members' roles (the admin API, the membership feed, and a private space's `Add`, `Invite` and `SetRole`
+entries); one that declares none takes 1-3 from the admin API and the feed, as before. A collection's `access` table
+says which roles `create`, `update` and `delete` its records, and a field group's `create` and `update` replace the
+collection's for its fields; the lists narrow the kind's `write_roles`, which stays the gate for writing at all. A
+list that isn't given lets every writing role, an empty one nobody. `Create` and `Append` create (a `Create`'s
+grouped fields need the group's `create` too), except that a `Create` of a record that is already there writes over
+it, so each of its fields needs `update` instead; `Set`, `Resolve`, `Add`, set, map and text ops and `KvPut` update;
+`Delete`, `Restore`, `Move` out and `DeleteSeries` delete. A collection with `edit_restores` takes no `delete` list
+(any edit restores there). A change is refused whole (`forbidden`) unless one role its author holds may make every
+op. `read` in a table is `visibility = "roles:[…]"` on the collection or the group's fields (§6.3.2). File uploads
+take the kind's `write_roles` as changes do.
+- **Readable spaces.** The server checks each plain change against the author's role, the space's kind and the
+  records it holds; a mutation with a handler is the handler's to judge. Devices push and the server's refusal
+  goes to "Couldn't sync" (`forbidden`): the server is current on roles, a device may be a handshake behind.
+- **Private spaces.** The server checks `write_roles` only (it can't read the ops). Members' devices check every
+  op of a sealed change against one role its author held from the change's epoch on (§7.3, `Log::held_since`) and
+  the records they hold synced (with those the changes before it in the same run create), and refuse it otherwise,
+  as for a writer that wasn't. A device checks its own writes the same way before sealing, by its role in the
+  space's log: a refused one goes to "Couldn't sync" (`forbidden`), since no server could refuse it. A role change
+  that takes any right away starts a new epoch, as a demotion does.
+- **Conformance.** The cases are data (`crates/schema/conformance/rules.toml`), run by the server and a device
+  engine against it (`server/core/tests/rules_conformance.rs`), by devices opening sealed changes
+  (`crates/client`) and by a device's own writes in a private space (`crates/store`).
 
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
 type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
@@ -1060,7 +1095,9 @@ without encryption, still signed.
   can only add changes under epochs in which it could still write, and a reader none while it stays one (once
   promoted, under any epoch up to the promotion's: its device may still seal with an older key). A revoked device
   whose account stays a writer is bounded the same way: it lacks the keys of epochs after the revocation. The
-  server refuses changes from roles outside `write_roles` in private spaces up front, so it and devices agree.
+  server refuses changes from roles outside `write_roles` in private spaces up front, so it and devices agree. Where
+  a collection has an `access` table (§5), each op also needs a role its author held from E on that may make it, and
+  a `SetRole` that takes any right away comes with a `Rotate`.
   Limits: the kind a device checks against is the one the server lists at the handshake; a device certified
   before devices kept the certifying account is checked as before, on its certificate alone.
 - **Parent spaces** (#165, `Client::attach_space`, `Client::detach_space`). A private space can be put under another
@@ -2570,6 +2607,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-19 | §8.5, §14.2 B6: `notify.sent` and `notify.failed` events: once every push of a notification to a recipient on a platform is final, one event says whether one went through (`reason` otherwise: `gone`, `refused`, `gave_up`, `no_sender`; a recipient with no push target gets `notify.failed` with `no_targets` and no platform); fields `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, the sender as `account` with `source` `device`, `admin` or `server` (a scheduled one firing); never the payload, disclosed fields, tokens or targets; background wake-ups emit none. The queued notice keeps what it reported (`reach`, `scheduled`; additive JSON), and `notify_finish` / `notify_retry` take the events and write them in the same transaction, only when the job was there, carrying the space's head; a feed that blocks when full holds the job (every 5 s) until it drains, and a lease that only waited doesn't count as an attempt (`held`); a recipient reported as having no target hears nothing more of that notification | The app's backend escalates a push that didn't arrive (#180, part 4) |
 | 2026-12-19 | §14.2 B4: a share link's live part: a link names an ephemeral channel of its space (`ShareOptions::live`, `CreateShareRequest.live_channel` field 8); sending devices attach copies sealed under `HKDF(secret, "teisync/v1/link/live")` (AES-256-GCM, binding link id, channel, device and seq) in `Ephemeral.links` (field 10, `LinkCopy`) or HTTP `links`, relayed on the link's bus topic; the status says only whether a link has a live part; holders follow with `POST /v1/shares/{tenant}/{id}/live` and proof of an open (`SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`, kept in new columns `live_channel`, `live_proof`) as server-sent events; a revoke ends streams at once, a check every 5 s and the expiry otherwise; followers count as watchers; `Client::add_live_share(space, channel, url)`, `live_shares`, `drop_live_share`, `follow_share`; C ABI 300 to 302; the reader page follows | Teiride's responder and spectator links show the rider's live location without an account, and the server holds only ciphertext (#173) |
 | 2026-12-19 | §8.3, §8.4: rate limits on `governor` (GCRA over the server clock) with address and device scopes, connects (`[limits.connect]`: the upgrade per address, `Hello` per device, account and tenant) and the admin API (`[limits.admin]`, per address); narrowest scope first; `[[limits.tenant]]` rates; `trusted_proxies` for `X-Forwarded-For`; cluster-wide buckets in one Valkey Lua script when the bus is Valkey (`cluster`, `cluster_timeout_ms`), falling back to per-node buckets with a 5 s pause, a warning and `teisync_rate_limit_fallback_total`; `teisync_rate_limited_total{scope, route}`; client.v1 `Error.retry_after_ms` (field 3), `Error::retry_after` in the SDK, `retryAfterMs` in Swift and Kotlin | Abuse protection per address, device and account across a cluster (#192) |
+| 2026-12-21 | §5, §7.3: roles per space kind (`[spaces.<kind>] roles = { name = id }`, ids from 4; `write_roles` by name or id) and a create/update/delete table per collection and field group (`access`, `access.groups`; `read` is visibility; a create of a record that is there is an update; no `delete` list with `edit_restores`); the server checks plain changes in readable spaces (refused: "Couldn't sync", `forbidden`); in private spaces devices check every op of others' sealed changes by one role held since its epoch, and their own before sealing (by the log's role); a role change that takes a right away rotates; the admin API, the membership feed, private logs and the C ABI take a kind's declared roles; the default access policy and file uploads leave roles to `write_roles` in readable spaces too; rule cases as data (`crates/schema/conformance/rules.toml`) | Rules per role and collection, enforced on server and devices (#166, part 1) |
 | 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
 | 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
 | 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as needing care (backends that read the old name take the new one first), not breaking. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |

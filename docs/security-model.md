@@ -312,6 +312,9 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   - A sealed change carries its epoch, not a position in the key log, and the server orders both logs. So a removed
     or demoted member, with a colluding server, can still add changes under the epochs in which it could write: they
     look the same as ones it wrote then. A removal and a demotion each start a new epoch, which ends that window.
+  - The same holds per op where a collection has an `access` table (#166): a sealed op opens only if its author
+    held a role that may make it from the change's epoch on, and a role change that takes a right away starts a new
+    epoch.
   - The space kind a device checks against is the one the server lists at the handshake: an app whose kinds give
     different roles the right to write trusts the server for which kind a space is.
   - A device certified before devices kept the certifying account (stores from before #246) is checked on its

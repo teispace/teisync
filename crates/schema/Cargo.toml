@@ -16,5 +16,9 @@ teisync-merge.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[features]
+# The rule cases as data (`conformance/rules.toml`), for the server's and devices' tests.
+conformance = []
+
 [lints]
 workspace = true

@@ -95,6 +95,7 @@ async fn upload_commit_download() {
         limiter,
         events: Arc::new(Events::default()),
         policy: FilePolicy::default(),
+        schema: None,
     });
     let app = files_router(files).merge(fs_routes(blobs));
     let task = tokio::spawn(axum::serve(listener, app).into_future());
@@ -214,6 +215,7 @@ async fn release_quota_usage_and_garbage_collection() {
         limiter,
         events,
         policy,
+        schema: None,
     });
     let app = files_router(files.clone()).merge(fs_routes(blobs.clone()));
     let task = tokio::spawn(axum::serve(listener, app).into_future());

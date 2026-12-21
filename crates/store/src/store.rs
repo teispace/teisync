@@ -203,6 +203,11 @@ impl Store {
         &self.schema
     }
 
+    /// The schema, shared: for holding it while the store changes.
+    pub fn shared_schema(&self) -> Arc<Schema> {
+        self.schema.clone()
+    }
+
     /// Calls `f` after every commit that changed data.
     pub fn on_change(&mut self, f: impl Fn(&ChangeTags) + Send + 'static) {
         self.listeners.push(Box::new(f));
