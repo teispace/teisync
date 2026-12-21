@@ -1,6 +1,6 @@
 //! Roles per space kind and who may create, update and delete (design §14.1 Rules), end to end: the admin API takes
 //! a kind's own roles, a mechanic appends a signed service entry that reaches the learner, and the learner's own
-//! entry goes to "Couldn't sync" (`forbidden`) on its device.
+//! entry, an unsigned one (the collection's expression) and an edit go to "Couldn't sync" (`forbidden`).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -19,7 +19,7 @@ roles = { mechanic = 4, learner = 5 }
 
 [collections.service]
 id = 1
-access = { create = ["mechanic"], update = [], delete = [] }
+access = { create = ["mechanic"], update = [], delete = [], create_if = "has(new.signature) && size(new.signature) == 64" }
 [collections.service.fields]
 work      = { tag = 1, type = "text" }
 signature = { tag = 2, type = "bytes" }
@@ -80,6 +80,14 @@ async fn a_mechanic_appends_service_entries_and_a_learner_cannot() {
         })
     };
     assert!(eventually(|| refused(&l)).await, "{:?}", l.read(teisync::Store::couldnt_sync).unwrap());
+    // An unsigned entry fails the collection's expression on the server.
+    let (_, unsigned) = m.write(space, |w| w.create("service", [("work", Value::from("no signature"))])).unwrap();
+    let refused_by = |c: &Client, change| {
+        c.read(teisync::Store::couldnt_sync).unwrap().into_iter().any(|(cs, code, why)| {
+            Some(cs.change_id) == change && code == "forbidden" && why.contains("refused by `has(new.signature)")
+        })
+    };
+    assert!(eventually(|| refused_by(&m, unsigned)).await, "{:?}", m.read(teisync::Store::couldnt_sync).unwrap());
     // Nobody changes an entry, the mechanic included.
     let ((), change) = m.write(space, |w| w.set("service", id, "work", "edited")).unwrap();
     let edited = |c: &Client| {

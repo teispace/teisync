@@ -2550,7 +2550,7 @@ mod tests {
             let op = teisync_schema::conformance::CaseOp::Create {
                 coll: "service".into(),
                 rec: "s9".into(),
-                fields: vec!["work".into()],
+                fields: vec!["work".into(), "signature".into()],
                 existing: false,
             };
             vec![op.op(schema).unwrap()]

@@ -39,10 +39,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::{CollectionId, FieldTag, RecordId};
+use teisync_foundation::{CollectionId, FieldTag, RecordId, Value};
 use teisync_merge::Op;
 
-use crate::model::Schema;
+use crate::cel::{Input, Program, Val};
+use crate::model::{Collection, Schema};
 use crate::rules::DEFAULT_WRITE_ROLES;
 
 /// The role every space kind has with id 1: manages the space and its members.
@@ -99,7 +100,7 @@ impl Act {
 }
 
 /// Who may create, update and delete in one collection. `None`: every role that writes the space.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Permits {
     /// The roles that create records (sorted).
     pub create: Option<Vec<u16>>,
@@ -107,12 +108,18 @@ pub struct Permits {
     pub update: Option<Vec<u16>>,
     /// The roles that delete, restore and move out records (sorted).
     pub delete: Option<Vec<u16>>,
-    /// Field groups by name: their lists replace the collection's for their fields.
+    /// What a create must also pass (`create_if`, [`crate::cel`]).
+    pub create_if: Option<Rule>,
+    /// What an update must also pass (`update_if`).
+    pub update_if: Option<Rule>,
+    /// What a delete must also pass (`delete_if`).
+    pub delete_if: Option<Rule>,
+    /// Field groups by name: their lists and expressions replace the collection's for their fields.
     pub groups: BTreeMap<String, FieldGroup>,
 }
 
-/// Fields that share their own `create` and `update` lists.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+/// Fields that share their own `create` and `update` lists and expressions.
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct FieldGroup {
     /// Its fields.
     pub fields: BTreeSet<FieldTag>,
@@ -120,6 +127,19 @@ pub struct FieldGroup {
     pub create: Option<Vec<u16>>,
     /// The roles that may update them (`None`: the collection's `update`).
     pub update: Option<Vec<u16>>,
+    /// What a create that gives them values must also pass (`None`: the collection's `create_if`).
+    pub create_if: Option<Rule>,
+    /// What an update of one of them must also pass (`None`: the collection's `update_if`).
+    pub update_if: Option<Rule>,
+}
+
+/// A CEL-syntax expression an op must pass, compiled ([`crate::cel`]).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Rule {
+    /// The expression as the schema says it.
+    pub source: String,
+    /// Its bytecode.
+    pub program: Program,
 }
 
 impl Permits {
@@ -136,20 +156,21 @@ impl Permits {
         self.groups.iter().find(|(_, g)| g.fields.contains(&tag)).map(|(n, _)| n.as_str())
     }
 
-    /// The list that decides `act` on field `tag` (or the record), and the group it is the group's of.
-    fn list(&self, act: Act, tag: Option<FieldTag>) -> (Option<&[u16]>, Option<&str>) {
-        let own = match act {
-            Act::Create => self.create.as_deref(),
-            Act::Update => self.update.as_deref(),
-            Act::Delete => self.delete.as_deref(),
+    /// The list and the expression that decide `act` on field `tag` (or the record), and the group they are the
+    /// group's of.
+    fn decides(&self, act: Act, tag: Option<FieldTag>) -> (Option<&[u16]>, Option<&Rule>, Option<&str>) {
+        let (list, rule) = match act {
+            Act::Create => (self.create.as_deref(), self.create_if.as_ref()),
+            Act::Update => (self.update.as_deref(), self.update_if.as_ref()),
+            Act::Delete => (self.delete.as_deref(), self.delete_if.as_ref()),
         };
-        let Some(g) = tag.and_then(|t| self.group(t)) else { return (own, None) };
-        let theirs = match act {
-            Act::Create => g.create.as_deref(),
-            Act::Update => g.update.as_deref(),
-            Act::Delete => None,
+        let Some(g) = tag.and_then(|t| self.group(t)) else { return (list, rule, None) };
+        let (theirs, their_rule) = match act {
+            Act::Create => (g.create.as_deref(), g.create_if.as_ref()),
+            Act::Update => (g.update.as_deref(), g.update_if.as_ref()),
+            Act::Delete => (None, None),
         };
-        (theirs.or(own), tag.and_then(|t| self.group_name(t)))
+        (theirs.or(list), their_rule.or(rule), tag.and_then(|t| self.group_name(t)))
     }
 
     /// Every list it has, for comparing what two roles may do.
@@ -158,12 +179,21 @@ impl Permits {
             .into_iter()
             .chain(self.groups.values().flat_map(|g| [g.create.as_deref(), g.update.as_deref()]))
     }
+
+    /// Every expression it has.
+    fn rules(&self) -> impl Iterator<Item = &Rule> {
+        [&self.create_if, &self.update_if, &self.delete_if]
+            .into_iter()
+            .chain(self.groups.values().flat_map(|g| [&g.create_if, &g.update_if]))
+            .flatten()
+    }
 }
 
 /// The write rules of one space kind, as the server and devices check them.
 #[derive(Clone, Copy, Debug)]
 pub struct KindRules<'a> {
     schema: &'a Schema,
+    kind: &'a str,
     write_roles: &'a [u16],
 }
 
@@ -191,22 +221,71 @@ impl<'a> KindRules<'a> {
             return Err("this role can't write here".into());
         }
         let Some(coll) = self.schema.by_id(op.collection()) else { return Ok(()) };
+        let input = |act: Act| self.input(coll, op, act, role);
         if let Op::Create { fields, .. } = op {
             if exists {
-                return fields
-                    .iter()
-                    .try_for_each(|(tag, _)| check(&coll.name, &coll.permits, role, Act::Update, Some(*tag)));
+                return fields.iter().try_for_each(|(tag, _)| check(coll, role, Act::Update, Some(*tag), &input));
             }
-            check(&coll.name, &coll.permits, role, Act::Create, None)?;
+            check(coll, role, Act::Create, None, &input)?;
             for (tag, _) in fields {
                 if coll.permits.group(*tag).is_some() {
-                    check(&coll.name, &coll.permits, role, Act::Create, Some(*tag))?;
+                    check(coll, role, Act::Create, Some(*tag), &input)?;
                 }
             }
             return Ok(());
         }
         let (act, tag) = Act::of(op);
-        check(&coll.name, &coll.permits, role, act, tag)
+        check(coll, role, act, tag, &input)
+    }
+
+    /// What an expression sees of `op` (design §14.1 Rules, [`crate::cel`]): the values it writes, by field name. A
+    /// `Create` gives its fields; `Set`, `Resolve`, `Add` (the delta), `SetAdd` and `SetRemove` (the element), `Put`
+    /// (`{key: value}`), `Del` (`{key: null}`) and `Text` (the update's bytes) the one field they write; `Append`
+    /// `items`; `KvPut` `key` (bytes) and `value`; `KvDel` `key`; the rest nothing. Ids read as text, files as null.
+    fn input(&self, coll: &Collection, op: &Op, act: Act, role: u16) -> Input {
+        let name = |tag: FieldTag| coll.field_by_tag(tag).map_or_else(|| tag.0.to_string(), |f| f.name.clone());
+        let mut new = BTreeMap::new();
+        match op {
+            Op::Create { fields, .. } => {
+                new.extend(fields.iter().map(|(t, v)| (name(*t), val(v))));
+            }
+            Op::Set { tag, value, .. } | Op::Resolve { tag, value, .. } => {
+                new.insert(name(*tag), val(value));
+            }
+            Op::Add { tag, delta, .. } => {
+                new.insert(name(*tag), Val::Int(*delta));
+            }
+            Op::SetAdd { tag, elem, .. } | Op::SetRemove { tag, elem, .. } => {
+                new.insert(name(*tag), val(elem));
+            }
+            Op::Put { tag, key, value, .. } => {
+                new.insert(name(*tag), Val::Map(BTreeMap::from([(key.clone(), val(value))])));
+            }
+            Op::Del { tag, key, .. } => {
+                new.insert(name(*tag), Val::Map(BTreeMap::from([(key.clone(), Val::Null)])));
+            }
+            Op::Text { tag, update, .. } => {
+                new.insert(name(*tag), Val::Bytes(update.clone()));
+            }
+            Op::Append { items, .. } => {
+                new.insert("items".into(), Val::List(items.iter().map(val).collect()));
+            }
+            Op::KvPut { key, value, .. } => {
+                new.insert("key".into(), Val::Bytes(key.clone()));
+                new.insert("value".into(), val(value));
+            }
+            Op::KvDel { key, .. } => {
+                new.insert("key".into(), Val::Bytes(key.clone()));
+            }
+            _ => {}
+        }
+        Input {
+            op: act.name().into(),
+            role,
+            kind: self.kind.into(),
+            record: op.record().map(|r| r.to_string()).unwrap_or_default(),
+            new,
+        }
     }
 
     /// Whether `role` may make every op of a change; the first refusal says why. `exists` says which records were
@@ -240,26 +319,62 @@ impl<'a> KindRules<'a> {
         if self.writes(from) && !self.writes(to) {
             return true;
         }
+        // An expression that reads the role may answer the two differently.
+        if from != to
+            && self.schema.collections.values().flat_map(|c| c.permits.rules()).any(|r| r.program.reads_role())
+        {
+            return true;
+        }
         self.schema.collections.values().flat_map(|c| c.permits.lists()).any(|l| may(from, l) && !may(to, l))
     }
 }
 
-fn check(coll: &str, permits: &Permits, role: u16, act: Act, tag: Option<FieldTag>) -> Result<(), String> {
-    match permits.list(act, tag) {
-        (Some(list), group) if !list.contains(&role) => Err(match group {
-            Some(g) => format!("this role can't {} field group `{g}` of {coll}", act.name()),
-            None => format!("this role can't {} in {coll}", act.name()),
-        }),
-        _ => Ok(()),
+fn check(
+    coll: &Collection,
+    role: u16,
+    act: Act,
+    tag: Option<FieldTag>,
+    input: &dyn Fn(Act) -> Input,
+) -> Result<(), String> {
+    let (list, expr, group) = coll.permits.decides(act, tag);
+    let what = || match group {
+        Some(g) => format!("field group `{g}` of {}", coll.name),
+        None => format!("in {}", coll.name),
+    };
+    if list.is_some_and(|l| !l.contains(&role)) {
+        return Err(format!("this role can't {} {}", act.name(), what()));
+    }
+    if let Some(r) = expr {
+        match r.program.eval(&input(act)) {
+            Ok(true) => {}
+            Ok(false) => return Err(format!("{} {} refused by `{}`", act.name(), what(), r.source)),
+            Err(e) => return Err(format!("{} {} refused by `{}`: {e}", act.name(), what(), r.source)),
+        }
+    }
+    Ok(())
+}
+
+/// A field value as an expression sees it.
+fn val(v: &Value) -> Val {
+    match v {
+        Value::Bool(b) => Val::Bool(*b),
+        Value::I64(n) => Val::Int(*n),
+        Value::F64(d) => Val::Double(*d),
+        Value::Text(t) => Val::Str(t.clone()),
+        Value::Bytes(b) => Val::Bytes(b.clone()),
+        Value::Uuid(id) => Val::Str(RecordId::from_bytes(*id).to_string()),
+        Value::List(l) => Val::List(l.iter().map(val).collect()),
+        Value::Map(m) => Val::Map(m.iter().map(|(k, v)| (k.clone(), val(v))).collect()),
+        _ => Val::Null,
     }
 }
 
 impl Schema {
     /// The write rules of spaces of `kind` (`None`: a space whose kind isn't known yet, with the default
     /// `write_roles`).
-    pub fn kind_rules(&self, kind: Option<&str>) -> KindRules<'_> {
+    pub fn kind_rules<'a>(&'a self, kind: Option<&'a str>) -> KindRules<'a> {
         let write_roles = kind.map_or(DEFAULT_WRITE_ROLES, |k| self.write_roles(k));
-        KindRules { schema: self, write_roles }
+        KindRules { schema: self, kind: kind.unwrap_or_default(), write_roles }
     }
 
     /// Whether members of spaces of `kind` may hold `role`: 1-3, and the roles the kind declares. A kind that
@@ -372,6 +487,10 @@ max_speed = { tag = 2, type = "i64" }
         assert!(w.narrows(4, 3), "readers don't write");
         assert!(!w.narrows(4, 5) && !w.narrows(5, 4), "the same rights");
         assert!(!w.narrows(4, 1) && !w.narrows(3, 4));
+        // An expression that reads the role may treat any two roles differently.
+        let by_role =
+            Schema::from_toml("version = 1\n[collections.c]\nid = 1\naccess = { update_if = \"role != 2\" }").unwrap();
+        assert!(by_role.kind_rules(None).narrows(1, 2) && !by_role.kind_rules(None).narrows(2, 2));
         let open = Schema::from_toml("version = 1").unwrap();
         assert!(!open.kind_rules(Some("x")).narrows(1, 2) && open.kind_rules(Some("x")).narrows(2, 3));
         assert!(!open.kind_rules(Some("x")).per_op());
@@ -400,6 +519,8 @@ max_speed = { tag = 2, type = "i64" }
             ("[collections.c]\nid = 1\nkind = \"kv\"\naccess = { groups = { g = { fields = [\"x\"] } } }", "table"),
             ("[collections.c]\nid = 1\naccess = { creat = [1] }", "unknown field"),
             ("[collections.c]\nid = 1\nedit_restores = true\naccess = { delete = [1] }", "edit_restores"),
+            ("[collections.c]\nid = 1\naccess = { create_if = \"1 +\" }", "create_if: expression"),
+            ("[collections.c]\nid = 1\naccess = { update_if = \"account == 'x'\" }", "unknown name `account`"),
         ];
         for (body, want) in cases {
             let err = Schema::from_toml(&format!("version = 1\n{body}")).unwrap_err().to_string();

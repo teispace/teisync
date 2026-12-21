@@ -12,7 +12,7 @@ use teisync_client::{Action, Envelope, Event, Incoming, Outgoing, PushOutcome, S
 use teisync_foundation::{AccountId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SpaceId, TenantId};
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
-use teisync_schema::conformance::{Case, CaseOp, Suite, record_id, sample, seed};
+use teisync_schema::conformance::{Case, CaseOp, CaseValue, Suite, record_id, sample, seed};
 use teisync_server_core::{Config, Server};
 use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
@@ -97,8 +97,11 @@ fn write(w: &mut Writer<'_>, schema: &Schema, op: &CaseOp) {
             let values: Vec<_> = fields.iter().map(|f| (f.as_str(), ty(coll, f))).collect();
             w.create_with_id(coll, record_id(rec), values).unwrap();
         }
-        CaseOp::Set { coll, rec, field } => w.set(coll, record_id(rec), field, ty(coll, field)).unwrap(),
-        CaseOp::Add { coll, rec, field } => w.add(coll, record_id(rec), field, 1).unwrap(),
+        CaseOp::Set { coll, rec, field, value } => {
+            let v = value.as_ref().map_or_else(|| ty(coll, field), CaseValue::value);
+            w.set(coll, record_id(rec), field, v).unwrap();
+        }
+        CaseOp::Add { coll, rec, field, delta } => w.add(coll, record_id(rec), field, delta.unwrap_or(1)).unwrap(),
         CaseOp::Delete { coll, rec } => w.delete(coll, record_id(rec)).unwrap(),
         CaseOp::Restore { coll, rec } => w.restore(coll, record_id(rec)).unwrap(),
         CaseOp::Append { coll, rec } => {

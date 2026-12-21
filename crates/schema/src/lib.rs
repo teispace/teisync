@@ -14,6 +14,7 @@
 //! Evolution is additive: new collections, new tags, new mutation versions. A field is retired, never reused.
 //! [`evolution`] compares two versions of a schema and says which changes apps and servers can live with.
 
+pub mod cel;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod evolution;
@@ -31,7 +32,7 @@ pub use model::{
     UploadMode,
 };
 pub use parse::SchemaError;
-pub use permits::{Act, FieldGroup, KindRules, Permits};
+pub use permits::{Act, FieldGroup, KindRules, Permits, Rule};
 pub use protect::{FieldClass, PrivacyManifest, ServerEncrypt};
 pub use rules::{BucketId, DEFAULT_WRITE_ROLES, MembershipSource, RuleId, SpaceKind, Stream, SyncMode, Who};
 pub use visibility::{Reader, Visibility, Visible};
