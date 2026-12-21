@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::jwk::Jwk;
@@ -68,8 +68,6 @@ pub(crate) enum Locator {
         document: reqwest::Url,
         /// The exact issuer the document must name.
         issuer: String,
-        /// The `jwks_uri` read last; forgotten when a key fetch fails, so the next one reads the document again.
-        jwks_uri: Mutex<Option<reqwest::Url>>,
     },
 }
 
@@ -88,11 +86,7 @@ impl Locator {
     pub(crate) fn discovery(issuer: &str) -> Result<Self, AuthError> {
         checked_url(issuer, "the issuer (for discovery)")?;
         let document = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
-        Ok(Self::Discovery {
-            document: checked_url(&document, "the discovery URL")?,
-            issuer: issuer.to_owned(),
-            jwks_uri: Mutex::new(None),
-        })
+        Ok(Self::Discovery { document: checked_url(&document, "the discovery URL")?, issuer: issuer.to_owned() })
     }
 }
 
@@ -104,6 +98,14 @@ fn checked_url(url: &str, what: &str) -> Result<reqwest::Url, AuthError> {
         return Err(AuthError::Config(format!("{what} must use https")));
     }
     Ok(parsed)
+}
+
+/// A discovery document's `jwks_uri`, if it passes the URL rules and, unless the document itself came from a
+/// loopback host, is `https` to a host that isn't loopback.
+fn discovered_url(document: &reqwest::Url, jwks_uri: &str) -> Option<reqwest::Url> {
+    let url = checked_url(jwks_uri, "jwks_uri").ok()?;
+    let loopback = |u: &reqwest::Url| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    ((url.scheme() == "https" && !loopback(&url)) || loopback(document)).then_some(url)
 }
 
 /// One issuer's key cache.
@@ -209,41 +211,30 @@ impl Jwks {
             Locator::X509(url) => (url.clone(), true),
             Locator::Discovery { .. } => (self.discovered_jwks_uri().await?, false),
         };
-        let fetched = self.get(&url).await;
-        let keys = fetched.as_ref().and_then(|(body, _)| if x509 { parse_x509(body) } else { parse_jwks(body) });
-        let Some(keys) = keys else {
-            if let Locator::Discovery { jwks_uri, .. } = &self.locator {
-                *jwks_uri.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            }
-            return None;
-        };
-        let max_age = fetched.and_then(|(_, age)| age);
+        let (body, max_age) = self.get(&url).await?;
+        let keys = if x509 { parse_x509(&body) } else { parse_jwks(&body) }?;
         let ttl_secs = max_age.unwrap_or(self.default_ttl_secs).clamp(JWKS_MIN_CACHE_SECS, JWKS_MAX_CACHE_SECS);
         let expires_at_ms = now_ms.saturating_add(ttl_secs * 1000);
         Some(KeySet { keys, expires_at_ms, stale_until_ms: expires_at_ms.saturating_add(self.max_stale_ms) })
     }
 
-    /// The `jwks_uri` of the issuer's discovery document, read once and kept until a key fetch fails. The
-    /// document must name the configured issuer exactly, and `jwks_uri` must pass the same URL rules as a
-    /// configured one.
+    /// The `jwks_uri` of the issuer's discovery document, read on every refresh (so a moved key endpoint is
+    /// followed; refreshes are rare and rate limited). The document must name the configured issuer exactly, and
+    /// `jwks_uri` must pass the same URL rules as a configured one, and be `https` unless the document itself was
+    /// served over loopback `http` (tests), so a remote document can't point the server at its own loopback.
     async fn discovered_jwks_uri(&self) -> Option<reqwest::Url> {
         #[derive(serde::Deserialize)]
         struct Doc {
             issuer: String,
             jwks_uri: String,
         }
-        let Locator::Discovery { document, issuer, jwks_uri } = &self.locator else { return None };
-        if let Some(url) = jwks_uri.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-            return Some(url);
-        }
+        let Locator::Discovery { document, issuer } = &self.locator else { return None };
         let (body, _) = self.get(document).await?;
         let doc: Doc = serde_json::from_slice(&body).ok()?;
         if doc.issuer != *issuer {
             return None;
         }
-        let url = checked_url(&doc.jwks_uri, "jwks_uri").ok()?;
-        *jwks_uri.lock().unwrap_or_else(PoisonError::into_inner) = Some(url.clone());
-        Some(url)
+        discovered_url(document, &doc.jwks_uri)
     }
 
     /// The body of a successful `GET` (at most [`MAX_JWKS_BYTES`]) and its `Cache-Control` max-age.
@@ -337,6 +328,13 @@ mod tests {
             panic!("discovery locator")
         };
         assert_eq!(document.as_str(), "https://tenant.auth0.example/.well-known/openid-configuration");
+        // A remote document can't point the server at its own loopback, over http or https.
+        assert!(discovered_url(&document, "https://tenant.auth0.example/.well-known/jwks.json").is_some());
+        for bad in ["http://127.0.0.1:9000/x", "https://localhost/x", "http://keys.example/x", "nope"] {
+            assert!(discovered_url(&document, bad).is_none(), "{bad}");
+        }
+        let local = reqwest::Url::parse("http://127.0.0.1:8080/.well-known/openid-configuration").unwrap();
+        assert!(discovered_url(&local, "http://127.0.0.1:8080/certs").is_some());
     }
 
     #[test]

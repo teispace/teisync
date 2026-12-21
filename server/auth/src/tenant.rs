@@ -276,7 +276,7 @@ fn principal(cfg: &TenantConfig, claims: &Claims, now_ms: u64) -> Result<Princip
         device,
         expires_at_ms: exp.saturating_mul(1000),
         scopes: scopes(claims),
-        roles: roles(cfg, claims)?,
+        roles: roles(cfg, claims),
     })
 }
 
@@ -289,9 +289,10 @@ fn strings<'a>(v: &'a Value, name: &'static str) -> Result<Vec<&'a str>, AuthErr
     }
 }
 
-/// The roles at the tenant's [`TenantConfig::roles_claim`]: a claim name, or an RFC 6901 pointer from `/`.
-fn roles(cfg: &TenantConfig, claims: &Claims) -> Result<Vec<String>, AuthError> {
-    let Some(at) = cfg.roles_claim.as_deref() else { return Ok(Vec::new()) };
+/// The roles at the tenant's [`TenantConfig::roles_claim`]: a claim name, or an RFC 6901 pointer from `/`. A string
+/// is one role, a list gives its strings, anything else none.
+fn roles(cfg: &TenantConfig, claims: &Claims) -> Vec<String> {
+    let Some(at) = cfg.roles_claim.as_deref() else { return Vec::new() };
     let found = match at.strip_prefix('/') {
         None => claims.get(at),
         Some(pointer) => {
@@ -305,8 +306,9 @@ fn roles(cfg: &TenantConfig, claims: &Claims) -> Result<Vec<String>, AuthError> 
         }
     };
     match found {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(v) => Ok(strings(v, "roles")?.into_iter().map(str::to_owned).collect()),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        _ => Vec::new(),
     }
 }
 

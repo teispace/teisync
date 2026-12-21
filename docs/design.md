@@ -1539,7 +1539,7 @@ Change capture from an app's existing database (Postgres logical replication, My
     `client_id`, Clerk's `azp`), `claim_values` for exact claim values (Cognito `token_use`, Keycloak `typ`,
     Supabase `role`), `roles_claim` (a name or an RFC 6901 pointer) into `Principal::roles`, informational for now.
     Keys from one source per entry: a JWKS URL, OpenID Connect discovery (`jwks_uri` from the issuer's
-    `.well-known/openid-configuration`, which must name the issuer exactly; read again after a failed fetch),
+    `.well-known/openid-configuration`, which must name the issuer exactly; read on every key refresh),
     Google's X.509 certificate map (Firebase; RSA only, the certificates' dates unchecked) or static keys; all
     fetched kinds share the JWKS cache rules below. Tested entries per provider are in `examples/auth/`.
   - **JWKS cache:** per issuer, keys by `kid`. Fresh: answered from memory. Stale (past `max-age`, clamped to

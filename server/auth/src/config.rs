@@ -62,8 +62,9 @@ pub struct TenantConfig {
     /// has it anyway, must too. `None`: `aud`.
     pub audience_claim: Option<String>,
     /// Where the token's roles are, mapped into [`crate::Principal::roles`]: a top-level claim name (`roles`,
-    /// `cognito:groups`) or, starting with `/`, an RFC 6901 JSON pointer (`/realm_access/roles`). The claim must be
-    /// a string (one role) or a list of strings; absent means no roles.
+    /// `cognito:groups`) or, starting with `/`, an RFC 6901 JSON pointer (`/realm_access/roles`). A string is one
+    /// role and a list gives its strings; anything else, or nothing there, means no roles (they are informational,
+    /// so an odd shape never refuses a token).
     pub roles_claim: Option<String>,
 }
 
@@ -116,8 +117,9 @@ pub enum KeySource {
     },
     /// The issuer's JWKS, found by OpenID Connect discovery: `jwks_uri` from
     /// `{issuer}/.well-known/openid-configuration`, whose `issuer` must equal the tenant's exactly (OIDC Discovery
-    /// §4.3). The issuer and `jwks_uri` follow the URL rules of [`KeySource::Jwks`], which this otherwise is; the
-    /// document is read again whenever a key fetch fails.
+    /// §4.3). The issuer and `jwks_uri` follow the URL rules of [`KeySource::Jwks`], which this otherwise is, and
+    /// `jwks_uri` may not point at a loopback host unless the issuer is one. The document is read again on every
+    /// key refresh, so a moved key endpoint is followed.
     OidcDiscovery {
         /// Cache time when the JWKS response sends no `max-age` (seconds).
         refresh_secs: u64,

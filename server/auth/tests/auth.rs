@@ -587,8 +587,11 @@ async fn claim_values_and_roles_are_mapped() {
     }
     let no_roles = json!({ "token_use": "access", "groups": "staff" });
     assert_eq!(a.authenticate(&token(&no_roles), NOW_MS).await.unwrap().roles, Vec::<String>::new());
-    let bad_roles = json!({ "token_use": "access", "groups": "staff", "realm_access": { "roles": [1] } });
-    assert_eq!(refused(&a, &token(&bad_roles), NOW_MS).await, AuthError::InvalidClaim("roles"));
+    // Roles are informational: an odd shape gives what strings it has, never a refusal.
+    let odd = json!({ "token_use": "access", "groups": "staff", "realm_access": { "roles": [1, "viewer"] } });
+    assert_eq!(a.authenticate(&token(&odd), NOW_MS).await.unwrap().roles, vec!["viewer"]);
+    let odd = json!({ "token_use": "access", "groups": "staff", "realm_access": { "roles": { "admin": true } } });
+    assert_eq!(a.authenticate(&token(&odd), NOW_MS).await.unwrap().roles, Vec::<String>::new());
 
     // A plain name, and a pointer through a key with `/` and `~` in it (Auth0's namespaced claims).
     let mut by_name = cfg.clone();

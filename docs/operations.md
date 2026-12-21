@@ -163,7 +163,7 @@ if present anyway, must match too); `claim_values` requires exact values (a list
 `roles_claim` maps roles (a claim name, or an RFC 6901 pointer such as `/realm_access/roles`) into the principal,
 informational until space rules use them (#166). One key source per entry: `jwks_url`, `discovery`,
 `x509_certs_url` or static keys. `discovery` reads `jwks_uri` from `{issuer}/.well-known/openid-configuration`,
-whose `issuer` must equal the configured one, and reads it again after a failed key fetch. `leeway_secs` (60) is
+whose `issuer` must equal the configured one, on every key refresh (so a moved endpoint is followed). `leeway_secs` (60) is
 the clock skew allowed; an unknown `kid` refetches keys (at most every 30 s), which is how rotation is picked up.
 
 ## Environment variables
