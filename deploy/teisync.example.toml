@@ -305,7 +305,15 @@ device_claim = "did"              # the teisync device id (UUID) the token was i
 subject_is_account = true         # `sub` is the account id (a UUID); only when this is the tenant's only issuer
 # Headers that carry or point to keys (jwk, jku, x5c, x5u) and `crit` are always refused: keys come from here only.
 # leeway_secs = 60                # clock skew for exp, nbf and iat
-# Or static keys instead of JWKS:
+# claim_values = { token_use = "access" }   # claims that must have this exact value (or be a list holding it)
+# audience_claim = "client_id"    # the claim holding the audience when tokens carry no `aud` (Cognito, Clerk's azp)
+# roles_claim = "/realm_access/roles"       # roles into the principal: a claim name or a JSON pointer
+# One key source per entry. Instead of jwks_url, OpenID Connect discovery (jwks_uri from
+# {issuer}/.well-known/openid-configuration, which must name this issuer):
+# discovery = true
+# or Google's X.509 certificate map (Firebase):
+# x509_certs_url = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+# or static keys:
 # ed25519_public_keys = ["base64..."]
 # rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
 # es256_pem = ["-----BEGIN PUBLIC KEY-----..."]   # P-256
@@ -313,7 +321,8 @@ subject_is_account = true         # `sub` is the account id (a UUID); only when 
 # hs256_dev_secret = "at least thirty-two bytes of secret"
 
 # A tenant may trust several issuers: list it once per issuer (without subject_is_account). The same person at two
-# issuers is two accounts.
+# issuers is two accounts. Tested entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and your own JWTs
+# are in examples/auth/.
 # Sign in with Apple (`aud` is the app's bundle id or Services ID):
 # [[tenants]]
 # id = "0193a1b2-0000-7000-8000-000000000001"

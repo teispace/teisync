@@ -53,6 +53,18 @@ pub struct TenantConfig {
     /// Claims that must be present (and not null) besides `iss`, `sub`, `aud` and `exp`, which always are. Name
     /// the device or tenant claim here to make it mandatory.
     pub required_claims: Vec<String>,
+    /// Claims that must carry an exact string value (or be a list holding it), as `(claim, value)`. For issuers
+    /// that mark the kind of token in a claim rather than in `typ`: Cognito's `token_use = "access"`, Keycloak's
+    /// `typ = "Bearer"`, Supabase's `role = "authenticated"`.
+    pub claim_values: Vec<(String, String)>,
+    /// The claim that holds the audience in place of `aud`, for issuers whose access tokens carry none (Cognito's
+    /// `client_id`, Clerk's `azp`). It must then name one of [`TenantConfig::audiences`], and `aud`, when the token
+    /// has it anyway, must too. `None`: `aud`.
+    pub audience_claim: Option<String>,
+    /// Where the token's roles are, mapped into [`crate::Principal::roles`]: a top-level claim name (`roles`,
+    /// `cognito:groups`) or, starting with `/`, an RFC 6901 JSON pointer (`/realm_access/roles`). The claim must be
+    /// a string (one role) or a list of strings; absent means no roles.
+    pub roles_claim: Option<String>,
 }
 
 impl TenantConfig {
@@ -71,6 +83,9 @@ impl TenantConfig {
             require_kid: false,
             token_types: Vec::new(),
             required_claims: Vec::new(),
+            claim_values: Vec::new(),
+            audience_claim: None,
+            roles_claim: None,
         }
     }
 }
@@ -93,6 +108,28 @@ pub enum KeySource {
     /// Ed25519 (EdDSA). Symmetric (`oct`) keys are ignored.
     Jwks {
         /// The JWKS URL.
+        url: String,
+        /// Cache time when the response sends no `max-age` (seconds).
+        refresh_secs: u64,
+        /// How long past its cache time the last good set serves while refreshes fail (seconds).
+        max_stale_secs: u64,
+    },
+    /// The issuer's JWKS, found by OpenID Connect discovery: `jwks_uri` from
+    /// `{issuer}/.well-known/openid-configuration`, whose `issuer` must equal the tenant's exactly (OIDC Discovery
+    /// §4.3). The issuer and `jwks_uri` follow the URL rules of [`KeySource::Jwks`], which this otherwise is; the
+    /// document is read again whenever a key fetch fails.
+    OidcDiscovery {
+        /// Cache time when the JWKS response sends no `max-age` (seconds).
+        refresh_secs: u64,
+        /// How long past its cache time the last good set serves while refreshes fail (seconds).
+        max_stale_secs: u64,
+    },
+    /// A JSON object mapping key ids to PEM X.509 certificates, as Google publishes Firebase's token keys
+    /// (`https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`). Only RSA
+    /// certificates are used, for `RS256`; the certificates' own dates and issuers are not checked (the document's
+    /// HTTPS origin is the trust). Cached and bounded as [`KeySource::Jwks`].
+    X509Certificates {
+        /// The document's URL.
         url: String,
         /// Cache time when the response sends no `max-age` (seconds).
         refresh_secs: u64,
