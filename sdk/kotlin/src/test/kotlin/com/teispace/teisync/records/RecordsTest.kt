@@ -90,10 +90,17 @@ class RecordsTest {
                     assertEquals(listOf(id), Todo.list(client, space, trash = true).map { it.id })
                     client.write(space, listOf(Todo.restore(id)))
 
+                    // A renamed field's old name (an alias): a deprecated property and ops that write the new name.
+                    client.write(space, listOf(Todo.setEstimate(id, 20.0)))
+                    val renamed = Todo.get(client, space, id)!!
+                    assertEquals(20.0, renamed.estimateHours!!, 0.0)
+                    assertEquals(renamed.estimateHours, renamed.estimate)
+
                     // Fields named after keywords.
                     val p = client.write(space, listOf(UserProfile.create(`func` = "hi", `val` = 3))).getCreated(0)
                     val profile = UserProfile.get(client, space, p)!!
                     assertEquals("hi", profile.`func`)
+                    assertEquals("hi", profile.default)
                     assertEquals(3L, profile.`val`)
                 }
             } finally {
