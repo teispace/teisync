@@ -1,0 +1,92 @@
+# A realistic release: a new field, a field retired, positions switched to latest, a profile field encrypted, a
+# new stream. Nothing breaks; the rollout collects each change's steps.
+=== old
+version = 7
+[spaces.group]
+sync = "rules"
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text", max = 120 }
+owner = { tag = 2, type = "uuid", merge = "immutable" }
+distance = { tag = 3, type = "i64" }
+[collections.track]
+id = 2
+kind = "append"
+parent = "ride"
+[collections.position]
+id = 3
+kind = "kv"
+[collections.rider]
+id = 4
+subject = "account"
+[collections.rider.fields]
+account = { tag = 1, type = "uuid", merge = "immutable" }
+emergency_phone = { tag = 2, type = "text", class = "c3" }
+[streams.my_rides]
+collection = "ride"
+by = { owner = "account" }
+=== new
+version = 8
+[spaces.group]
+sync = "rules"
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text", max = 120 }
+owner = { tag = 2, type = "uuid", merge = "immutable" }
+distance = { tag = 3, type = "i64", retired = true }
+distance_m = { tag = 4, type = "f64" }
+elevation_m = { tag = 5, type = "f64" }
+started = { tag = 6, type = "i64" }
+[collections.track]
+id = 2
+kind = "append"
+parent = "ride"
+[collections.position]
+id = 3
+kind = "kv"
+log = "latest"
+ttl_ms = 86400000
+[collections.rider]
+id = 4
+subject = "account"
+[collections.rider.fields]
+account = { tag = 1, type = "uuid", merge = "immutable" }
+emergency_phone = { tag = 2, type = "text", class = "c3", server_encrypt = "subject_key" }
+[streams.my_rides]
+collection = "ride"
+by = { owner = "account" }
+[streams.recent_rides]
+collection = "ride"
+by = { owner = "account" }
+since = { field = "started", days = 90 }
+=== report
+schema 7 -> 8: 0 breaking, 3 needing care, 4 compatible
+
+needs care [kv_log_latest] collection position: log history -> latest
+  The server and devices on the new schema refuse a change that writes several keys of it, or other ops with one (`invalid`). Keys last written before the switch in such a change leave bootstraps and exports once the history window passes them (#309).
+
+needs care [server_encrypt_added] rider.emergency_phone: server_encrypt none -> subject_key
+  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it can't open what the others seal.
+
+needs care [stream_added] stream recent_rides: added
+  Its buckets are built at start-up from a scan of its collection.
+
+compatible [field_retired] ride.distance: retired
+  Apps on the old schema still write and show it, and the server still accepts it; its tag stays taken.
+
+compatible [field_added] ride.distance_m: added (tag 4, f64)
+
+compatible [field_added] ride.elevation_m: added (tag 5, f64)
+
+compatible [field_added] ride.started: added (tag 6, i64)
+
+rollout:
+1. (before) Configure `[field_keys]` on every server node and roll that out first (docs/operations.md, "Turning `server_encrypt` on").
+2. (before) Release app versions that write `position` one key per change, with nothing else in the change, and wait until older versions are gone: the server refuses their other writes to it once it runs the new schema.
+3. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+4. (deploy) Deploy the schema to every node at once, stopping the nodes on the old schema before the first new one starts: each new sync rule's buckets are built once, at the first start-up that sees it, from a scan of its collection, and a node on the old schema doesn't index writes into them.
+5. (after) Release the apps built with the new schema.
+6. (after) Write again the keys of `position` last written in a change that wrote several keys or other ops (or keep `[retention] history_days = 0`), so bootstraps and exports keep them.
+7. (after) Write again the values of newly encrypted fields stored before, to seal them (a backfill through the admin API).

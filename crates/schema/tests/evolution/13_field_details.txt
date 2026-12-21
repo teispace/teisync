@@ -1,0 +1,43 @@
+# Limits, uploads, exposed metadata, variants and classes.
+=== old
+version = 1
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text", max = 200 }
+note = { tag = 2, type = "text", max = 100 }
+started = { tag = 3, type = "i64", exposed = "day_bucket" }
+photo = { tag = 4, type = "blob", upload = "sealed", variants = ["thumb_256"] }
+rider = { tag = 5, type = "text", class = "c2" }
+=== new
+version = 2
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text", max = 80 }
+note = { tag = 2, type = "text" }
+started = { tag = 3, type = "i64" }
+photo = { tag = 4, type = "blob", upload = "sealed_cdc", variants = ["thumb_256", "thumb_1024"] }
+rider = { tag = 5, type = "text", class = "c3" }
+=== report
+schema 1 -> 2: 0 breaking, 3 needing care, 3 compatible
+
+needs care [field_max_lowered] ride.title: max 200 -> 80
+  Values already stored, and those apps on the old schema write, may be longer.
+
+needs care [field_exposed_changed] ride.started: exposed day_bucket -> none
+  What a private space exposes to the server is written by each device: apps on the old schema keep exposing what it says until they update, and changes already stored keep theirs.
+
+needs care [field_upload_changed] ride.photo: upload sealed -> sealed_cdc
+  Files already stored keep the way they were uploaded, and apps on the old schema upload the old way until they update.
+
+compatible [field_max_raised] ride.note: max 100 -> none
+
+compatible [field_variants_changed] ride.photo: variants [thumb_256] -> [thumb_256, thumb_1024]
+
+compatible [field_class_changed] ride.rider: class c2 -> c3
+  Events, exports and the privacy manifest follow the new class once the server runs it; regenerate the manifest (`teisync-codegen --privacy`).
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

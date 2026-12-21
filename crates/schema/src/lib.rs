@@ -11,7 +11,9 @@
 //! database holds it sealed.
 //!
 //! Evolution is additive: new collections, new tags, new mutation versions. A field is retired, never reused.
+//! [`evolution`] compares two versions of a schema and says which changes apps and servers can live with.
 
+pub mod evolution;
 pub mod json;
 mod model;
 mod parse;

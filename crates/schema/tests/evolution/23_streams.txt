@@ -1,0 +1,72 @@
+# Sync rules: removed, changed, a new parameter, and a new stream (design §6.3.1).
+=== old
+version = 1
+[spaces.team]
+sync = "rules"
+[collections.task]
+id = 1
+[collections.task.fields]
+status = { tag = 1, type = "text" }
+owner = { tag = 2, type = "uuid" }
+board = { tag = 3, type = "text" }
+due = { tag = 4, type = "i64" }
+[streams.open_tasks]
+collection = "task"
+where = { status = "open" }
+by = { owner = "account" }
+[streams.by_board]
+collection = "task"
+by = { board = "param:board" }
+[streams.recent]
+collection = "task"
+by = { owner = "account" }
+[streams.old_one]
+collection = "task"
+=== new
+version = 2
+[spaces.team]
+sync = "rules"
+[collections.task]
+id = 1
+[collections.task.fields]
+status = { tag = 1, type = "text" }
+owner = { tag = 2, type = "uuid" }
+board = { tag = 3, type = "text" }
+due = { tag = 4, type = "i64" }
+[streams.open_tasks]
+collection = "task"
+where = { status = ["open", "doing"] }
+by = { owner = "account" }
+[streams.by_board]
+collection = "task"
+by = { board = "param:board", owner = "param:owner" }
+[streams.recent]
+collection = "task"
+by = { owner = "account" }
+since = { field = "due", days = 30 }
+[streams.mine]
+collection = "task"
+by = { owner = "account" }
+=== report
+schema 1 -> 2: 2 breaking, 3 needing care, 0 compatible
+
+breaking [stream_param_added] stream by_board: needs parameter owner
+  Apps already installed subscribe without it and are refused. Declare a new stream.
+
+breaking [stream_removed] stream old_one: removed
+  Apps already installed subscribe to it by name and are refused. Keep it until no app version in use subscribes to it.
+
+needs care [stream_changed] stream open_tasks: definition changed
+  It gets new buckets, built at start-up from a scan of its collection; devices read them from the start.
+
+needs care [stream_changed] stream recent: definition changed
+  It gets new buckets, built at start-up from a scan of its collection; devices read them from the start.
+
+needs care [stream_added] stream mine: added
+  Its buckets are built at start-up from a scan of its collection.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (deploy) Deploy the schema to every node at once, stopping the nodes on the old schema before the first new one starts: each new sync rule's buckets are built once, at the first start-up that sees it, from a scan of its collection, and a node on the old schema doesn't index writes into them.
+3. (after) Release the apps built with the new schema.
+4. (after) Once every node runs the new schema, drop the bucket rows of the sync rules it no longer has (`Server::retire_rules`).

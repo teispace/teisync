@@ -1,0 +1,26 @@
+# A stream follows its fields by tag: renaming the field (breaking on its own) leaves the rule as it was.
+=== old
+version = 1
+[collections.task]
+id = 1
+fields = { status = { tag = 1, type = "text" } }
+[streams.open_tasks]
+collection = "task"
+where = { status = "open" }
+=== new
+version = 2
+[collections.task]
+id = 1
+fields = { state = { tag = 1, type = "text" } }
+[streams.open_tasks]
+collection = "task"
+where = { state = "open" }
+=== report
+schema 1 -> 2: 1 breaking, 0 needing care, 0 compatible
+
+breaking [field_renamed] task.state: renamed from `status` (tag 1)
+  Backends that name it in JSON ops are refused, device tables get a new column that existing records leave empty until written, and code generated for the old name stops compiling. Keep the name.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
