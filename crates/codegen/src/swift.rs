@@ -2,7 +2,7 @@
 
 use teisync_schema::FieldType;
 
-use crate::model::{Field, Record, Shape, Writes};
+use crate::model::{Field, Record, Shape, Writes, doc_text, quoted, unescaped};
 
 /// Swift keywords, escaped with backticks when a field uses one.
 pub(crate) const RESERVED: [&str; 51] = [
@@ -93,12 +93,24 @@ fn decode(t: &FieldType) -> String {
     }
 }
 
-/// The ops one field gets.
-fn field_ops(f: &Field, out: &mut String) {
-    let (name, upper) = (&f.name, &f.upper);
+/// `@available(*, deprecated…)` and a line break, or "".
+fn deprecated(message: Option<&str>) -> String {
+    match message {
+        None => String::new(),
+        Some("") => "@available(*, deprecated)\n    ".into(),
+        Some(m) => format!("@available(*, deprecated, message: \"{}\")\n    ", quoted(m, false)),
+    }
+}
+
+/// A field's ops, named by `upper` (the field's name, or an alias's), with `attr` before each.
+fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
+    let name = &f.name;
     let id = "_ id: Foundation.Data";
     let mut op = |doc: String, sig: String, body: String| {
-        emit!(out, "\n    /// {doc}\n    public static func {sig} -> Teisync.WriteOp {{\n        {body}\n    }}\n");
+        emit!(
+            out,
+            "\n    /// {doc}\n    {attr}public static func {sig} -> Teisync.WriteOp {{\n        {body}\n    }}\n"
+        );
     };
     let optional = |method: &str| {
         let value = match encode(&f.ty, "e0", 1) {
@@ -166,7 +178,23 @@ fn record(r: &Record, out: &mut String) {
         r.id
     );
     for f in &r.fields {
-        emit!(out, "    /// `{}`: {}.\n    public var {}: {}?\n", f.name, f.doc, f.prop, ty(&f.ty));
+        let note = f.deprecated.as_deref().map_or_else(String::new, |why| format!(" Deprecated{}.", reason(why)));
+        emit!(out, "    /// `{}`: {}.{note}\n    public var {}: {}?\n", f.name, f.doc, f.prop, ty(&f.ty));
+    }
+    for f in &r.fields {
+        for a in &f.aliases {
+            emit!(
+                out,
+                "    /// `{}`, the old name of `{}`.\n    @available(*, deprecated, renamed: \"{}\")\n    public var {}: {}? {{\n        get {{ {} }}\n        set {{ {} = newValue }}\n    }}\n",
+                a.name,
+                f.name,
+                unescaped(&f.prop),
+                a.prop,
+                ty(&f.ty),
+                f.prop,
+                f.prop
+            );
+        }
     }
 
     emit!(
@@ -192,7 +220,11 @@ fn record(r: &Record, out: &mut String) {
     out.push_str("        return Teisync.WriteOp.create(Self.collection, id: id, _fields)\n    }\n");
 
     for f in &r.fields {
-        field_ops(f, out);
+        field_ops(f, &f.upper, &deprecated(f.deprecated.as_deref()), out);
+        for a in &f.aliases {
+            let renamed = format!("`{}` is renamed `{}`", a.name, f.name);
+            field_ops(f, &a.upper, &deprecated(Some(&renamed)), out);
+        }
     }
 
     emit!(
@@ -225,6 +257,11 @@ fn record(r: &Record, out: &mut String) {
 }}
 "
     );
+}
+
+/// `: why` for a doc comment, or "" when no reason is given.
+pub(crate) fn reason(why: &str) -> String {
+    if why.is_empty() { String::new() } else { format!(": {}", doc_text(why)) }
 }
 
 /// The whole file.

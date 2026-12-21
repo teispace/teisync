@@ -1,0 +1,52 @@
+# docs/schema-evolution.md, release 8: a field added, one renamed with an alias, one deprecated. Keep the guide
+# in step with this report.
+=== old
+version = 7
+
+[spaces.group]
+sync = "rules"
+
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title    = { tag = 1, type = "text", max = 120 }
+owner    = { tag = 2, type = "uuid", merge = "immutable" }
+distance = { tag = 3, type = "i64" }
+started  = { tag = 4, type = "i64" }
+
+[streams.my_rides]
+collection = "ride"
+by = { owner = "account" }
+=== new
+version = 8
+
+[spaces.group]
+sync = "rules"
+
+[collections.ride]
+id = 1
+[collections.ride.fields]
+name       = { tag = 1, type = "text", max = 120, aliases = ["title"] }
+owner      = { tag = 2, type = "uuid", merge = "immutable" }
+distance   = { tag = 3, type = "i64", deprecated = "use distance_m" }
+started    = { tag = 4, type = "i64" }
+distance_m = { tag = 5, type = "f64" }
+
+[streams.my_rides]
+collection = "ride"
+by = { owner = "account" }
+=== report
+schema 7 -> 8: 0 breaking, 1 needing care, 2 compatible
+
+needs care [field_renamed] ride.name: renamed from `title` (tag 1), which stays an alias
+  Backends and device writes may still use the old name, devices rename its column when they open, and generated code keeps deprecated accessors under it. What the server sends out names it by the new name from the deploy on: events, the read API and exports.
+
+compatible [field_deprecated] ride.distance: deprecated no -> "use distance_m"
+  It syncs as before; generated code marks its writes deprecated. Retire it once no app version in use writes it.
+
+compatible [field_added] ride.distance_m: added (tag 5, f64)
+
+rollout:
+1. (before) Update the backends that read `ride.title` from events, the read API or exports to take `name` as well.
+2. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+3. (after) Release the apps built with the new schema.

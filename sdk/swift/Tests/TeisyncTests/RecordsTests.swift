@@ -69,10 +69,17 @@ final class RecordsTests: XCTestCase {
         XCTAssertEqual(trash.map(\.id), [id])
         try await client.write(space: space, [Todo.restore(id)])
 
+        // A renamed field's old name (an alias): a deprecated property and ops that write the new name.
+        try await client.write(space: space, [Todo.setEstimate(id, 20)])
+        let renamed = try await Todo.get(client, space: space, id: id)
+        XCTAssertEqual(renamed?.estimateHours, 20)
+        XCTAssertEqual(renamed?.estimate, renamed?.estimateHours)
+
         // Fields named after keywords.
         let p = try await client.write(space: space, [UserProfile.create(func: "hi", val: 3)]).created[0]
         let profile = try await UserProfile.get(client, space: space, id: p)
         XCTAssertEqual(profile?.func, "hi")
+        XCTAssertEqual(profile?.default, "hi")
         XCTAssertEqual(profile?.val, 3)
     }
 

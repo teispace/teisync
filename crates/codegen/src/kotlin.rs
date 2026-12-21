@@ -2,7 +2,8 @@
 
 use teisync_schema::FieldType;
 
-use crate::model::{Field, Record, Shape, Writes};
+use crate::model::{Field, Record, Shape, Writes, quoted, unescaped};
+use crate::swift::reason;
 
 /// Kotlin's hard keywords, escaped with backticks when a field uses one.
 pub(crate) const RESERVED: [&str; 28] = [
@@ -73,12 +74,19 @@ fn decode(t: &FieldType, depth: usize) -> String {
     }
 }
 
-/// The ops one field gets.
-fn field_ops(f: &Field, out: &mut String) {
-    let (name, upper) = (&f.name, &f.upper);
+/// `@Deprecated(…)` and a line break, or "".
+fn deprecated(message: Option<&str>) -> String {
+    message.map_or_else(String::new, |m| {
+        format!("@Deprecated(\"{}\")\n        ", quoted(if m.is_empty() { "Deprecated" } else { m }, true))
+    })
+}
+
+/// A field's ops, named by `upper` (the field's name, or an alias's), with `attr` before each.
+fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
+    let name = &f.name;
     let id = "id: ByteString";
     let mut op = |doc: String, sig: String, body: String| {
-        emit!(out, "\n        /** {doc} */\n        public fun {sig}: TeisyncWriteOp =\n            {body}\n");
+        emit!(out, "\n        /** {doc} */\n        {attr}public fun {sig}: TeisyncWriteOp =\n            {body}\n");
     };
     let optional = |method: &str| {
         let value = match encode(&f.ty, "value", 0) {
@@ -142,11 +150,28 @@ fn record(r: &Record, out: &mut String) {
         r.id
     );
     for f in &r.fields {
-        emit!(out, "    /** `{}`: {}. */\n    public val {}: {}?,\n", f.name, f.doc, f.prop, ty(&f.ty));
+        let note = f.deprecated.as_deref().map_or_else(String::new, |why| format!(" Deprecated{}.", reason(why)));
+        emit!(out, "    /** `{}`: {}.{note} */\n    public val {}: {}?,\n", f.name, f.doc, f.prop, ty(&f.ty));
+    }
+    out.push_str(") {\n");
+    for f in &r.fields {
+        for a in &f.aliases {
+            emit!(
+                out,
+                "    /** `{}`, the old name of `{}`. */\n    @Deprecated(\"Renamed to {}\", ReplaceWith(\"{}\"))\n    public val {}: {}?\n        get() = {}\n\n",
+                a.name,
+                f.name,
+                unescaped(&f.prop),
+                quoted(&f.prop, true),
+                a.prop,
+                ty(&f.ty),
+                f.prop
+            );
+        }
     }
     emit!(
         out,
-        ") {{\n    public companion object {{\n        /** The collection's name. */\n        public const val COLLECTION: String = \"{coll}\"\n\n        /** A `{coll}` row as a record; throws [TeisyncException] when a field doesn't hold its schema type. */\n        public fun fromRow(row: TeisyncRow): {name} =\n            {name}(\n                space = row.space,\n                id = row.id,\n                deleted = row.deleted,\n"
+        "    public companion object {{\n        /** The collection's name. */\n        public const val COLLECTION: String = \"{coll}\"\n\n        /** A `{coll}` row as a record; throws [TeisyncException] when a field doesn't hold its schema type. */\n        public fun fromRow(row: TeisyncRow): {name} =\n            {name}(\n                space = row.space,\n                id = row.id,\n                deleted = row.deleted,\n"
     );
     for f in &r.fields {
         emit!(
@@ -179,7 +204,11 @@ fn record(r: &Record, out: &mut String) {
     out.push_str("            return TeisyncOps.create(COLLECTION, _fields, id)\n        }\n");
 
     for f in &r.fields {
-        field_ops(f, out);
+        field_ops(f, &f.upper, &deprecated(f.deprecated.as_deref()), out);
+        for a in &f.aliases {
+            let renamed = format!("`{}` is renamed `{}`", a.name, f.name);
+            field_ops(f, &a.upper, &deprecated(Some(&renamed)), out);
+        }
     }
 
     emit!(
