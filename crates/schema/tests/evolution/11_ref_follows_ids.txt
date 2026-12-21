@@ -1,0 +1,27 @@
+# A reference names its collection; renaming that collection is breaking once, not again for each reference.
+=== old
+version = 1
+[collections.group]
+id = 1
+[collections.ride]
+id = 2
+fields = { group = { tag = 1, type = "ref<group>" }, other = { tag = 2, type = "ref<ride>" } }
+=== new
+version = 2
+[collections.club]
+id = 1
+[collections.ride]
+id = 2
+fields = { group = { tag = 1, type = "ref<club>" }, other = { tag = 2, type = "ref<club>" } }
+=== report
+schema 1 -> 2: 2 breaking, 0 needing care, 0 compatible
+
+breaking [collection_renamed] collection club: renamed from `group` (id 1)
+  Devices keep its records in a table named after it, so a renamed collection opens empty there, and backends that name it in JSON ops, reads and events are refused or miss it. Keep the name.
+
+breaking [field_type_changed] ride.other: type ref<ride> -> ref<club>
+  Apps already installed write the old type, and stored values have it. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

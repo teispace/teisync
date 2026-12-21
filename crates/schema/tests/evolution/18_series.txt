@@ -1,0 +1,42 @@
+# An append collection's owner, and what deleting the owner does.
+=== old
+version = 1
+[collections.ride]
+id = 1
+[collections.trip]
+id = 2
+[collections.track]
+id = 3
+kind = "append"
+parent = "ride"
+[collections.audio]
+id = 4
+kind = "append"
+parent = "ride"
+=== new
+version = 2
+[collections.ride]
+id = 1
+[collections.trip]
+id = 2
+[collections.track]
+id = 3
+kind = "append"
+parent = "trip"
+[collections.audio]
+id = 4
+kind = "append"
+parent = "ride"
+on_delete = "keep"
+=== report
+schema 1 -> 2: 1 breaking, 1 needing care, 0 compatible
+
+breaking [series_parent_changed] collection track: parent ride -> trip
+  Whether an append collection holds plain items or series chunks, and whose, is how devices write it. Declare a new collection.
+
+needs care [series_on_delete_changed] collection audio: on_delete cascade -> keep
+  Deleting a parent record deletes its series in the same change, as the writing device's schema says: apps on the old schema keep doing what it said until they update.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

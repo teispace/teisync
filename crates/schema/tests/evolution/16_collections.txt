@@ -1,0 +1,72 @@
+# Collections: removed, renumbered, renamed, a new kind, privacy, delete policy, and the safe ones.
+=== old
+version = 1
+[collections.note]
+id = 1
+[collections.draft]
+id = 2
+[collections.prefs]
+id = 3
+kind = "kv"
+[collections.post]
+id = 4
+[collections.secret]
+id = 5
+[collections.task]
+id = 6
+load = "instant"
+write = "members"
+retention_days = 30
+[collections.gone]
+id = 7
+=== new
+version = 2
+[collections.note]
+id = 11
+[collections.draft_note]
+id = 2
+[collections.prefs]
+id = 3
+kind = "table"
+[collections.post]
+id = 4
+edit_restores = true
+[collections.secret]
+id = 5
+privacy = "private"
+[collections.task]
+id = 6
+load = "on_demand"
+write = "admins"
+retention_days = 7
+=== report
+schema 1 -> 2: 6 breaking, 1 needing care, 2 compatible
+
+breaking [collection_renumbered] collection note: id 1 -> 11
+  The wire names a collection by its id: apps already installed write the old one, which the new schema doesn't know. Ids never change.
+
+breaking [collection_renamed] collection draft_note: renamed from `draft` (id 2)
+  Devices keep its records in a table named after it, so a renamed collection opens empty there, and backends that name it in JSON ops, reads and events are refused or miss it. Keep the name.
+
+breaking [collection_kind_changed] collection prefs: kind kv -> table
+  Records, key-value entries and append items are different ops: apps already installed would write what the new schema refuses. Declare a new collection.
+
+breaking [collection_delete_policy_changed] collection post: edit_restores false -> true
+  Whether an edit brings back a deleted record is part of the merge: devices on either schema would end with different records. Declare a new collection.
+
+breaking [collection_privacy_changed] collection secret: privacy inherit -> private
+  Whether a collection is sealed end to end inside a readable space decides how every device writes it; devices on either schema would read the other's writes wrong. Declare a new collection.
+
+breaking [collection_removed] collection gone: removed (id 7)
+  Apps already installed still write it and the server would refuse their changes, and its id must stay taken. Keep it in the schema and stop using it in the app.
+
+needs care [collection_write_changed] collection task: write rule `members` -> `admins`
+  Pending writes from accounts the new rule leaves out are refused (`forbidden`) and go to the app's "Couldn't sync" list.
+
+compatible [collection_load_changed] collection task: load instant -> on_demand
+
+compatible [collection_retention_changed] collection task: retention_days 30 -> 7
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

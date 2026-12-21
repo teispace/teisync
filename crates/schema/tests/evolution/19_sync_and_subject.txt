@@ -1,0 +1,53 @@
+# Whether a collection syncs, and whose data its records are.
+=== old
+version = 1
+[collections.settings]
+id = 1
+sync = false
+[collections.drafts]
+id = 2
+[collections.profile]
+id = 3
+[collections.profile.fields]
+person = { tag = 1, type = "uuid", merge = "immutable" }
+[collections.order]
+id = 4
+subject = "buyer"
+[collections.order.fields]
+buyer = { tag = 1, type = "uuid", merge = "immutable" }
+seller = { tag = 2, type = "uuid", merge = "immutable" }
+=== new
+version = 2
+[collections.settings]
+id = 1
+[collections.drafts]
+id = 2
+sync = false
+[collections.profile]
+id = 3
+subject = "person"
+[collections.profile.fields]
+person = { tag = 1, type = "uuid", merge = "immutable" }
+[collections.order]
+id = 4
+subject = "seller"
+[collections.order.fields]
+buyer = { tag = 1, type = "uuid", merge = "immutable" }
+seller = { tag = 2, type = "uuid", merge = "immutable" }
+=== report
+schema 1 -> 2: 2 breaking, 1 needing care, 1 compatible
+
+breaking [collection_sync_off] collection drafts: sync true -> false
+  Apps already installed keep uploading it, devices on the new schema stop and never see those writes, and what the server holds stays. Declare a new, device-only collection.
+
+breaking [subject_changed] collection order: subject buyer -> seller
+  Values sealed with `subject_key` are sealed under the key of the person the subject names, and the server refuses another subject for a record that has one. A record's subject never changes.
+
+needs care [collection_sync_on] collection settings: sync false -> true
+  Only writes made from now on sync: records written before stay on their device until written again, and apps on the old schema keep it on the device.
+
+compatible [subject_added] collection profile: subject none -> person
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

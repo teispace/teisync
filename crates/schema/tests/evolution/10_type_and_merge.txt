@@ -1,0 +1,37 @@
+# What a field is can't change in place.
+=== old
+version = 1
+[collections.ride]
+id = 1
+[collections.ride.fields]
+distance = { tag = 1, type = "i64" }
+likes = { tag = 2, type = "i64", merge = "counter" }
+tags = { tag = 3, type = "set<text>" }
+best = { tag = 4, type = "f64", merge = "max" }
+=== new
+version = 2
+[collections.ride]
+id = 1
+[collections.ride.fields]
+distance = { tag = 1, type = "f64" }
+likes = { tag = 2, type = "i64", merge = "lww" }
+tags = { tag = 3, type = "list<text>" }
+best = { tag = 4, type = "f64", merge = "max" }
+=== report
+schema 1 -> 2: 4 breaking, 0 needing care, 0 compatible
+
+breaking [field_type_changed] ride.distance: type i64 -> f64
+  Apps already installed write the old type, and stored values have it. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+breaking [field_merge_changed] ride.likes: merge counter -> lww
+  Devices on either schema would merge concurrent writes differently and diverge. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+breaking [field_type_changed] ride.tags: type set<text> -> list<text>
+  Apps already installed write the old type, and stored values have it. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+breaking [field_merge_changed] ride.tags: merge set -> lww
+  Devices on either schema would merge concurrent writes differently and diverge. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
