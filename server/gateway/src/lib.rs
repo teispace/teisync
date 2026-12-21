@@ -43,6 +43,7 @@ mod sessions;
 mod share_live;
 mod shares;
 mod signal;
+mod support;
 mod tls;
 
 use std::net::IpAddr;
@@ -71,6 +72,7 @@ pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
 pub use share_live::{MAX_COPIES, MAX_COPY_BYTES, MAX_FOLLOWERS, MAX_FOLLOWERS_PER_LINK};
 pub use shares::{shares_json, shares_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
+pub use support::{support_router, support_shown};
 pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
 
 use teisync_auth::Authenticator;

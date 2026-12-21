@@ -1083,6 +1083,41 @@ public enum Method
    * <code>METHOD_DROP_LIVE_SHARE = 302;</code>
    */
   METHOD_DROP_LIVE_SHARE(302),
+  /**
+   * <pre>
+   * SupportRequestsRequest -&gt; SupportRequestsReply. Support operators' requests to act for this account (#191),
+   * newest first, pending and past. Needs the network and the person's own sign-in.
+   * </pre>
+   *
+   * <code>METHOD_SUPPORT_REQUESTS = 320;</code>
+   */
+  METHOD_SUPPORT_REQUESTS(320),
+  /**
+   * <pre>
+   * ApproveSupportRequest -&gt; ApproveSupportReply. Approves a pending support request: its operator may act for this
+   * account, read-only unless it said otherwise, until it ends. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_APPROVE_SUPPORT = 321;</code>
+   */
+  METHOD_APPROVE_SUPPORT(321),
+  /**
+   * <pre>
+   * DenySupportRequest -&gt; DenySupportReply. Turns a pending support request down. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DENY_SUPPORT = 322;</code>
+   */
+  METHOD_DENY_SUPPORT(322),
+  /**
+   * <pre>
+   * RevokeSupportRequest -&gt; RevokeSupportReply. Ends a pending or active support request: its access is refused at
+   * once. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SUPPORT = 323;</code>
+   */
+  METHOD_REVOKE_SUPPORT(323),
   UNRECOGNIZED(-1),
   ;
 
@@ -2153,6 +2188,41 @@ public enum Method
    * <code>METHOD_DROP_LIVE_SHARE = 302;</code>
    */
   public static final int METHOD_DROP_LIVE_SHARE_VALUE = 302;
+  /**
+   * <pre>
+   * SupportRequestsRequest -&gt; SupportRequestsReply. Support operators' requests to act for this account (#191),
+   * newest first, pending and past. Needs the network and the person's own sign-in.
+   * </pre>
+   *
+   * <code>METHOD_SUPPORT_REQUESTS = 320;</code>
+   */
+  public static final int METHOD_SUPPORT_REQUESTS_VALUE = 320;
+  /**
+   * <pre>
+   * ApproveSupportRequest -&gt; ApproveSupportReply. Approves a pending support request: its operator may act for this
+   * account, read-only unless it said otherwise, until it ends. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_APPROVE_SUPPORT = 321;</code>
+   */
+  public static final int METHOD_APPROVE_SUPPORT_VALUE = 321;
+  /**
+   * <pre>
+   * DenySupportRequest -&gt; DenySupportReply. Turns a pending support request down. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DENY_SUPPORT = 322;</code>
+   */
+  public static final int METHOD_DENY_SUPPORT_VALUE = 322;
+  /**
+   * <pre>
+   * RevokeSupportRequest -&gt; RevokeSupportReply. Ends a pending or active support request: its access is refused at
+   * once. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SUPPORT = 323;</code>
+   */
+  public static final int METHOD_REVOKE_SUPPORT_VALUE = 323;
 
 
   @java.lang.Override
@@ -2305,6 +2375,10 @@ public enum Method
       case 300: return METHOD_ADD_LIVE_SHARE;
       case 301: return METHOD_LIVE_SHARES;
       case 302: return METHOD_DROP_LIVE_SHARE;
+      case 320: return METHOD_SUPPORT_REQUESTS;
+      case 321: return METHOD_APPROVE_SUPPORT;
+      case 322: return METHOD_DENY_SUPPORT;
+      case 323: return METHOD_REVOKE_SUPPORT;
       default: return null;
     }
   }

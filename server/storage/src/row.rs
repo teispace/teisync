@@ -17,7 +17,8 @@ use teisync_foundation::{
 use crate::{
     ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
     NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink,
-    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
+    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent, SupportRequest,
+    SupportState,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -237,6 +238,33 @@ pub fn api_key<B>(r: &impl Columns<B>) -> Result<ApiKeyRow, StoreError> {
         created_ms: r.int(7)?,
         expires_ms: r.opt_int(8)?,
         ended_ms: r.opt_int(9)?,
+    })
+}
+
+/// The columns [`support_request`] reads, in its order.
+pub const SUPPORT_COLUMNS: &str = "id, tenant_id, account_id, device_id, operator, reason, read_only, ttl_ms, \
+     created_ms, expires_ms, state, decided_ms, ends_ms, request_hash, token_hash, used_ms";
+
+/// A support request from a row of [`SUPPORT_COLUMNS`].
+pub fn support_request<B>(r: &impl Columns<B>) -> Result<SupportRequest, StoreError> {
+    let hash = |b: &[u8]| <[u8; 32]>::try_from(b).ok();
+    Ok(SupportRequest {
+        id: r.id(0, |b| <[u8; 16]>::try_from(b).ok(), "support request id")?,
+        tenant: r.id(1, TenantId::from_slice, "tenant id")?,
+        account: r.id(2, AccountId::from_slice, "account id")?,
+        device: r.id(3, DeviceId::from_slice, "device id")?,
+        operator: r.text(4)?,
+        reason: r.text(5)?,
+        read_only: r.bool(6)?,
+        ttl_ms: r.int(7)?,
+        created_ms: r.int(8)?,
+        expires_ms: r.int(9)?,
+        state: SupportState::from_code(r.code(10, "support state")?).ok_or_else(|| corrupt("support state"))?,
+        decided_ms: r.opt_int(11)?,
+        ends_ms: r.opt_int(12)?,
+        request_hash: r.id(13, hash, "support request hash")?,
+        token_hash: r.opt_bytes(14)?.map(|b| hash(&b).ok_or_else(|| corrupt("support token hash"))).transpose()?,
+        used_ms: r.opt_int(15)?,
     })
 }
 

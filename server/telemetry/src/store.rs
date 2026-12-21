@@ -16,7 +16,7 @@ use teisync_storage::{
     RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
     ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite,
     StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
-    SyncStore,
+    SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -397,6 +397,33 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn api_key_end(&self, t: TenantId, id: [u8; 16], at_ms: i64) -> Result<Option<ApiKeyRow>, StoreError> {
         timed("api_key_end", self.0.api_key_end(t, id, at_ms)).await
+    }
+
+    async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
+        timed("support_create", self.0.support_create(r)).await
+    }
+
+    async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
+        timed("support_request", self.0.support_request(id)).await
+    }
+
+    async fn support_requests(
+        &self,
+        t: TenantId,
+        a: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<SupportRequest>, StoreError> {
+        timed("support_requests", self.0.support_requests(t, a, limit)).await
+    }
+
+    async fn support_update(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> Result<Option<SupportRequest>, StoreError> {
+        timed("support_update", self.0.support_update(t, id, change, now_ms)).await
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {

@@ -1602,6 +1602,16 @@ Change capture from an app's existing database (Postgres logical replication, My
   rotating sends the device a `Reauthenticate` signal: its connections close and sign in again under the key as it
   is now; a key's connections re-sign in hourly regardless. The session exchange takes issuer tokens only, so no
   session outlives a key.
+- **Support access** (#191, RFC 8693): the app's backend (admin token) asks to act for a user
+  (`/v1/admin/support/requests`: operator, reason, read-only by default, 1 h by default and at most 24 h); the user
+  decides on a device with their own sign-in (`GET /v1/support/requests`, `POST …/{id}/approve|deny|revoke`; SDK
+  `support_requests`, `approve_support`, `deny_support`, `revoke_support`, C ABI 320 to 323). After approval the
+  backend exchanges the request token (`tsr_…`) at `POST /v1/auth/token` (grant `token-exchange`, subject token type
+  `urn:teisync:params:oauth:token-type:support-request`) for an opaque access token (`tss_…`) acting as the user's
+  account and a fresh device of it, until the window ends; `Principal::credential` says `Support { operator }`.
+  Storage keeps one row per request (`support_requests`; migration 0036 on Postgres and SQLite, 0032 on MySQL), its
+  tokens only as SHA-256, and its last use (at most once a minute); every change is one transaction through
+  `SupportRequest::apply`. Revoking refuses the token at once and closes its connections (`Reauthenticate`).
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
@@ -2543,3 +2553,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-19 | §8.3, §8.4: rate limits on `governor` (GCRA over the server clock) with address and device scopes, connects (`[limits.connect]`: the upgrade per address, `Hello` per device, account and tenant) and the admin API (`[limits.admin]`, per address); narrowest scope first; `[[limits.tenant]]` rates; `trusted_proxies` for `X-Forwarded-For`; cluster-wide buckets in one Valkey Lua script when the bus is Valkey (`cluster`, `cluster_timeout_ms`), falling back to per-node buckets with a 5 s pause, a warning and `teisync_rate_limit_fallback_total`; `teisync_rate_limited_total{scope, route}`; client.v1 `Error.retry_after_ms` (field 3), `Error::retry_after` in the SDK, `retryAfterMs` in Swift and Kotlin | Abuse protection per address, device and account across a cluster (#192) |
 | 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
 | 2026-12-21 | §8.3: API keys for server devices (`/v1/admin/api-keys`: create, list, rotate with grace, revoke; `tsk_` keys, SHA-256 at rest, bound to a tenant, account and device, optionally read-only), `Principal::read_only` enforced on sync frames and HTTP routes (read routes opt in), a `Reauthenticate` account signal, `teisync_api_key_auth_total{result}`; `api_keys` table on all three backends | Servers sign in without a person's token (#191) |
+| 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/auth/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`; `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |

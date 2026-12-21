@@ -23,7 +23,8 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest, session_owner,
+    sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
@@ -35,8 +36,8 @@ use teisync_storage::{
     SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
     ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
     SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -72,6 +73,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0029_account_limits.sql"),
     include_str!("migrations/0030_share_live.sql"),
     include_str!("migrations/0031_api_keys.sql"),
+    include_str!("migrations/0032_support_requests.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1715,6 +1717,106 @@ impl SyncStore for MyStore {
             .my()?;
         tx.commit().await.my()?;
         row.as_ref().map(row::api_key).transpose()
+    }
+
+    async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
+        let params: Vec<Value> = vec![
+            b(&r.id),
+            b(r.tenant.as_bytes()),
+            b(r.account.as_bytes()),
+            b(r.device.as_bytes()),
+            r.operator.into(),
+            r.reason.into(),
+            r.read_only.into(),
+            int(r.ttl_ms),
+            int(r.created_ms),
+            int(r.expires_ms),
+            int(r.state.code()),
+            opt(r.decided_ms),
+            opt(r.ends_ms),
+            b(&r.request_hash),
+            r.token_hash.as_ref().map_or(Value::NULL, |h| b(h)),
+            opt(r.used_ms),
+        ];
+        c.exec_drop(
+            format!(
+                "INSERT INTO support_requests ({SUPPORT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            params,
+        )
+        .await
+        .my()
+    }
+
+    async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> = c
+            .exec_first(format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE id = ?"), (b(&id),))
+            .await
+            .my()?;
+        row.as_ref().map(row::support_request).transpose()
+    }
+
+    async fn support_requests(
+        &self,
+        t: TenantId,
+        a: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<SupportRequest>, StoreError> {
+        let mut c = self.conn().await?;
+        let account = a.map_or(Value::NULL, |a| b(a.as_bytes()));
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = ? AND (? IS NULL OR account_id = ?)
+                     ORDER BY created_ms DESC, id LIMIT ?"
+                ),
+                (b(t.as_bytes()), account.clone(), account, int(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::support_request).collect()
+    }
+
+    async fn support_update(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> Result<Option<SupportRequest>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let row: Option<Row> = tx
+            .exec_first(
+                format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = ? AND id = ? FOR UPDATE"),
+                (b(t.as_bytes()), b(&id)),
+            )
+            .await
+            .my()?;
+        let Some(next) = row.as_ref().map(row::support_request).transpose()?.and_then(|r| r.apply(&change, now_ms))
+        else {
+            return Ok(None);
+        };
+        let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
+        tx.exec_drop(
+            "UPDATE support_requests SET state = ?, decided_ms = ?, ends_ms = ?, token_hash = ?, used_ms = ?
+             WHERE tenant_id = ? AND id = ?",
+            (
+                int(next.state.code()),
+                opt(next.decided_ms),
+                opt(next.ends_ms),
+                next.token_hash.as_ref().map_or(Value::NULL, |h| b(h)),
+                opt(next.used_ms),
+                b(t.as_bytes()),
+                b(&id),
+            ),
+        )
+        .await
+        .my()?;
+        tx.commit().await.my()?;
+        Ok(Some(next))
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {

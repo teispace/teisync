@@ -62,6 +62,11 @@ public typealias NotifyClass = Teisync_Client_V1_NotifyClass
 /// One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
 /// `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
 public typealias ScheduledNotify = Teisync_Client_V1_ScheduledNotify
+/// A support operator's request to act for this account (#191): `id`, `operator`, `reason`, `readOnly`, `status`,
+/// `createdMs`, `expiresMs`, `decidedMs`, `endsMs` and `usedMs` (0 when not yet), `device` (16 bytes).
+public typealias SupportRequest = Teisync_Client_V1_SupportRequest
+/// Where a support request stands: `.pending`, `.lapsed`, `.active`, `.ended`, `.denied` or `.revoked`.
+public typealias SupportStatus = Teisync_Client_V1_SupportStatus
 /// The push service a target is reached through: `.apns`, `.apnsSandbox`, `.fcm` or `.webpush`.
 public typealias PushPlatform = Teisync_Client_V1_PushPlatform
 /// What a push target shows: `.device` (the app's notifications) or `.liveActivity` (APNs only).
@@ -1739,6 +1744,38 @@ public final class TeisyncClient: @unchecked Sendable {
     public func scheduled() async throws -> [ScheduledNotify] {
         let reply: Teisync_Client_V1_ScheduledReply = try await call(.scheduled, Teisync_Client_V1_ScheduledRequest())
         return reply.scheduled
+    }
+
+    // MARK: Support access
+
+    /// Support operators' requests to act for this account (#191), newest first: pending ones to decide, and past
+    /// ones with when their access was last used. Needs `apiURL` and the person's own sign-in.
+    public func supportRequests() async throws -> [SupportRequest] {
+        let reply: Teisync_Client_V1_SupportRequestsReply =
+            try await call(.supportRequests, Teisync_Client_V1_SupportRequestsRequest())
+        return reply.requests
+    }
+
+    /// Approves a pending support request: its operator may act for this account, read-only unless it said
+    /// otherwise, until `endsMs`. Show the user who asks, why and for how long first. Needs `apiURL`.
+    public func approveSupport(id: String) async throws {
+        var req = Teisync_Client_V1_ApproveSupportRequest()
+        req.id = id
+        let _: Teisync_Client_V1_ApproveSupportReply = try await call(.approveSupport, req)
+    }
+
+    /// Turns a pending support request down. Needs `apiURL`.
+    public func denySupport(id: String) async throws {
+        var req = Teisync_Client_V1_DenySupportRequest()
+        req.id = id
+        let _: Teisync_Client_V1_DenySupportReply = try await call(.denySupport, req)
+    }
+
+    /// Ends a pending or active support request: its access is refused at once. Needs `apiURL`.
+    public func revokeSupport(id: String) async throws {
+        var req = Teisync_Client_V1_RevokeSupportRequest()
+        req.id = id
+        let _: Teisync_Client_V1_RevokeSupportReply = try await call(.revokeSupport, req)
     }
 
     // MARK: Push notifications

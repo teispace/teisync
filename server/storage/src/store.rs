@@ -20,6 +20,7 @@ use crate::types::{
     RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
     ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
     StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
+    SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -356,7 +357,7 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
-    /// card, recovery envelopes, sessions, API keys, device links, file quota and the windows published under `window_key`.
+    /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
     /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
     /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
     /// any row here), and only then writes `events` (about no space, seq 0).
@@ -741,6 +742,31 @@ pub trait SyncStore: Send + Sync + 'static {
         id: [u8; 16],
         at_ms: i64,
     ) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
+
+    /// Stores a new support request (#191).
+    fn support_create(&self, request: SupportRequest) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The support request with `id`, in whatever tenant (ids are unique).
+    fn support_request(&self, id: [u8; 16]) -> impl Future<Output = Result<Option<SupportRequest>, StoreError>> + Send;
+
+    /// The support requests of a tenant, or for one account, newest first, at most `limit`.
+    fn support_requests(
+        &self,
+        tenant: TenantId,
+        account: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SupportRequest>, StoreError>> + Send;
+
+    /// Applies `change` to the tenant's request `id` at `now_ms` in one transaction ([`SupportRequest::apply`]).
+    /// The request afterwards; `None`, with nothing written, when the tenant has no such request or the change
+    /// doesn't apply.
+    fn support_update(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<SupportRequest>, StoreError>> + Send;
 
     /// Stores a new session's refresh token (a sign-in), and drops the tenant's expired ones.
     fn session_create(
