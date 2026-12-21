@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use axum::serve::Listener;
+use axum::serve::{Listener, ListenerExt, TapIo};
 use teisync_auth::TenantAuthenticator;
 use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
@@ -415,7 +415,7 @@ async fn serve<S: SyncStore, B: Bus>(
         app = app.merge(objects);
     }
     let app = app.layer(axum::middleware::from_fn(observe));
-    let listener = IdleListener::new(tokio::net::TcpListener::bind(config.listen).await?, timeouts.connection_idle);
+    let listener = IdleListener::new(bind(config.listen).await?, timeouts.connection_idle);
     if let Some(tls) = &config.tls {
         let listener = TlsListener::new(listener, teisync_gateway::tls_server_config(&tls.files())?);
         info!(addr = %listener.local_addr()?, "teisync-server listening (TLS 1.3, X25519MLKEM768 preferred)");
@@ -423,6 +423,21 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     info!(addr = %listener.local_addr()?, "teisync-server listening");
     serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// A listener on `addr` whose connections have Nagle's algorithm off (`TCP_NODELAY`), so each WebSocket frame and
+/// response leaves when it is written. With it on, a small write that follows one not yet acknowledged waits for
+/// that ACK, which the peer delays (40 ms on Linux): a change took ~42 ms to reach another device through a local
+/// server.
+async fn bind(
+    addr: std::net::SocketAddr,
+) -> std::io::Result<TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)>> {
+    fn no_delay(tcp: &mut tokio::net::TcpStream) {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::debug!("TCP_NODELAY on an accepted connection: {e}");
+        }
+    }
+    Ok(tokio::net::TcpListener::bind(addr).await?.tap_io(no_delay as fn(&mut tokio::net::TcpStream)))
 }
 
 /// Rate limits across the cluster through `shared` (Valkey), when given, and the gate that judges each API request
@@ -445,7 +460,7 @@ fn rate_limits<S: SyncStore>(
 
 /// `/metrics` and the probes on their own address, away from the public API.
 async fn serve_metrics(addr: std::net::SocketAddr, router: axum::Router) -> Result<(), BoxError> {
-    let ops = tokio::net::TcpListener::bind(addr).await?;
+    let ops = bind(addr).await?;
     info!(addr = %ops.local_addr()?, "metrics listening");
     tokio::spawn(async move {
         if let Err(e) = axum::serve(ops, router).await {
