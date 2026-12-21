@@ -7,8 +7,8 @@
 #   ABIS="arm64-v8a" scripts/build-android.sh         # one ABI
 #   PROFILE=release scripts/build-android.sh          # faster build, larger library
 #
-# The engine links SQLite3 Multiple Ciphers (teisync-jni's `cipher` feature), so a `storeKey` encrypts the store at
-# rest (design §7.5).
+# The engine links SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), so a `storeKey` encrypts the
+# store at rest (design §7.5).
 #
 # `cargo rustc --crate-type cdylib`, not `cargo build`: teisync-jni is also an rlib, and cargo skips the profile's
 # LTO for a library that builds an rlib too, so `cargo build` linked the engine without it (#207).
@@ -61,7 +61,7 @@ command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 rm -rf "$out"
 # cargo-ndk builds the ABIs one after another (they are heavy).
 cargo ndk --manifest-path "$repo/Cargo.toml" "${args[@]}" --platform "$api" -o "$out" \
-  rustc -p teisync-jni --features cipher --lib --crate-type cdylib --profile "$profile"
+  rustc -p teisync-jni --features teisync-sqlite-sys/cipher --lib --crate-type cdylib --profile "$profile"
 # Only libteisync_jni.so ships (the shim links the engine); nothing else belongs in jniLibs.
 find "$out" -name '*.so' ! -name 'libteisync_jni.so' -delete
 echo "built $(cd "$out" && find . -name '*.so' | sort | tr '\n' ' ')($profile, NDK $(basename "$ANDROID_NDK_HOME"))"

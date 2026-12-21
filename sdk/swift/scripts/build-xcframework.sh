@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds build/CTeisync.xcframework from the teisync-capi static library: iOS device (arm64), iOS simulator
 # (arm64) and macOS (arm64). Installs the rustup targets when missing. The engine links SQLite3 Multiple Ciphers
-# (teisync-capi's `cipher` feature), so a `storeKey` encrypts the store at rest (design §7.5).
+# (teisync-sqlite-sys's `cipher` feature), so a `storeKey` encrypts the store at rest (design §7.5).
 #
 #   scripts/build-xcframework.sh                 # all three
 #   PLATFORMS="macos" scripts/build-xcframework.sh  # macOS only (for `swift test`)
@@ -36,8 +36,8 @@ for p in $platforms; do
   esac
   # `cargo rustc` with the one crate type that ships: cargo skips the profile's LTO for a library that also builds
   # an rlib, as teisync-capi does.
-  cargo rustc --manifest-path "$repo/Cargo.toml" -p teisync-capi --features cipher --lib --crate-type staticlib \
-    --profile "$profile" --target "$t"
+  cargo rustc --manifest-path "$repo/Cargo.toml" -p teisync-capi --features teisync-sqlite-sys/cipher \
+    --lib --crate-type staticlib --profile "$profile" --target "$t"
   dir="$profile"; [[ "$profile" == "dev" ]] && dir=debug
   args+=(-library "$target_dir/$t/$dir/libteisync_capi.a" -headers "$out/headers")
 done

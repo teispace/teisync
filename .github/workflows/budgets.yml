@@ -83,7 +83,7 @@ jobs:
       # with one crate type: cargo skips LTO for a library that also builds an rlib.
       - name: C ABI for iOS (arm64, release-small)
         run: |
-          cargo rustc -p teisync-capi --features cipher --lib --crate-type cdylib \
+          cargo rustc -p teisync-capi --features teisync-sqlite-sys/cipher --lib --crate-type cdylib \
             --profile release-small --target aarch64-apple-ios
       - name: iOS size
         run: |
