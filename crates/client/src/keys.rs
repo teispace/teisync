@@ -49,7 +49,7 @@ use teisync_foundation::{DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode};
 use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
-use crate::seal::Keyring;
+use crate::seal::{Keyring, Writers};
 
 /// Why a keyring operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1195,16 +1195,17 @@ impl StoreKeyring {
     }
 
     /// The events that give `member` the role `role` (an admin hands the admin role over, or changes a role).
-    /// Only an admin can; the space must keep an admin. A change that takes writing away (from one of
-    /// `write_roles`, the space kind's, to another role) also moves the space to a new epoch, wrapped to every
-    /// member as after a removal: members' devices take the member's changes only under the epochs in which it
-    /// could still write (design §7.3). It keeps reading.
+    /// Only an admin can; the space must keep an admin. A change that takes a right away (writing, by the space
+    /// kind's `write_roles`, or anything a collection's or field group's table grants: [`Writers::narrows`]) also
+    /// moves the space to a new epoch, wrapped to every member as after a removal: members' devices take the
+    /// member's changes only under the epochs in which it still had the right (design §7.3, §14.1 Rules). It keeps
+    /// reading.
     pub fn set_role_events(
         &self,
         space: SpaceId,
         member: SignPublic,
         role: u16,
-        write_roles: &[u16],
+        writers: &(impl Writers + ?Sized),
     ) -> Result<Vec<Vec<u8>>, KeysError> {
         let mut log = self.admin_log(space)?;
         let Some(before) = log.member(&member) else {
@@ -1214,7 +1215,7 @@ impl StoreKeyring {
         log.apply(entry.clone()).map_err(|_| KeysError::Membership("the space must keep an admin"))?;
         let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
         // Under a parent every new role waits for an epoch: this device may be unable to start one.
-        if log.pending_rotation() || write_roles.contains(&before.role) && !write_roles.contains(&role) {
+        if log.pending_rotation() || writers.narrows(before.role, role) {
             out.extend(self.start_epoch(space, &mut log)?.unwrap_or_default());
         }
         Ok(out)
@@ -1680,7 +1681,7 @@ impl Keyring for StoreKeyring {
     /// account that certified it held a writing role from `epoch` on, by the log here; a device certified before
     /// this store kept accounts counts as before, on its certificate alone. Under a parent, a writing role there since
     /// the parent's epoch the key was under counts as well.
-    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool {
+    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, roles: &dyn Fn(u16) -> bool) -> bool {
         if device == self.device_id {
             return true;
         }
@@ -1690,12 +1691,9 @@ impl Keyring for StoreKeyring {
             let by = std::iter::once(space).chain(parents()).find_map(|at| s.certified_by.get(&(at, device)));
             match by {
                 // A member of the space's own is judged by its role there, whatever it has in the parent.
-                Some(account) if log.member(account).is_some() => {
-                    log.held_since(account, epoch, |r| write_roles.contains(&r))
-                }
+                Some(account) if log.member(account).is_some() => log.held_since(account, epoch, roles),
                 Some(account) => {
-                    log.held_since(account, epoch, |r| write_roles.contains(&r))
-                        || self.may_be_parents(s, log, epoch, account, |r| write_roles.contains(&r))
+                    log.held_since(account, epoch, roles) || self.may_be_parents(s, log, epoch, account, roles)
                 }
                 None => s.devices.contains_key(&(space, device)),
             }
@@ -2495,6 +2493,73 @@ mod tests {
         assert!(open(space, &by_rita, &again, &[ROLE_ADMIN, 2, 3]).is_ok());
     }
 
+    /// The rule cases (design §14.1 Rules) in a private space: the server can't read a sealed change's ops, so each
+    /// member's device checks every op against a role its author held in the change's epoch or later.
+    #[test]
+    fn devices_check_each_sealed_op_against_the_role_its_author_held() {
+        use teisync_schema::conformance::Suite;
+
+        use crate::seal::{SealError, open, seal};
+        let suite = Suite::rules().unwrap();
+        let schema = &suite.schema;
+        let [mut sa, mut s1, mut s2, mut s3, mut s4, mut s5] = std::array::from_fn(|_| store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let ring = |s: &mut Store| StoreKeyring::open(s, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        // One member per role: admin, writer, reader, mechanic, learner.
+        let members = [ring(&mut s1), ring(&mut s2), ring(&mut s3), ring(&mut s4), ring(&mut s5)];
+        let mut stores = [&mut s1, &mut s2, &mut s3, &mut s4, &mut s5];
+        let space = SpaceId::new_v7(1);
+        let mut log = Vec::new();
+        let post = |log: &mut Vec<Vec<u8>>, sa: &mut Store, events: Vec<Vec<u8>>| {
+            log.extend(events);
+            catch_up(&alice, sa, space, log);
+        };
+        post(&mut log, &mut sa, alice.create_events(space, 1).unwrap());
+        for (role, k) in (1..=5).zip(&members) {
+            post(&mut log, &mut sa, alice.add_events(space, &k.card().unwrap(), role).unwrap());
+        }
+        for (k, s) in members.iter().zip(stores.iter_mut()) {
+            catch_up(k, s, space, &log);
+            post(&mut log, &mut sa, vec![k.device_event(2).unwrap()]);
+        }
+        for (k, s) in members.iter().zip(stores.iter_mut()) {
+            catch_up(k, s, space, &log);
+        }
+        let sealed = |i: usize, s: &Store, n: u64, ops: Vec<teisync_merge::Op>| {
+            seal(teisync_merge::ChangeSet { ops, ..change_by(s, space, n) }, &members[i], schema).unwrap()
+        };
+        for (n, case) in (1..).zip(&suite.cases) {
+            let i = usize::from(case.role) - 1;
+            let ops = case.ops.iter().map(|o| o.op(schema).unwrap()).collect();
+            let env = sealed(i, stores[i], n, ops);
+            let got = open(space, &env, &alice, &schema.kind_rules(Some(&case.kind)));
+            assert_eq!(got.as_ref().err(), (!case.allowed).then_some(&SealError::NotWriter), "{}", case.name);
+        }
+
+        // The mechanic becomes a learner, which can't append service entries: a new epoch starts with it.
+        let workshop = schema.kind_rules(Some("workshop"));
+        let entry = || {
+            let op = teisync_schema::conformance::CaseOp::Create {
+                coll: "service".into(),
+                rec: "s9".into(),
+                fields: vec!["work".into()],
+            };
+            vec![op.op(schema).unwrap()]
+        };
+        let before = sealed(3, stores[3], 100, entry());
+        let mechanic = members[3].account().identity_public();
+        let demote = alice.set_role_events(space, mechanic, 5, &workshop).unwrap();
+        assert!(demote.len() > 2, "the role change, a rotation and its wraps");
+        post(&mut log, &mut sa, demote);
+        catch_up(&members[3], stores[3], space, &log);
+        assert_eq!(members[3].current(space).unwrap().epoch, 1);
+        let after = sealed(3, stores[3], 101, entry());
+        assert!(open(space, &before, &alice, &workshop).is_ok(), "appended while a mechanic: stays valid");
+        assert_eq!(open(space, &after, &alice, &workshop), Err(SealError::NotWriter));
+        // Back to mechanic takes nothing away: no rotation.
+        assert_eq!(alice.set_role_events(space, mechanic, 4, &workshop).unwrap().len(), 1);
+    }
+
     #[test]
     fn an_admin_steps_down_to_reader_and_starts_the_epoch_it_can_no_longer_write_in() {
         let [mut sa, mut sc] = std::array::from_fn(|_| store());
@@ -2741,7 +2806,10 @@ mod tests {
         // Alice checks what he seals in a bike by the family's log and certificates.
         let device = bob.ring.device_id();
         assert!(alice.ring.device_public(bikes[0], device).is_some());
-        assert!(alice.ring.may_write(bikes[0], device, 0, &[1, 2]) && !alice.ring.may_write(bikes[0], device, 0, &[1]));
+        assert!(
+            alice.ring.may_write(bikes[0], device, 0, &|r| [1, 2].contains(&r))
+                && !alice.ring.may_write(bikes[0], device, 0, &|r| [1].contains(&r))
+        );
 
         // She sells a bike: it leaves the family with a key Bob never gets.
         let sold = bikes[0];
@@ -2752,8 +2820,11 @@ mod tests {
         assert!(alice.key(sold).is_some() && alice.key(sold) != old);
         assert!(bob.key(sold).is_none() && bob.ring.pending_rotations().is_empty());
         assert!(bob.ring.epoch(sold, 0).is_some() && bob.ring.epoch(sold, 1).is_none(), "he keeps only what he had");
-        assert!(!alice.ring.may_write(sold, device, 1, &[1, 2]), "and writes nothing under the new key");
-        assert!(alice.ring.may_write(sold, device, 0, &[1, 2]), "what he wrote before stays valid");
+        assert!(
+            !alice.ring.may_write(sold, device, 1, &|r| [1, 2].contains(&r)),
+            "and writes nothing under the new key"
+        );
+        assert!(alice.ring.may_write(sold, device, 0, &|r| [1, 2].contains(&r)), "what he wrote before stays valid");
         assert_eq!(alice.ring.members(sold).len(), 1);
         assert_eq!(bob.key(bikes[1]), alice.key(bikes[1]), "the others stay in the family");
 
@@ -2762,8 +2833,11 @@ mod tests {
         logs.post(sold, alice.ring.add_events(sold, &buyer.ring.card().unwrap(), 2).unwrap());
         buyer.sync(&logs, &[sold]);
         assert!(buyer.ring.epoch(sold, 0).is_some() && buyer.key(sold) == alice.key(sold));
-        assert!(buyer.ring.device_public(sold, device).is_some() && buyer.ring.may_write(sold, device, 0, &[1, 2]));
-        assert!(!buyer.ring.may_write(sold, device, 1, &[1, 2]));
+        assert!(
+            buyer.ring.device_public(sold, device).is_some()
+                && buyer.ring.may_write(sold, device, 0, &|r| [1, 2].contains(&r))
+        );
+        assert!(!buyer.ring.may_write(sold, device, 1, &|r| [1, 2].contains(&r)));
     }
 
     /// Someone leaves the family: nobody seals in its bikes until they follow it to a new epoch, which any member of
@@ -2793,7 +2867,7 @@ mod tests {
         shop.work(&mut logs, &[bike]);
         assert!(shop.key(bike).is_some() && shop.key(bike) == carol.key(bike));
         // The shop isn't in the family: it knows its devices from the bike's log, where they announced themselves.
-        assert!(shop.ring.may_write(bike, bob.ring.device_id(), 0, &[2]));
+        assert!(shop.ring.may_write(bike, bob.ring.device_id(), 0, &|r| [2].contains(&r)));
         assert_eq!(shop.ring.members(bike).len(), 2);
         assert!(bob.ring.leave_events(bike).is_err(), "he is in it through the family");
 
@@ -2904,7 +2978,10 @@ mod tests {
         dave.sync(&logs, &[bike]);
         assert!(dave.key(bike).is_some() && dave.key(bike) == alice.key(bike), "handed to him as one from outside");
         let epoch = dave.ring.current(bike).unwrap().epoch;
-        assert!(dave.ring.may_write(bike, bob.ring.device_id(), epoch, &[2]), "he takes the family's writes on trust");
+        assert!(
+            dave.ring.may_write(bike, bob.ring.device_id(), epoch, &|r| [2].contains(&r)),
+            "he takes the family's writes on trust"
+        );
         assert_eq!(dave.ring.members(bike).len(), 2, "the family's members aren't his to list any more");
     }
 }

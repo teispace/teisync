@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
 
+use crate::permits::Permits;
 use crate::protect::{FieldClass, ServerEncrypt};
 use crate::rules::{DEFAULT_WRITE_ROLES, MembershipSource, SpaceKind, Stream, SyncMode};
 use crate::visibility::{Visibility, Visible};
@@ -230,6 +231,8 @@ pub struct Collection {
     pub privacy: Privacy,
     /// Who may read its records, in readable and server spaces (design §6.3.2).
     pub visibility: Visibility,
+    /// Who may create, update and delete its records, by role (design §14.1 Rules).
+    pub permits: Permits,
     /// The write rule's name (resolved by the rules engine).
     pub write: String,
     /// Days a deleted record of a table collection stays in Trash before the server expires it for good, in

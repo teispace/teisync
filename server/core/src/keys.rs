@@ -775,6 +775,15 @@ impl<S: SyncStore> Server<S> {
                     if matches!(e.action(), Action::Delete) {
                         return Err(invalid("a space is deleted through POST /v1/spaces/{space}/delete"));
                     }
+                    // A kind with a role table takes only its roles and 1-3 (design §14.1 Rules).
+                    if let Action::Add { role, .. } | Action::Invite { role, .. } | Action::SetRole { role, .. } =
+                        e.action()
+                        && let Some(schema) = self.schema()
+                        && schema.spaces.get(&info.kind).is_some_and(|k| !k.roles.is_empty())
+                        && !schema.has_role(&info.kind, *role)
+                    {
+                        return Err(invalid(format!("role {role} is no role of space kind `{}`", info.kind)));
+                    }
                     if e.index() < log.len() as u64 {
                         return Err(refused(
                             ErrorKind::Conflict,

@@ -17,7 +17,7 @@ use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, Recor
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
-use teisync_schema::Schema;
+use teisync_schema::{KindRules, Schema};
 use teisync_store::{Store, StoreError};
 
 /// A change set as it travels.
@@ -161,10 +161,10 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn device_keys(&self) -> Option<Arc<DeviceKeys>>;
     /// A member device's signing key in `space` (from its certificate).
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic>;
-    /// Whether the account that certified `device` could write `space` under `epoch`: it held one of
-    /// `write_roles` at some point of the space's membership log from that epoch's start on (design §7.3).
+    /// Whether the account that certified `device` could write `space` under `epoch`: it held a role `roles` takes
+    /// at some point of the space's membership log from that epoch's start on (design §7.3).
     /// Keyrings that keep no membership log answer true; a wrapper must pass it on.
-    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool;
+    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, roles: &dyn Fn(u16) -> bool) -> bool;
     /// The last key seq applied in `space`, for keyrings fed by the server's key events (design §7.3); `None`
     /// (the default) when this keyring takes no key events, and the engine ignores them.
     fn key_cursor(&self, _space: SpaceId) -> Option<Seq> {
@@ -202,7 +202,7 @@ impl Keyring for NoKeys {
     fn device_public(&self, _: SpaceId, _: DeviceId) -> Option<SignPublic> {
         None
     }
-    fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &[u16]) -> bool {
+    fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &dyn Fn(u16) -> bool) -> bool {
         true
     }
 }
@@ -277,7 +277,7 @@ impl Keyring for MemoryKeyring {
         self.read(|k| k.devices.get(&(space, device)).copied())
     }
     /// Keeps no membership log: every device it knows writes.
-    fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &[u16]) -> bool {
+    fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &dyn Fn(u16) -> bool) -> bool {
         true
     }
 }
@@ -321,11 +321,69 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
 }
 
+/// Who may write what in a space, as devices check a sealed change's author (design §7.3, §14.1 Rules): a list of
+/// roles (`write_roles`), or a space kind's rules, which also say who may make each op.
+pub trait Writers {
+    /// Whether `role` writes the space at all.
+    fn writes(&self, role: u16) -> bool;
+    /// Whether `role` may make `op` (by default: whether it writes at all).
+    fn permits(&self, role: u16, _op: &Op) -> bool {
+        self.writes(role)
+    }
+    /// Whether ops need checking one by one ([`Writers::permits`]).
+    fn per_op(&self) -> bool {
+        false
+    }
+    /// Whether a member moving from role `from` to `to` loses a right: then a private space starts a new key epoch
+    /// with the change (design §7.3). By default: whether it stops writing.
+    fn narrows(&self, from: u16, to: u16) -> bool {
+        self.writes(from) && !self.writes(to)
+    }
+}
+
+impl Writers for [u16] {
+    fn writes(&self, role: u16) -> bool {
+        self.contains(&role)
+    }
+}
+
+impl<const N: usize> Writers for [u16; N] {
+    fn writes(&self, role: u16) -> bool {
+        self.contains(&role)
+    }
+}
+
+impl Writers for Vec<u16> {
+    fn writes(&self, role: u16) -> bool {
+        self.contains(&role)
+    }
+}
+
+impl Writers for KindRules<'_> {
+    fn writes(&self, role: u16) -> bool {
+        KindRules::writes(self, role)
+    }
+    fn permits(&self, role: u16, op: &Op) -> bool {
+        KindRules::permits(self, role, op).is_ok()
+    }
+    fn per_op(&self) -> bool {
+        KindRules::per_op(self)
+    }
+    fn narrows(&self, from: u16, to: u16) -> bool {
+        KindRules::narrows(self, from, to)
+    }
+}
+
 /// The change set in an envelope that arrived in `space`. Refuses plain changes in private spaces, sealed ones
-/// elsewhere, bodies that disagree with their signed header, and sealed changes whose writer's account held none
-/// of `write_roles` (the space kind's, [`Store::write_roles`]) in the change's epoch or later
-/// ([`Keyring::may_write`]).
-pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring, write_roles: &[u16]) -> Result<ChangeSet, SealError> {
+/// elsewhere, bodies that disagree with their signed header, and sealed changes whose writer's account held no
+/// role that `writers` lets write (the space kind's `write_roles`) in the change's epoch or later
+/// ([`Keyring::may_write`]), or none that may make one of its ops (a collection's or field group's table).
+pub fn open(
+    space: SpaceId,
+    env: &Envelope,
+    keys: &dyn Keyring,
+    writers: &(impl Writers + ?Sized),
+) -> Result<ChangeSet, SealError> {
     let s = match env {
         Envelope::Plain(_) if keys.is_private(space) => {
             return Err(SealError::Mismatch("a plain change in a private space"));
@@ -344,7 +402,7 @@ pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring, write_roles: &[u
     let author = keys.device_public(space, h.device).ok_or(SealError::NoKey("writer's public key"))?;
     let body = s.open(&key, &author)?;
     // The header is the device's signed word now: its account must have been able to write in that epoch or later.
-    if !keys.may_write(space, h.device, h.epoch, write_roles) {
+    if !keys.may_write(space, h.device, h.epoch, &|r| writers.writes(r)) {
         return Err(SealError::NotWriter);
     }
     let cs = ChangeSet::try_from(pb::ChangeSetMsg::decode(body.as_slice()).map_err(ProtoError::from)?)?;
@@ -368,6 +426,14 @@ pub fn open(space: SpaceId, env: &Envelope, keys: &dyn Keyring, write_roles: &[u
         let f = Franking::from_bytes(b).ok_or(SealError::Mismatch("a franking slot that doesn't read"))?;
         if !writes_value(&cs, f.record, &f.commitment) {
             return Err(SealError::Mismatch("the sealed body disagrees with its franking"));
+        }
+    }
+    // Each op by a role its author held then: the server can't read the body to check a collection's table.
+    if writers.per_op() {
+        for op in &cs.ops {
+            if !keys.may_write(space, h.device, h.epoch, &|r| writers.permits(r, op)) {
+                return Err(SealError::NotWriter);
+            }
         }
     }
     Ok(cs)

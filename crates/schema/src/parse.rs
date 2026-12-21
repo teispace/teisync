@@ -12,6 +12,7 @@ use crate::model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
     UploadMode,
 };
+use crate::permits::{BUILT_IN_ROLES, FIRST_APP_ROLE, FieldGroup, Permits};
 use crate::protect::{self, FieldClass, ServerEncrypt};
 use crate::rules::{
     DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, MembershipSource, Since, SpaceKind, Stream, SyncMode, Test, Who,
@@ -116,6 +117,44 @@ struct RawCollection {
     subject: Option<String>,
     #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
+    access: Option<RawAccess>,
+}
+
+/// A collection's create, update and delete table (design §14.1 Rules, [`crate::permits`]).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAccess {
+    #[serde(default)]
+    read: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    update: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    delete: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    groups: BTreeMap<String, RawGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGroup {
+    fields: Vec<String>,
+    #[serde(default)]
+    read: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    update: Option<Vec<RoleRef>>,
+}
+
+/// A role as a table names it: its id, or its name.
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum RoleRef {
+    Id(u16),
+    Name(String),
 }
 
 #[derive(Deserialize)]
@@ -258,7 +297,9 @@ impl Schema {
         Self::validate(&raw)
     }
 
+    #[allow(clippy::too_many_lines)] // one pass over the declarations, in order
     fn validate(raw: &RawSchema) -> Result<Self, SchemaError> {
+        let spaces = validate_spaces(&raw.spaces)?;
         let mut ids = BTreeSet::new();
         let names: BTreeSet<&str> = raw.collections.keys().map(String::as_str).collect();
         let mut collections = BTreeMap::new();
@@ -300,7 +341,8 @@ impl Schema {
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
             }
             check_franking(name, kind, &fields)?;
-            let visibility = resolve_visibility(name, rc, &mut fields)?;
+            let mut visibility = resolve_visibility(name, rc, &mut fields)?;
+            let permits = permits_of(name, rc, &spaces, &mut visibility, &mut fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -320,6 +362,7 @@ impl Schema {
                 load,
                 privacy,
                 visibility,
+                permits,
                 write: rc.write.clone(),
                 retention_days: rc.retention_days,
                 delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
@@ -352,7 +395,6 @@ impl Schema {
                 Channel { name: name.clone(), max_bytes: rc.max_bytes, per_second: rc.per_second, ttl_ms: rc.ttl_ms },
             );
         }
-        let spaces = validate_spaces(&raw.spaces)?;
         let mut streams = BTreeMap::new();
         for (name, rs) in &raw.streams {
             streams.insert(name.clone(), validate_stream(name, rs, &collections)?);
@@ -368,9 +410,11 @@ struct RawSpace {
     #[serde(default)]
     sync: Option<String>,
     #[serde(default)]
-    write_roles: Option<Vec<u16>>,
+    write_roles: Option<Vec<RoleRef>>,
     #[serde(default)]
     members: Option<String>,
+    #[serde(default)]
+    roles: BTreeMap<String, u16>,
 }
 
 #[derive(Deserialize)]
@@ -400,6 +444,26 @@ struct RawSince {
 const STREAM_MAX_PARTS: usize = 8;
 
 fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, SpaceKind>, SchemaError> {
+    // A role name means one id in every kind that declares it, and an id has one name.
+    let mut by_name: BTreeMap<&str, (u16, &str)> = BTreeMap::new();
+    let mut by_id: BTreeMap<u16, (&str, &str)> = BTreeMap::new();
+    for (kind, rs) in raw {
+        for (role, id) in &rs.roles {
+            let at = format!("space kind `{kind}`: role `{role}`");
+            if !is_ident(role) || BUILT_IN_ROLES.iter().any(|(n, _)| n == role) {
+                return Err(bad(format!("{at}: a lower_snake_case name other than admin, writer and reader")));
+            }
+            if *id < FIRST_APP_ROLE {
+                return Err(bad(format!("{at}: ids 1-3 are admin, writer and reader; the app's start at 4")));
+            }
+            if let Some((other, k)) = by_name.insert(role, (*id, kind)).filter(|(other, _)| other != id) {
+                return Err(bad(format!("{at} is {other} in space kind `{k}`: a role has one id everywhere")));
+            }
+            if let Some((other, k)) = by_id.insert(*id, (role, kind)).filter(|(other, _)| other != role) {
+                return Err(bad(format!("{at}: id {id} is `{other}` in space kind `{k}`: an id has one name")));
+            }
+        }
+    }
     let mut out = BTreeMap::new();
     for (name, rs) in raw {
         if !is_ident(name) {
@@ -415,16 +479,127 @@ fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, 
             Some(r) if r.is_empty() => {
                 return Err(bad(format!("space kind `{name}`: write_roles needs at least one role")));
             }
-            Some(r) => r.iter().copied().collect::<BTreeSet<u16>>().into_iter().collect(),
+            Some(r) => {
+                let own = |n: &str| {
+                    BUILT_IN_ROLES.iter().find(|(b, _)| *b == n).map(|(_, id)| *id).or(rs.roles.get(n).copied())
+                };
+                let mut ids = BTreeSet::new();
+                for role in r {
+                    let id = match role {
+                        RoleRef::Id(id) => *id,
+                        RoleRef::Name(n) => own(n).ok_or_else(|| {
+                            bad(format!("space kind `{name}`: write_roles: `{n}` is no role of this kind"))
+                        })?,
+                    };
+                    // With a role table, ids are the kind's roles; without one, any id (as before tables).
+                    if !rs.roles.is_empty() && id >= FIRST_APP_ROLE && !rs.roles.values().any(|r| *r == id) {
+                        return Err(bad(format!("space kind `{name}`: write_roles: {id} is no role of this kind")));
+                    }
+                    ids.insert(id);
+                }
+                ids.into_iter().collect()
+            }
         };
         let members = match rs.members.as_deref() {
             None | Some("members") => MembershipSource::Members,
             Some("external") => MembershipSource::External,
             Some(m) => return Err(bad(format!("space kind `{name}`: unknown members `{m}` (members, external)"))),
         };
-        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members });
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members, roles: rs.roles.clone() });
     }
     Ok(out)
+}
+
+/// A collection's `access` table, its role names resolved, checked against its fields and the space kinds; its
+/// `read` lists become the collection's and fields' `visibility`.
+fn permits_of(
+    coll: &str,
+    rc: &RawCollection,
+    spaces: &BTreeMap<String, SpaceKind>,
+    visibility: &mut Visibility,
+    fields: &mut BTreeMap<String, Field>,
+) -> Result<Permits, SchemaError> {
+    let Some(ra) = &rc.access else { return Ok(Permits::default()) };
+    let at = |m: String| bad(format!("collection `{coll}`: access: {m}"));
+    // Every role that writes some kind: a list naming another can never be met.
+    let writers: BTreeSet<u16> =
+        DEFAULT_WRITE_ROLES.iter().chain(spaces.values().flat_map(|k| k.write_roles.iter())).copied().collect();
+    let resolve = |list: &[RoleRef]| -> Result<Vec<u16>, SchemaError> {
+        let mut ids = BTreeSet::new();
+        for r in list {
+            let id = match r {
+                RoleRef::Id(id) => *id,
+                RoleRef::Name(n) => BUILT_IN_ROLES
+                    .iter()
+                    .find(|(b, _)| b == n)
+                    .map(|(_, id)| *id)
+                    .or_else(|| spaces.values().find_map(|k| k.roles.get(n).copied()))
+                    .ok_or_else(|| at(format!("no space kind declares role `{n}`")))?,
+            };
+            ids.insert(id);
+        }
+        Ok(ids.into_iter().collect())
+    };
+    let writing = |list: Option<&Vec<RoleRef>>| -> Result<Option<Vec<u16>>, SchemaError> {
+        let Some(list) = list else { return Ok(None) };
+        let ids = resolve(list)?;
+        if let Some(r) = ids.iter().find(|r| !writers.contains(r)) {
+            return Err(at(format!("role {r} writes no space kind (write_roles)")));
+        }
+        Ok(Some(ids))
+    };
+    let read = |list: &[RoleRef], what: &str, now: &Visibility| -> Result<Visibility, SchemaError> {
+        if now.is_restricted() {
+            return Err(at(format!("{what} has visibility too: say who reads it once")));
+        }
+        let ids = resolve(list)?;
+        if ids.is_empty() {
+            return Err(at(format!("{what}: read needs at least one role")));
+        }
+        Ok(Visibility::Roles(ids))
+    };
+    if let Some(r) = &ra.read {
+        *visibility = read(r, "the collection", visibility)?;
+    }
+    let kind = rc.kind.as_str();
+    if kind != "table" && !ra.groups.is_empty() {
+        return Err(at("only table collections have field groups".into()));
+    }
+    let mut groups = BTreeMap::new();
+    let mut grouped = BTreeSet::new();
+    for (gname, rg) in &ra.groups {
+        if !is_ident(gname) {
+            return Err(at(format!("group `{gname}` must be lower_snake_case, 1–48 characters")));
+        }
+        if rg.fields.is_empty() {
+            return Err(at(format!("group `{gname}` has no fields")));
+        }
+        let mut tags = BTreeSet::new();
+        for f in &rg.fields {
+            let field = fields.get(f).filter(|x| !x.retired && !x.local);
+            let Some(field) = field else { return Err(at(format!("group `{gname}`: no live synced field `{f}`"))) };
+            if !grouped.insert(f.clone()) {
+                return Err(at(format!("field `{f}` is in two groups")));
+            }
+            tags.insert(field.tag);
+        }
+        if let Some(r) = &rg.read {
+            for f in &rg.fields {
+                if let Some(field) = fields.get_mut(f) {
+                    field.visibility = read(r, &format!("field `{f}`"), &field.visibility)?;
+                }
+            }
+        }
+        let group =
+            FieldGroup { fields: tags, create: writing(rg.create.as_ref())?, update: writing(rg.update.as_ref())? };
+        groups.insert(gname.clone(), group);
+    }
+    Ok(Permits {
+        create: writing(ra.create.as_ref())?,
+        update: writing(ra.update.as_ref())?,
+        delete: writing(ra.delete.as_ref())?,
+        groups,
+    })
 }
 
 fn validate_stream(

@@ -160,7 +160,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         tenants.insert(tenant);
         let step = FeedStep { source: e.source, seq };
         // An event of the stream that can't apply still takes its place, so the ones after it aren't held up.
-        let member = match self.feed_member(tenant, &e.data) {
+        let member = match self.feed_member(tenant, &info.kind, &e.data) {
             Ok(m) => m,
             Err(why) => return self.feed_skip(tenant, space, step, why).await,
         };
@@ -188,15 +188,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     }
 
     /// The membership an event sets, or why it can't.
-    fn feed_member(&self, tenant: TenantId, d: &Data) -> Result<Member, &'static str> {
+    fn feed_member(&self, tenant: TenantId, kind: &str, d: &Data) -> Result<Member, &'static str> {
         let state = match d.state.as_str() {
             "active" => MemberState::Active,
             "removed" => MemberState::Removed,
             "banned" => MemberState::Banned,
             _ => return Err("state must be active, removed or banned"),
         };
-        if !(1..=3).contains(&d.role) {
-            return Err("role must be 1 (admin), 2 (writer) or 3 (reader)");
+        if !self.takes_role(kind, d.role) {
+            return Err("role must be 1 (admin), 2 (writer), 3 (reader) or one the space kind declares");
         }
         if d.expires_ms.is_some() && state != MemberState::Active {
             return Err("only an active membership ends");

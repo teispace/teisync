@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
+use teisync_schema::KindRules;
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
@@ -622,8 +623,8 @@ impl SyncEngine {
         let (opened, held) = if kv.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            let writers = store.write_roles(space)?;
-            let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
+            let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
+            let (opened, held, franked) = self.open_run(space, &schema.kind_rules(kind.as_deref()), kv.into_iter());
             store.put_franking(space, &franked)?;
             (opened, held)
         };
@@ -801,7 +802,8 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let writers = store.write_roles(space)?;
+                    let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
+                    let writers = schema.kind_rules(kind.as_deref());
                     let (opened, held, franked) =
                         self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
                     store.apply_remote_quarantining(space, &opened, &held)?;
@@ -842,7 +844,7 @@ impl SyncEngine {
     fn open_run(
         &self,
         space: SpaceId,
-        write_roles: &[u16],
+        writers: &KindRules<'_>,
         changes: impl Iterator<Item = (Seq, Envelope)>,
     ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
         let keys = self.keyring.as_ref();
@@ -851,7 +853,7 @@ impl SyncEngine {
         for (seq, env) in changes {
             let res = match env {
                 Envelope::Plain(cs) if !private => Ok((cs, None)),
-                env => open(space, &env, keys, write_roles).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
+                env => open(space, &env, keys, writers).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
             };
             match res {
                 Ok((cs, f)) => {
@@ -874,14 +876,15 @@ impl SyncEngine {
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
         type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
         let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
-        let mut writers: BTreeMap<SpaceId, Vec<u16>> = BTreeMap::new();
+        let schema = store.shared_schema();
+        let mut kinds: BTreeMap<SpaceId, Option<String>> = BTreeMap::new();
         for q in store.quarantined()? {
-            let roles = match writers.entry(q.space) {
+            let kind = match kinds.entry(q.space) {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::btree_map::Entry::Vacant(v) => v.insert(store.write_roles(q.space)?),
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(store.space_kind(q.space)?),
             };
             if let Ok(env) = Envelope::from_bytes(&q.body)
-                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), roles.as_slice())
+                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &schema.kind_rules(kind.as_deref()))
             {
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));
@@ -908,18 +911,33 @@ impl SyncEngine {
         }
     }
 
-    fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
+    fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
         if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.resnapshot.contains(&space)
         {
             return Ok(());
         }
+        // A change this account's role may not make (design §14.1 Rules) goes to "Couldn't sync" as the server's
+        // refusal would, without a round trip; in a private space no server could refuse it.
+        let pending = loop {
+            let (mut ok, mut refused) = (Vec::new(), false);
+            for cs in store.pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES)? {
+                match store.own_write_refusal(space, &cs)? {
+                    Some(why) => {
+                        store.reject(cs.change_id, ErrorKind::Forbidden.code(), &why)?;
+                        refused = true;
+                    }
+                    None => ok.push(cs),
+                }
+            }
+            // A batch refused whole: the next one goes instead.
+            if !ok.is_empty() || !refused {
+                break ok;
+            }
+        };
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).
-        let changes: Vec<Envelope> = store
-            .pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES)?
-            .into_iter()
-            .map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok())
-            .collect();
+        let changes: Vec<Envelope> =
+            pending.into_iter().map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok()).collect();
         if !changes.is_empty() {
             self.in_flight.insert(space, changes.len());
             out.push(Action::Send(Outgoing::Push { space, changes }));

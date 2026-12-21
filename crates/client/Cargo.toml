@@ -19,6 +19,7 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+teisync-schema = { workspace = true, features = ["conformance"] }
 teisync-store = { workspace = true, features = ["bundled"] }
 
 [lints]

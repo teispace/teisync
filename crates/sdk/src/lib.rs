@@ -433,8 +433,8 @@ impl teisync_client::Keyring for Ring {
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<keys::SignPublic> {
         self.inner.device_public(space, device)
     }
-    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, write_roles: &[u16]) -> bool {
-        self.inner.may_write(space, device, epoch, write_roles)
+    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, roles: &dyn Fn(u16) -> bool) -> bool {
+        self.inner.may_write(space, device, epoch, roles)
     }
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
         self.inner.key_cursor(space)
@@ -1663,12 +1663,14 @@ impl Client {
     /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or
     /// changes a writer to a reader. Only an admin can, and the space must keep an admin. Needs the network.
     ///
-    /// A change that takes writing away (by the space kind's `write_roles` in the schema) also moves the space to
-    /// a new key epoch, as a removal does: members' devices then refuse the member's changes sealed under it.
+    /// A change that takes a right away (writing, by the space kind's `write_roles` in the schema, or anything a
+    /// collection's or field group's table grants) also moves the space to a new key epoch, as a removal does:
+    /// members' devices then refuse the member's changes sealed under it that need the right.
     #[cfg(feature = "private")]
     pub async fn set_role(&self, space: SpaceId, member: keys::SignPublic, role: u16) -> Result<(), Error> {
         let ring = self.ring()?;
-        let writers = self.read(|s| s.write_roles(space))?;
+        let (schema, kind) = self.read(|s| Ok((s.shared_schema(), s.space_kind(space)?)))?;
+        let writers = schema.kind_rules(kind.as_deref());
         self.keys()?.change(space, || Ok(ring.set_role_events(space, member, role, &writers)?)).await
     }
 

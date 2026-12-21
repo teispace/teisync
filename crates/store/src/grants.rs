@@ -2,6 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{AccountId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
+use teisync_merge::ChangeSet;
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
 use crate::left::{drop_left, pending_in};
@@ -109,13 +110,38 @@ impl Store {
         Ok(out)
     }
 
+    /// The kind the last handshake listed `space` as, if it did.
+    pub fn space_kind(&self, space: SpaceId) -> Result<Option<String>, StoreError> {
+        Ok(self.conn.row("SELECT kind FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?)
+    }
+
+    /// Why this account may not push `cs` (design §14.1 Rules), by its role and the space's kind and mode as the last
+    /// handshake listed them: its role doesn't write the kind (`write_roles`), or a collection's or field group's
+    /// table refuses an op. The server would refuse it the same way (`forbidden`), so the engine sends such a change
+    /// to "Couldn't sync" instead of pushing it. `None` when it may, when no handshake listed the space yet, in
+    /// server spaces (only the server writes them), and for a mutation call (its handler decides on the server).
+    pub fn own_write_refusal(&self, space: SpaceId, cs: &ChangeSet) -> Result<Option<String>, StoreError> {
+        if cs.mutation.is_some() {
+            return Ok(None);
+        }
+        let row: Option<(String, i16, u32)> = self
+            .conn
+            .row("SELECT kind, mode, role FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((kind, mode, role)) = row else { return Ok(None) };
+        if SpaceMode::from_code(mode).is_none_or(|m| m == SpaceMode::Server) {
+            return Ok(None);
+        }
+        let role = u16::try_from(role).unwrap_or(u16::MAX);
+        Ok(self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops).err())
+    }
+
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind
     /// the last handshake listed; the schema's default until a handshake lists the space.
     pub fn write_roles(&self, space: SpaceId) -> Result<Vec<u16>, StoreError> {
-        let kind: Option<String> = self
-            .conn
-            .row("SELECT kind FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
-            .optional()?;
+        let kind = self.space_kind(space)?;
         Ok(kind.map_or(DEFAULT_WRITE_ROLES, |k| self.schema.write_roles(&k)).to_vec())
     }
 }

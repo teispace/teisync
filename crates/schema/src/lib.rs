@@ -5,16 +5,20 @@
 //! From it come the device tables ([`sqlite`]), the wire field maps and the typed SDK code.
 //!
 //! Sync rules ([`rules`]) say which records of a collection a subscribing device holds, and visibility
-//! ([`visibility`]) which records and fields each member may read.
+//! ([`visibility`]) which records and fields each member may read. Roles per space kind and who may create, update
+//! and delete in each collection and field group are [`permits`].
 //!
 //! Field classes and server-side encryption ([`protect`]) say how sensitive a value is and whether the server's
 //! database holds it sealed.
 //!
 //! Evolution is additive: new collections, new tags, new mutation versions. A field is retired, never reused.
 
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
 pub mod json;
 mod model;
 mod parse;
+pub mod permits;
 pub mod protect;
 pub mod rules;
 pub mod sqlite;
@@ -25,6 +29,7 @@ pub use model::{
     UploadMode,
 };
 pub use parse::SchemaError;
+pub use permits::{Act, FieldGroup, KindRules, Permits};
 pub use protect::{FieldClass, PrivacyManifest, ServerEncrypt};
 pub use rules::{BucketId, DEFAULT_WRITE_ROLES, MembershipSource, RuleId, SpaceKind, Stream, SyncMode, Who};
 pub use visibility::{Reader, Visibility, Visible};
