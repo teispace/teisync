@@ -12,6 +12,10 @@ repository.workspace = true
 # core link the shim and export the Java_* symbols from its own library, as it does with teisync-capi.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+## Links SQLite3 Multiple Ciphers, as the Android library ships (sdk/kotlin/scripts/build-android.sh).
+cipher = ["teisync-capi/cipher"]
+
 [dependencies]
 jni.workspace = true
 teisync-capi.workspace = true

@@ -79,11 +79,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
-      # As sdk/swift/scripts/release.sh builds it (release-small, SQLite3 Multiple Ciphers), as a dylib.
+      # As sdk/swift/scripts/release.sh builds it (release-small, SQLite3 Multiple Ciphers), as a dylib. `cargo rustc`
+      # with one crate type: cargo skips LTO for a library that also builds an rlib.
       - name: C ABI for iOS (arm64, release-small)
         run: |
-          cargo build -p teisync-capi -p teisync-sqlite-sys --features teisync-sqlite-sys/cipher \
-            --profile release-small --target aarch64-apple-ios --lib
+          cargo rustc -p teisync-capi --features cipher --lib --crate-type cdylib \
+            --profile release-small --target aarch64-apple-ios
       - name: iOS size
         run: |
           cargo run -p teisync-bench --bin budgets -- size "$RESULTS" size_ios_arm64 \

@@ -28,21 +28,17 @@ mod sqlite3mc {
         let mut cc = cc::Build::new();
         cc.file(&source).include(dir).warnings(false);
         // The options rusqlite's `bundled` build compiles SQLite with, so the store runs on the same SQLite with or
-        // without the codec.
+        // without the codec, less the extensions nothing in teisync uses: FTS3/FTS4 (search is FTS5, design §14),
+        // R*Tree, the `dbstat` table and `soundex()`. They cost about 80 KB of the compressed mobile library (#207).
         for (name, value) in [
             ("SQLITE_CORE", None),
             ("SQLITE_DEFAULT_FOREIGN_KEYS", Some("1")),
             ("SQLITE_ENABLE_API_ARMOR", None),
             ("SQLITE_ENABLE_COLUMN_METADATA", None),
-            ("SQLITE_ENABLE_DBSTAT_VTAB", None),
-            ("SQLITE_ENABLE_FTS3", None),
-            ("SQLITE_ENABLE_FTS3_PARENTHESIS", None),
             ("SQLITE_ENABLE_FTS5", None),
             ("SQLITE_ENABLE_JSON1", None),
             ("SQLITE_ENABLE_LOAD_EXTENSION", Some("1")),
-            ("SQLITE_ENABLE_RTREE", None),
             ("SQLITE_ENABLE_STAT4", None),
-            ("SQLITE_SOUNDEX", None),
             ("SQLITE_THREADSAFE", Some("1")),
             ("SQLITE_USE_URI", None),
             ("HAVE_USLEEP", Some("1")),
