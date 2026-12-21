@@ -299,6 +299,9 @@ device whose schema version is newer than its own (`upgrade_required`, and the d
 so the new schema goes to every server node first and the apps built with it ship after. Between the two the server
 must take what the old apps write, and every device must merge it as the others do.
 
+A worked migration (a field added, one renamed with an alias, one deprecated, a backfill, the rollout) is in
+[schema-evolution.md](schema-evolution.md).
+
 `teisync schema check <old> <new>` (`teisync_schema::evolution::check`) compares two versions: collections by id,
 fields by tag (what the wire carries), and names where backends, device tables and generated code use them. It
 reports each change as **compatible**, **needs care** (why, what to do, and the steps it adds to the rollout) or
@@ -2550,3 +2553,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
 | 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
 | 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as needing care (backends that read the old name take the new one first), not breaking. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |
+| 2026-12-21 | §5.2: docs/schema-evolution.md, a worked migration: a field added for a type change, a rename through an alias, a deprecation, a backfill through the admin API (server mutations, #167, aren't built yet), retiring, and the rollout; golden checker cases follow its schemas | The example migration #162 asks for (#162, part 3) |
