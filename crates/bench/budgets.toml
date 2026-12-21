@@ -13,9 +13,8 @@ budget = 4000000.0
 tolerance = 0.1
 floor = 0.0
 runs_on = "Linux, every run"
-baseline = 4447340.0
-baseline_from = "CI Linux X64 (run 50463094685, 03bd81bd)"
-over_budget_accepted = "4.45 MB when the gate landed. Shrinking it is open on #207; until then a growth of over 10% still fails."
+baseline = 3891895.0
+baseline_from = "CI Linux X64 (run 50820942538, 9f66e200)"
 
 [[metric]]
 id = "size_ios_arm64"
@@ -25,8 +24,8 @@ budget = 4000000.0
 tolerance = 0.1
 floor = 0.0
 runs_on = "macOS, nightly and `full-ci`"
-baseline = 3833629.0
-baseline_from = "CI macOS ARM64 (run 50463094685, 03bd81bd)"
+baseline = 3534440.0
+baseline_from = "CI macOS ARM64 (run 50820942538, 9f66e200)"
 
 [[metric]]
 id = "open_100mb"

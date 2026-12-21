@@ -17,8 +17,8 @@ the table below is generated from that file.
 
 | Budget | What CI measures | Design limit | CI baseline | Fails above | Where CI runs it |
 |---|---|---|---|---|---|
-| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 **Over the limit:** 4.45 MB when the gate landed. Shrinking it is open on #207; until then a growth of over 10% still fails. | 4.00 MB | 4.45 MB | 4.89 MB | Linux, every run |
-| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.83 MB | 4.00 MB | macOS, nightly and `full-ci` |
+| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.89 MB | 4.00 MB | Linux, every run |
+| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.53 MB | 3.89 MB | macOS, nightly and `full-ci` |
 | `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | 0.624 ms | 1.62 ms | Linux, every run |
 | `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | 0.093 ms | 0.193 ms | Linux, every run |
 | `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite (databases on tmpfs), p95 of 100 a round | 1000 ms | 1.05 ms | 4.05 ms | Linux, every run |
@@ -35,7 +35,8 @@ of every `budgets` run shows what it measured against the baselines.
   (`gh workflow run budgets.yml`). It runs next to `ci`, so it doesn't make a PR's other checks slower. It measures:
   - **Android size:** `sdk/kotlin/scripts/build-android.sh` for arm64-v8a with the `release-small` profile, as the
     AAR ships it. The result is `libteisync_jni.so` compressed with deflate at level 9, which is how zip
-    compresses it in an APK or AAB.
+    compresses it in an APK or AAB. Every size build uses `cargo rustc --crate-type`, because cargo skips the
+    profile's fat LTO for a library that also builds an rlib (worth about 0.5 MB compressed on Android, #207).
   - **Open and write** (`budgets measure`, a release build): a device database filled to 100 MiB with notes another
     device wrote (1 KB bodies, applied as the server delivers them). *Open* is `Client::open` plus one read by id,
     as an app does at launch, with the file in the OS page cache. Each round takes the median of 15 opens.
@@ -74,8 +75,8 @@ GitHub's runners are shared VMs on varying hardware, so a single timing can be o
 
 A metric with no baseline yet is checked against its design limit only. A metric that is over its design limit
 when measured can carry `over_budget_accepted` in `budgets.toml`, set by hand in review with the reason and where
-the fix is tracked. The table shows it, and the gate then fails it only on a regression from its baseline. The
-Android library is the one case today.
+the fix is tracked. The table shows it, and the gate then fails it only on a regression from its baseline. No
+metric carries one today (the Android library did until #207 brought it under 4 MB).
 
 ### Updating the baselines
 
