@@ -541,3 +541,70 @@ async fn headers_that_carry_or_point_to_keys_are_refused() {
         assert_eq!(refused(&a, &with_header(edit), NOW_MS).await, AuthError::InvalidClaim(name), "{name}");
     }
 }
+
+#[tokio::test]
+async fn an_audience_claim_stands_in_for_aud() {
+    let key = ed_key(1);
+    let mut cfg = TenantConfig::new(tenant(1), ISS, vec!["client-1".into()], KeySource::Static(vec![ed_static(&key)]));
+    cfg.audience_claim = Some("client_id".into());
+    let a = TenantAuthenticator::new(vec![cfg]).unwrap();
+    let token = |extra: &Value| ed_token(&key, Some("ed1"), &with(claims(), extra));
+    // Cognito's access tokens: `client_id`, no `aud`.
+    a.authenticate(&token(&json!({ "aud": null, "client_id": "client-1" })), NOW_MS).await.unwrap();
+    a.authenticate(&token(&json!({ "aud": null, "client_id": ["x", "client-1"] })), NOW_MS).await.unwrap();
+    // `aud`, when present anyway, must name the tenant's audience too.
+    a.authenticate(&token(&json!({ "aud": "client-1", "client_id": "client-1" })), NOW_MS).await.unwrap();
+    let cases = [
+        (json!({ "aud": null, "client_id": "client-2" }), AuthError::WrongAudience),
+        (json!({ "aud": "other", "client_id": "client-1" }), AuthError::WrongAudience),
+        (json!({ "aud": null }), AuthError::MissingClaim("aud")),
+        (json!({ "aud": null, "client_id": 7 }), AuthError::InvalidClaim("aud")),
+        (json!({ "aud": null, "client_id": ["client-1", 7] }), AuthError::InvalidClaim("aud")),
+    ];
+    for (extra, want) in cases {
+        assert_eq!(refused(&a, &token(&extra), NOW_MS).await, want, "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn claim_values_and_roles_are_mapped() {
+    let key = ed_key(1);
+    let mut cfg = TenantConfig::new(tenant(1), ISS, vec![AUD.into()], KeySource::Static(vec![ed_static(&key)]));
+    cfg.claim_values = vec![("token_use".into(), "access".into()), ("groups".into(), "staff".into())];
+    cfg.roles_claim = Some("/realm_access/roles".into());
+    let a = TenantAuthenticator::new(vec![cfg.clone()]).unwrap();
+    let token = |extra: &Value| ed_token(&key, Some("ed1"), &with(claims(), extra));
+    let ok = json!({ "token_use": "access", "groups": ["x", "staff"], "realm_access": { "roles": ["admin", "user"] } });
+    let p = a.authenticate(&token(&ok), NOW_MS).await.unwrap();
+    assert_eq!(p.roles, vec!["admin", "user"]);
+    for extra in [
+        json!({ "token_use": "id", "groups": "staff" }),
+        json!({ "groups": "staff" }),
+        json!({ "token_use": ["access"], "groups": [] }),
+        json!({ "token_use": "access", "groups": { "staff": true } }),
+    ] {
+        assert_eq!(refused(&a, &token(&extra), NOW_MS).await, AuthError::WrongClaimValue, "{extra}");
+    }
+    let no_roles = json!({ "token_use": "access", "groups": "staff" });
+    assert_eq!(a.authenticate(&token(&no_roles), NOW_MS).await.unwrap().roles, Vec::<String>::new());
+    // Roles are informational: an odd shape gives what strings it has, never a refusal.
+    let odd = json!({ "token_use": "access", "groups": "staff", "realm_access": { "roles": [1, "viewer"] } });
+    assert_eq!(a.authenticate(&token(&odd), NOW_MS).await.unwrap().roles, vec!["viewer"]);
+    let odd = json!({ "token_use": "access", "groups": "staff", "realm_access": { "roles": { "admin": true } } });
+    assert_eq!(a.authenticate(&token(&odd), NOW_MS).await.unwrap().roles, Vec::<String>::new());
+
+    // A plain name, and a pointer through a key with `/` and `~` in it (Auth0's namespaced claims).
+    let mut by_name = cfg.clone();
+    by_name.claim_values.clear();
+    by_name.roles_claim = Some("cognito:groups".into());
+    let a = TenantAuthenticator::new(vec![by_name.clone()]).unwrap();
+    let p = a.authenticate(&token(&json!({ "cognito:groups": "admins" })), NOW_MS).await.unwrap();
+    assert_eq!(p.roles, vec!["admins"]);
+    by_name.roles_claim = Some("/https:~1~1example.com~1roles~0x/0".into());
+    let a = TenantAuthenticator::new(vec![by_name.clone()]).unwrap();
+    let p = a.authenticate(&token(&json!({ "https://example.com/roles~x": [["editor"]] })), NOW_MS).await.unwrap();
+    assert_eq!(p.roles, vec!["editor"]);
+
+    by_name.roles_claim = Some(" ".into());
+    assert!(TenantAuthenticator::new(vec![by_name]).is_err(), "an empty claim name");
+}

@@ -101,9 +101,10 @@ follow the unit's comments for the key and for ports below 1024.
 ## Configuration checklist
 
 1. **Tenants and sign-in** (`[[tenants]]`): pin the issuer, audiences, algorithms and token type, and use a JWKS
-   URL. `hs256_dev_secret` works only with `TEISYNC_ALLOW_DEV_SECRETS=1` and never belongs in production. If an
-   issuer's ID tokens are short-lived (Sign in with Apple), enable `[sessions]` with a key from
-   `openssl rand -base64 32`.
+   URL (or `discovery = true`). Start from the tested entry for your provider in [Identity
+   providers](#identity-providers). `hs256_dev_secret` works only with `TEISYNC_ALLOW_DEV_SECRETS=1` and never
+   belongs in production. If an issuer's ID tokens are short-lived (Sign in with Apple), enable `[sessions]` with a
+   key from `openssl rand -base64 32`.
 2. **Secrets from the environment**, not the file: `TEISYNC_DATABASE_URL`, `TEISYNC_BUS_URL`,
    `TEISYNC_ADMIN_TOKEN` (32+ characters), `TEISYNC_FILES_SECRET`, `TEISYNC_SESSION_KEY`, webhook secrets via each
    feed's `secret_env`, `TEISYNC_FRANKING_SECRET`. Every variable is in
@@ -139,6 +140,31 @@ follow the unit's comments for the key and for ports below 1024.
 9. **Logs**: `[log] format = "json"` for collectors. Logs and traces never carry private values (what they may
    carry, by field class: [security model §6.9](security-model.md#69-logs-metrics-and-traces-193)); keep
    `level = "info"`.
+
+## Identity providers
+
+`examples/auth/` has a `[[tenants]]` entry per provider; CI runs each against a mock issuer of that provider's
+shape (`server/bin/src/config/issuer_examples.rs`): a real-looking token passes, and a wrong audience or issuer,
+an expired token, `alg: none`, HMAC signed with the public key, another key's signature and the provider's other
+kinds of token are refused; a rotated key is picked up.
+
+| Provider | Example | Keys | Audience | What else it pins |
+|---|---|---|---|---|
+| Auth0 | `auth0.toml` | `jwks_url` (or `discovery`) | the API identifier | `at+jwt` with the RFC 9068 token profile; the issuer ends with `/` |
+| Clerk | `clerk.toml` | `jwks_url` | a JWT template's `aud` (web only: `audience_claim = "azp"` and your origins) | RS256 |
+| Keycloak | `keycloak.toml` | `discovery` | an Audience mapper's value | `claim_values = { typ = "Bearer" }` refuses ID and refresh tokens; roles at `/realm_access/roles` |
+| Firebase | `firebase.toml` | `x509_certs_url` (or the JWK form) | the project id | `auth_time` present |
+| Supabase | `supabase.toml` | `jwks_url` (asymmetric signing keys) | `authenticated` | `claim_values = { role = "authenticated" }` refuses the anon and service keys; the legacy HS256 secret is development-only |
+| Cognito | `cognito.toml` | `discovery` (issuer per user pool) | the app client id in `client_id` (`audience_claim`) | `claim_values = { token_use = "access" }` |
+| Your own JWTs | `own-jwt.toml` | `es256_pem` / `ed25519_public_keys`, or your JWKS | yours | `at+jwt`, a device claim |
+
+The mapping keys: `audience_claim` names the claim checked against `audiences` when tokens carry no `aud` (`aud`,
+if present anyway, must match too); `claim_values` requires exact values (a list must hold the value);
+`roles_claim` maps roles (a claim name, or an RFC 6901 pointer such as `/realm_access/roles`) into the principal,
+informational until space rules use them (#166). One key source per entry: `jwks_url`, `discovery`,
+`x509_certs_url` or static keys. `discovery` reads `jwks_uri` from `{issuer}/.well-known/openid-configuration`,
+whose `issuer` must equal the configured one, on every key refresh (so a moved endpoint is followed). `leeway_secs` (60) is
+the clock skew allowed; an unknown `kid` refetches keys (at most every 30 s), which is how rotation is picked up.
 
 ## Environment variables
 

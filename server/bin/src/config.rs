@@ -1344,6 +1344,11 @@ pub(crate) struct Tenant {
     pub issuer: String,
     pub audiences: Vec<String>,
     pub jwks_url: Option<String>,
+    /// Find the JWKS through `{issuer}/.well-known/openid-configuration` instead of naming `jwks_url`.
+    #[serde(default)]
+    pub discovery: bool,
+    /// A JSON map of key ids to X.509 certificates (Firebase's form), instead of a JWKS.
+    pub x509_certs_url: Option<String>,
     #[serde(default = "default_refresh")]
     pub jwks_refresh_secs: u64,
     /// Base64 (standard or URL-safe) Ed25519 public keys.
@@ -1375,6 +1380,13 @@ pub(crate) struct Tenant {
     /// `sub` is the account id itself (a UUID). Only for an issuer that is the tenant's sole issuer.
     #[serde(default)]
     pub subject_is_account: bool,
+    /// Claims that must have an exact string value (or be a list holding it), say `{ token_use = "access" }`.
+    #[serde(default)]
+    pub claim_values: std::collections::BTreeMap<String, String>,
+    /// The claim holding the audience in place of `aud` (Cognito access tokens: `client_id`).
+    pub audience_claim: Option<String>,
+    /// Where roles are: a claim name or a JSON pointer (`/realm_access/roles`).
+    pub roles_claim: Option<String>,
 }
 
 /// `[tls]`: the main listener speaks TLS 1.3 itself (design §7.5).
@@ -1520,12 +1532,24 @@ impl Tenant {
     }
 
     pub(crate) fn auth(&self) -> Result<TenantConfig, ConfigError> {
+        let static_keys = !self.ed25519_public_keys.is_empty()
+            || !self.rs256_pem.is_empty()
+            || !self.es256_pem.is_empty()
+            || self.hs256_dev_secret.is_some();
+        let sources = [self.jwks_url.is_some(), self.discovery, self.x509_certs_url.is_some(), static_keys];
+        if sources.into_iter().filter(|s| *s).count() > 1 {
+            return Err(ConfigError::Invalid(format!(
+                "tenant {}: set one key source (jwks_url, discovery, x509_certs_url or static keys)",
+                self.id
+            )));
+        }
+        let (refresh_secs, max_stale_secs) = (self.jwks_refresh_secs, self.jwks_max_stale_secs);
         let keys = if let Some(url) = &self.jwks_url {
-            KeySource::Jwks {
-                url: url.clone(),
-                refresh_secs: self.jwks_refresh_secs,
-                max_stale_secs: self.jwks_max_stale_secs,
-            }
+            KeySource::Jwks { url: url.clone(), refresh_secs, max_stale_secs }
+        } else if self.discovery {
+            KeySource::OidcDiscovery { refresh_secs, max_stale_secs }
+        } else if let Some(url) = &self.x509_certs_url {
+            KeySource::X509Certificates { url: url.clone(), refresh_secs, max_stale_secs }
         } else {
             let mut keys = Vec::new();
             for k in &self.ed25519_public_keys {
@@ -1570,9 +1594,15 @@ impl Tenant {
         t.token_types.clone_from(&self.token_types);
         t.required_claims.clone_from(&self.required_claims);
         t.subject_is_account = self.subject_is_account;
+        t.claim_values = self.claim_values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        t.audience_claim.clone_from(&self.audience_claim);
+        t.roles_claim.clone_from(&self.roles_claim);
         Ok(t)
     }
 }
+
+#[cfg(test)]
+mod issuer_examples;
 
 #[cfg(test)]
 mod tests {

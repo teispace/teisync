@@ -49,6 +49,9 @@ pub struct Principal {
     pub expires_at_ms: u64,
     /// The token's scopes (`scope`, space-separated, or `scp`), in token order.
     pub scopes: Vec<String>,
+    /// The token's roles, from the tenant's [`TenantConfig::roles_claim`], in token order; empty when it maps none.
+    /// Informational: access checks use teisync's own space roles, not these.
+    pub roles: Vec<String>,
 }
 
 /// Checks a bearer token and says who it belongs to.
