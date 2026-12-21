@@ -252,7 +252,8 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .merge(crate::admin_feed::routes(admin.clone()))
         .merge(crate::admin_shares::routes(admin.clone()))
         .merge(crate::admin_subjects::routes(admin.clone()))
-        .merge(crate::admin_records::routes(admin))
+        .merge(crate::admin_records::routes(admin.clone()))
+        .merge(crate::api_keys::routes(admin))
 }
 
 #[derive(Deserialize)]

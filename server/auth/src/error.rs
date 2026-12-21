@@ -43,6 +43,10 @@ pub enum AuthError {
     /// A claim lacks the exact value the tenant requires ([`crate::TenantConfig::claim_values`]).
     #[error("a claim does not have its required value")]
     WrongClaimValue,
+    /// An API key that is unknown, revoked, rotated away, expired or has the wrong secret (one answer for all, so
+    /// the key's state isn't told to whoever holds a guess).
+    #[error("the API key is not valid")]
+    InvalidApiKey,
     /// The issuer's keys could not be fetched and no cached key matches. Temporary.
     #[error("the issuer's keys are unavailable")]
     KeysUnavailable,

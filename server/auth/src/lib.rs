@@ -12,6 +12,7 @@
 //! What this crate does not do: it ignores keys embedded in the token header (`jwk`, `jku`, `x5u`, `x5c`), never
 //! accepts `alg: none`, and never accepts HMAC tokens against keys from a JWKS.
 
+mod api_key;
 mod config;
 mod error;
 mod jwks;
@@ -23,6 +24,7 @@ use std::future::Future;
 
 use teisync_foundation::{AccountId, DeviceId, TenantId};
 
+pub use api_key::{API_KEY_PREFIX, NewApiKey, api_key_hash, hashes_match, new_api_key, parse_api_key};
 pub use config::{
     Algorithm, DEFAULT_LEEWAY_SECS, JWKS_DEFAULT_MAX_STALE_SECS, JWKS_MAX_CACHE_SECS, JWKS_MAX_KEYS,
     JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS, KeySource, StaticKey, TenantConfig,
@@ -52,6 +54,13 @@ pub struct Principal {
     /// The token's roles, from the tenant's [`TenantConfig::roles_claim`], in token order; empty when it maps none.
     /// Informational: access checks use teisync's own space roles, not these.
     pub roles: Vec<String>,
+    /// The credential may only read: on sync, only reading frames; over HTTP, only routes marked as reads (a
+    /// read-only API key, #191).
+    pub read_only: bool,
+    /// When a connection must sign in again although the credential stays valid (Unix milliseconds): a backstop
+    /// for long-lived credentials such as API keys, whose revocation is checked at sign-in. The connection then
+    /// closes with `retry`, so the device reconnects on its own. `None` for tokens that simply expire.
+    pub renew_at_ms: Option<u64>,
 }
 
 /// Checks a bearer token and says who it belongs to.

@@ -374,7 +374,7 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 
 - **Erase an account** (right to erasure): `DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`. Spaces nobody
   else is in are deleted with everything in them; in shared spaces its membership ends and what it wrote stays. Its
-  identity, devices, card, recovery envelopes, sessions and quota go, its connections close, and an `account.erased`
+  identity, devices, card, recovery envelopes, sessions, API keys and quota go, its connections close, and an `account.erased`
   event is written. Its key for `server_encrypt = "subject_key"` fields is destroyed, and audited as `subject.shred`.
   Safe to repeat: 404 means already done. A `keys_left` list in the audit entry names deleted spaces whose field key
   couldn't be destroyed then: `DELETE /v1/admin/spaces/{space}` on each finishes it.
@@ -411,6 +411,21 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 - **Records**: `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…` reads a readable or server space's
   records a page at a time (`after`, `limit` up to 1000, `deleted=true` for Trash). Add `subject` to read as that
   account would. Each read is audited as `records.read`.
+- **API keys for server devices** (a backend process that syncs or calls the API as one device of an account, #191):
+  `POST /v1/admin/api-keys` with `{"tenant", "subject", "issuer"?, "device"?, "name", "read_only"?, "expires_ms"?}`
+  answers `201` with `key` (`tsk_…`), shown only then: store it in your secret manager and give it to the process
+  as its bearer token, on sync and over HTTP. The key signs in as that account's `device` (a new id when left out;
+  the process's `Hello` must name it). Give a service its own account and make it a member of only the spaces it
+  needs: memberships are a key's space scope. `read_only` keys may only read: pulls and subscriptions on sync, and
+  over HTTP reading records, devices, file usage, file downloads, account cards and invite lists; anything else is
+  `403`. A read-only key can't register a device key, so it never gets private spaces' keys. `GET /v1/admin/api-keys?tenant=…`
+  (`&subject=…` for one account) lists them without secrets. `POST /v1/admin/api-keys/{id}/rotate?tenant=…` with
+  `{"grace_secs"}` (up to 7 days) gives a new key with the same scope and ends the old one after the grace;
+  `DELETE /v1/admin/api-keys/{id}?tenant=…` ends a key now. Both close the device's open connections at once, so
+  a revoked key loses them; a key's connections sign in again at least hourly anyway (closing with `retry`, so the
+  SDK reconnects by itself). A key of a tenant no longer in `[[tenants]]` is refused. A key can't be exchanged for a
+  session. Only a SHA-256 of the secret is stored; making, rotating and revoking are audited (`api_key.*`), and
+  `teisync_api_key_auth_total{result}` counts sign-ins (watch `wrong_secret` and `unknown`).
 - **Audit log**: `GET /v1/admin/audit` lists admin actions and device removals.
 - **Repair memberships** added by subject before `subject_is_account`: `teisync-server repair-members --dry-run`,
   then without `--dry-run`.

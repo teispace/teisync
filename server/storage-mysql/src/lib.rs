@@ -22,21 +22,21 @@ use teisync_foundation::{
     SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS,
-    PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
+    self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch,
-    BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep,
-    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
-    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv,
-    reindex_plan, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
+    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
+    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
+    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
+    LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
+    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
+    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
+    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -71,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0028_scheduled_channel.sql"),
     include_str!("migrations/0029_account_limits.sql"),
     include_str!("migrations/0030_share_live.sql"),
+    include_str!("migrations/0031_api_keys.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -221,6 +222,9 @@ impl Columns<MySql> for Row {
     fn opt_text(&self, i: usize) -> Result<Option<String>, StoreError> {
         get(self, i)
     }
+    fn opt_int(&self, i: usize) -> Result<Option<i64>, StoreError> {
+        get(self, i)
+    }
 }
 
 /// The pending events of a feed due at a time (given twice) with no earlier pending event of their space that
@@ -291,6 +295,28 @@ async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_m
         "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?, ?, ?) AS new
          ON DUPLICATE KEY UPDATE due_ms = GREATEST(blob_gc.due_ms, new.due_ms)",
         (b(t.as_bytes()), b(&blob), int(due_ms)),
+    )
+    .await
+    .my()
+}
+
+/// Stores an API key.
+async fn insert_api_key<Q: Queryable>(q: &mut Q, k: ApiKeyRow) -> Result<(), StoreError> {
+    let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
+    q.exec_drop(
+        format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+        (
+            b(&k.id),
+            b(k.tenant.as_bytes()),
+            b(k.account.as_bytes()),
+            b(k.device.as_bytes()),
+            k.name,
+            b(&k.hash),
+            k.read_only,
+            int(k.created_ms),
+            opt(k.expires_ms),
+            opt(k.ended_ms),
+        ),
     )
     .await
     .my()
@@ -1605,6 +1631,90 @@ impl SyncStore for MyStore {
         .await
         .my()?;
         Ok(c.affected_rows())
+    }
+
+    async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
+        insert_api_key(&mut self.conn().await?, k).await
+    }
+
+    async fn api_key_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ApiKeyRow>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let select = format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?");
+        let row: Option<Row> = tx.exec_first(format!("{select} FOR UPDATE"), (b(t.as_bytes()), b(&old))).await.my()?;
+        if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
+            return Ok(None);
+        }
+        insert_api_key(&mut tx, new).await?;
+        tx.exec_drop(
+            "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
+            (int(old_ends_ms), int(old_ends_ms), b(t.as_bytes()), b(&old)),
+        )
+        .await
+        .my()?;
+        let row: Option<Row> = tx.exec_first(select, (b(t.as_bytes()), b(&old))).await.my()?;
+        let ended = row.as_ref().map(row::api_key).transpose()?.ok_or_else(|| corrupt("API key"))?;
+        tx.commit().await.my()?;
+        Ok(Some(ended))
+    }
+
+    async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {
+        let mut c = self.conn().await?;
+        let row: Option<Row> =
+            c.exec_first(format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE id = ?"), (b(&id),)).await.my()?;
+        row.as_ref().map(row::api_key).transpose()
+    }
+
+    async fn api_keys(&self, t: TenantId, a: Option<AccountId>, limit: u32) -> Result<Vec<ApiKeyRow>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<Row> = match a {
+            Some(a) => {
+                c.exec(
+                    format!(
+                        "SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND account_id = ?
+                         ORDER BY created_ms DESC, id LIMIT ?"
+                    ),
+                    (b(t.as_bytes()), b(a.as_bytes()), int(limit)),
+                )
+                .await
+            }
+            None => {
+                c.exec(
+                    format!(
+                        "SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? ORDER BY created_ms DESC, id LIMIT ?"
+                    ),
+                    (b(t.as_bytes()), int(limit)),
+                )
+                .await
+            }
+        }
+        .my()?;
+        rows.iter().map(row::api_key).collect()
+    }
+
+    async fn api_key_end(&self, t: TenantId, id: [u8; 16], at_ms: i64) -> Result<Option<ApiKeyRow>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        tx.exec_drop(
+            "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
+            (int(at_ms), int(at_ms), b(t.as_bytes()), b(&id)),
+        )
+        .await
+        .my()?;
+        let row: Option<Row> = tx
+            .exec_first(
+                format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?"),
+                (b(t.as_bytes()), b(&id)),
+            )
+            .await
+            .my()?;
+        tx.commit().await.my()?;
+        row.as_ref().map(row::api_key).transpose()
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {

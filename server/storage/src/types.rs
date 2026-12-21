@@ -1550,6 +1550,60 @@ pub enum LinkStep {
     Answer,
 }
 
+/// An API key of a server device (#191): what the server keeps of it. The key itself is never stored, only
+/// `hash`, so `Debug` leaves the hash out too.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKeyRow {
+    /// The key id, from the key's text; unique across tenants.
+    pub id: [u8; 16],
+    /// The tenant it signs in to.
+    pub tenant: TenantId,
+    /// The account it signs in as.
+    pub account: AccountId,
+    /// The device it is bound to: its `Hello` must name this device.
+    pub device: DeviceId,
+    /// A label for people (`"nightly export"`).
+    pub name: String,
+    /// The hash of the key's secret.
+    pub hash: [u8; 32],
+    /// The key may only read.
+    pub read_only: bool,
+    /// When it was made (Unix milliseconds).
+    pub created_ms: i64,
+    /// When it expires, if it does.
+    pub expires_ms: Option<i64>,
+    /// When it stops working because it was revoked or rotated (may be ahead: a rotation's grace).
+    pub ended_ms: Option<i64>,
+}
+
+impl ApiKeyRow {
+    /// Whether the key works at `now_ms`.
+    pub fn live_at(&self, now_ms: i64) -> bool {
+        self.expires_ms.is_none_or(|t| now_ms < t) && self.ended_ms.is_none_or(|t| now_ms < t)
+    }
+
+    /// When it stops working, if it does: the earlier of its expiry and its end.
+    pub fn ends_ms(&self) -> Option<i64> {
+        match (self.expires_ms, self.ended_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiKeyRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyRow")
+            .field("tenant", &self.tenant)
+            .field("account", &self.account)
+            .field("device", &self.device)
+            .field("read_only", &self.read_only)
+            .field("expires_ms", &self.expires_ms)
+            .field("ended_ms", &self.ended_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A refresh token to store: what the server keeps of a session (design: server-issued sessions).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NewSession {
