@@ -1,0 +1,28 @@
+# Dropping a field from the file is breaking; retiring it is the way.
+=== old
+version = 1
+[collections.note]
+id = 1
+[collections.note.fields]
+body = { tag = 1, type = "text" }
+color = { tag = 2, type = "text" }
+mood = { tag = 3, type = "i64" }
+=== new
+version = 2
+[collections.note]
+id = 1
+[collections.note.fields]
+body = { tag = 1, type = "text" }
+mood = { tag = 3, type = "i64", retired = true }
+=== report
+schema 1 -> 2: 1 breaking, 0 needing care, 1 compatible
+
+breaking [field_removed] note.color: removed (tag 2)
+  Apps already installed still write it, and the server refuses ops on tags it doesn't know (`invalid`); the tag must also stay taken. Retire it instead (`retired = true`).
+
+compatible [field_retired] note.mood: retired
+  Apps on the old schema still write and show it, and the server still accepts it; its tag stays taken.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

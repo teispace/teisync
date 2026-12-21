@@ -1,0 +1,29 @@
+# Whether a field syncs, and whether it holds the franking commitment, decide how every device writes it.
+=== old
+version = 1
+[collections.message]
+id = 1
+[collections.message.fields]
+body = { tag = 1, type = "text" }
+draft = { tag = 2, type = "text", local = true }
+seal = { tag = 3, type = "bytes" }
+=== new
+version = 2
+[collections.message]
+id = 1
+[collections.message.fields]
+body = { tag = 1, type = "text" }
+draft = { tag = 2, type = "text" }
+seal = { tag = 3, type = "bytes", franking = true }
+=== report
+schema 1 -> 2: 2 breaking, 0 needing care, 0 compatible
+
+breaking [field_local_changed] message.draft: local true -> false
+  Devices on either schema would upload it or keep it to themselves. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+breaking [field_franking_changed] message.seal: franking false -> true
+  Apps already installed carry the franking commitment in their sealed changes, or don't, as their schema says. Add or retire a franking field instead.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

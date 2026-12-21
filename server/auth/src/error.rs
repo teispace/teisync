@@ -40,6 +40,9 @@ pub enum AuthError {
     /// A claim has the wrong type or value (the claim's name).
     #[error("the token's `{0}` claim is invalid")]
     InvalidClaim(&'static str),
+    /// A claim lacks the exact value the tenant requires ([`crate::TenantConfig::claim_values`]).
+    #[error("a claim does not have its required value")]
+    WrongClaimValue,
     /// The issuer's keys could not be fetched and no cached key matches. Temporary.
     #[error("the issuer's keys are unavailable")]
     KeysUnavailable,

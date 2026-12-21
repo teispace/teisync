@@ -1,0 +1,17 @@
+# Your own identity service, signing access tokens with a key pair whose public half is configured here (no JWKS
+# endpoint needed). For keys you rotate, publish a JWKS and set jwks_url instead, as in deploy/teisync.example.toml.
+# Copy this entry into teisync.toml. Tested against a mock issuer of this shape
+# (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://auth.example.com"
+audiences = ["teisync"]
+es256_pem = ["""
+-----BEGIN PUBLIC KEY-----
+REPLACE with your P-256 public key (openssl ec -in key.pem -pubout)
+-----END PUBLIC KEY-----
+"""]
+# or ed25519_public_keys = ["<base64 of the 32-byte key>"] with algorithms = ["EdDSA"]
+algorithms = ["ES256"]
+token_types = ["at+jwt"]          # RFC 9068 access tokens, so your ID tokens can't stand in for them
+device_claim = "did"              # optional: the teisync device id (UUID) the token was issued to

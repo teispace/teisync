@@ -1,0 +1,14 @@
+# Firebase Authentication: the ID tokens Firebase's SDKs return (getIdToken(), about an hour, renewed by the SDK).
+# Copy this entry into teisync.toml and replace the project id. Tested against a mock issuer of this shape
+# (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://securetoken.google.com/example-project"   # https://securetoken.google.com/<project id>
+audiences = ["example-project"]                              # the project id
+# Google publishes the keys as X.509 certificates by key id (the form Firebase documents):
+x509_certs_url = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+# or the same keys as a JWKS: jwks_url = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+algorithms = ["RS256"]
+require_kid = true
+required_claims = ["auth_time"]
+# Firebase custom claims (set with the Admin SDK) can carry roles: roles_claim = "roles"

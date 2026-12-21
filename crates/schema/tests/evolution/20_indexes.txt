@@ -1,0 +1,31 @@
+# Device indexes come and go freely; a renamed field in an index doesn't change it.
+=== old
+version = 1
+[collections.ride]
+id = 1
+fields = { started = { tag = 1, type = "i64" }, title = { tag = 2, type = "text" }, club = { tag = 3, type = "text" } }
+[collections.ride.indexes]
+by_start = ["started"]
+by_title = ["title"]
+by_club = ["club"]
+=== new
+version = 2
+[collections.ride]
+id = 1
+fields = { started = { tag = 1, type = "i64" }, title = { tag = 2, type = "text" }, club = { tag = 3, type = "text" } }
+[collections.ride.indexes]
+by_start = ["started", "title"]
+by_club = ["club"]
+by_day = ["started"]
+=== report
+schema 1 -> 2: 0 breaking, 0 needing care, 3 compatible
+
+compatible [index_changed] collection ride: index `by_start` [started] -> [started, title]
+
+compatible [index_removed] collection ride: index `by_title` removed
+
+compatible [index_added] collection ride: index `by_day` added
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
