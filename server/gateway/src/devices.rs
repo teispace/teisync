@@ -25,7 +25,7 @@ use teisync_server_core::CoreError;
 use teisync_storage::SyncStore;
 
 use crate::Gateway;
-use crate::rest::{fail, hex, principal, unhex_vec};
+use crate::rest::{fail, hex, principal, principal_read, unhex_vec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +81,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal_read(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

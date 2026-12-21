@@ -21,9 +21,9 @@ use teisync_foundation::{
 };
 
 use crate::{
-    AccountLimits, AccountUsage, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch,
-    CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, KvKey,
-    KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
+    AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
+    CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
+    KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
     Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
@@ -135,6 +135,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     share_links_open_once_under_races(store.clone()).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
+    api_keys_store_list_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
@@ -2759,6 +2760,60 @@ pub async fn share_links_open_once_under_races<S: SyncStore>(store: Arc<S>) {
     assert_eq!(guesses.iter().filter(|o| matches!(o, ShareOpen::WrongPin { .. })).count(), 3, "{guesses:?}");
     assert_eq!(store.share(t, [8; 16], NOW_MS).await.unwrap().unwrap().pin_failures, 3);
     assert_eq!(store.share_open(t, [8; 16], Some([8; 32]), 3, NOW_MS).await.unwrap(), ShareOpen::Gone);
+}
+
+fn api_key(t: TenantId, a: AccountId, created_ms: i64) -> ApiKeyRow {
+    ApiKeyRow {
+        id: *DeviceId::new_random().as_bytes(),
+        tenant: t,
+        account: a,
+        device: DeviceId::new_random(),
+        name: format!("key {created_ms}"),
+        hash: [9; 32],
+        read_only: false,
+        created_ms,
+        expires_ms: None,
+        ended_ms: None,
+    }
+}
+
+/// API keys (#191): stored whole and found by id from any tenant; listed per tenant or account, newest first;
+/// ended at most once (a later end never extends an earlier one), only in their own tenant; erased with the account.
+pub async fn api_keys_store_list_and_end<S: SyncStore>(store: &S) {
+    let (t, other_t) = (TenantId::new_random(), TenantId::new_random());
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let k1 = api_key(t, a, NOW_MS);
+    let k2 = ApiKeyRow { read_only: true, expires_ms: Some(NOW_MS + 1000), ..api_key(t, a, NOW_MS + 1) };
+    let k3 = api_key(t, b, NOW_MS + 2);
+    for k in [&k1, &k2, &k3] {
+        store.api_key_create(k.clone()).await.unwrap();
+    }
+    assert!(store.api_key_create(k1.clone()).await.is_err(), "ids are unique");
+    assert_eq!(store.api_key(k2.id).await.unwrap(), Some(k2.clone()));
+    assert_eq!(store.api_key([0; 16]).await.unwrap(), None);
+    assert_eq!(store.api_keys(t, Some(a), 10).await.unwrap(), vec![k2.clone(), k1.clone()]);
+    assert_eq!(store.api_keys(t, None, 10).await.unwrap(), vec![k3.clone(), k2.clone(), k1.clone()]);
+    assert_eq!(store.api_keys(t, None, 1).await.unwrap(), vec![k3.clone()]);
+    assert_eq!(store.api_keys(other_t, None, 10).await.unwrap(), vec![]);
+    assert!(k2.live_at(NOW_MS + 999) && !k2.live_at(NOW_MS + 1000));
+
+    // Ending: only in its tenant; a later end keeps the earlier one.
+    assert_eq!(store.api_key_end(other_t, k1.id, NOW_MS).await.unwrap(), None);
+    assert_eq!(store.api_key(k1.id).await.unwrap().unwrap().ended_ms, None);
+    let ended = store.api_key_end(t, k1.id, NOW_MS + 500).await.unwrap().unwrap();
+    assert_eq!((ended.ended_ms, ended.ends_ms()), (Some(NOW_MS + 500), Some(NOW_MS + 500)));
+    assert!(ended.live_at(NOW_MS + 499) && !ended.live_at(NOW_MS + 500));
+    let again = store.api_key_end(t, k1.id, NOW_MS + 9000).await.unwrap().unwrap();
+    assert_eq!(again.ended_ms, Some(NOW_MS + 500));
+    let sooner = store.api_key_end(t, k1.id, NOW_MS + 100).await.unwrap().unwrap();
+    assert_eq!(sooner.ended_ms, Some(NOW_MS + 100));
+    assert_eq!(store.api_key_end(t, [0; 16], NOW_MS).await.unwrap(), None);
+    assert_eq!(store.api_key_end(t, k2.id, NOW_MS + 5000).await.unwrap().unwrap().ends_ms(), Some(NOW_MS + 1000));
+
+    // Erasing the account erases its keys, and only its.
+    store.account_erase(t, a, format!("keys-{a}"), false, vec![]).await.unwrap();
+    assert_eq!(store.api_key(k1.id).await.unwrap(), None);
+    assert_eq!(store.api_keys(t, None, 10).await.unwrap(), vec![k3]);
 }
 
 /// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the

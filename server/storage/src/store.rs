@@ -12,14 +12,14 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue,
-    BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk,
-    DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KvKey,
-    KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace,
-    NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut,
-    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
+    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
+    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage,
+    KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
+    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
+    RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
+    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -356,7 +356,7 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
-    /// card, recovery envelopes, sessions, device links, file quota and the windows published under `window_key`.
+    /// card, recovery envelopes, sessions, API keys, device links, file quota and the windows published under `window_key`.
     /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
     /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
     /// any row here), and only then writes `events` (about no space, seq 0).
@@ -706,6 +706,29 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<StoredIdentityChange>, StoreError>> + Send;
+
+    /// Stores a new API key (#191). Its id is random; a clash fails as the database refuses it.
+    fn api_key_create(&self, key: ApiKeyRow) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The API key with `id`, in whatever tenant (ids are unique), ended or not.
+    fn api_key(&self, id: [u8; 16]) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
+
+    /// A tenant's API keys, or one account's, newest first, at most `limit`; ended and expired ones included.
+    fn api_keys(
+        &self,
+        tenant: TenantId,
+        account: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ApiKeyRow>, StoreError>> + Send;
+
+    /// Ends the tenant's key `id` at `at_ms` (now, or later for a rotation's grace), unless it already ends
+    /// earlier. The key as it is afterwards; `None` when the tenant has no such key.
+    fn api_key_end(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        at_ms: i64,
+    ) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
 
     /// Stores a new session's refresh token (a sign-in), and drops the tenant's expired ones.
     fn session_create(

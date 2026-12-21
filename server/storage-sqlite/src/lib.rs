@@ -15,21 +15,22 @@ use teisync_foundation::{
     SpaceId, TenantId,
 };
 use teisync_storage::row::{
-    self, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS, OUTBOX_COLUMNS,
-    PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
+    self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, kv_latest, session_owner,
+    sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, AuditEntry, AuditRecord, BackendEpoch,
-    BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert, ChangePage,
-    CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin,
-    KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit, LinkStep,
-    Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent,
-    OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
+    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
+    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
+    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
+    LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
+    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
+    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
+    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit, plan_kv,
+    reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -69,6 +70,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0032_scheduled_channel.sql"),
     include_str!("0033_account_limits.sql"),
     include_str!("0034_share_live.sql"),
+    include_str!("0035_api_keys.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -164,6 +166,9 @@ impl Columns<Sqlite> for rusqlite::Row<'_> {
         self.get(i).db()
     }
     fn opt_text(&self, i: usize) -> Result<Option<String>, StoreError> {
+        self.get(i).db()
+    }
+    fn opt_int(&self, i: usize) -> Result<Option<i64>, StoreError> {
         self.get(i).db()
     }
 }
@@ -1850,6 +1855,65 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                &format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+                params![
+                    k.id,
+                    k.tenant.as_bytes(),
+                    k.account.as_bytes(),
+                    k.device.as_bytes(),
+                    k.name,
+                    k.hash,
+                    k.read_only,
+                    k.created_ms,
+                    k.expires_ms,
+                    k.ended_ms
+                ],
+            )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt =
+                conn.prepare_cached(&format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE id = ?1")).db()?;
+            one(&mut stmt, params![id], |r| row::api_key(r))
+        })
+        .await
+    }
+
+    async fn api_keys(&self, t: TenantId, a: Option<AccountId>, limit: u32) -> Result<Vec<ApiKeyRow>, StoreError> {
+        call(&self.reader, move |conn| {
+            // A NULL account matches every key of the tenant.
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ?1 AND (?2 IS NULL OR account_id = ?2)
+                     ORDER BY created_ms DESC, id LIMIT ?3"
+                ))
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), a.as_ref().map(AccountId::as_bytes), limit], |r| row::api_key(r))
+        })
+        .await
+    }
+
+    async fn api_key_end(&self, t: TenantId, id: [u8; 16], at_ms: i64) -> Result<Option<ApiKeyRow>, StoreError> {
+        call(&self.writer, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "UPDATE api_keys SET ended_ms = MIN(COALESCE(ended_ms, ?3), ?3) WHERE tenant_id = ?1 AND id = ?2
+                     RETURNING {API_KEY_COLUMNS}"
+                ))
+                .db()?;
+            one(&mut stmt, params![t.as_bytes(), id, at_ms], |r| row::api_key(r))
         })
         .await
     }

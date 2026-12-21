@@ -1,0 +1,313 @@
+//! API keys for server devices (#191): long-lived bearer credentials a backend process signs in with, on sync and
+//! over HTTP, as one device of one account.
+//!
+//! A key is `tsk_<key id>_<secret>` (see [`teisync_auth::new_api_key`]); the server stores the key id and a hash of
+//! the secret, never the key. The key is shown once, when it is made or rotated. [`ServerAuth`] tells keys from
+//! JWTs by their prefix and looks keys up; everything else goes to the issuers' authenticator.
+//!
+//! The admin API (`/v1/admin/api-keys`, admin token):
+//! - `POST /v1/admin/api-keys` `{"tenant", "subject", "issuer"?, "device"?, "name", "read_only"?, "expires_ms"?}`:
+//!   a key for the account the subject names, bound to `device` (a new random one when left out). `201` with
+//!   `key`, shown this once.
+//! - `GET /v1/admin/api-keys?tenant=…[&subject=…&issuer=…]`: the keys, newest first, without secrets.
+//! - `POST /v1/admin/api-keys/{id}/rotate?tenant=…` `{"grace_secs"?}`: a new key with the same scope; the old one
+//!   ends after `grace_secs` (0 by default, at most 7 days). `201` with the new `key`.
+//! - `DELETE /v1/admin/api-keys/{id}?tenant=…`: ends the key now. `204`; `404` when the tenant has no such key.
+//!
+//! Revoking or rotating has the device's open connections sign in again at once, on every node, so a revoked key
+//! loses them and a rotated one's connections learn when it ends. Every change goes to the audit log
+//! (`api_key.create`, `api_key.rotate`, `api_key.revoke`), naming the key by its id only.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, post};
+use serde::Deserialize;
+use teisync_auth::{
+    API_KEY_PREFIX, AuthError, Authenticator, Principal, TenantAuthenticator, hashes_match, new_api_key, parse_api_key,
+};
+use teisync_bus::Bus;
+use teisync_foundation::{DeviceId, TenantId};
+use teisync_gateway::RequestId;
+use teisync_storage::{ApiKeyRow, SyncStore};
+use teisync_telemetry::metrics;
+
+use crate::admin::{Admin, fail, parse, store_fail};
+
+/// A sync connection signed in with a key signs in again at least this often, whatever the key's end: a backstop
+/// for a revocation whose signal was lost.
+const CONNECTION_MS: u64 = 60 * 60 * 1000;
+/// The longest a rotated key keeps working beside its successor.
+const MAX_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+/// The most keys one list returns.
+const LIST_LIMIT: u32 = 1000;
+/// The longest key name, in bytes.
+const MAX_NAME: usize = 255;
+
+/// The server's authenticator: API keys by their prefix, every other token by the configured issuers (and the
+/// server's own sessions).
+pub(crate) struct ServerAuth<S> {
+    pub jwt: Arc<TenantAuthenticator>,
+    pub store: Arc<S>,
+}
+
+/// The issuers' authenticator (alone, for the session exchange) and the server's, which takes API keys besides.
+pub(crate) fn authenticators<S>(
+    tenants: Vec<teisync_auth::TenantConfig>,
+    store: &Arc<S>,
+) -> Result<(Arc<TenantAuthenticator>, Arc<ServerAuth<S>>), AuthError> {
+    let jwt = Arc::new(TenantAuthenticator::new(tenants)?);
+    Ok((jwt.clone(), Arc::new(ServerAuth { jwt, store: store.clone() })))
+}
+
+impl<S: SyncStore> Authenticator for ServerAuth<S> {
+    async fn authenticate(&self, token: &str, now_ms: u64) -> Result<Principal, AuthError> {
+        if !token.starts_with(API_KEY_PREFIX) {
+            return self.jwt.authenticate(token, now_ms).await;
+        }
+        let (result, label) = self.api_key(token, now_ms).await;
+        metrics().api_key_auth(label);
+        result
+    }
+}
+
+impl<S: SyncStore> ServerAuth<S> {
+    /// The principal of an API key, and the result's label for `teisync_api_key_auth_total`.
+    async fn api_key(&self, token: &str, now_ms: u64) -> (Result<Principal, AuthError>, &'static str) {
+        let Some((id, hash)) = parse_api_key(token) else { return (Err(AuthError::InvalidApiKey), "unknown") };
+        let row = match self.store.api_key(id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return (Err(AuthError::InvalidApiKey), "unknown"),
+            Err(_) => return (Err(AuthError::KeysUnavailable), "unavailable"),
+        };
+        if !hashes_match(&row.hash, &hash) {
+            return (Err(AuthError::InvalidApiKey), "wrong_secret");
+        }
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        if !row.live_at(now) {
+            return (Err(AuthError::InvalidApiKey), "ended");
+        }
+        let ends = row.ends_ms().and_then(|t| u64::try_from(t).ok()).unwrap_or(u64::MAX);
+        let principal = Principal {
+            tenant: row.tenant,
+            account: row.account,
+            subject: format!("api-key:{}", hex(&row.id)),
+            device: Some(row.device),
+            expires_at_ms: ends.min(now_ms.saturating_add(CONNECTION_MS)),
+            scopes: Vec::new(),
+            roles: Vec::new(),
+            read_only: row.read_only,
+        };
+        (Ok(principal), "ok")
+    }
+}
+
+pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/admin/api-keys", post(create::<S, A, B>).get(list::<S, A, B>))
+        .route("/v1/admin/api-keys/{id}", delete(revoke::<S, A, B>))
+        .route("/v1/admin/api-keys/{id}/rotate", post(rotate::<S, A, B>))
+        .with_state(admin)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateIn {
+    tenant: String,
+    /// The account, by the subject it signs in with (a service can have an account of its own).
+    subject: String,
+    /// The issuer of that subject; needed only when the tenant trusts several.
+    #[serde(default)]
+    issuer: Option<String>,
+    /// The device the key signs in as; a new random one when left out.
+    #[serde(default)]
+    device: Option<String>,
+    name: String,
+    #[serde(default)]
+    read_only: bool,
+    /// When the key stops working (Unix milliseconds); never when left out.
+    #[serde(default)]
+    expires_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListQuery {
+    tenant: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    issuer: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantQuery {
+    tenant: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RotateIn {
+    #[serde(default)]
+    grace_secs: u64,
+}
+
+/// A key as lists show it: never its secret or hash.
+fn shown(k: &ApiKeyRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": hex(&k.id), "tenant": k.tenant.to_string(), "account": k.account.to_string(),
+        "device": k.device.to_string(), "name": k.name, "read_only": k.read_only, "created_ms": k.created_ms,
+        "expires_ms": k.expires_ms, "ended_ms": k.ended_ms,
+    })
+}
+
+/// `201` with the key itself, which is shown only here; not to be cached anywhere.
+fn with_secret(k: &ApiKeyRow, key: &str) -> Response {
+    let mut body = shown(k);
+    body["key"] = serde_json::Value::String(key.to_owned());
+    let mut r = (StatusCode::CREATED, Json(body)).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// A new key for `row`'s scope, stored: the row as stored and the key's text.
+async fn issue<S: SyncStore>(store: &S, mut row: ApiKeyRow) -> Result<(ApiKeyRow, String), Response> {
+    let key = new_api_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    row.id = key.id;
+    row.hash = key.hash;
+    store.api_key_create(row.clone()).await.map_err(|e| store_fail(&e))?;
+    Ok((row, key.token))
+}
+
+async fn create<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateIn>,
+) -> Result<Response, Response> {
+    a.guard(&headers)?;
+    let tenant = parse::<TenantId>("tenant", &body.tenant)?;
+    let account = a.account(tenant, body.issuer.as_deref(), &body.subject)?;
+    let device = match body.device.as_deref() {
+        Some(d) => parse::<DeviceId>("device", d)?,
+        None => DeviceId::new_random(),
+    };
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(fail(StatusCode::BAD_REQUEST, "name: 1 to 255 bytes"));
+    }
+    let now = crate::admin::now_ms() as i64;
+    if body.expires_ms.is_some_and(|t| t <= now) {
+        return Err(fail(StatusCode::BAD_REQUEST, "expires_ms is in the past"));
+    }
+    let row = ApiKeyRow {
+        id: [0; 16],
+        tenant,
+        account,
+        device,
+        name: name.to_owned(),
+        hash: [0; 32],
+        read_only: body.read_only,
+        created_ms: now,
+        expires_ms: body.expires_ms,
+        ended_ms: None,
+    };
+    let (row, key) = issue(&*a.store, row).await?;
+    let detail = serde_json::json!({
+        "account": account.to_string(), "device": device.to_string(), "name": row.name, "read_only": row.read_only,
+        "expires_ms": row.expires_ms,
+    });
+    a.audit(rid, Some(tenant), "api_key.create", hex(&row.id), detail).await;
+    Ok(with_secret(&row, &key))
+}
+
+async fn list<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    a.guard(&headers)?;
+    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let account = q.subject.as_deref().map(|s| a.account(tenant, q.issuer.as_deref(), s)).transpose()?;
+    let keys = a.store.api_keys(tenant, account, LIST_LIMIT).await.map_err(|e| store_fail(&e))?;
+    Ok(Json(serde_json::json!({ "keys": keys.iter().map(shown).collect::<Vec<_>>() })).into_response())
+}
+
+/// A key id from the path (32 hex digits).
+fn key_id(text: &str) -> Result<[u8; 16], Response> {
+    let bad = || fail(StatusCode::BAD_REQUEST, "id is not an API key id");
+    if text.len() != 32 {
+        return Err(bad());
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = text.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or_else(bad)?;
+    }
+    Ok(id)
+}
+
+async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(id): Path<String>,
+    Query(q): Query<TenantQuery>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    a.guard(&headers)?;
+    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let id = key_id(&id)?;
+    let now = crate::admin::now_ms() as i64;
+    let Some(row) = a.store.api_key_end(tenant, id, now).await.map_err(|e| store_fail(&e))? else {
+        return Err(fail(StatusCode::NOT_FOUND, "no such API key"));
+    };
+    a.gw.publish_reauthenticate(tenant, row.account, row.device).await;
+    a.audit(rid, Some(tenant), "api_key.revoke", hex(&id), serde_json::json!({ "device": row.device.to_string() }))
+        .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn rotate<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(id): Path<String>,
+    Query(q): Query<TenantQuery>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    body: Option<Json<RotateIn>>,
+) -> Result<Response, Response> {
+    a.guard(&headers)?;
+    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let id = key_id(&id)?;
+    let grace_secs = body.map(|Json(b)| b.grace_secs).unwrap_or_default();
+    if grace_secs > MAX_GRACE_SECS {
+        return Err(fail(StatusCode::BAD_REQUEST, "grace_secs: at most 604800 (7 days)"));
+    }
+    let now = crate::admin::now_ms() as i64;
+    let old = match a.store.api_key(id).await.map_err(|e| store_fail(&e))? {
+        Some(k) if k.tenant == tenant => k,
+        _ => return Err(fail(StatusCode::NOT_FOUND, "no such API key")),
+    };
+    if !old.live_at(now) {
+        return Err(fail(StatusCode::CONFLICT, "the key has ended: make a new one"));
+    }
+    let (new, key) = issue(&*a.store, ApiKeyRow { created_ms: now, ended_ms: None, ..old.clone() }).await?;
+    let ends = now.saturating_add(i64::try_from(grace_secs * 1000).unwrap_or(i64::MAX));
+    a.store.api_key_end(tenant, id, ends).await.map_err(|e| store_fail(&e))?;
+    // Connections on the old key sign in again, and so learn when it ends.
+    a.gw.publish_reauthenticate(tenant, old.account, old.device).await;
+    let detail = serde_json::json!({ "new": hex(&new.id), "old_ends_ms": ends });
+    a.audit(rid, Some(tenant), "api_key.rotate", hex(&id), detail).await;
+    Ok(with_secret(&new, &key))
+}
+
+/// Lowercase hex.
+fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}

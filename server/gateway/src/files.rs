@@ -32,7 +32,7 @@ use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WR
 use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, SpaceStatus, StoreError, SyncStore};
 use teisync_telemetry::metrics;
 
-use crate::rest::{fail, fail_kind, principal, unhex};
+use crate::rest::{fail, fail_kind, principal, principal_read, unhex};
 
 /// How long presigned URLs work, by default.
 pub const URL_TTL: Duration = Duration::from_secs(15 * 60);
@@ -500,7 +500,7 @@ async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<UsageIn>,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, &headers).await {
+    let p = match principal_read(&*f.auth, &*f.store, &*f.clock, &f.limiter, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

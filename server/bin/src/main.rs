@@ -11,6 +11,7 @@ mod admin_limits;
 mod admin_records;
 mod admin_shares;
 mod admin_subjects;
+mod api_keys;
 mod cluster_limits;
 mod config;
 mod events;
@@ -327,8 +328,9 @@ async fn serve<S: SyncStore, B: Bus>(
         let ids: Vec<_> = tenants.iter().map(|t| t.tenant).collect();
         tenants.extend(s.tenant_configs(ids));
     }
-    let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
+    // API keys besides issuer tokens, except for the session exchange: no session outlives a revoked key.
+    let (jwt, auth) = api_keys::authenticators(tenants, &store)?;
     let core = config.core()?;
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
@@ -365,7 +367,7 @@ async fn serve<S: SyncStore, B: Bus>(
         info!(issuer = sessions.issuer(), "sessions on");
         app = app.merge(sessions_router(Arc::new(SessionApi {
             store: store.clone(),
-            auth: auth.clone(),
+            auth: jwt,
             sessions,
             clock: clock.clone(),
             limiter: gw.server.limiter().clone(),

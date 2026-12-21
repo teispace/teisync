@@ -15,9 +15,9 @@ use teisync_foundation::{
 };
 
 use crate::{
-    ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState, NotifyJob,
-    OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink, SpaceInfo,
-    SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
+    ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
+    NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink,
+    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -37,6 +37,8 @@ pub trait Columns<B> {
     fn text(&self, i: usize) -> Result<String, StoreError>;
     /// A text column that may be `NULL`.
     fn opt_text(&self, i: usize) -> Result<Option<String>, StoreError>;
+    /// A `BIGINT` column that may be `NULL`.
+    fn opt_int(&self, i: usize) -> Result<Option<i64>, StoreError>;
 
     /// A fixed-size id, parsed by `from` (`what` names it when it doesn't parse).
     fn id<T>(&self, i: usize, from: fn(&[u8]) -> Option<T>, what: &str) -> Result<T, StoreError> {
@@ -216,6 +218,26 @@ pub fn share_link<B>(r: &impl Columns<B>) -> Result<ShareLink, StoreError> {
         r.int(8)?,
     )?
     .with_live_columns(r.opt_text(9)?, r.opt_bytes(10)?.as_deref())
+}
+
+/// The columns [`api_key`] reads, in its order.
+pub const API_KEY_COLUMNS: &str =
+    "id, tenant_id, account_id, device_id, name, hash, read_only, created_ms, expires_ms, ended_ms";
+
+/// An API key from a row of [`API_KEY_COLUMNS`].
+pub fn api_key<B>(r: &impl Columns<B>) -> Result<ApiKeyRow, StoreError> {
+    Ok(ApiKeyRow {
+        id: r.id(0, |b| <[u8; 16]>::try_from(b).ok(), "API key id")?,
+        tenant: r.id(1, TenantId::from_slice, "tenant id")?,
+        account: r.id(2, AccountId::from_slice, "account id")?,
+        device: r.id(3, DeviceId::from_slice, "device id")?,
+        name: r.text(4)?,
+        hash: r.id(5, |b| <[u8; 32]>::try_from(b).ok(), "API key hash")?,
+        read_only: r.bool(6)?,
+        created_ms: r.int(7)?,
+        expires_ms: r.opt_int(8)?,
+        ended_ms: r.opt_int(9)?,
+    })
 }
 
 /// The columns [`link`] reads, in its order.
@@ -410,6 +432,12 @@ mod tests {
             match self.0.get(i) {
                 Some(V::Null) => Ok(None),
                 _ => self.text(i).map(Some),
+            }
+        }
+        fn opt_int(&self, i: usize) -> Result<Option<i64>, StoreError> {
+            match self.0.get(i) {
+                Some(V::Null) => Ok(None),
+                _ => self.int(i).map(Some),
             }
         }
     }
