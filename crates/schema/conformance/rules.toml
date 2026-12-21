@@ -3,8 +3,9 @@
 #
 # Each case is one change: `ops` made by a member holding `role` in a readable space of `kind`. `expect` is `ok`
 # (taken) or `forbidden` (refused, the whole change). Records are named; each test gives a name one id.
-# Ops: create (fields: the names given a value; existing = true: the record is there already), set, add (a
-# counter), delete, restore, append, kv_put, kv_del. A record an op changes is there before the change.
+# Ops: create (fields: the names given a value; existing = true: the record is there already), set (value: text or
+# an integer), add (a counter; delta), delete, restore, append, kv_put, kv_del. A record an op changes is there
+# before the change. Collections may have expressions (`create_if`, `update_if`, `delete_if`, design §14.1 Rules).
 
 schema = '''
 version = 1
@@ -19,7 +20,7 @@ learner = 5
 
 [collections.service]                   # signed service entries: mechanics append them, nobody changes them
 id = 1
-access = { create = ["mechanic"], update = [], delete = [] }
+access = { create = ["mechanic"], update = [], delete = [], create_if = "has(new.signature) && size(new.work) > 0" }
 [collections.service.fields]
 bike      = { tag = 1, type = "uuid" }
 work      = { tag = 2, type = "text" }
@@ -30,6 +31,7 @@ id = 2
 [collections.bike.access]
 create = ["admin", "mechanic"]
 delete = ["admin"]
+update_if = "('km' in changed ? new.km > 0 : true) && (has(new.name) ? size(new.name) <= 20 : true)"
 [collections.bike.access.groups.limits] # only admins set or change limits
 fields = ["max_speed"]
 create = ["admin"]
@@ -74,6 +76,13 @@ name = "even an admin can't append a service entry"
 kind = "workshop"
 role = "admin"
 ops = [{ op = "create", coll = "service", rec = "s1", fields = ["work"] }]
+expect = "forbidden"
+
+[[case]]
+name = "an unsigned service entry is refused by its expression"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "service", rec = "s1", fields = ["bike", "work"] }]
 expect = "forbidden"
 
 [[case]]
@@ -131,6 +140,34 @@ kind = "workshop"
 role = "learner"
 ops = [{ op = "add", coll = "bike", rec = "b0", field = "km" }]
 expect = "ok"
+
+[[case]]
+name = "the odometer only goes up"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "add", coll = "bike", rec = "b0", field = "km", delta = -5 }]
+expect = "forbidden"
+
+[[case]]
+name = "a name of up to 20 characters"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "name", value = "exactly twenty chars" }]
+expect = "ok"
+
+[[case]]
+name = "a longer name is refused by the expression"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "name", value = "a name that is too long" }]
+expect = "forbidden"
+
+[[case]]
+name = "an admin is held to the expression too"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "max_speed", value = 25 }, { op = "add", coll = "bike", rec = "b0", field = "km", delta = 0 }]
+expect = "forbidden"
 
 [[case]]
 name = "a mechanic creates a bike without limits"

@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn the_rule_cases_hold_for_own_writes_in_private_spaces() {
         use teisync_foundation::{DeviceId, Seq, Value};
-        use teisync_schema::conformance::{CaseOp, Suite, record_id, sample, seed};
+        use teisync_schema::conformance::{CaseOp, CaseValue, Suite, record_id, sample, seed};
 
         let suite = Suite::rules().unwrap();
         let schema = Arc::new(suite.schema.clone());
@@ -252,8 +252,13 @@ mod tests {
                                 let values: Vec<_> = fields.iter().map(|f| (f.as_str(), ty(coll, f))).collect();
                                 w.create_with_id(coll, record_id(rec), values)?;
                             }
-                            CaseOp::Set { coll, rec, field } => w.set(coll, record_id(rec), field, ty(coll, field))?,
-                            CaseOp::Add { coll, rec, field } => w.add(coll, record_id(rec), field, 1)?,
+                            CaseOp::Set { coll, rec, field, value } => {
+                                let v = value.as_ref().map_or_else(|| ty(coll, field), CaseValue::value);
+                                w.set(coll, record_id(rec), field, v)?;
+                            }
+                            CaseOp::Add { coll, rec, field, delta } => {
+                                w.add(coll, record_id(rec), field, delta.unwrap_or(1))?;
+                            }
                             CaseOp::Delete { coll, rec } => w.delete(coll, record_id(rec))?,
                             CaseOp::Restore { coll, rec } => w.restore(coll, record_id(rec))?,
                             CaseOp::Append { coll, rec } => {
