@@ -15,6 +15,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 jni.workspace = true
 teisync-capi.workspace = true
+# A direct dependency only so that `cargo rustc -p teisync-jni` can turn on `teisync-sqlite-sys/cipher`
+# (sdk/kotlin/scripts/build-android.sh). Not a feature of this crate: `--all-features` would then put the whole
+# workspace on SQLite3 Multiple Ciphers.
+teisync-sqlite-sys.workspace = true
 
 [dev-dependencies]
 prost.workspace = true

@@ -20,6 +20,10 @@ teisync-client-proto.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-proto.workspace = true
+# A direct dependency (the store links it either way) so that `cargo rustc -p teisync-capi` can turn on
+# `teisync-sqlite-sys/cipher`, as the mobile builds do. Not a feature of this crate: `--all-features` would then put
+# the whole workspace on SQLite3 Multiple Ciphers.
+teisync-sqlite-sys.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 zeroize.workspace = true
 
@@ -32,8 +36,6 @@ teisync-bus.workspace = true
 teisync-gateway.workspace = true
 teisync-schema.workspace = true
 teisync-server-core.workspace = true
-# Read for `CIPHER`: CI runs these tests on the engine with and without SQLite3 Multiple Ciphers.
-teisync-sqlite-sys.workspace = true
 teisync-storage.workspace = true
 teisync-storage-sqlite.workspace = true
 tokio = { workspace = true, features = ["net"] }

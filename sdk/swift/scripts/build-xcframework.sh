@@ -34,8 +34,10 @@ for p in $platforms; do
     ios|ios-sim) export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}" ;;
     macos) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" ;;
   esac
-  cargo build --manifest-path "$repo/Cargo.toml" -p teisync-capi -p teisync-sqlite-sys \
-    --features teisync-sqlite-sys/cipher --profile "$profile" --target "$t" --lib
+  # `cargo rustc` with the one crate type that ships: cargo skips the profile's LTO for a library that also builds
+  # an rlib, as teisync-capi does.
+  cargo rustc --manifest-path "$repo/Cargo.toml" -p teisync-capi --features teisync-sqlite-sys/cipher \
+    --lib --crate-type staticlib --profile "$profile" --target "$t"
   dir="$profile"; [[ "$profile" == "dev" ]] && dir=debug
   args+=(-library "$target_dir/$t/$dir/libteisync_capi.a" -headers "$out/headers")
 done

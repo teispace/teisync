@@ -3982,6 +3982,7 @@ dependencies = [
  "teisync-capi",
  "teisync-client-proto",
  "teisync-proto",
+ "teisync-sqlite-sys",
 ]
 
 [[package]]
