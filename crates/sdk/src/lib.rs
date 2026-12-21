@@ -436,6 +436,9 @@ impl teisync_client::Keyring for Ring {
     fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, roles: &dyn Fn(u16) -> bool) -> bool {
         self.inner.may_write(space, device, epoch, roles)
     }
+    fn own_role(&self, space: SpaceId) -> Option<u16> {
+        self.inner.own_role(space)
+    }
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
         self.inner.key_cursor(space)
     }

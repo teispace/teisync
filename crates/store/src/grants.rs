@@ -1,8 +1,10 @@
 //! The spaces the account belongs to, as of the last handshake: readable offline.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{AccountId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
-use teisync_merge::ChangeSet;
+use teisync_foundation::{AccountId, CollectionId, RecordId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
+use teisync_merge::{ChangeSet, Op};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
 use crate::left::{drop_left, pending_in};
@@ -115,27 +117,54 @@ impl Store {
         Ok(self.conn.row("SELECT kind FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?)
     }
 
-    /// Why this account may not push `cs` (design §14.1 Rules), by its role and the space's kind and mode as the last
-    /// handshake listed them: its role doesn't write the kind (`write_roles`), or a collection's or field group's
-    /// table refuses an op. The server would refuse it the same way (`forbidden`), so the engine sends such a change
-    /// to "Couldn't sync" instead of pushing it. `None` when it may, when no handshake listed the space yet, in
-    /// server spaces (only the server writes them), and for a mutation call (its handler decides on the server).
-    pub fn own_write_refusal(&self, space: SpaceId, cs: &ChangeSet) -> Result<Option<String>, StoreError> {
-        if cs.mutation.is_some() {
-            return Ok(None);
-        }
+    /// Why this account may not push `cs` in a private space (design §14.1 Rules): no server can read it to refuse
+    /// it, and members' devices would refuse it (their check is the same), so the engine sends such a change to
+    /// "Couldn't sync" (`forbidden`) instead of pushing it. `role`: this account's role by the space's membership log
+    /// (the keyring's), else the one the last handshake listed. A `Create` of a record this device holds as synced,
+    /// or one an earlier change of the push creates (`made`, which this one's creates join), writes over it: an
+    /// update. `None` when it may, and outside private spaces (the server checks those, and its refusal lands in
+    /// "Couldn't sync" the same way).
+    pub fn own_write_refusal(
+        &self,
+        space: SpaceId,
+        cs: &ChangeSet,
+        role: Option<u16>,
+        made: &mut BTreeSet<(CollectionId, RecordId)>,
+    ) -> Result<Option<String>, StoreError> {
         let row: Option<(String, i16, u32)> = self
             .conn
             .row("SELECT kind, mode, role FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?;
-        let Some((kind, mode, role)) = row else { return Ok(None) };
-        if SpaceMode::from_code(mode).is_none_or(|m| m == SpaceMode::Server) {
+        let Some((kind, grant_mode, listed)) = row else { return Ok(None) };
+        if SpaceMode::from_code(grant_mode) != Some(SpaceMode::Private) {
             return Ok(None);
         }
-        let role = u16::try_from(role).unwrap_or(u16::MAX);
-        Ok(self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops).err())
+        let role = role.unwrap_or_else(|| u16::try_from(listed).unwrap_or(u16::MAX));
+        let held = |coll, rec| made.contains(&(coll, rec)) || self.holds_synced(space, coll, rec).unwrap_or(true);
+        let refused = self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops, &held).err();
+        if refused.is_none() {
+            made.extend(cs.ops.iter().filter_map(|op| match op {
+                Op::Create { coll, rec, .. } => Some((*coll, *rec)),
+                _ => None,
+            }));
+        }
+        Ok(refused)
+    }
+
+    /// Whether this device holds record `rec` of `coll` in `space` as synced (deleted or not): applied from the
+    /// space's log, not only written here and pending.
+    pub fn holds_synced(&self, space: SpaceId, coll: CollectionId, rec: RecordId) -> Result<bool, StoreError> {
+        let row = self
+            .conn
+            .row(
+                "SELECT 1 FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![space.as_bytes(), coll.0, rec.as_bytes()],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(row.is_some())
     }
 
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind
@@ -175,5 +204,119 @@ mod tests {
         assert_eq!(store.write_roles(workshop).unwrap(), [1, 4]);
         assert_eq!(store.write_roles(notes).unwrap(), [1, 2]);
         assert_eq!(store.write_roles(unknown).unwrap(), [1, 2], "not listed yet: the default");
+    }
+
+    /// The rule cases (`crates/schema/conformance/rules.toml`) as a device's own writes in private spaces, made
+    /// through the write API, with the records they change synced first.
+    #[test]
+    fn the_rule_cases_hold_for_own_writes_in_private_spaces() {
+        use teisync_foundation::{DeviceId, Seq, Value};
+        use teisync_schema::conformance::{CaseOp, Suite, record_id, sample, seed};
+
+        let suite = Suite::rules().unwrap();
+        let schema = Arc::new(suite.schema.clone());
+        for case in &suite.cases {
+            let mut store = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+            let space = SpaceId::new_v7(1);
+            let grant = SpaceGrant {
+                space,
+                kind: case.kind.clone(),
+                mode: SpaceMode::Private,
+                status: SpaceStatus::Active,
+                role: u32::from(case.role),
+                parent: None,
+            };
+            store.set_grants(AccountId::from_bytes([1; 16]), &[grant]).unwrap();
+            for (n, op) in (1..).zip(&case.ops) {
+                if let Some(rec) = op.existing() {
+                    let cs = ChangeSet {
+                        change_id: teisync_foundation::ChangeId::new_random(),
+                        space_id: space,
+                        device_id: DeviceId::new_random(),
+                        device_seq: teisync_foundation::DeviceSeq(1),
+                        base_seq: Seq::ZERO,
+                        hlc: teisync_foundation::Hlc::new(1, 0),
+                        schema: 1,
+                        mutation: None,
+                        ops: vec![seed(schema.collection(op.collection()).unwrap(), rec)],
+                    };
+                    store.apply_remote(space, &[(Seq(n), cs)]).unwrap();
+                }
+            }
+            let ty = |coll: &str, f: &str| sample(&schema.collection(coll).unwrap().fields[f].ty);
+            store
+                .write(space, |w| {
+                    for op in &case.ops {
+                        match op {
+                            CaseOp::Create { coll, rec, fields, .. } => {
+                                let values: Vec<_> = fields.iter().map(|f| (f.as_str(), ty(coll, f))).collect();
+                                w.create_with_id(coll, record_id(rec), values)?;
+                            }
+                            CaseOp::Set { coll, rec, field } => w.set(coll, record_id(rec), field, ty(coll, field))?,
+                            CaseOp::Add { coll, rec, field } => w.add(coll, record_id(rec), field, 1)?,
+                            CaseOp::Delete { coll, rec } => w.delete(coll, record_id(rec))?,
+                            CaseOp::Restore { coll, rec } => w.restore(coll, record_id(rec))?,
+                            CaseOp::Append { coll, rec } => {
+                                w.append_with_id(coll, record_id(rec), vec![Value::I64(1)])?;
+                            }
+                            CaseOp::KvPut { coll, key } => w.kv_put(coll, key.as_bytes(), Value::I64(1), None)?,
+                            CaseOp::KvDel { coll, key } => w.kv_del(coll, key.as_bytes())?,
+                            op => panic!("no device write for {op:?}"),
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let cs = store.pending(space, 10).unwrap().pop().unwrap();
+            let got = store.own_write_refusal(space, &cs, None, &mut BTreeSet::new()).unwrap();
+            assert_eq!(got.is_none(), case.allowed, "{}: {got:?}", case.name);
+        }
+    }
+
+    /// In a private space a device checks its own writes (design §14.1 Rules): by the role the membership log gives
+    /// it, else the handshake's; a create of a record it holds synced is an update. Elsewhere the server decides.
+    #[test]
+    fn a_device_checks_its_own_writes_in_private_spaces() {
+        let schema = Schema::from_toml(
+            "version = 1\n[spaces.workshop]\nwrite_roles = [1, 4, 5]\nroles = { mechanic = 4, learner = 5 }\n\
+             [collections.service]\nid = 1\naccess = { create = [\"mechanic\"], update = [] }\n\
+             [collections.service.fields]\nwork = { tag = 1, type = \"text\" }",
+        )
+        .unwrap();
+        let mut store = Store::open_in_memory(Arc::new(schema), Arc::new(SystemClock)).unwrap();
+        let (private, readable) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let grant = |space, mode| SpaceGrant {
+            space,
+            kind: "workshop".into(),
+            mode,
+            status: SpaceStatus::Active,
+            role: 5,
+            parent: None,
+        };
+        let grants = [grant(private, SpaceMode::Private), grant(readable, SpaceMode::Readable)];
+        store.set_grants(AccountId::from_bytes([1; 16]), &grants).unwrap();
+        let rec = RecordId::from_bytes([7; 16]);
+        let entry = |store: &mut Store, space| {
+            store.write(space, |w| w.create_with_id("service", rec, [("work", "x".into())])).unwrap();
+            store.pending(space, 10).unwrap().pop().unwrap()
+        };
+        let (mine, theirs) = (entry(&mut store, private), entry(&mut store, readable));
+        let refusal = |store: &Store, space, cs: &ChangeSet, role| {
+            store.own_write_refusal(space, cs, role, &mut BTreeSet::new()).unwrap()
+        };
+        assert_eq!(refusal(&store, private, &mine, None).as_deref(), Some("this role can't create in service"));
+        assert_eq!(refusal(&store, private, &mine, Some(4)), None, "the log made this account a mechanic");
+        assert_eq!(refusal(&store, readable, &theirs, None), None, "the server decides there");
+        // The same create twice in one push: the second writes over the first.
+        let mut made = BTreeSet::new();
+        assert_eq!(store.own_write_refusal(private, &mine, Some(4), &mut made).unwrap(), None);
+        assert!(store.own_write_refusal(private, &mine, Some(4), &mut made).unwrap().is_some());
+        // Once the record is synced here, creating it again is an update, which nobody may make.
+        let mut synced = mine.clone();
+        synced.change_id = teisync_foundation::ChangeId::new_random();
+        synced.device_id = teisync_foundation::DeviceId::new_random();
+        store.apply_remote(private, &[(teisync_foundation::Seq(1), synced)]).unwrap();
+        assert!(store.holds_synced(private, CollectionId(1), rec).unwrap());
+        assert_eq!(refusal(&store, private, &mine, Some(4)).as_deref(), Some("this role can't update in service"));
     }
 }

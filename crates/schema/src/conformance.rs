@@ -52,6 +52,9 @@ pub enum CaseOp {
         rec: String,
         /// The fields given a value.
         fields: Vec<String>,
+        /// Whether the record is there already (seeded), so the create writes over it.
+        #[serde(default)]
+        existing: bool,
     },
     /// Sets one field of `rec`.
     Set {
@@ -211,6 +214,7 @@ impl CaseOp {
             Self::Set { rec, .. } | Self::Add { rec, .. } | Self::Delete { rec, .. } | Self::Restore { rec, .. } => {
                 Some(rec)
             }
+            Self::Create { rec, existing: true, .. } => Some(rec),
             _ => None,
         }
     }
@@ -259,7 +263,9 @@ mod tests {
         assert!(suite.cases.len() >= 20);
         for case in &suite.cases {
             let ops: Vec<Op> = case.ops.iter().map(|o| o.op(&suite.schema).unwrap()).collect();
-            let got = suite.schema.kind_rules(Some(&case.kind)).permits_all(case.role, &ops);
+            let seeded: Vec<RecordId> = case.ops.iter().filter_map(CaseOp::existing).map(record_id).collect();
+            let got =
+                suite.schema.kind_rules(Some(&case.kind)).permits_all(case.role, &ops, &|_, r| seeded.contains(&r));
             assert_eq!(got.is_ok(), case.allowed, "{}: {got:?}", case.name);
         }
     }

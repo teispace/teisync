@@ -1,7 +1,8 @@
 //! The rule cases (`crates/schema/conformance/rules.toml`, design §14.1 Rules) on both sides: each case's change is
-//! pushed to the server as the case's role, and written on a device with that role, whose engine pushes it. The
-//! server takes exactly the allowed ones and refuses the rest `forbidden`; the device sends a refused one to
-//! "Couldn't sync" (`forbidden`) without pushing it, and pushes the allowed ones, which the server takes.
+//! pushed to the server as the case's role, and written through a device's write API with that role, whose engine
+//! pushes it. The server takes exactly the allowed ones and refuses the rest `forbidden`, which the device puts in
+//! "Couldn't sync". Private spaces, where devices decide, run the same cases in `crates/client` (sealed changes)
+//! and `crates/store` (a device's own writes).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -92,7 +93,7 @@ impl World {
 fn write(w: &mut Writer<'_>, schema: &Schema, op: &CaseOp) {
     let ty = |coll: &str, f: &str| sample(&schema.collection(coll).unwrap().fields[f].ty);
     match op {
-        CaseOp::Create { coll, rec, fields } => {
+        CaseOp::Create { coll, rec, fields, .. } => {
             let values: Vec<_> = fields.iter().map(|f| (f.as_str(), ty(coll, f))).collect();
             w.create_with_id(coll, record_id(rec), values).unwrap();
         }
@@ -196,7 +197,7 @@ async fn on_a_device(w: &World, case: &Case) {
             } else {
                 let (_, code, _) = refused.unwrap_or_else(|| panic!("{}: in Couldn't sync", case.name));
                 assert_eq!(code, "forbidden", "{}", case.name);
-                assert!(!sent.contains(&change), "{}: refused on the device, never pushed", case.name);
+                assert!(sent.contains(&change), "{}: in a readable space the server decides", case.name);
                 assert!(!w.logged(space, change).await, "{}", case.name);
             }
             assert!(store.pending(space, 10).unwrap().is_empty(), "{}: nothing left to push", case.name);

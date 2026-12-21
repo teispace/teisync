@@ -561,6 +561,10 @@ fn permits_of(
     if let Some(r) = &ra.read {
         *visibility = read(r, "the collection", visibility)?;
     }
+    // An edit brings a deleted record back there, so whoever may edit may restore: a delete list can't hold.
+    if rc.edit_restores && ra.delete.is_some() {
+        return Err(at("edit_restores lets any edit restore a record: no delete list there".into()));
+    }
     let kind = rc.kind.as_str();
     if kind != "table" && !ra.groups.is_empty() {
         return Err(at("only table collections have field groups".into()));

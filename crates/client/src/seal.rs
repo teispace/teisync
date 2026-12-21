@@ -165,6 +165,11 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     /// at some point of the space's membership log from that epoch's start on (design §7.3).
     /// Keyrings that keep no membership log answer true; a wrapper must pass it on.
     fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, roles: &dyn Fn(u16) -> bool) -> bool;
+    /// This account's role in `space` by its membership log, for checking its own writes before they are sealed;
+    /// `None` (the default) when this keyring keeps no log, and the handshake's role counts.
+    fn own_role(&self, _space: SpaceId) -> Option<u16> {
+        None
+    }
     /// The last key seq applied in `space`, for keyrings fed by the server's key events (design §7.3); `None`
     /// (the default) when this keyring takes no key events, and the engine ignores them.
     fn key_cursor(&self, _space: SpaceId) -> Option<Seq> {
@@ -326,11 +331,11 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
 pub trait Writers {
     /// Whether `role` writes the space at all.
     fn writes(&self, role: u16) -> bool;
-    /// Whether `role` may make `op` (by default: whether it writes at all).
-    fn permits(&self, role: u16, _op: &Op) -> bool {
+    /// Whether `role` may make every op of `cs` (by default: whether it writes at all).
+    fn permits_all(&self, role: u16, _cs: &ChangeSet) -> bool {
         self.writes(role)
     }
-    /// Whether ops need checking one by one ([`Writers::permits`]).
+    /// Whether ops need checking one by one ([`Writers::permits_all`]).
     fn per_op(&self) -> bool {
         false
     }
@@ -339,6 +344,8 @@ pub trait Writers {
     fn narrows(&self, from: u16, to: u16) -> bool {
         self.writes(from) && !self.writes(to)
     }
+    /// Hears of a change that opened, before the next of its run opens: the records it creates are there for those.
+    fn opened(&self, _cs: &ChangeSet) {}
 }
 
 impl Writers for [u16] {
@@ -359,12 +366,13 @@ impl Writers for Vec<u16> {
     }
 }
 
+/// A space kind's rules with no records known: every `Create` makes a new record.
 impl Writers for KindRules<'_> {
     fn writes(&self, role: u16) -> bool {
         KindRules::writes(self, role)
     }
-    fn permits(&self, role: u16, op: &Op) -> bool {
-        KindRules::permits(self, role, op).is_ok()
+    fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
+        KindRules::permits_all(self, role, &cs.ops, &|_, _| false).is_ok()
     }
     fn per_op(&self) -> bool {
         KindRules::per_op(self)
@@ -374,10 +382,60 @@ impl Writers for KindRules<'_> {
     }
 }
 
+/// A space kind's rules over the records a device holds (`held`: those it has applied), and those the changes
+/// opened so far in a run create: a `Create` of one writes over it, an update (design §14.1 Rules).
+pub struct HeldRules<'a> {
+    rules: KindRules<'a>,
+    held: &'a dyn Fn(CollectionId, RecordId) -> bool,
+    made: std::sync::Mutex<BTreeSet<(CollectionId, RecordId)>>,
+}
+
+impl<'a> HeldRules<'a> {
+    /// The rules of a space kind over the records `held` says are there.
+    pub fn new(rules: KindRules<'a>, held: &'a dyn Fn(CollectionId, RecordId) -> bool) -> Self {
+        Self { rules, held, made: std::sync::Mutex::new(BTreeSet::new()) }
+    }
+
+    fn made(&self) -> std::sync::MutexGuard<'_, BTreeSet<(CollectionId, RecordId)>> {
+        self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for HeldRules<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldRules").field("rules", &self.rules).finish_non_exhaustive()
+    }
+}
+
+impl Writers for HeldRules<'_> {
+    fn writes(&self, role: u16) -> bool {
+        self.rules.writes(role)
+    }
+    fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
+        let made = self.made();
+        let there = |c, r| made.contains(&(c, r)) || (self.held)(c, r);
+        self.rules.permits_all(role, &cs.ops, &there).is_ok()
+    }
+    fn per_op(&self) -> bool {
+        self.rules.per_op()
+    }
+    fn narrows(&self, from: u16, to: u16) -> bool {
+        self.rules.narrows(from, to)
+    }
+    fn opened(&self, cs: &ChangeSet) {
+        if self.rules.per_op() {
+            self.made().extend(cs.ops.iter().filter_map(|op| match op {
+                Op::Create { coll, rec, .. } => Some((*coll, *rec)),
+                _ => None,
+            }));
+        }
+    }
+}
+
 /// The change set in an envelope that arrived in `space`. Refuses plain changes in private spaces, sealed ones
 /// elsewhere, bodies that disagree with their signed header, and sealed changes whose writer's account held no
 /// role that `writers` lets write (the space kind's `write_roles`) in the change's epoch or later
-/// ([`Keyring::may_write`]), or none that may make one of its ops (a collection's or field group's table).
+/// ([`Keyring::may_write`]), or none that may make all of its ops (a collection's or field group's table).
 pub fn open(
     space: SpaceId,
     env: &Envelope,
@@ -428,14 +486,11 @@ pub fn open(
             return Err(SealError::Mismatch("the sealed body disagrees with its franking"));
         }
     }
-    // Each op by a role its author held then: the server can't read the body to check a collection's table.
-    if writers.per_op() {
-        for op in &cs.ops {
-            if !keys.may_write(space, h.device, h.epoch, &|r| writers.permits(r, op)) {
-                return Err(SealError::NotWriter);
-            }
-        }
+    // Every op by one role its author held then: the server can't read the body to check a collection's table.
+    if writers.per_op() && !keys.may_write(space, h.device, h.epoch, &|r| writers.permits_all(r, &cs)) {
+        return Err(SealError::NotWriter);
     }
+    writers.opened(&cs);
     Ok(cs)
 }
 

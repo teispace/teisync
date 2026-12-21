@@ -23,12 +23,15 @@
 //!   `roles`, with ids from 4. A name means the same id in every kind that declares it and an id has one name, so a
 //!   collection's lists name roles without naming a kind. A kind that declares roles takes only those and 1-3 as
 //!   members' roles (the admin API, the membership feed).
+//! - **Who checks.** The server, in readable spaces (against the records it holds). In private spaces it can't read
+//!   the ops: members' devices check others' sealed changes and their own before sealing.
 //! - **Lists narrow `write_roles`.** A space kind's `write_roles` stays the gate for writing at all (it decides key
 //!   rotation on a demotion and what private spaces take). A collection's `create`, `update` and `delete` lists
 //!   narrow it, and a field group's `create` and `update` replace the collection's for its fields. A list that isn't
 //!   given lets every writing role; an empty one lets nobody.
-//! - **Ops are classified without state**, so the server and devices agree: `Create` and `Append` create; a
-//!   `Create`'s fields in a group also need the group's `create`. `Set`, `Resolve`, `Add`, set, map and text ops
+//! - **Ops are classified by what they do**: `Create` and `Append` create; a `Create`'s fields in a group also
+//!   need the group's `create`, and a `Create` of a record that is already there writes over it, so each of its
+//!   fields needs `update` instead (the server and devices ask their stored records). `Set`, `Resolve`, `Add`, set, map and text ops
 //!   and `KvPut` update (the field's group decides, when it has one). `Delete`, `Restore`, `Move` (out of the
 //!   space) and `DeleteSeries` delete.
 //! - **Read** is `visibility` (design §6.3.2); `read` in a collection's or group's table is the same as
@@ -36,7 +39,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::FieldTag;
+use teisync_foundation::{CollectionId, FieldTag, RecordId};
 use teisync_merge::Op;
 
 use crate::model::Schema;
@@ -180,32 +183,52 @@ impl<'a> KindRules<'a> {
         self.schema.collections.values().any(|c| !c.permits.is_open())
     }
 
-    /// Whether `role` may make `op`; the refusal says why. A collection the schema doesn't have is left to the
-    /// change's validation.
-    pub fn permits(&self, role: u16, op: &Op) -> Result<(), String> {
+    /// Whether `role` may make `op`; the refusal says why. `exists`: the op's record was there before it (as the
+    /// checker holds it): a `Create` of such a record writes its fields over the stored ones, so it is checked as
+    /// an update of each. A collection the schema doesn't have is left to the change's validation.
+    pub fn permits(&self, role: u16, op: &Op, exists: bool) -> Result<(), String> {
         if !self.writes(role) {
             return Err("this role can't write here".into());
         }
         let Some(coll) = self.schema.by_id(op.collection()) else { return Ok(()) };
-        let (act, tag) = Act::of(op);
-        check(&coll.name, &coll.permits, role, act, tag)?;
         if let Op::Create { fields, .. } = op {
+            if exists {
+                return fields
+                    .iter()
+                    .try_for_each(|(tag, _)| check(&coll.name, &coll.permits, role, Act::Update, Some(*tag)));
+            }
+            check(&coll.name, &coll.permits, role, Act::Create, None)?;
             for (tag, _) in fields {
                 if coll.permits.group(*tag).is_some() {
                     check(&coll.name, &coll.permits, role, Act::Create, Some(*tag))?;
                 }
             }
+            return Ok(());
         }
-        Ok(())
+        let (act, tag) = Act::of(op);
+        check(&coll.name, &coll.permits, role, act, tag)
     }
 
-    /// Whether `role` may make every op of a change; the first refusal says why.
-    pub fn permits_all(&self, role: u16, ops: &[Op]) -> Result<(), String> {
+    /// Whether `role` may make every op of a change; the first refusal says why. `exists` says which records were
+    /// there before the change; a record an earlier op of the change creates is there for the ops after it.
+    pub fn permits_all(
+        &self,
+        role: u16,
+        ops: &[Op],
+        exists: &dyn Fn(CollectionId, RecordId) -> bool,
+    ) -> Result<(), String> {
         if !self.writes(role) {
             return Err("this role can't write here".into());
         }
         if self.per_op() {
-            ops.iter().try_for_each(|op| self.permits(role, op))?;
+            let mut made = BTreeSet::new();
+            for op in ops {
+                let there = match op {
+                    Op::Create { coll, rec, .. } => !made.insert((*coll, *rec)) || exists(*coll, *rec),
+                    _ => false,
+                };
+                self.permits(role, op, there)?;
+            }
         }
         Ok(())
     }
@@ -310,15 +333,35 @@ max_speed = { tag = 2, type = "i64" }
         assert_eq!(bike.fields["max_speed"].visibility, Visibility::Roles(vec![1]));
         let w = s.kind_rules(Some("workshop"));
         assert!(w.per_op());
-        assert!(w.permits(5, &set(1)).is_ok());
-        assert_eq!(w.permits(5, &set(2)).unwrap_err(), "this role can't update field group `limits` of bike");
-        assert!(w.permits(1, &set(2)).is_ok());
+        assert!(w.permits(5, &set(1), false).is_ok());
+        assert_eq!(w.permits(5, &set(2), false).unwrap_err(), "this role can't update field group `limits` of bike");
+        assert!(w.permits(1, &set(2), false).is_ok());
         let del = Op::Delete { coll: CollectionId(1), rec: RecordId::from_bytes([1; 16]) };
-        assert_eq!(w.permits(4, &del).unwrap_err(), "this role can't delete in bike");
-        assert_eq!(w.permits(2, &set(1)).unwrap_err(), "this role can't write here");
+        assert_eq!(w.permits(4, &del, false).unwrap_err(), "this role can't delete in bike");
+        assert_eq!(w.permits(2, &set(1), false).unwrap_err(), "this role can't write here");
         // Garage has the default write_roles: admin and writer; mechanics there write nothing.
-        assert!(s.kind_rules(Some("garage")).permits(4, &set(1)).is_err());
-        assert!(s.kind_rules(None).permits(2, &set(1)).is_ok());
+        assert!(s.kind_rules(Some("garage")).permits(4, &set(1), false).is_err());
+        assert!(s.kind_rules(None).permits(2, &set(1), false).is_ok());
+    }
+
+    #[test]
+    fn creating_a_record_that_is_there_is_an_update() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.log]\nid = 1\naccess = { create = [1, 2], update = [1] }\n\
+             [collections.log.fields]\nwork = { tag = 1, type = \"text\" }",
+        )
+        .unwrap();
+        let w = s.kind_rules(None);
+        let rec = RecordId::from_bytes([1; 16]);
+        let create = Op::Create { coll: CollectionId(1), rec, fields: vec![(FieldTag(1), Value::Text("x".into()))] };
+        assert!(w.permits_all(2, std::slice::from_ref(&create), &|_, _| false).is_ok());
+        assert_eq!(
+            w.permits_all(2, std::slice::from_ref(&create), &|_, _| true).unwrap_err(),
+            "this role can't update in log"
+        );
+        assert!(w.permits_all(1, std::slice::from_ref(&create), &|_, _| true).is_ok());
+        // Twice in one change: the second writes over the first.
+        assert!(w.permits_all(2, &[create.clone(), create], &|_, _| false).is_err());
     }
 
     #[test]
@@ -356,6 +399,7 @@ max_speed = { tag = 2, type = "i64" }
             ),
             ("[collections.c]\nid = 1\nkind = \"kv\"\naccess = { groups = { g = { fields = [\"x\"] } } }", "table"),
             ("[collections.c]\nid = 1\naccess = { creat = [1] }", "unknown field"),
+            ("[collections.c]\nid = 1\nedit_restores = true\naccess = { delete = [1] }", "edit_restores"),
         ];
         for (body, want) in cases {
             let err = Schema::from_toml(&format!("version = 1\n{body}")).unwrap_err().to_string();

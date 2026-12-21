@@ -3,7 +3,8 @@
 #
 # Each case is one change: `ops` made by a member holding `role` in a readable space of `kind`. `expect` is `ok`
 # (taken) or `forbidden` (refused, the whole change). Records are named; each test gives a name one id.
-# Ops: create (fields: the names given a value), set, add (a counter), delete, restore, append, kv_put, kv_del.
+# Ops: create (fields: the names given a value; existing = true: the record is there already), set, add (a
+# counter), delete, restore, append, kv_put, kv_del. A record an op changes is there before the change.
 
 schema = '''
 version = 1
@@ -80,6 +81,13 @@ name = "a service entry is never changed"
 kind = "workshop"
 role = "mechanic"
 ops = [{ op = "set", coll = "service", rec = "s0", field = "work" }]
+expect = "forbidden"
+
+[[case]]
+name = "creating an entry that is there writes over it: an update"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "service", rec = "s0", fields = ["work"], existing = true }]
 expect = "forbidden"
 
 [[case]]

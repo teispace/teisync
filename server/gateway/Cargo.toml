@@ -23,6 +23,7 @@ teisync-client.workspace = true
 teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-proto.workspace = true
+teisync-schema.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
 teisync-telemetry.workspace = true
@@ -39,7 +40,6 @@ sha2.workspace = true
 jsonwebtoken.workspace = true
 teisync.workspace = true
 teisync-merge.workspace = true
-teisync-schema.workspace = true
 teisync-storage-sqlite.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }

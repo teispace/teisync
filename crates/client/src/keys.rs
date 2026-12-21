@@ -1701,6 +1701,11 @@ impl Keyring for StoreKeyring {
         .unwrap_or(false)
     }
 
+    fn own_role(&self, space: SpaceId) -> Option<u16> {
+        let me = self.account.identity_public();
+        self.read(|s| s.logs.get(&space).and_then(|l| l.member(&me)).map(|m| m.role)).flatten()
+    }
+
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
         Some(self.read(|s| s.cursors.get(&space).copied()).flatten().unwrap_or(Seq::ZERO))
     }
@@ -2497,9 +2502,9 @@ mod tests {
     /// member's device checks every op against a role its author held in the change's epoch or later.
     #[test]
     fn devices_check_each_sealed_op_against_the_role_its_author_held() {
-        use teisync_schema::conformance::Suite;
+        use teisync_schema::conformance::{Suite, record_id};
 
-        use crate::seal::{SealError, open, seal};
+        use crate::seal::{HeldRules, SealError, open, seal};
         let suite = Suite::rules().unwrap();
         let schema = &suite.schema;
         let [mut sa, mut s1, mut s2, mut s3, mut s4, mut s5] = std::array::from_fn(|_| store());
@@ -2532,7 +2537,10 @@ mod tests {
             let i = usize::from(case.role) - 1;
             let ops = case.ops.iter().map(|o| o.op(schema).unwrap()).collect();
             let env = sealed(i, stores[i], n, ops);
-            let got = open(space, &env, &alice, &schema.kind_rules(Some(&case.kind)));
+            // The records the case changes are there on Alice's device.
+            let seeded: Vec<_> = case.ops.iter().filter_map(|o| o.existing()).map(record_id).collect();
+            let held = |_, r| seeded.contains(&r);
+            let got = open(space, &env, &alice, &HeldRules::new(schema.kind_rules(Some(&case.kind)), &held));
             assert_eq!(got.as_ref().err(), (!case.allowed).then_some(&SealError::NotWriter), "{}", case.name);
         }
 
@@ -2543,6 +2551,7 @@ mod tests {
                 coll: "service".into(),
                 rec: "s9".into(),
                 fields: vec!["work".into()],
+                existing: false,
             };
             vec![op.op(schema).unwrap()]
         };

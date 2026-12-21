@@ -5,11 +5,10 @@ use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
-use teisync_schema::KindRules;
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
-use crate::seal::{Envelope, Keyring, NoKeys, franked, open, seal};
+use crate::seal::{Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -624,7 +623,9 @@ impl SyncEngine {
             (Vec::new(), Vec::new())
         } else {
             let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-            let (opened, held, franked) = self.open_run(space, &schema.kind_rules(kind.as_deref()), kv.into_iter());
+            let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+            let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
             store.put_franking(space, &franked)?;
             (opened, held)
         };
@@ -803,7 +804,8 @@ impl SyncEngine {
                     self.pull(space, have, out);
                 } else {
                     let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-                    let writers = schema.kind_rules(kind.as_deref());
+                    let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
+                    let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
                     let (opened, held, franked) =
                         self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
                     store.apply_remote_quarantining(space, &opened, &held)?;
@@ -844,7 +846,7 @@ impl SyncEngine {
     fn open_run(
         &self,
         space: SpaceId,
-        writers: &KindRules<'_>,
+        writers: &dyn Writers,
         changes: impl Iterator<Item = (Seq, Envelope)>,
     ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
         let keys = self.keyring.as_ref();
@@ -883,8 +885,10 @@ impl SyncEngine {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => v.insert(store.space_kind(q.space)?),
             };
+            let synced = |c, r| store.holds_synced(q.space, c, r).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
             if let Ok(env) = Envelope::from_bytes(&q.body)
-                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &schema.kind_rules(kind.as_deref()))
+                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)
             {
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));
@@ -917,12 +921,13 @@ impl SyncEngine {
         {
             return Ok(());
         }
-        // A change this account's role may not make (design §14.1 Rules) goes to "Couldn't sync" as the server's
-        // refusal would, without a round trip; in a private space no server could refuse it.
+        // In a private space, a change this account's role may not make (design §14.1 Rules) goes to "Couldn't sync":
+        // no server can read it to refuse it, and members' devices would refuse it.
+        let role = self.keyring.own_role(space);
         let pending = loop {
-            let (mut ok, mut refused) = (Vec::new(), false);
+            let (mut ok, mut refused, mut made) = (Vec::new(), false, BTreeSet::new());
             for cs in store.pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES)? {
-                match store.own_write_refusal(space, &cs)? {
+                match store.own_write_refusal(space, &cs, role, &mut made)? {
                     Some(why) => {
                         store.reject(cs.change_id, ErrorKind::Forbidden.code(), &why)?;
                         refused = true;

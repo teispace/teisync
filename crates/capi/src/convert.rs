@@ -69,13 +69,17 @@ pub(crate) fn array<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N],
     bytes.try_into().map_err(|_| invalid(format!("{what} has {} bytes, expected {N}", bytes.len())))
 }
 
-/// A member role for the membership log.
+/// A member role for the membership log: admin, writer, reader, or an app-defined role id from 4 that the space
+/// kind declares (design §14.1 Rules; the server refuses one the kind doesn't).
 pub(crate) fn role(role: i32) -> Result<u16, Fail> {
     match pb::Role::try_from(role) {
         Ok(pb::Role::Admin) => Ok(keys::ROLE_ADMIN),
         Ok(pb::Role::Writer) => Ok(keys::ROLE_WRITER),
         Ok(pb::Role::Reader) => Ok(keys::ROLE_READER),
-        Ok(pb::Role::Unspecified) | Err(_) => Err(invalid(format!("role {role} is not admin, writer or reader"))),
+        _ => u16::try_from(role)
+            .ok()
+            .filter(|r| *r >= 4)
+            .ok_or_else(|| invalid(format!("role {role} is not admin, writer, reader or an app's role (4 and up)"))),
     }
 }
 

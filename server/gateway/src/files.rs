@@ -99,6 +99,9 @@ pub struct Files<S, A, BS> {
     pub events: Arc<Events>,
     /// URL lifetimes and garbage collection.
     pub policy: FilePolicy,
+    /// The app's schema (the sync server's): which roles write a space of each kind (`write_roles`); without one,
+    /// admins and writers.
+    pub schema: Option<Arc<teisync_schema::Schema>>,
 }
 
 impl<S, A, BS> std::fmt::Debug for Files<S, A, BS> {
@@ -220,11 +223,18 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             .membership(p.tenant, space, p.account)
             .await
             .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again"))?;
-        if m.is_some_and(|m| m.state == MemberState::Active && matches!(m.role, ROLE_ADMIN | ROLE_WRITER)) {
-            Ok(space)
-        } else {
-            Err(fail(StatusCode::FORBIDDEN, "no write access to this space"))
-        }
+        let Some(m) = m.filter(|m| m.state == MemberState::Active) else {
+            return Err(fail(StatusCode::FORBIDDEN, "no write access to this space"));
+        };
+        // The roles that write the space's kind (design §14.1 Rules), as for its changes.
+        let writes = match &self.schema {
+            Some(schema) => {
+                let info = self.store.space(p.tenant, space).await.map_err(unavailable)?;
+                info.is_some_and(|i| schema.write_roles(&i.kind).contains(&m.role))
+            }
+            None => matches!(m.role, ROLE_ADMIN | ROLE_WRITER),
+        };
+        if writes { Ok(space) } else { Err(fail(StatusCode::FORBIDDEN, "no write access to this space")) }
     }
 
     /// The account's file quota: its own, set by the app's backend, or the server's default.
