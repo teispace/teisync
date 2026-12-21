@@ -1,0 +1,33 @@
+# Turning server-side encryption on: field keys on every node first (#171), then the schema, then a backfill.
+=== old
+version = 1
+[collections.profile]
+id = 1
+subject = "person"
+[collections.profile.fields]
+person = { tag = 1, type = "uuid", merge = "immutable" }
+birth = { tag = 2, type = "text", class = "c3" }
+phone = { tag = 3, type = "text", class = "c3" }
+=== new
+version = 2
+[collections.profile]
+id = 1
+subject = "person"
+[collections.profile.fields]
+person = { tag = 1, type = "uuid", merge = "immutable" }
+birth = { tag = 2, type = "text", class = "c3", server_encrypt = "subject_key" }
+phone = { tag = 3, type = "text", class = "c3", server_encrypt = "space_key" }
+=== report
+schema 1 -> 2: 0 breaking, 2 needing care, 0 compatible
+
+needs care [server_encrypt_added] profile.birth: server_encrypt none -> subject_key
+  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
+
+needs care [server_encrypt_added] profile.phone: server_encrypt none -> space_key
+  The server seals its values from now on; values already stored stay plain until written again. Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
+
+rollout:
+1. (before) Configure `[field_keys]` on every server node and roll that out first (docs/operations.md, "Turning `server_encrypt` on").
+2. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+3. (after) Release the apps built with the new schema.
+4. (after) Write again the values of newly encrypted fields stored before, to seal them (a backfill through the admin API).

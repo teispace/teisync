@@ -1,0 +1,36 @@
+# The everyday change: a new field, a new collection, a new channel, an index. Nothing to plan.
+=== old
+version = 3
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text" }
+=== new
+version = 4
+[collections.ride]
+id = 1
+[collections.ride.fields]
+title = { tag = 1, type = "text" }
+distance_m = { tag = 2, type = "i64" }
+[collections.ride.indexes]
+by_title = ["title"]
+[collections.checkin]
+id = 2
+[collections.checkin.fields]
+ride = { tag = 1, type = "ref<ride>" }
+[channels.location]
+max_bytes = 256
+=== report
+schema 3 -> 4: 0 breaking, 0 needing care, 4 compatible
+
+compatible [field_added] ride.distance_m: added (tag 2, i64)
+
+compatible [index_added] collection ride: index `by_title` added
+
+compatible [collection_added] collection checkin: added (table, id 2)
+
+compatible [channel_added] channel location: added
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

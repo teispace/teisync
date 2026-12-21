@@ -1,0 +1,31 @@
+# A new field visible to fewer members restricts its whole collection: apps on the old schema stop receiving it.
+=== old
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+[collections.member]
+id = 2
+fields = { name = { tag = 1, type = "text" }, salary = { tag = 2, type = "i64", visibility = "roles:[1]" } }
+=== new
+version = 2
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, secret = { tag = 2, type = "text", visibility = "roles:[1]" } }
+[collections.member]
+id = 2
+fields = { name = { tag = 1, type = "text" }, salary = { tag = 2, type = "i64", visibility = "roles:[1]" }, bonus = { tag = 3, type = "i64", visibility = "roles:[1, 2]" } }
+=== report
+schema 1 -> 2: 0 breaking, 2 needing care, 0 compatible
+
+needs care [field_added] note.secret: added (tag 2, text, visibility roles:[1])
+  `note` leaves its spaces' logs and travels in `@visible/note` buckets. Devices on the new schema drop records they may no longer see at their next StreamStatus. Apps on the old schema don't subscribe to `@visible/note`, so they stop receiving its changes until they update.
+
+needs care [field_added] member.bonus: added (tag 3, i64, visibility roles:[1,2])
+  `@visible/member` gets new buckets (the declarations are in the rule id), which devices read from the start.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (deploy) Deploy the schema to every node at once, stopping the nodes on the old schema before the first new one starts: each new sync rule's buckets are built once, at the first start-up that sees it, from a scan of its collection, and a node on the old schema doesn't index writes into them.
+3. (after) Release the apps built with the new schema.
+4. (after) Once every node runs the new schema, drop the bucket rows of the sync rules it no longer has (`Server::retire_rules`).

@@ -1,0 +1,34 @@
+# Ephemeral channels hold nothing, so little is at stake.
+=== old
+version = 1
+[channels.location]
+max_bytes = 512
+per_second = 2
+[channels.typing]
+[channels.old]
+=== new
+version = 2
+[channels.location]
+max_bytes = 256
+per_second = 5
+ttl_ms = 60000
+[channels.typing]
+[channels.presence]
+=== report
+schema 1 -> 2: 0 breaking, 2 needing care, 3 compatible
+
+needs care [channel_limit_lowered] channel location: max_bytes 512 -> 256
+  Apps on the old schema may send more and are refused or slowed down past the new limit.
+
+needs care [channel_removed] channel old: removed
+  Apps on the old schema still send on it and are refused; nothing is stored, so nothing is lost.
+
+compatible [channel_limit_raised] channel location: per_second 2 -> 5
+
+compatible [channel_limit_raised] channel location: ttl_ms 30000 -> 60000
+
+compatible [channel_added] channel presence: added
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
