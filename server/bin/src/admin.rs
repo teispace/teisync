@@ -369,6 +369,42 @@ pub(crate) fn store_fail(e: &StoreError) -> Response {
 }
 
 impl<S: SyncStore, A, B> Admin<S, A, B> {
+    /// Whether members of spaces of `kind` may hold `role`: 1-3, and the roles the kind declares in the schema
+    /// (design §14.1 Rules).
+    pub(crate) fn takes_role(&self, kind: &str, role: u16) -> bool {
+        self.gw.server.schema().map_or((1..=3).contains(&role), |s| s.has_role(kind, role))
+    }
+
+    fn members(&self, tenant: TenantId, kind: &str, list: &[MemberIn]) -> Result<Vec<Member>, Response> {
+        list.iter()
+            .map(|m| {
+                if !self.takes_role(kind, m.role) {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        "role must be 1 (admin), 2 (writer), 3 (reader) or one the space kind declares",
+                    ));
+                }
+                let account = self.account(tenant, m.issuer.as_deref(), &m.subject)?;
+                let state = match (m.removed, m.state.as_deref()) {
+                    (true, None | Some("removed")) | (false, Some("removed")) => MemberState::Removed,
+                    (false, None | Some("active")) => MemberState::Active,
+                    (false, Some("requested")) => MemberState::Requested,
+                    (false, Some("banned")) => MemberState::Banned,
+                    _ => {
+                        return Err(fail(
+                            StatusCode::BAD_REQUEST,
+                            "state must be active, removed, requested or banned",
+                        ));
+                    }
+                };
+                if m.expires_ms.flatten().is_some() && state != MemberState::Active {
+                    return Err(fail(StatusCode::BAD_REQUEST, "only an active membership ends"));
+                }
+                Ok(Member { account, role: m.role, state })
+            })
+            .collect()
+    }
+
     /// Records an admin action. A failure is logged, not returned: the action already happened.
     pub(crate) async fn audit(
         &self,
@@ -437,33 +473,6 @@ impl<S, A, B> Admin<S, A, B> {
         list.iter()
             .filter_map(|m| m.expires_ms.map(|at| (m, at)))
             .map(|(m, at)| Ok((self.account(tenant, m.issuer.as_deref(), &m.subject)?, at)))
-            .collect()
-    }
-
-    fn members(&self, tenant: TenantId, list: &[MemberIn]) -> Result<Vec<Member>, Response> {
-        list.iter()
-            .map(|m| {
-                if !(1..=3).contains(&m.role) {
-                    return Err(fail(StatusCode::BAD_REQUEST, "role must be 1 (admin), 2 (writer) or 3 (reader)"));
-                }
-                let account = self.account(tenant, m.issuer.as_deref(), &m.subject)?;
-                let state = match (m.removed, m.state.as_deref()) {
-                    (true, None | Some("removed")) | (false, Some("removed")) => MemberState::Removed,
-                    (false, None | Some("active")) => MemberState::Active,
-                    (false, Some("requested")) => MemberState::Requested,
-                    (false, Some("banned")) => MemberState::Banned,
-                    _ => {
-                        return Err(fail(
-                            StatusCode::BAD_REQUEST,
-                            "state must be active, removed, requested or banned",
-                        ));
-                    }
-                };
-                if m.expires_ms.flatten().is_some() && state != MemberState::Active {
-                    return Err(fail(StatusCode::BAD_REQUEST, "only an active membership ends"));
-                }
-                Ok(Member { account, role: m.role, state })
-            })
             .collect()
     }
 }
@@ -723,7 +732,7 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
         return Err(fail(StatusCode::BAD_REQUEST, "set when memberships end through PUT …/members"));
     }
     let account = body.account.as_deref().map(|x| parse::<AccountId>("account", x)).transpose()?;
-    let members = a.members(tenant, &body.members)?;
+    let members = a.members(tenant, &body.kind, &body.members)?;
     if (!members.is_empty() || mode == SpaceMode::Private) && a.external(&body.kind) {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -847,8 +856,10 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     a.guard(&headers)?;
     let tenant: TenantId = parse("tenant", &body.tenant)?;
     let space: SpaceId = parse("space", &space)?;
-    let (members, expiries) = (a.members(tenant, &body.members)?, a.expiries(tenant, &body.members)?);
-    if a.store.space(tenant, space).await.map_err(|e| store_fail(&e))?.is_some_and(|i| a.external(&i.kind)) {
+    let info = a.store.space(tenant, space).await.map_err(|e| store_fail(&e))?;
+    let kind = info.as_ref().map_or("", |i| i.kind.as_str());
+    let (members, expiries) = (a.members(tenant, kind, &body.members)?, a.expiries(tenant, &body.members)?);
+    if info.is_some_and(|i| a.external(&i.kind)) {
         return Err(fail(StatusCode::CONFLICT, "this space's members come from the external feed"));
     }
     a.write_members_until(tenant, space, &members, expiries, Actor::admin()).await.map_err(|e| core_fail(&e))?;

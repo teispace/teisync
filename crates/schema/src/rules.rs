@@ -351,6 +351,9 @@ pub struct SpaceKind {
     /// Where its members come from (`members = "external"`: only from the app's identity service, through the admin
     /// API's membership feed).
     pub members: MembershipSource,
+    /// The app's own roles its members may hold, by name: ids from 4 (1-3 are admin, writer and reader in every
+    /// kind). Empty: only 1-3 ([`crate::permits`]).
+    pub roles: BTreeMap<String, u16>,
 }
 
 /// Where a space kind's members come from (design §14.1 G9).

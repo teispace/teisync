@@ -759,7 +759,9 @@ impl<S: SyncStore> Server<S> {
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
         let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
 
-        let mut verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
+        let mut existing = self.existing_created(&mut w, &info, &changes).await?;
+        let mut verdicts =
+            self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing);
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
         let limits = w.limits().await?;
@@ -1156,7 +1158,43 @@ impl<S: SyncStore> Server<S> {
         self.schema.as_ref()
     }
 
-    /// Decides each change in order; after the first change that must wait, the rest wait too.
+    /// The records the push's plain changes create that the space holds already (deleted or not), when a
+    /// collection's access table needs to know (design §14.1 Rules): creating one writes over it, an update.
+    async fn existing_created<W: SpaceWrite + Send>(
+        &self,
+        w: &mut W,
+        info: &SpaceInfo,
+        changes: &[Envelope],
+    ) -> Result<HashSet<RecordKey>, CoreError> {
+        let Some(schema) = self.schema.as_deref().filter(|_| info.mode == SpaceMode::Readable) else {
+            return Ok(HashSet::new());
+        };
+        if !schema.kind_rules(Some(&info.kind)).per_op() {
+            return Ok(HashSet::new());
+        }
+        let keys: Vec<RecordKey> = changes
+            .iter()
+            .filter_map(|e| match e {
+                Envelope::Plain(cs) => Some(cs.ops.iter()),
+                Envelope::Sealed(_) => None,
+            })
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let rows = w.read_records(&keys).await?;
+        Ok(rows.into_iter().flatten().map(|r| r.key).collect())
+    }
+
+    /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the
+    /// records already there that changes create; an accepted change's creates join them.
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -1167,6 +1205,7 @@ impl<S: SyncStore> Server<S> {
         changes: &[Envelope],
         known: &HashMap<ChangeId, KnownOutcome>,
         last: &mut HashMap<DeviceId, DeviceSeq>,
+        existing: &mut HashSet<RecordKey>,
     ) -> Vec<Verdict> {
         let now = self.clock.now_ms();
         let mut verdicts = Vec::with_capacity(changes.len());
@@ -1187,8 +1226,17 @@ impl<S: SyncStore> Server<S> {
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
                 } else {
-                    match self.check(session, info, member, space, e) {
-                        Ok(ops) => Verdict::Accept(ops),
+                    match self.check(session, info, member, space, e, existing) {
+                        Ok(ops) => {
+                            if let Envelope::Plain(cs) = e {
+                                let made = ops.as_deref().unwrap_or(&cs.ops).iter().filter_map(|op| match op {
+                                    Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                                    _ => None,
+                                });
+                                existing.extend(made);
+                            }
+                            Verdict::Accept(ops)
+                        }
                         Err((kind, why)) => Verdict::Refuse(kind, why),
                     }
                 }
@@ -1333,6 +1381,7 @@ impl<S: SyncStore> Server<S> {
         member: Option<&teisync_storage::Member>,
         space: SpaceId,
         e: &Envelope,
+        existing: &HashSet<RecordKey>,
     ) -> Result<Option<Vec<Op>>, (ErrorKind, String)> {
         if e.space() != space {
             return Err((ErrorKind::Invalid, "the change is for another space".into()));
@@ -1372,15 +1421,26 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err((ErrorKind::Forbidden, "not a member of this space".into()));
         }
-        // In a private space members' devices refuse a change whose author's role doesn't write the space kind
-        // (design §7.3): take only what they will open. The default access policy leaves the role to this check.
-        if info.mode == SpaceMode::Private
+        // The author's role must write the space kind (`write_roles`, design §7.3); in a private space members'
+        // devices refuse the change otherwise, so take only what they will open. The default access policy leaves
+        // the role to this check.
+        if info.mode != SpaceMode::Server
             && let Some(m) = member
             && !self.schema.as_deref().map_or(DEFAULT_WRITE_ROLES, |s| s.write_roles(&info.kind)).contains(&m.role)
         {
             return Err((ErrorKind::Forbidden, "this role can't write here".into()));
         }
         self.access.can_write(info, member, e)?;
+        // Who may create, update and delete in each collection and field group (design §14.1 Rules); devices check
+        // the same before they push.
+        if let (Envelope::Plain(cs), Some(schema), Some(m)) = (e, self.schema.as_deref(), member)
+            && info.mode == SpaceMode::Readable
+        {
+            schema
+                .kind_rules(Some(&info.kind))
+                .permits_all(m.role, &cs.ops, &|coll, rec| existing.contains(&RecordKey { coll, rec }))
+                .map_err(|why| (ErrorKind::Forbidden, why))?;
+        }
         match (info.mode, e) {
             (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s).map(|()| None),
             (SpaceMode::Private, Envelope::Plain(_)) => {
