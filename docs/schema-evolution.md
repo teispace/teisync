@@ -27,9 +27,15 @@ otherwise. Pass `--strict` to fail on needs-care too.
 
 ```sh
 cargo install --git https://github.com/teispace/teisync teisync-codegen   # installs `teisync` and `teisync-codegen`
-git show "$(git describe --tags --abbrev=0)":app/schema.toml > /tmp/released.toml
+set -euo pipefail
+released="$(git describe --tags --abbrev=0 HEAD^)"   # the last release before this commit
+git show "$released:app/schema.toml" > /tmp/released.toml
 teisync schema check /tmp/released.toml app/schema.toml
 ```
+
+The check needs the tags and the history (with `actions/checkout`, `fetch-depth: 0`). Without them `git describe`
+fails, and `set -e` stops the step there. Otherwise `git show ":app/schema.toml"` would quietly compare the schema
+with itself.
 
 Two versions can't show everything: a tag or id that a version before the last release used and dropped looks new to
 the check. That's one more reason to keep retired fields in the file for good.
@@ -158,8 +164,10 @@ let shown = ride.distanceM ?? ride.distance.map { Double($0) * 1000 }
 ### The backfill: a backend job through the admin API
 
 Server mutations (#167) aren't built yet, so the backfill is a job in the app's backend that uses the admin API (all
-routes take `Authorization: Bearer <admin token>`). It runs after every node runs schema 8, since before that the
-server doesn't know `distance_m`.
+routes take `Authorization: Bearer <admin token>`). Run it between rollout steps 2 and 3: after every node runs schema
+8 (before that the server doesn't know `distance_m`), and before release 8 ships. The job reads a ride and then writes
+it, and the admin API has no conditional write. If a phone on release 8 set a precise `distance_m` in between, the
+job's rounded value, written later, would win.
 
 1. **List the spaces:** `GET /v1/admin/spaces?tenant=<tenant>&limit=1000`, following `next`. Keep those whose `mode`
    is `readable` or `server`.
@@ -179,14 +187,17 @@ phones get it live, and the job is safe to stop and run again. Keep each change 
 max_change_bytes`: a few hundred ops is plenty.
 
 **Private spaces** are sealed end to end: the server can't read them or write into them. The app does their backfill
-on the device instead. When release 8 opens, it walks the rides it holds in private spaces and writes `distance_m`
-where it is missing, as an ordinary write. Several devices of the same space doing it at once write the same values,
-so the merge settles it.
+on the device instead. Each time release 8 opens, it walks the rides it holds in private spaces and writes
+`distance_m` where it is missing, or where `round(distance_m / 1000)` no longer matches `distance` (a phone on version
+7 changed it). These are ordinary writes. Release 8 keeps doing this until release 9, so edits from phones on version
+7 are caught there as well. Several devices of the same space writing at once write the same values, so the merge
+settles it.
 
 **Writes by phones still on version 7.** Until those phones are gone, a ride they edit gets a new `distance` and keeps
 the old `distance_m`. Once no phone runs version 7 any more (the app's own forced update, or its usage numbers say
-so), run the job a second time. This time it rewrites `distance_m` wherever `round(distance_m / 1000)` differs from `distance`, which
-only happens when a phone on version 7 changed the distance after the first run.
+so), run the job a second time. This time it rewrites `distance_m` wherever `round(distance_m / 1000)` differs from
+`distance`, which only happens when a phone on version 7 changed the distance after the first run. Release 8 phones
+write both fields together, so they never cause a mismatch.
 
 ### Release 9: retire
 
