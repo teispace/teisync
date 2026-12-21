@@ -428,11 +428,11 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   a `request_token` (`tsr_…`), shown only then. The user sees the request on their device (the SDK's
   `support_requests`, `supportRequests()` in Swift and Kotlin) with who asks and why, and approves or denies it
   there; only their own sign-in may, not an API key. Then your backend exchanges the request token (RFC 8693):
-  `POST /v1/auth/token`, form-encoded, `Authorization: Bearer <admin token>`,
+  `POST /v1/admin/support/token`, form-encoded, `Authorization: Bearer <admin token>`,
   `grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token=tsr_…&subject_token_type=urn:teisync:params:oauth:token-type:support-request`.
   The answer's `access_token` (`tss_…`, `scope` `read` unless the request allowed writes) acts as the user's
-  account, as the request's own `device`, until the approved window ends: reading over HTTP (the read API) and on
-  sync for a client that names that device. Exchanging again replaces the earlier token. The user sees when it was
+  account, as the request's own `device`, until the approved window ends: over HTTP on the read API and files (never
+  keys, recovery, devices or links), and on sync for a client that names that device. Exchanging again replaces the earlier token. The user sees when it was
   last used and revokes it at any time; `DELETE /v1/admin/support/requests/{id}?tenant=…` ends it from your side.
   Either way the token is refused at once and its connections close. `GET /v1/admin/support/requests?tenant=…`
   (`&subject=…`) lists requests. Every step is audited (`support.request`, `.approve`, `.deny`, `.exchange`,

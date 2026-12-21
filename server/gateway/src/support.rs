@@ -1,6 +1,6 @@
 //! Support access, the user's side (#191): the requests of support operators to act for this account, which the user
 //! sees and decides on one of their own devices. The app's backend asks and exchanges (`teisync-server`'s
-//! `/v1/admin/support/requests` and `/v1/auth/token`).
+//! `/v1/admin/support/requests` and `/v1/admin/support/token`).
 //!
 //! - `GET /v1/support/requests`: this account's requests, newest first: `{"requests": [{"id", "operator", "reason",
 //!   "read_only", "status", "created_ms", "expires_ms", "decided_ms", "ends_ms", "used_ms", "device"}]}`. `status` is

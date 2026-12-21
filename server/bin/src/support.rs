@@ -7,7 +7,8 @@
 //!    request's `id` and `device`.
 //! 2. The user's device lists it (`GET /v1/support/requests`, the gateway) and approves or denies it; only the
 //!    person's own token may (not an API key, not support access).
-//! 3. The backend exchanges the request token (RFC 8693): `POST /v1/auth/token`, form-encoded, admin token as client
+//! 3. The backend exchanges the request token (RFC 8693): `POST /v1/admin/support/token` (under `/v1/admin`, so
+//!    the admin rate limit and any proxy rule for the admin API cover it), form-encoded, admin token as client
 //!    authentication, `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token=tsr_…`,
 //!    `subject_token_type=urn:teisync:params:oauth:token-type:support-request`. The answer (RFC 8693 §2.2.1) holds
 //!    `access_token` (`tss_…`), which signs in as the request's `device` of the user's account on sync and over HTTP
@@ -75,8 +76,11 @@ impl<S: SyncStore> ServerAuth<S> {
         if !self.tenants.contains(&row.tenant) || !row.active_at(now) {
             return (Err(AuthError::InvalidApiKey), "ended");
         }
-        // When it was last used, for the user to see; a failure here doesn't refuse the sign-in.
-        let _ = self.store.support_update(row.tenant, id, SupportChange::Used, now).await;
+        // When it was last used, for the user to see (at most once a minute: a write); a failure here doesn't refuse
+        // the sign-in.
+        if row.apply(&SupportChange::Used, now).is_some() {
+            let _ = self.store.support_update(row.tenant, id, SupportChange::Used, now).await;
+        }
         let principal = Principal {
             tenant: row.tenant,
             account: row.account,
@@ -107,7 +111,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
     Router::new()
         .route("/v1/admin/support/requests", post(create::<S, A, B>).get(list::<S, A, B>))
         .route("/v1/admin/support/requests/{id}", delete(revoke::<S, A, B>))
-        .route("/v1/auth/token", post(exchange::<S, A, B>))
+        .route("/v1/admin/support/token", post(exchange::<S, A, B>))
         .with_state(admin)
 }
 

@@ -32,7 +32,7 @@ use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WR
 use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, SpaceStatus, StoreError, SyncStore};
 use teisync_telemetry::metrics;
 
-use crate::rest::{fail, fail_kind, principal, principal_read, unhex};
+use crate::rest::{Allow, fail, fail_kind, principal_for, unhex};
 
 /// How long presigned URLs work, by default.
 pub const URL_TTL: Duration = Duration::from_secs(15 * 60);
@@ -326,8 +326,9 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: BatchIn,
 ) -> Response {
-    // Downloads only read: a read-only credential may make them.
-    let p = match principal_read(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
+    // Downloads only read: a read-only credential may make them. Support access works on the account's files.
+    let allow = Allow { read_only: true, support: true };
+    let p = match principal_for(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers, allow).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -415,7 +416,8 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: CommitIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
+    let allow = Allow { read_only: false, support: true };
+    let p = match principal_for(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers, allow).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -471,7 +473,8 @@ async fn release_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: ReleaseIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
+    let allow = Allow { read_only: false, support: true };
+    let p = match principal_for(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers, allow).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -504,7 +507,8 @@ async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<UsageIn>,
 ) -> Response {
-    let p = match principal_read(&*f.auth, &*f.store, &*f.clock, &f.limiter, &headers).await {
+    let allow = Allow { read_only: true, support: true };
+    let p = match principal_for(&*f.auth, &*f.store, &*f.clock, &f.limiter, &headers, allow).await {
         Ok(p) => p,
         Err(r) => return r,
     };

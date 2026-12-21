@@ -25,12 +25,12 @@ fn json_of(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
 }
 
-/// `POST /v1/auth/token`, form-encoded (RFC 8693 §2.1), with `auth` as the client's bearer token.
+/// `POST /v1/admin/support/token`, form-encoded (RFC 8693 §2.1), with `auth` as the client's bearer token.
 async fn exchange(addr: &str, auth: &str, form: &[(&str, String)]) -> (u16, Value) {
     let body = form.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&");
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = format!(
-        "POST /v1/auth/token HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {auth}\r\n\
+        "POST /v1/admin/support/token HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {auth}\r\n\
          Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -165,8 +165,12 @@ async fn support_acts_for_a_user_only_after_they_approve() {
     let access = out["access_token"].as_str().unwrap().to_owned();
     assert!(access.starts_with("tss_"));
 
-    // It reads as Ana, writes nothing, and can't decide on support access itself.
+    // It reads as Ana's data, writes nothing, can't decide on support access itself, and never reaches her keys,
+    // recovery or devices.
     assert_eq!(notes(&addr, space, &access).await, Ok(1));
+    for path in ["/v1/devices", "/v1/account/box", "/v1/account/keys", "/v1/recovery/code"] {
+        assert_eq!(http(&addr, "GET", path, &access, "").await.0, 403, "{path}");
+    }
     let remove = format!("/v1/devices/{}", uuid::Uuid::new_v4());
     assert_eq!(http(&addr, "DELETE", &remove, &access, "").await.0, 403);
     assert_eq!(http(&addr, "POST", &path("revoke"), &access, "").await.0, 403);
@@ -191,6 +195,23 @@ async fn support_acts_for_a_user_only_after_they_approve() {
     assert_eq!(http(&addr, "POST", &format!("/v1/support/requests/{id2}/approve"), &ana_token, "").await.0, 409);
     let f2 = form(second["request_token"].as_str().unwrap(), &[]);
     assert_eq!(exchange(&addr, ADMIN, &f2).await.1["error"], "invalid_grant");
+    // Write access, when asked for and approved, still stops at the account's keys and devices.
+    let body =
+        json!({ "tenant": TENANT, "subject": ana, "operator": "sam@support", "reason": "fix", "read_only": false });
+    let (status, out) = http(&addr, "POST", "/v1/admin/support/requests", ADMIN, &body.to_string()).await;
+    assert_eq!(status, 201, "{out}");
+    let third = json_of(&out);
+    client.approve_support(third["id"].as_str().unwrap()).await.unwrap();
+    let (status, out) = exchange(&addr, ADMIN, &form(third["request_token"].as_str().unwrap(), &[])).await;
+    assert_eq!((status, out["scope"].as_str()), (200, Some("read write")), "{out}");
+    let writer = out["access_token"].as_str().unwrap();
+    assert_eq!(notes(&addr, space, writer).await, Ok(1));
+    assert_eq!(http(&addr, "GET", "/v1/account/box", writer, "").await.0, 403);
+    assert_eq!(http(&addr, "DELETE", &remove, writer, "").await.0, 403);
+    let revoke = format!("/v1/admin/support/requests/{}?tenant={TENANT}", third["id"].as_str().unwrap());
+    assert_eq!(http(&addr, "DELETE", &revoke, ADMIN, "").await.0, 204);
+    assert_eq!(notes(&addr, space, writer).await, Err(401), "the backend ended it");
+
     // Someone else can't see or decide Ana's requests.
     let bob = common::token(&common::subject("bob"));
     assert_eq!(http(&addr, "POST", &format!("/v1/support/requests/{id2}/revoke"), &bob, "").await.0, 404);
@@ -202,7 +223,7 @@ async fn support_acts_for_a_user_only_after_they_approve() {
         http(&addr, "GET", &format!("/v1/admin/support/requests?tenant={TENANT}&subject={ana}"), ADMIN, "").await;
     assert_eq!(status, 200, "{out}");
     let statuses: Vec<_> = json_of(&out)["requests"].as_array().unwrap().iter().map(|r| r["status"].clone()).collect();
-    assert_eq!(statuses, vec![json!("denied"), json!("revoked")]);
+    assert_eq!(statuses, vec![json!("revoked"), json!("denied"), json!("revoked")]);
     assert!(!out.contains(&request_token[37..]) && !out.contains(&access[37..]));
     let mut audit = String::new();
     let mut after = String::new();
