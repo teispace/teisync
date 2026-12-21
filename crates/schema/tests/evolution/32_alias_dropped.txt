@@ -1,0 +1,25 @@
+# Dropping an alias later, and adding one without a rename.
+=== old
+version = 2
+[collections.ride]
+id = 1
+fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, title = { tag = 2, type = "text", deprecated = true } }
+=== new
+version = 3
+[collections.ride]
+id = 1
+fields = { distance_m = { tag = 1, type = "i64" }, title = { tag = 2, type = "text", aliases = ["name"] } }
+=== report
+schema 2 -> 3: 0 breaking, 1 needing care, 2 compatible
+
+needs care [alias_removed] ride.distance_m: alias `distance` removed
+  Backends and device writes that still use it are refused, code generated with it stops compiling, and a device that skipped every version with the alias gets a new, empty column. Drop an alias once no backend or app version in use names the field by it.
+
+compatible [alias_added] ride.title: alias `name` added
+
+compatible [field_deprecated] ride.title: deprecated yes -> no
+  Generated code no longer marks its writes deprecated.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

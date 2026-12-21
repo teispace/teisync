@@ -47,7 +47,10 @@ fn golden_reports() {
         let new = section(file, &all, "new");
         let report = evolution::check(&load(file, "old", old), &load(file, "new", new)).to_string();
         if update {
-            std::fs::write(file, format!("{head}=== old\n{old}=== new\n{new}=== report\n{report}")).unwrap();
+            // Whole or not at all: the other tests read these files meanwhile.
+            let tmp = file.with_extension("tmp");
+            std::fs::write(&tmp, format!("{head}=== old\n{old}=== new\n{new}=== report\n{report}")).unwrap();
+            std::fs::rename(&tmp, file).unwrap();
         } else if all.iter().find(|(n, _)| n == "report").map(|(_, b)| b.as_str()) != Some(report.as_str()) {
             stale.push(format!("{}:\n{report}", file.display()));
         }
@@ -66,6 +69,9 @@ fn a_schema_is_compatible_with_itself() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/evolution");
     for entry in std::fs::read_dir(&dir).unwrap() {
         let file = entry.unwrap().path();
+        if file.extension().is_none_or(|e| e != "txt") {
+            continue;
+        }
         let (_, all) = sections(&std::fs::read_to_string(&file).unwrap());
         for which in ["old", "new"] {
             let s = load(&file, which, section(&file, &all, which));

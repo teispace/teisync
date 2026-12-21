@@ -71,8 +71,7 @@ impl<'a> Writer<'a> {
 
     fn tag(c: &Collection, field: &str) -> Result<FieldTag, StoreError> {
         let f = c
-            .fields
-            .get(field)
+            .field_named(field)
             .ok_or_else(|| StoreError::Unknown { what: "field", name: format!("{}.{field}", c.name) })?;
         if f.retired {
             return Err(StoreError::Invalid(format!("field `{}.{field}` is retired", c.name)));

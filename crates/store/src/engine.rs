@@ -113,8 +113,8 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Prepares a connection: pragmas, engine tables (with the columns added since), collection tables, and columns a
-/// newer schema added.
+/// Prepares a connection: pragmas, engine tables (with the columns added since), collection tables, columns a newer
+/// schema renamed (from a field's alias) or added, and indexes.
 pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; \
@@ -129,23 +129,34 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
             tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
         }
     }
-    for s in sqlite::schema_ddl(schema) {
-        tx.execute(&s, [])?;
-    }
-    for c in schema.collections.values().filter(|c| c.kind == CollectionKind::Table) {
-        let table = sqlite::table_name(c);
-        let existing = columns(&tx, &table)?;
-        for f in c.live_fields() {
-            if !existing.iter().any(|e| e == &f.name) {
-                tx.execute(
-                    &format!(
-                        "ALTER TABLE {table} ADD COLUMN {} {}",
-                        sqlite::quote(&f.name),
-                        sqlite::column_type(&f.ty)
-                    ),
-                    [],
-                )?;
+    for c in schema.collections.values() {
+        // The table first, then the columns renamed or added since it was made, then its indexes, which may name
+        // them.
+        let mut ddl = sqlite::collection_ddl(c).into_iter();
+        if let Some(table) = ddl.next() {
+            tx.execute(&table, [])?;
+        }
+        if c.kind == CollectionKind::Table {
+            let table = sqlite::table_name(c);
+            for s in sqlite::renamed_columns(c, &columns(&tx, &table)?) {
+                tx.execute(&s, [])?;
             }
+            let existing = columns(&tx, &table)?;
+            for f in c.live_fields() {
+                if !existing.iter().any(|e| e == &f.name) {
+                    tx.execute(
+                        &format!(
+                            "ALTER TABLE {table} ADD COLUMN {} {}",
+                            sqlite::quote(&f.name),
+                            sqlite::column_type(&f.ty)
+                        ),
+                        [],
+                    )?;
+                }
+            }
+        }
+        for s in ddl {
+            tx.execute(&s, [])?;
         }
     }
     tx.commit()?;
@@ -157,6 +168,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_renamed_field_keeps_its_column_and_a_new_one_its_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        let v1 = Schema::from_toml(
+            "version = 1\n[collections.ride]\nid = 1\nfields = { distance = { tag = 1, type = \"i64\" } }\n\
+             [collections.ride.indexes]\nby_distance = [\"distance\"]",
+        )
+        .unwrap();
+        prepare(&conn, &v1).unwrap();
+        conn.execute("INSERT INTO c_ride (id, _space, distance) VALUES (x'01', x'02', 42)", []).unwrap();
+        let v2 = Schema::from_toml(
+            "version = 2\n[collections.ride]\nid = 1\nfields = { distance_m = { tag = 1, type = \"i64\", aliases = \
+             [\"distance\"] }, climb = { tag = 2, type = \"i64\" } }\n[collections.ride.indexes]\n\
+             by_distance = [\"distance_m\"]\nby_climb = [\"climb\"]",
+        )
+        .unwrap();
+        prepare(&conn, &v2).unwrap();
+        prepare(&conn, &v2).unwrap();
+        let cols = columns(&conn, "c_ride").unwrap();
+        assert!(cols.iter().any(|c| c == "distance_m") && !cols.iter().any(|c| c == "distance"), "{cols:?}");
+        let d: i64 = conn.query_row("SELECT distance_m FROM c_ride", [], |r| r.get(0)).unwrap();
+        assert_eq!(d, 42, "the value stays in the renamed column");
+        let plan: String = conn
+            .query_row("EXPLAIN QUERY PLAN SELECT id FROM c_ride WHERE _space = x'02' AND climb = 1", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("c_ride_by_climb"), "an index on a field the table didn't have: {plan}");
+    }
 
     #[test]
     fn a_database_made_before_gets_the_added_columns_and_keeps_its_rows() {

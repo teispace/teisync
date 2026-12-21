@@ -92,7 +92,8 @@ pub fn ops_from_json(schema: &Schema, j: &Json) -> Result<Vec<Op>, (ErrorKind, S
             let coll: &Collection =
                 schema.collection(str_of(o, "collection")?).ok_or_else(|| bad("unknown collection"))?;
             let rec: RecordId = str_of(o, "id")?.parse().map_err(|_| bad("bad record id"))?;
-            let field = |name: &str| coll.fields.get(name).ok_or_else(|| bad(format!("unknown field {name}")));
+            // A backend may still name a renamed field by its old name (an alias).
+            let field = |name: &str| coll.field_named(name).ok_or_else(|| bad(format!("unknown field {name}")));
             let named = || -> Result<_, (ErrorKind, String)> { field(str_of(o, "field")?) };
             let c = coll.id;
             Ok(match str_of(o, "op")? {
@@ -189,6 +190,18 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
 
         let v = Value::List(vec![Value::Null, Value::F64(f64::NAN), Value::Bytes(vec![1, 2]), Value::Uuid([0; 16])]);
         assert_eq!(value_json(&v), serde_json::json!([null, null, [1, 2], "00000000-0000-0000-0000-000000000000"]));
+
+        let renamed = Schema::from_toml(
+            "version = 2\n[collections.post]\nid = 1\nfields = { text = { tag = 3, type = \"text\", aliases = [\"body\"] } }",
+        )
+        .unwrap();
+        let old_name = serde_json::json!([
+            {"op": "create", "collection": "post", "id": id, "fields": {"body": "hi"}},
+            {"op": "set", "collection": "post", "id": id, "field": "body", "value": "edited"}
+        ]);
+        let ops = ops_from_json(&renamed, &old_name).unwrap();
+        assert!(matches!(&ops[0], Op::Create { fields, .. } if fields == &vec![(FieldTag(3), Value::from("hi"))]));
+        assert!(matches!(ops[1], Op::Set { tag: FieldTag(3), .. }), "a backend may name a field by its alias");
 
         for bad in [
             serde_json::json!([{"op": "set", "collection": "nope", "id": id, "field": "body", "value": "x"}]),
