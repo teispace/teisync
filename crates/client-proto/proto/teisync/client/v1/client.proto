@@ -304,6 +304,17 @@ enum Method {
   // DropLiveShareRequest -> DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
   // stays). Local.
   METHOD_DROP_LIVE_SHARE = 302;
+  // SupportRequestsRequest -> SupportRequestsReply. Support operators' requests to act for this account (#191),
+  // newest first, pending and past. Needs the network and the person's own sign-in.
+  METHOD_SUPPORT_REQUESTS = 320;
+  // ApproveSupportRequest -> ApproveSupportReply. Approves a pending support request: its operator may act for this
+  // account, read-only unless it said otherwise, until it ends. Needs the network.
+  METHOD_APPROVE_SUPPORT = 321;
+  // DenySupportRequest -> DenySupportReply. Turns a pending support request down. Needs the network.
+  METHOD_DENY_SUPPORT = 322;
+  // RevokeSupportRequest -> RevokeSupportReply. Ends a pending or active support request: its access is refused at
+  // once. Needs the network.
+  METHOD_REVOKE_SUPPORT = 323;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2833,3 +2844,73 @@ message OpenPushReply {
   // The plaintext fields the push carried in the app's data (FCM, Web Push; on APNs they are in `aps`).
   map<string, teisync.sync.v1.ValueMsg> disclosed = 11;
 }
+
+// Where a support request stands (#191).
+enum SupportStatus {
+  SUPPORT_STATUS_UNSPECIFIED = 0;
+  // Waiting for this account's answer.
+  SUPPORT_STATUS_PENDING = 1;
+  // Nobody answered in time.
+  SUPPORT_STATUS_LAPSED = 2;
+  // Approved, and the access is on until ends_ms.
+  SUPPORT_STATUS_ACTIVE = 3;
+  // Approved, and the access has ended.
+  SUPPORT_STATUS_ENDED = 4;
+  // Turned down.
+  SUPPORT_STATUS_DENIED = 5;
+  // Ended early, by this account or the app.
+  SUPPORT_STATUS_REVOKED = 6;
+}
+
+// A support operator's request to act for this account.
+message SupportRequest {
+  // Its id, for APPROVE_SUPPORT, DENY_SUPPORT and REVOKE_SUPPORT.
+  string id = 1;
+  // Who asks, as the app names its staff member.
+  string operator = 2;
+  // Why, as the operator put it.
+  string reason = 3;
+  // The access may only read; false means it may also write as this account.
+  bool read_only = 4;
+  // Where it stands.
+  SupportStatus status = 5;
+  // When it was asked for (Unix milliseconds, the server's clock).
+  uint64 created_ms = 6;
+  // When a pending request lapses.
+  uint64 expires_ms = 7;
+  // When it was decided; 0 while pending.
+  uint64 decided_ms = 8;
+  // When the access ends or ended; 0 before approval.
+  uint64 ends_ms = 9;
+  // When the access last signed in; 0 for never.
+  uint64 used_ms = 10;
+  // The device the access signs in as (16 bytes).
+  bytes device = 11;
+}
+
+message SupportRequestsRequest {}
+
+message SupportRequestsReply {
+  repeated SupportRequest requests = 1;
+}
+
+message ApproveSupportRequest {
+  // SupportRequest.id.
+  string id = 1;
+}
+
+message ApproveSupportReply {}
+
+message DenySupportRequest {
+  // SupportRequest.id.
+  string id = 1;
+}
+
+message DenySupportReply {}
+
+message RevokeSupportRequest {
+  // SupportRequest.id.
+  string id = 1;
+}
+
+message RevokeSupportReply {}

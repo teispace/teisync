@@ -2,8 +2,9 @@
 //! over HTTP, as one device of one account.
 //!
 //! A key is `tsk_<key id>_<secret>` (see [`teisync_auth::new_api_key`]); the server stores the key id and a hash of
-//! the secret, never the key. The key is shown once, when it is made or rotated. [`ServerAuth`] tells keys from
-//! JWTs by their prefix and looks keys up; everything else goes to the issuers' authenticator.
+//! the secret, never the key. The key is shown once, when it is made or rotated. [`ServerAuth`] tells keys (and
+//! support access, `crate::support`) from JWTs by their prefix and looks them up; everything else goes to the
+//! issuers' authenticator.
 //!
 //! The admin API (`/v1/admin/api-keys`, admin token):
 //! - `POST /v1/admin/api-keys` `{"tenant", "subject", "issuer"?, "device"?, "name", "read_only"?, "expires_ms"?}`:
@@ -28,7 +29,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use serde::Deserialize;
 use teisync_auth::{
-    API_KEY_PREFIX, AuthError, Authenticator, Principal, TenantAuthenticator, hashes_match, new_api_key, parse_api_key,
+    API_KEY_PREFIX, AuthError, Authenticator, Credential, OpaqueKind, Principal, TenantAuthenticator, hashes_match,
+    new_api_key, parse_api_key,
 };
 use teisync_bus::Bus;
 use teisync_foundation::{DeviceId, TenantId};
@@ -71,12 +73,17 @@ pub(crate) fn authenticators<S>(
 
 impl<S: SyncStore> Authenticator for ServerAuth<S> {
     async fn authenticate(&self, token: &str, now_ms: u64) -> Result<Principal, AuthError> {
-        if !token.starts_with(API_KEY_PREFIX) {
-            return self.jwt.authenticate(token, now_ms).await;
+        if token.starts_with(API_KEY_PREFIX) {
+            let (result, label) = self.api_key(token, now_ms).await;
+            metrics().api_key_auth(label);
+            return result;
         }
-        let (result, label) = self.api_key(token, now_ms).await;
-        metrics().api_key_auth(label);
-        result
+        if token.starts_with(OpaqueKind::SupportAccess.prefix()) {
+            let (result, label) = self.support(token, now_ms).await;
+            crate::support::count(label);
+            return result;
+        }
+        self.jwt.authenticate(token, now_ms).await
     }
 }
 
@@ -111,6 +118,7 @@ impl<S: SyncStore> ServerAuth<S> {
             roles: Vec::new(),
             read_only: row.read_only,
             renew_at_ms: (renew_at < ends).then_some(renew_at),
+            credential: Credential::ApiKey,
         };
         (Ok(principal), "ok")
     }
@@ -249,7 +257,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
 }
 
 /// A key id from the path (32 hex digits).
-fn key_id(text: &str) -> Result<[u8; 16], Response> {
+pub(crate) fn key_id(text: &str) -> Result<[u8; 16], Response> {
     let bad = || fail(StatusCode::BAD_REQUEST, "id is not an API key id");
     if text.len() != 32 {
         return Err(bad());
@@ -317,7 +325,7 @@ async fn rotate<S: SyncStore, A: Authenticator, B: Bus>(
 }
 
 /// Lowercase hex.
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     use std::fmt::Write;
     b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
         let _ = write!(s, "{x:02x}");

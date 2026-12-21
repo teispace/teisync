@@ -45,6 +45,7 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `rate_limited_total` | counter | `scope`, `route` | The same refusals by route: an HTTP route template (`/v1/devices`) or `sync:push`, `sync:pull`, `sync:subscribe`, `sync:connect`; never an id |
 | `rate_limit_fallback_total` | counter | | Requests judged by the node's own buckets because the cluster's (Valkey) didn't answer within `limits.cluster_timeout_ms`; limits then hold per node (§8.3) |
 | `api_key_auth_total` | counter | `result` (`ok`, `unknown`, `ended`, `wrong_secret`, `unavailable`) | Sign-ins with an API key (#191), on sync and HTTP; never labelled by key. A rise in `wrong_secret` or `unknown` is someone guessing |
+| `support_auth_total` | counter | `result` (as `api_key_auth_total`) | Sign-ins with support access acting for a user (#191); never labelled by request |
 | `plan_limited_total` | counter | `scope` (`space`, `account`), `limit` (`bytes`, `records`, `spaces`) | Changes and new spaces held back by a limit the app's backend set (§8.3): bytes wait on the device, records and spaces are refused for good |
 | `snapshot_pages_total` | counter | | Bootstrap snapshot pages sent to devices behind the floor |
 | `snapshot_records_total` | counter | | Records and kv entries in those pages |

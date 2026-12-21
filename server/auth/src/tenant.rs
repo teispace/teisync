@@ -279,6 +279,7 @@ fn principal(cfg: &TenantConfig, claims: &Claims, now_ms: u64) -> Result<Princip
         roles: roles(cfg, claims),
         read_only: false,
         renew_at_ms: None,
+        credential: crate::Credential::Token,
     })
 }
 

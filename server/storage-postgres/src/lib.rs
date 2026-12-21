@@ -19,7 +19,8 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, corrupt, kv_latest, session_owner, sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest, session_owner,
+    sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
@@ -31,8 +32,8 @@ use teisync_storage::{
     SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
     ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
     SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -75,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_account_limits.sql"),
     include_str!("migrations/0034_share_live.sql"),
     include_str!("migrations/0035_api_keys.sql"),
+    include_str!("migrations/0036_support_requests.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1673,6 +1675,108 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         row.as_ref().map(row::api_key).transpose()
+    }
+
+    async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO support_requests ({SUPPORT_COLUMNS})
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
+                ),
+                &[
+                    &&r.id[..],
+                    &&r.tenant.as_bytes()[..],
+                    &&r.account.as_bytes()[..],
+                    &&r.device.as_bytes()[..],
+                    &r.operator,
+                    &r.reason,
+                    &r.read_only,
+                    &r.ttl_ms,
+                    &r.created_ms,
+                    &r.expires_ms,
+                    &r.state.code(),
+                    &r.decided_ms,
+                    &r.ends_ms,
+                    &&r.request_hash[..],
+                    &r.token_hash.as_ref().map(|h| &h[..]),
+                    &r.used_ms,
+                ],
+            )
+            .await
+            .pg()?;
+        Ok(())
+    }
+
+    async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(&format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE id = $1"), &[&&id[..]])
+            .await
+            .pg()?;
+        row.as_ref().map(row::support_request).transpose()
+    }
+
+    async fn support_requests(
+        &self,
+        t: TenantId,
+        a: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<SupportRequest>, StoreError> {
+        let client = self.client().await?;
+        let account = a.map(|a| a.as_bytes().to_vec());
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {SUPPORT_COLUMNS} FROM support_requests
+                     WHERE tenant_id = $1 AND ($2::bytea IS NULL OR account_id = $2)
+                     ORDER BY created_ms DESC, id LIMIT $3"
+                ),
+                &[&&t.as_bytes()[..], &account, &i64::from(limit)],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(row::support_request).collect()
+    }
+
+    async fn support_update(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> Result<Option<SupportRequest>, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let row = tx
+            .query_opt(
+                &format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = $1 AND id = $2 FOR UPDATE"),
+                &[&&t.as_bytes()[..], &&id[..]],
+            )
+            .await
+            .pg()?;
+        let Some(next) = row.as_ref().map(row::support_request).transpose()?.and_then(|r| r.apply(&change, now_ms))
+        else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE support_requests SET state = $3, decided_ms = $4, ends_ms = $5, token_hash = $6, used_ms = $7
+             WHERE tenant_id = $1 AND id = $2",
+            &[
+                &&t.as_bytes()[..],
+                &&id[..],
+                &next.state.code(),
+                &next.decided_ms,
+                &next.ends_ms,
+                &next.token_hash.as_ref().map(|h| &h[..]),
+                &next.used_ms,
+            ],
+        )
+        .await
+        .pg()?;
+        tx.commit().await.pg()?;
+        Ok(Some(next))
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {

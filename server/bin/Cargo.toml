@@ -16,7 +16,7 @@ name = "teisync-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["json", "http1", "tokio", "query"] }
+axum = { workspace = true, features = ["json", "http1", "tokio", "query", "form"] }
 # Web Push encryption and VAPID (the workspace's one crypto provider).
 aws-lc-rs.workspace = true
 base64.workspace = true

@@ -588,6 +588,29 @@ fn streams_open_at_close_always_end_cancelled() {
 }
 
 #[test]
+fn support_access_methods_need_a_server() {
+    // Methods 320 to 323 (#191): without OpenRequest.api_url there is nowhere to ask, and a bad id is refused first.
+    let e = Engine::local();
+    let list = e.call::<pb::SupportRequestsReply>(Method::SupportRequests, &pb::SupportRequestsRequest {});
+    assert_eq!(list.unwrap_err().code(), ErrorCode::Invalid);
+    let id = "00112233445566778899aabbccddeeff".to_owned();
+    let approve = pb::ApproveSupportRequest { id: id.clone() };
+    assert_eq!(
+        e.call::<pb::ApproveSupportReply>(Method::ApproveSupport, &approve).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let deny = pb::DenySupportRequest { id: id.clone() };
+    assert_eq!(e.call::<pb::DenySupportReply>(Method::DenySupport, &deny).unwrap_err().code(), ErrorCode::Invalid);
+    let revoke = pb::RevokeSupportRequest { id };
+    assert_eq!(
+        e.call::<pb::RevokeSupportReply>(Method::RevokeSupport, &revoke).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    assert_eq!(Method::SupportRequests as u32, 320);
+    assert_eq!(Method::RevokeSupport as u32, 323);
+}
+
+#[test]
 fn ephemeral_messages_over_http_need_a_server_and_watching_counts_calls() {
     let e = Engine::local();
     let send = pb::SendRequest {

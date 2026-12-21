@@ -368,6 +368,31 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Support access (#191) needs the server too: listing and deciding fail without apiURL.
+        do {
+            _ = try await client.supportRequests()
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.approveSupport(id: "00112233445566778899aabbccddeeff")
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.denySupport(id: "00112233445566778899aabbccddeeff")
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.revokeSupport(id: "00112233445566778899aabbccddeeff")
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
         do {
             _ = try await client.sealForSpace(space: space, label: "test/v1/alert", plaintext: Data("x".utf8))

@@ -102,6 +102,10 @@ macro_rules! remote_methods {
             | Method::RemovePushTarget
             | Method::PushTargets
             | Method::Notify
+            | Method::SupportRequests
+            | Method::ApproveSupport
+            | Method::DenySupport
+            | Method::RevokeSupport
     };
 }
 
@@ -741,6 +745,23 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let name = decode::<pb::CancelScheduledRequest>(req)?.name;
             pb::CancelScheduledReply { cancelled: client.cancel_scheduled(&name).await.map_err(sdk)? }.encode_to_vec()
         }
+        Method::SupportRequests => {
+            decode::<pb::SupportRequestsRequest>(req)?;
+            let requests = client.support_requests().await.map_err(sdk)?;
+            pb::SupportRequestsReply { requests: requests.into_iter().map(support_request).collect() }.encode_to_vec()
+        }
+        Method::ApproveSupport => {
+            client.approve_support(&decode::<pb::ApproveSupportRequest>(req)?.id).await.map_err(sdk)?;
+            pb::ApproveSupportReply {}.encode_to_vec()
+        }
+        Method::DenySupport => {
+            client.deny_support(&decode::<pb::DenySupportRequest>(req)?.id).await.map_err(sdk)?;
+            pb::DenySupportReply {}.encode_to_vec()
+        }
+        Method::RevokeSupport => {
+            client.revoke_support(&decode::<pb::RevokeSupportRequest>(req)?.id).await.map_err(sdk)?;
+            pb::RevokeSupportReply {}.encode_to_vec()
+        }
         Method::Scheduled => {
             decode::<pb::ScheduledRequest>(req)?;
             let scheduled = client
@@ -1252,6 +1273,33 @@ fn recipients(to: &[Vec<u8>]) -> Result<teisync::NotifyTo, Fail> {
 }
 
 /// An opened push for the wire.
+fn support_request(r: teisync::SupportRequest) -> pb::SupportRequest {
+    use pb::SupportStatus as P;
+    use teisync::SupportStatus as S;
+    let status = match r.status {
+        S::Pending => P::Pending,
+        S::Lapsed => P::Lapsed,
+        S::Active => P::Active,
+        S::Ended => P::Ended,
+        S::Denied => P::Denied,
+        S::Revoked => P::Revoked,
+        _ => P::Unspecified,
+    };
+    pb::SupportRequest {
+        id: r.id,
+        operator: r.operator,
+        reason: r.reason,
+        read_only: r.read_only,
+        status: status.into(),
+        created_ms: r.created_ms,
+        expires_ms: r.expires_ms,
+        decided_ms: r.decided_ms.unwrap_or(0),
+        ends_ms: r.ends_ms.unwrap_or(0),
+        used_ms: r.used_ms.unwrap_or(0),
+        device: r.device.as_bytes().to_vec(),
+    }
+}
+
 fn live_share(l: teisync::LiveShare) -> pb::LiveShare {
     pb::LiveShare {
         id: l.id.to_vec(),

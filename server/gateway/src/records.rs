@@ -27,7 +27,7 @@ use teisync_server_core::{CoreError, DEFAULT_READ_PAGE, Reader, RecordsQuery};
 use teisync_storage::{StoreError, SyncStore};
 
 use crate::Gateway;
-use crate::rest::{fail, principal_read};
+use crate::rest::{Allow, fail, principal_for};
 
 /// The query of a records read.
 #[derive(Deserialize)]
@@ -63,7 +63,8 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
     query: Result<Query<ReadQuery>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal_read(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let (store, allow) = (&**gw.server.store(), Allow { read_only: true, support: true });
+    let p = match principal_for(&*gw.auth, store, &*gw.clock, gw.server.limiter(), &headers, allow).await {
         Ok(p) => p,
         Err(r) => return r,
     };

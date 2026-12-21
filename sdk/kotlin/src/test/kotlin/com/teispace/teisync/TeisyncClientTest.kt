@@ -500,6 +500,25 @@ class TeisyncClientTest {
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
+            // Support access (#191) needs the server too: listing and deciding fail without apiUrl.
+            try {
+                client.supportRequests()
+                fail("support access needs apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            for (decide in listOf<suspend (String) -> Unit>(
+                { client.approveSupport(it) },
+                { client.denySupport(it) },
+                { client.revokeSupport(it) },
+            )) {
+                try {
+                    decide("00112233445566778899aabbccddeeff")
+                    fail("support access needs apiUrl")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+                }
+            }
             // A space never opened private here; opening one needs the server, which starts its key log.
             assertEquals(PrivateState.PRIVATE_STATE_NOT_OPENED, client.privateState(space))
             try {

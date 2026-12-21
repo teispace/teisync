@@ -24,7 +24,10 @@ use std::future::Future;
 
 use teisync_foundation::{AccountId, DeviceId, TenantId};
 
-pub use api_key::{API_KEY_PREFIX, NewApiKey, api_key_hash, hashes_match, new_api_key, parse_api_key};
+pub use api_key::{
+    API_KEY_PREFIX, NewApiKey, OpaqueKind, api_key_hash, hashes_match, new_api_key, new_opaque, new_opaque_for,
+    parse_api_key, parse_opaque,
+};
 pub use config::{
     Algorithm, DEFAULT_LEEWAY_SECS, JWKS_DEFAULT_MAX_STALE_SECS, JWKS_MAX_CACHE_SECS, JWKS_MAX_KEYS,
     JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS, KeySource, StaticKey, TenantConfig,
@@ -61,6 +64,25 @@ pub struct Principal {
     /// for long-lived credentials such as API keys, whose revocation is checked at sign-in. The connection then
     /// closes with `retry`, so the device reconnects on its own. `None` for tokens that simply expire.
     pub renew_at_ms: Option<u64>,
+    /// What signed in: a person's token, an API key, or support access acting for the account.
+    pub credential: Credential,
+}
+
+/// The kind of credential behind a [`Principal`]. Some actions (approving support access, say) take a person's own
+/// token only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Credential {
+    /// A token from an issuer, or a session the server issued for one: the person themself.
+    #[default]
+    Token,
+    /// An API key of a server device (#191).
+    ApiKey,
+    /// Support access the user approved, acting for them (RFC 8693's actor, #191).
+    Support {
+        /// Who acts, as the app's backend named its staff member.
+        operator: String,
+    },
 }
 
 /// Checks a bearer token and says who it belongs to.

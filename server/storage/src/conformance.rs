@@ -26,7 +26,8 @@ use crate::{
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
     Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SyncStore,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
+    SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -136,6 +137,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
     api_keys_store_list_and_end(&*store).await;
+    support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
@@ -2829,6 +2831,82 @@ pub async fn api_keys_store_list_and_end<S: SyncStore>(store: &S) {
     assert_eq!(store.api_key(k1.id).await.unwrap(), None);
     assert_eq!(store.api_keys(t, None, 10).await.unwrap().len(), 3, "b's three keys stay");
     assert!(store.api_keys(t, Some(b), 10).await.unwrap().contains(&k3));
+}
+
+fn support_request(t: TenantId, a: AccountId, created_ms: i64) -> SupportRequest {
+    SupportRequest {
+        id: *DeviceId::new_random().as_bytes(),
+        tenant: t,
+        account: a,
+        device: DeviceId::new_random(),
+        operator: "ops@example.com".into(),
+        reason: "ticket 42".into(),
+        read_only: true,
+        ttl_ms: 3_600_000,
+        created_ms,
+        expires_ms: created_ms + 86_400_000,
+        state: SupportState::Pending,
+        decided_ms: None,
+        ends_ms: None,
+        request_hash: [5; 32],
+        token_hash: None,
+        used_ms: None,
+    }
+}
+
+/// Support requests (#191): stored whole, found by id, listed per tenant or account newest first; decided once,
+/// only by their account and while pending; tokens issued and uses kept only while active; revoked by the account or
+/// the backend; erased with the account.
+pub async fn support_requests_decide_issue_and_end<S: SyncStore>(store: &S) {
+    let (t, other_t) = (TenantId::new_random(), TenantId::new_random());
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let r1 = support_request(t, a, NOW_MS);
+    let r2 = support_request(t, a, NOW_MS + 1);
+    let r3 = SupportRequest { read_only: false, ..support_request(t, b, NOW_MS + 2) };
+    for r in [&r1, &r2, &r3] {
+        store.support_create(r.clone()).await.unwrap();
+    }
+    assert!(store.support_create(r1.clone()).await.is_err(), "ids are unique");
+    assert_eq!(store.support_request(r3.id).await.unwrap(), Some(r3.clone()));
+    assert_eq!(store.support_requests(t, Some(a), 10).await.unwrap(), vec![r2.clone(), r1.clone()]);
+    assert_eq!(store.support_requests(t, None, 2).await.unwrap(), vec![r3.clone(), r2.clone()]);
+    assert_eq!(store.support_requests(other_t, None, 10).await.unwrap(), vec![]);
+
+    let at = NOW_MS + 10;
+    let up = |id, change, now| store.support_update(t, id, change, now);
+    // Only its account decides, once, while pending; never through another tenant.
+    assert_eq!(store.support_update(other_t, r1.id, SupportChange::Approve(a), at).await.unwrap(), None);
+    assert_eq!(up(r1.id, SupportChange::Approve(b), at).await.unwrap(), None);
+    assert_eq!(up(r1.id, SupportChange::Issue([6; 32]), at).await.unwrap(), None, "not approved yet");
+    let approved = up(r1.id, SupportChange::Approve(a), at).await.unwrap().unwrap();
+    assert_eq!(
+        (approved.state, approved.decided_ms, approved.ends_ms),
+        (SupportState::Approved, Some(at), Some(at + 3_600_000))
+    );
+    assert_eq!(up(r1.id, SupportChange::Deny(a), at + 1).await.unwrap(), None, "decided already");
+    assert_eq!(store.support_request(r1.id).await.unwrap(), Some(approved.clone()));
+    // Tokens and uses while active; a use is kept at most once a minute.
+    let issued = up(r1.id, SupportChange::Issue([6; 32]), at + 2).await.unwrap().unwrap();
+    assert_eq!(issued.token_hash, Some([6; 32]));
+    assert_eq!(up(r1.id, SupportChange::Used, at + 3).await.unwrap().unwrap().used_ms, Some(at + 3));
+    assert_eq!(up(r1.id, SupportChange::Used, at + 4).await.unwrap(), None);
+    assert_eq!(up(r1.id, SupportChange::Used, at + 3 + 60_000).await.unwrap().unwrap().used_ms, Some(at + 3 + 60_000));
+    assert_eq!(up(r1.id, SupportChange::Used, at + 3_600_000).await.unwrap(), None, "ended");
+    // Denied; lapsed requests can't be approved.
+    assert_eq!(up(r2.id, SupportChange::Deny(a), at).await.unwrap().unwrap().state, SupportState::Denied);
+    assert_eq!(up(r3.id, SupportChange::Approve(b), NOW_MS + 2 + 86_400_000).await.unwrap(), None, "lapsed");
+    // Revoked by the user or the backend: the end comes forward.
+    assert_eq!(up(r1.id, SupportChange::Revoke(Some(b)), at + 5).await.unwrap(), None);
+    let revoked = up(r1.id, SupportChange::Revoke(Some(a)), at + 5).await.unwrap().unwrap();
+    assert_eq!((revoked.state, revoked.ends_ms, revoked.decided_ms), (SupportState::Revoked, Some(at + 5), Some(at)));
+    assert!(!revoked.active_at(at + 5));
+    assert_eq!(up(r1.id, SupportChange::Revoke(None), at + 6).await.unwrap(), None, "ended already");
+    let cancelled = up(r3.id, SupportChange::Revoke(None), at).await.unwrap().unwrap();
+    assert_eq!((cancelled.state, cancelled.status_at(at)), (SupportState::Revoked, "revoked"));
+
+    store.account_erase(t, a, format!("support-{a}"), false, vec![]).await.unwrap();
+    assert_eq!(store.support_request(r1.id).await.unwrap(), None);
+    assert_eq!(store.support_requests(t, None, 10).await.unwrap(), vec![cancelled]);
 }
 
 /// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the

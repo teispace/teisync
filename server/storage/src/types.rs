@@ -1604,6 +1604,179 @@ impl std::fmt::Debug for ApiKeyRow {
     }
 }
 
+/// Where a support request stands (#191).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum SupportState {
+    /// Waiting for the user: lapses at `expires_ms`.
+    Pending,
+    /// The user approved: access until `ends_ms`.
+    Approved,
+    /// The user turned it down.
+    Denied,
+    /// Ended early, by the user or the app's backend.
+    Revoked,
+}
+
+impl SupportState {
+    /// The stored code.
+    pub const fn code(self) -> i16 {
+        match self {
+            Self::Pending => 0,
+            Self::Approved => 1,
+            Self::Denied => 2,
+            Self::Revoked => 3,
+        }
+    }
+
+    /// The state stored as `code`.
+    pub const fn from_code(code: i16) -> Option<Self> {
+        Some(match code {
+            0 => Self::Pending,
+            1 => Self::Approved,
+            2 => Self::Denied,
+            3 => Self::Revoked,
+            _ => return None,
+        })
+    }
+}
+
+/// A support operator's request to act for a user, and the access it led to (#191). Secrets are stored only as
+/// hashes, so `Debug` leaves them out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SupportRequest {
+    /// Its id; also the key id of its request token and its access token.
+    pub id: [u8; 16],
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The user it acts for.
+    pub account: AccountId,
+    /// The device the access signs in as (a fresh one, so the user tells it apart from their own).
+    pub device: DeviceId,
+    /// Who acts, as the app's backend names its staff member.
+    pub operator: String,
+    /// Why, shown to the user.
+    pub reason: String,
+    /// The access may only read.
+    pub read_only: bool,
+    /// How long access lasts once approved (milliseconds).
+    pub ttl_ms: i64,
+    /// When it was asked for (Unix milliseconds).
+    pub created_ms: i64,
+    /// When a pending request lapses.
+    pub expires_ms: i64,
+    /// Where it stands.
+    pub state: SupportState,
+    /// When the user (or the backend) decided.
+    pub decided_ms: Option<i64>,
+    /// When access ends (set on approval; brought forward by a revocation).
+    pub ends_ms: Option<i64>,
+    /// The hash of the request token, which the backend exchanges.
+    pub request_hash: [u8; 32],
+    /// The hash of the access token last issued, if any.
+    pub token_hash: Option<[u8; 32]>,
+    /// When the access token was last used (written at most once a minute).
+    pub used_ms: Option<i64>,
+}
+
+/// A change to a [`SupportRequest`], applied by [`SupportRequest::apply`] (and stored by
+/// [`crate::SyncStore::support_update`] in one transaction).
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum SupportChange {
+    /// The user approves a pending request.
+    Approve(AccountId),
+    /// The user turns a pending request down.
+    Deny(AccountId),
+    /// The user (`Some`) or the backend (`None`) ends a pending or active one.
+    Revoke(Option<AccountId>),
+    /// An access token was issued for an active request: its hash replaces any earlier token's.
+    Issue([u8; 32]),
+    /// The access token was used now (kept at most once a minute).
+    Used,
+}
+
+/// How often [`SupportChange::Used`] is written, at most (milliseconds).
+pub const SUPPORT_USED_EVERY_MS: i64 = 60_000;
+
+impl SupportRequest {
+    /// Whether access is on at `now_ms`.
+    pub fn active_at(&self, now_ms: i64) -> bool {
+        self.state == SupportState::Approved && self.ends_ms.is_some_and(|t| now_ms < t)
+    }
+
+    /// Whether the user may still decide it at `now_ms`.
+    pub fn pending_at(&self, now_ms: i64) -> bool {
+        self.state == SupportState::Pending && now_ms < self.expires_ms
+    }
+
+    /// Its status at `now_ms`, for people: `pending`, `lapsed`, `active`, `ended`, `denied` or `revoked`.
+    pub fn status_at(&self, now_ms: i64) -> &'static str {
+        match self.state {
+            SupportState::Pending if self.pending_at(now_ms) => "pending",
+            SupportState::Pending => "lapsed",
+            SupportState::Approved if self.active_at(now_ms) => "active",
+            SupportState::Approved => "ended",
+            SupportState::Denied => "denied",
+            SupportState::Revoked => "revoked",
+        }
+    }
+
+    /// The request after `change` at `now_ms`, or `None` when the change doesn't apply (another account's request,
+    /// decided already, lapsed, not active, or nothing to write).
+    pub fn apply(&self, change: &SupportChange, now_ms: i64) -> Option<Self> {
+        let mut next = self.clone();
+        match change {
+            SupportChange::Approve(a) | SupportChange::Deny(a) if *a != self.account || !self.pending_at(now_ms) => {
+                return None;
+            }
+            SupportChange::Approve(_) => {
+                next.state = SupportState::Approved;
+                next.decided_ms = Some(now_ms);
+                next.ends_ms = Some(now_ms.saturating_add(self.ttl_ms));
+            }
+            SupportChange::Deny(_) => {
+                next.state = SupportState::Denied;
+                next.decided_ms = Some(now_ms);
+            }
+            SupportChange::Revoke(by) => {
+                if by.is_some_and(|a| a != self.account) || !(self.pending_at(now_ms) || self.active_at(now_ms)) {
+                    return None;
+                }
+                next.state = SupportState::Revoked;
+                next.decided_ms = next.decided_ms.or(Some(now_ms));
+                next.ends_ms = Some(self.ends_ms.map_or(now_ms, |t| t.min(now_ms)));
+            }
+            SupportChange::Issue(hash) => {
+                if !self.active_at(now_ms) {
+                    return None;
+                }
+                next.token_hash = Some(*hash);
+            }
+            SupportChange::Used => {
+                let due = self.used_ms.is_none_or(|t| now_ms.saturating_sub(t) >= SUPPORT_USED_EVERY_MS);
+                if !self.active_at(now_ms) || !due {
+                    return None;
+                }
+                next.used_ms = Some(now_ms);
+            }
+        }
+        Some(next)
+    }
+}
+
+impl std::fmt::Debug for SupportRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupportRequest")
+            .field("tenant", &self.tenant)
+            .field("account", &self.account)
+            .field("state", &self.state)
+            .field("read_only", &self.read_only)
+            .field("ends_ms", &self.ends_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A refresh token to store: what the server keeps of a session (design: server-issued sessions).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NewSession {

@@ -426,6 +426,22 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   SDK reconnects by itself). A key of a tenant no longer in `[[tenants]]` is refused. A key can't be exchanged for a
   session. Only a SHA-256 of the secret is stored; making, rotating and revoking are audited (`api_key.*`), and
   `teisync_api_key_auth_total{result}` counts sign-ins (watch `wrong_secret` and `unknown`).
+- **Support access** (an operator acts for a user, with their approval, #191): your backend, which knows its staff,
+  asks with `POST /v1/admin/support/requests` and `{"tenant", "subject", "issuer"?, "operator", "reason",
+  "read_only"? (true), "ttl_secs"? (3600, at most 86400), "wait_secs"? (86400, at most 7 days)}`. The `201` holds
+  a `request_token` (`tsr_…`), shown only then. The user sees the request on their device (the SDK's
+  `support_requests`, `supportRequests()` in Swift and Kotlin) with who asks and why, and approves or denies it
+  there; only their own sign-in may, not an API key. Then your backend exchanges the request token (RFC 8693):
+  `POST /v1/admin/support/token`, form-encoded, `Authorization: Bearer <admin token>`,
+  `grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token=tsr_…&subject_token_type=urn:teisync:params:oauth:token-type:support-request`.
+  The answer's `access_token` (`tss_…`, `scope` `read` unless the request allowed writes) acts as the user's
+  account, as the request's own `device`, until the approved window ends: over HTTP on the read API and files (never
+  keys, recovery, devices or links), and on sync for a client that names that device. Exchanging again replaces the earlier token. The user sees when it was
+  last used and revokes it at any time; `DELETE /v1/admin/support/requests/{id}?tenant=…` ends it from your side.
+  Either way the token is refused at once and its connections close. `GET /v1/admin/support/requests?tenant=…`
+  (`&subject=…`) lists requests. Every step is audited (`support.request`, `.approve`, `.deny`, `.exchange`,
+  `.revoke`), and `teisync_support_auth_total{result}` counts sign-ins. Support access never gets private spaces'
+  keys, and can't be exchanged for a session.
 - **Audit log**: `GET /v1/admin/audit` lists admin actions and device removals.
 - **Repair memberships** added by subject before `subject_is_account`: `teisync-server repair-members --dry-run`,
   then without `--dry-run`.

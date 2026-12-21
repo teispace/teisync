@@ -62,6 +62,8 @@ mod share;
 #[cfg(feature = "share")]
 mod share_live;
 mod signout;
+#[cfg(feature = "http")]
+mod support;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
@@ -92,6 +94,8 @@ pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_sh
 #[cfg(feature = "share")]
 pub use share_live::{LiveEvent, LiveFollow, LiveMessage, LiveShare, follow_share};
 pub use signout::Unsynced;
+#[cfg(feature = "http")]
+pub use support::{SupportRequest, SupportStatus};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -941,6 +945,40 @@ impl Client {
     #[cfg(feature = "http")]
     pub async fn scheduled(&self) -> Result<Vec<Scheduled>, Error> {
         self.scheduled_api()?.list().await
+    }
+
+    /// Support operators' requests to act for this account (#191), newest first: pending ones to decide, and past
+    /// ones with when their access was last used. Needs [`Config::server`], the network and the person's own
+    /// sign-in ([`ErrorKind::Forbidden`] with an API key or support access).
+    #[cfg(feature = "http")]
+    pub async fn support_requests(&self) -> Result<Vec<SupportRequest>, Error> {
+        self.support_api()?.support_requests().await
+    }
+
+    /// Approves a pending support request: its operator may then act for this account, read-only unless the request
+    /// said otherwise, until [`SupportRequest::ends_ms`]. Show the user who asks, why and for how long first. Fails
+    /// with [`ErrorKind::NotFound`] for another account's request and [`ErrorKind::Conflict`] once decided or lapsed.
+    #[cfg(feature = "http")]
+    pub async fn approve_support(&self, id: &str) -> Result<(), Error> {
+        self.support_api()?.support_decide(id, "approve").await
+    }
+
+    /// Turns a pending support request down.
+    #[cfg(feature = "http")]
+    pub async fn deny_support(&self, id: &str) -> Result<(), Error> {
+        self.support_api()?.support_decide(id, "deny").await
+    }
+
+    /// Ends a pending or active support request: its access is refused at once and its connections close.
+    #[cfg(feature = "http")]
+    pub async fn revoke_support(&self, id: &str) -> Result<(), Error> {
+        self.support_api()?.support_decide(id, "revoke").await
+    }
+
+    #[cfg(feature = "http")]
+    fn support_api(&self) -> Result<scheduled::Api, Error> {
+        let http = self.http.as_deref().ok_or(Error::NotConfigured("support access needs Config::server"))?;
+        Ok(http.api())
     }
 
     #[cfg(feature = "http")]

@@ -26,6 +26,7 @@ mod retention;
 mod scheduled;
 mod share_sweep;
 mod storage_size;
+mod support;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -508,6 +509,7 @@ fn sync_routes<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(gw: &Arc<Ga
         .merge(records_router(gw.clone()))
         .merge(contacts_router(gw.clone()))
         .merge(members_router(gw.clone()))
+        .merge(teisync_gateway::support_router(gw.clone()))
 }
 
 /// Serves until SIGTERM or Ctrl-C, then shuts down gracefully: not ready, the configured delay for load balancers

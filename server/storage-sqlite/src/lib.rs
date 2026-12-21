@@ -16,8 +16,8 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, corrupt, kv_latest, session_owner,
-    sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
+    session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
@@ -29,8 +29,8 @@ use teisync_storage::{
     SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
     ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
     SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SyncStore, expired_plan, outbox_error, plan_commit, plan_kv,
-    reindex_plan, storage_size,
+    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -71,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0033_account_limits.sql"),
     include_str!("0034_share_live.sql"),
     include_str!("0035_api_keys.sql"),
+    include_str!("0036_support_requests.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1950,6 +1951,105 @@ impl SyncStore for SqliteStore {
                 ))
                 .db()?;
             one(&mut stmt, params![t.as_bytes(), id, at_ms], |r| row::api_key(r))
+        })
+        .await
+    }
+
+    async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO support_requests ({SUPPORT_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+                ),
+                params![
+                    r.id,
+                    r.tenant.as_bytes(),
+                    r.account.as_bytes(),
+                    r.device.as_bytes(),
+                    r.operator,
+                    r.reason,
+                    r.read_only,
+                    r.ttl_ms,
+                    r.created_ms,
+                    r.expires_ms,
+                    r.state.code(),
+                    r.decided_ms,
+                    r.ends_ms,
+                    r.request_hash,
+                    r.token_hash,
+                    r.used_ms
+                ],
+            )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt =
+                conn.prepare_cached(&format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE id = ?1")).db()?;
+            one(&mut stmt, params![id], |r| row::support_request(r))
+        })
+        .await
+    }
+
+    async fn support_requests(
+        &self,
+        t: TenantId,
+        a: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<SupportRequest>, StoreError> {
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = ?1 AND (?2 IS NULL OR account_id = ?2)
+                     ORDER BY created_ms DESC, id LIMIT ?3"
+                ))
+                .db()?;
+            all(&mut stmt, params![t.as_bytes(), a.as_ref().map(AccountId::as_bytes), limit], |r| {
+                row::support_request(r)
+            })
+        })
+        .await
+    }
+
+    async fn support_update(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> Result<Option<SupportRequest>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let current = {
+                let mut stmt = tx
+                    .prepare_cached(&format!(
+                        "SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = ?1 AND id = ?2"
+                    ))
+                    .db()?;
+                one(&mut stmt, params![t.as_bytes(), id], |r| row::support_request(r))?
+            };
+            let Some(next) = current.and_then(|r| r.apply(&change, now_ms)) else { return Ok(None) };
+            tx.execute(
+                "UPDATE support_requests SET state = ?3, decided_ms = ?4, ends_ms = ?5, token_hash = ?6, used_ms = ?7
+                 WHERE tenant_id = ?1 AND id = ?2",
+                params![
+                    t.as_bytes(),
+                    id,
+                    next.state.code(),
+                    next.decided_ms,
+                    next.ends_ms,
+                    next.token_hash,
+                    next.used_ms
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            Ok(Some(next))
         })
         .await
     }

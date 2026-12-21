@@ -26,7 +26,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 16] = [
+pub const ACCOUNT_TABLES: [&str; 17] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -43,6 +43,7 @@ pub const ACCOUNT_TABLES: [&str; 16] = [
     "account_limits",
     "account_usage",
     "api_keys",
+    "support_requests",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
@@ -79,9 +80,10 @@ pub use types::{
     FeedStep, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatest,
     KvLatestRow, KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate,
-    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScannedRecord, ScheduledNotify,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareLive, ShareOpen, SnapshotPage, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, TableSize,
-    feed_stats, outbox_error, storage_size, window_ids, window_ids_from,
+    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, SUPPORT_USED_EVERY_MS, ScannedRecord,
+    ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareLive, ShareOpen,
+    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize,
+    StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SupportState, TableSize, feed_stats, outbox_error, storage_size,
+    window_ids, window_ids_from,
 };

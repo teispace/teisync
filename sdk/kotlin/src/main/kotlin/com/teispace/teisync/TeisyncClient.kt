@@ -154,6 +154,10 @@ import com.teispace.teisync.proto.client.v1.pushTargetsRequest
 import com.teispace.teisync.proto.client.v1.removePushTargetRequest
 import com.teispace.teisync.proto.client.v1.setPushTargetRequest
 import com.teispace.teisync.proto.client.v1.scheduledRequest
+import com.teispace.teisync.proto.client.v1.supportRequestsRequest
+import com.teispace.teisync.proto.client.v1.approveSupportRequest
+import com.teispace.teisync.proto.client.v1.denySupportRequest
+import com.teispace.teisync.proto.client.v1.revokeSupportRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
 import com.teispace.teisync.proto.client.v1.PasskeyRefReply
@@ -293,6 +297,10 @@ public typealias NotifyClass = com.teispace.teisync.proto.client.v1.NotifyClass
  * `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
  */
 public typealias ScheduledNotify = com.teispace.teisync.proto.client.v1.ScheduledNotify
+/** A support operator's request to act for this account (#191); `usedMs` and the others are 0 when not yet. */
+public typealias SupportRequest = com.teispace.teisync.proto.client.v1.SupportRequest
+/** Where a support request stands. */
+public typealias SupportStatus = com.teispace.teisync.proto.client.v1.SupportStatus
 
 /** The push service a target is reached through: APNs, its sandbox, FCM or Web Push. */
 public typealias PushPlatform = com.teispace.teisync.proto.client.v1.PushPlatform
@@ -1880,6 +1888,33 @@ public class TeisyncClient(
         com.teispace.teisync.proto.client.v1.ScheduledReply
             .parseFrom(call(Method.METHOD_SCHEDULED, scheduledRequest {}))
             .scheduledList
+
+    /**
+     * Support operators' requests to act for this account (#191), newest first: pending ones to decide, and past ones
+     * with when their access was last used. Needs `apiUrl` and the person's own sign-in.
+     */
+    public suspend fun supportRequests(): List<SupportRequest> =
+        com.teispace.teisync.proto.client.v1.SupportRequestsReply
+            .parseFrom(call(Method.METHOD_SUPPORT_REQUESTS, supportRequestsRequest {}))
+            .requestsList
+
+    /**
+     * Approves a pending support request: its operator may act for this account, read-only unless it said otherwise,
+     * until `endsMs`. Show the user who asks, why and for how long first. Needs `apiUrl`.
+     */
+    public suspend fun approveSupport(id: String) {
+        call(Method.METHOD_APPROVE_SUPPORT, approveSupportRequest { this.id = id })
+    }
+
+    /** Turns a pending support request down. Needs `apiUrl`. */
+    public suspend fun denySupport(id: String) {
+        call(Method.METHOD_DENY_SUPPORT, denySupportRequest { this.id = id })
+    }
+
+    /** Ends a pending or active support request: its access is refused at once. Needs `apiUrl`. */
+    public suspend fun revokeSupport(id: String) {
+        call(Method.METHOD_REVOKE_SUPPORT, revokeSupportRequest { this.id = id })
+    }
 
     /**
      * Registers where notifications reach this device, or updates it: the push target [id] (1 to 64 letters, digits,
