@@ -94,3 +94,45 @@ fields = { space = { tag = 1, type = "text" } }
     assert_eq!(teisync_codegen::kotlin(&ok, "a..b"), Err(CodegenError::Package("a..b".into())));
     assert_eq!(teisync_codegen::kotlin(&ok, ""), Err(CodegenError::Package(String::new())));
 }
+
+#[test]
+fn old_names_and_deprecations_become_deprecated_code() {
+    let s = schema(
+        r#"
+version = 2
+[collections.ride]
+id = 1
+fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, tags = { tag = 2, type = "set<text>", aliases = ["labels"] }, speed = { tag = 3, type = "f64", deprecated = "use \"pace\": $1 a km" }, pace = { tag = 4, type = "f64", deprecated = true } }
+"#,
+    );
+    let swift = teisync_codegen::swift(&s).unwrap();
+    for want in [
+        "@available(*, deprecated, renamed: \"distanceM\")\n    public var distance: Int64? {",
+        "@available(*, deprecated, message: \"`distance` is renamed `distance_m`\")\n    public static func setDistance(",
+        "@available(*, deprecated, message: \"`labels` is renamed `tags`\")\n    public static func addLabels(",
+        "@available(*, deprecated, message: \"`labels` is renamed `tags`\")\n    public static func removeLabels(",
+        "@available(*, deprecated, message: \"use \\\"pace\\\": $1 a km\")\n    public static func setSpeed(",
+        "@available(*, deprecated)\n    public static func setPace(",
+        "Deprecated: use \"pace\": $1 a km.",
+    ] {
+        assert!(swift.contains(want), "swift lacks {want:?}\n{swift}");
+    }
+    assert!(swift.contains("public static func setDistanceM(_ id: Foundation.Data, _ value: Int64?)"));
+    assert_eq!(swift.matches("\"distance_m\"").count(), 4, "create, the old and new ops, all write the new name");
+
+    let kotlin = teisync_codegen::kotlin(&s, "com.example").unwrap();
+    for want in [
+        "@Deprecated(\"Renamed to distanceM\", ReplaceWith(\"distanceM\"))\n    public val distance: Long?\n        get() = distanceM",
+        "@Deprecated(\"`distance` is renamed `distance_m`\")\n        public fun setDistance(",
+        "@Deprecated(\"use \\\"pace\\\": \\$1 a km\")\n        public fun setSpeed(",
+        "@Deprecated(\"Deprecated\")\n        public fun setPace(",
+    ] {
+        assert!(kotlin.contains(want), "kotlin lacks {want:?}\n{kotlin}");
+    }
+
+    let clash = schema(
+        "version = 1\n[collections.ride]\nid = 1\nfields = { started_at = { tag = 1, type = \"i64\" }, begun = { tag = 2, \
+         type = \"i64\", aliases = [\"started__at\"] } }",
+    );
+    assert!(matches!(teisync_codegen::swift(&clash), Err(CodegenError::Clash(_))), "an alias's property clashes");
+}

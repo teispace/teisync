@@ -234,6 +234,8 @@ created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" 
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
 file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
+pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
+mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 
@@ -305,9 +307,20 @@ app's CI against the schema of the last release.
 
 | | Changes |
 |---|---|
-| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
-| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a space kind from `rules` to `full` |
-| Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection or field renamed; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
+| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; rename a field keeping its old name in `aliases`; add an alias; `deprecated`; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
+| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; an alias dropped; a space kind from `rules` to `full` |
+| Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection renamed, or a field renamed without its old name in `aliases`; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
+
+**Renames and deprecations.** The wire carries tags, so a renamed field syncs with apps on the old schema as before;
+names are what changes. A field lists its old names in `aliases` (lower_snake_case, unique among the collection's
+names and aliases). The server and devices accept an alias wherever a field is named on the way in (backends' JSON
+ops, device writes, imports of an export made before the rename); reads, events and exports use the new name. A
+device renames an alias's column to the new name when it opens, so the column keeps its values and indexes (its raw
+SQL then uses the new name). Generated code has the new name, and a deprecated property and deprecated ops under each
+alias. With the old name in `aliases` the checker reports a rename as compatible; dropping an alias needs care (only
+once no backend or app version in use names the field by it, and a device that skipped every version with the alias
+gets a new, empty column). `deprecated = true` (or the reason) marks a field's generated writes deprecated; it syncs
+as before until it is retired. Collections have no aliases: renaming one stays breaking.
 
 A breaking change is done another way: a new field (or collection) beside the old one, filled from it by a backfill
 (through the admin API in readable and server spaces, by the app in private ones), with the old one retired once no
@@ -2436,6 +2449,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 
 | Date | Change | Why |
 |---|---|---|
+| 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as compatible. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |
 | 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on the first apps' schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |

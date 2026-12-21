@@ -634,21 +634,9 @@ impl Checker<'_> {
     fn field(&mut self, o: &Collection, n: &Collection, of: &Field, nf: &Field) {
         let at = &format!("{}.{}", n.name, nf.name);
         if of.name != nf.name {
-            let reused = n.fields.get(&of.name).map(|f| f.tag);
-            self.care(
-                Verdict::Breaking,
-                "field_renamed",
-                at,
-                match reused {
-                    Some(t) => {
-                        format!("renamed from `{}` (tag {}); `{}` is now tag {}", of.name, of.tag.0, of.name, t.0)
-                    }
-                    None => format!("renamed from `{}` (tag {})", of.name, of.tag.0),
-                },
-                "Backends that name it in JSON ops are refused, device tables get a new column that existing records \
-                 leave empty until written, and code generated for the old name stops compiling. Keep the name.",
-            );
+            self.renamed(at, n, of, nf);
         }
+        self.aliases(at, of, nf);
         match (of.retired, nf.retired) {
             (false, true) => self.care(
                 Verdict::Compatible,
@@ -670,6 +658,72 @@ impl Checker<'_> {
         self.details(at, of, nf);
         self.server_encrypt(at, of, nf);
         self.visibility(at, o, n, Some((of, nf)));
+    }
+
+    /// A field renamed: compatible when the new one lists the old name among its aliases.
+    fn renamed(&mut self, at: &str, n: &Collection, of: &Field, nf: &Field) {
+        if nf.aliases.contains(&of.name) {
+            self.care(
+                Verdict::Compatible,
+                "field_renamed",
+                at,
+                format!("renamed from `{}` (tag {}), which stays an alias", of.name, of.tag.0),
+                "Backends and device writes may still use the old name, devices rename its column when they open, \
+                 and generated code keeps deprecated accessors under it. Drop the alias once nothing uses it.",
+            );
+            return;
+        }
+        let reused = n.fields.get(&of.name).map(|f| f.tag);
+        self.care(
+            Verdict::Breaking,
+            "field_renamed",
+            at,
+            match reused {
+                Some(t) => format!("renamed from `{}` (tag {}); `{}` is now tag {}", of.name, of.tag.0, of.name, t.0),
+                None => format!("renamed from `{}` (tag {})", of.name, of.tag.0),
+            },
+            "Backends that name it in JSON ops are refused, device tables get a new column that existing records \
+             leave empty until written, and code generated for the old name stops compiling. Keep the old name \
+             in `aliases`, or keep the name.",
+        );
+    }
+
+    /// Aliases added or dropped, and deprecation.
+    fn aliases(&mut self, at: &str, of: &Field, nf: &Field) {
+        for a in of.aliases.iter().filter(|a| !nf.aliases.contains(a) && **a != nf.name) {
+            self.care(
+                Verdict::NeedsCare,
+                "alias_removed",
+                at,
+                format!("alias `{a}` removed"),
+                "Backends and device writes that still use it are refused, code generated with it stops compiling, and \
+                 a device that skipped every version with the alias gets a new, empty column. Drop an alias once no \
+                 backend or app version in use names the field by it.",
+            );
+        }
+        let renamed_from = |a: &String| *a == of.name;
+        for a in nf.aliases.iter().filter(|a| !of.aliases.contains(a) && !renamed_from(a)) {
+            self.push(Verdict::Compatible, "alias_added", at, format!("alias `{a}` added"));
+        }
+        if of.deprecated != nf.deprecated {
+            let show = |d: &Option<String>| match d.as_deref() {
+                None => "no".to_owned(),
+                Some("") => "yes".to_owned(),
+                Some(why) => format!("\"{why}\""),
+            };
+            self.care(
+                Verdict::Compatible,
+                "field_deprecated",
+                at,
+                format!("deprecated {} -> {}", show(&of.deprecated), show(&nf.deprecated)),
+                if nf.deprecated.is_some() {
+                    "It syncs as before; generated code marks its writes deprecated. Retire it once no app version in \
+                     use writes it."
+                } else {
+                    "Generated code no longer marks its writes deprecated."
+                },
+            );
+        }
     }
 
     /// What a field is: its type, merge kind, and whether it syncs or holds the franking commitment.

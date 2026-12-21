@@ -146,6 +146,18 @@ struct RawField {
     visibility: Option<String>,
     #[serde(default)]
     local: bool,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    deprecated: Option<RawDeprecated>,
+}
+
+/// `deprecated = true`, or the reason.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDeprecated {
+    Flag(bool),
+    Why(String),
 }
 
 fn default_sync() -> bool {
@@ -299,7 +311,7 @@ impl Schema {
                 }
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
             }
-            check_franking(name, kind, &fields)?;
+            check_franking(name, kind, &fields).and_then(|()| check_aliases(name, &fields))?;
             let visibility = resolve_visibility(name, rc, &mut fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
@@ -669,7 +681,36 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         server_encrypt: rf.server_encrypt,
         visibility: Visibility::Space,
         local: rf.local,
+        aliases: rf.aliases.clone(),
+        deprecated: match &rf.deprecated {
+            None | Some(RawDeprecated::Flag(false)) => None,
+            Some(RawDeprecated::Flag(true)) => Some(String::new()),
+            Some(RawDeprecated::Why(why)) => Some(why.clone()),
+        },
     })
+}
+
+/// A field's aliases are names like any other, and none of them is the name or another alias of a field of the
+/// same collection: a name on the way in must mean one field.
+fn check_aliases(coll: &str, fields: &BTreeMap<String, Field>) -> Result<(), SchemaError> {
+    let mut seen = BTreeSet::new();
+    for f in fields.values() {
+        for a in &f.aliases {
+            if !is_ident(a) {
+                return Err(bad(format!(
+                    "field `{coll}.{}`: alias `{a}` must be lower_snake_case, 1–48 characters",
+                    f.name
+                )));
+            }
+            if fields.contains_key(a) || !seen.insert(a.as_str()) {
+                return Err(bad(format!(
+                    "field `{coll}.{}`: alias `{a}` is the name or an alias of another field of `{coll}`",
+                    f.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The element type of a set or list; the type itself otherwise.
@@ -1111,6 +1152,39 @@ colour="red""#,
              franking = true } }",
         ] {
             assert!(Schema::from_toml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_field_answers_to_its_aliases() {
+        let s = Schema::from_toml(
+            "version = 2\n[collections.ride]\nid = 1\nfields = { distance_m = { tag = 1, type = \"i64\", aliases = \
+             [\"distance\", \"dist\"] }, speed = { tag = 2, type = \"f64\", deprecated = \"use pace\" }, \
+             pace = { tag = 3, type = \"f64\", deprecated = true }, title = { tag = 4, type = \"text\", \
+             deprecated = false } }",
+        )
+        .unwrap();
+        let ride = &s.collections["ride"];
+        assert_eq!(ride.field_named("distance").map(|f| f.tag), Some(FieldTag(1)));
+        assert_eq!(ride.field_named("dist").map(|f| f.name.as_str()), Some("distance_m"));
+        assert_eq!(ride.field_named("distance_m").map(|f| f.tag), Some(FieldTag(1)));
+        assert!(ride.field_named("nope").is_none());
+        assert_eq!(ride.fields["speed"].deprecated.as_deref(), Some("use pace"));
+        assert_eq!(ride.fields["pace"].deprecated.as_deref(), Some(""));
+        assert_eq!(ride.fields["title"].deprecated, None);
+        assert_eq!(ride.fields["title"].aliases, Vec::<String>::new());
+        for bad in [
+            "a = { tag = 1, type = \"text\", aliases = [\"a\"] }",
+            "a = { tag = 1, type = \"text\", aliases = [\"b\"] }, b = { tag = 2, type = \"text\" }",
+            "a = { tag = 1, type = \"text\", aliases = [\"c\"] }, b = { tag = 2, type = \"text\", aliases = [\"c\"] }",
+            "a = { tag = 1, type = \"text\", aliases = [\"c\", \"c\"] }",
+            "a = { tag = 1, type = \"text\", aliases = [\"Not-A-Name\"] }",
+            "a = { tag = 1, type = \"text\", deprecated = 3 }",
+        ] {
+            assert!(
+                Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err(),
+                "{bad}"
+            );
         }
     }
 }

@@ -76,6 +76,21 @@ pub fn added_columns(old: &Collection, new: &Collection) -> Vec<String> {
         .collect()
 }
 
+/// Columns of live fields renamed since the table was made (`ALTER TABLE … RENAME COLUMN`): a field whose column
+/// is missing from `existing` takes over the column of one of its aliases, values and indexes included.
+pub fn renamed_columns(c: &Collection, existing: &[String]) -> Vec<String> {
+    let t = table_name(c);
+    let has = |name: &str| existing.iter().any(|e| e == name);
+    c.live_fields()
+        .into_iter()
+        .filter(|f| !has(&f.name))
+        .filter_map(|f| {
+            let from = f.aliases.iter().find(|a| has(a))?;
+            Some(format!("ALTER TABLE {t} RENAME COLUMN {} TO {}", quote(from), quote(&f.name)))
+        })
+        .collect()
+}
+
 /// Every statement for a schema, in collection order.
 pub fn schema_ddl(s: &Schema) -> Vec<String> {
     s.collections.values().flat_map(collection_ddl).collect()
