@@ -61,6 +61,7 @@ pub struct Metrics {
     rate_limited: Family<ScopeRoute, Counter>,
     rate_limit_fallback: Counter,
     plan_limited: Family<L2, Counter>,
+    api_key_auth: Family<L1, Counter>,
     http_requests: Family<Http, Counter>,
     http_seconds: Timings<Route>,
     files: Family<L2, Counter>,
@@ -140,6 +141,7 @@ impl Metrics {
             rate_limited: Family::default(),
             rate_limit_fallback: Counter::default(),
             plan_limited: Family::default(),
+            api_key_auth: Family::default(),
             http_requests: Family::default(),
             http_seconds: Family::new_with_constructor(latency),
             files: Family::default(),
@@ -220,6 +222,11 @@ impl Metrics {
             "plan_limited",
             "Changes and spaces held back by a limit the app's backend set, by scope and limit",
             m.plan_limited.clone(),
+        );
+        r.register(
+            "api_key_auth",
+            "Sign-ins with an API key, by result (ok, unknown, ended, wrong_secret, unavailable)",
+            m.api_key_auth.clone(),
         );
         r.register("http_requests", "HTTP requests, by route, method and status", m.http_requests.clone());
         r.register_with_unit("http_request", "HTTP request latency, by route", Unit::Seconds, m.http_seconds.clone());
@@ -456,6 +463,12 @@ impl Metrics {
     /// The cluster's rate limits (Valkey) didn't answer in time: a request was judged by this node's alone.
     pub fn rate_limit_fallback(&self) {
         self.rate_limit_fallback.inc();
+    }
+
+    /// A sign-in with an API key: `result` is `ok`, `unknown` (no such key), `ended` (revoked, rotated away or
+    /// expired), `wrong_secret` or `unavailable` (storage failed). Never labelled by key.
+    pub fn api_key_auth(&self, result: &'static str) {
+        self.api_key_auth.get_or_create(&[("result", result)]).inc();
     }
 
     /// A limit the app's backend set held a change or a new space back: `scope` is `space` or `account`, `limit`

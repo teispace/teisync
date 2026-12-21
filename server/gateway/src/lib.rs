@@ -14,7 +14,8 @@
 //!    except in spaces that sync by rules, and pokes every sync-rule bucket the commit changed;
 //! 4. forwards bus events to the device, and a poke after lost events; a poke on a bucket a sync-rule subscription
 //!    reads sends the device that bucket's new rows, from where the connection last left it;
-//! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
+//! 5. closes with `Unauthorized` when the token expires, with `Retry` when a long-lived credential is due to sign in
+//!    again ([`teisync_auth::Principal::renew_at_ms`]), after [`Timeouts::idle`] with nothing from the device,
 //!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
 //!
 //! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
@@ -270,6 +271,8 @@ struct Conn {
     buckets: ConnBuckets,
     /// The device's address, when known (for the IP scope of rate limits).
     ip: Option<IpAddr>,
+    /// Signed in with a read-only credential: only reading frames are answered.
+    read_only: bool,
 }
 
 impl Conn {
@@ -351,6 +354,22 @@ const fn limited_op(msg: &Outgoing) -> Option<Limited> {
         Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
         _ => None,
     }
+}
+
+/// Whether a message only reads, so a read-only credential may send it. Anything else, a message kind added later
+/// included, is refused to one.
+const fn reads(msg: &Outgoing) -> bool {
+    matches!(
+        msg,
+        Outgoing::Pull { .. }
+            | Outgoing::PullSnapshot { .. }
+            | Outgoing::PullKeys { .. }
+            | Outgoing::Ping
+            | Outgoing::Watch { .. }
+            | Outgoing::Unwatch { .. }
+            | Outgoing::Subscribe { .. }
+            | Outgoing::Unsubscribe { .. }
+    )
 }
 
 /// The `route` label of a refused sync request in `teisync_rate_limited_total`.
@@ -468,6 +487,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             reason: "client",
             buckets: ConnBuckets::default(),
             ip,
+            read_only: false,
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -497,6 +517,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return conn.error(e.kind(), e.to_string()).await;
             }
         };
+        conn.read_only = principal.read_only;
         // The device's connects (its address's were counted at the upgrade), before the catch-up is read: the device
         // its token is bound to, else the one it names (counted within its account, so naming another account's
         // device drains nothing of theirs).
@@ -559,6 +580,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // 3–5.
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
+        let renew = principal
+            .renew_at_ms
+            .map(|at| tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(self.clock.now_ms())));
         let mut idle_at = Instant::now() + self.timeouts.idle;
         // When to send the account's list of spaces again, after something about them changed.
         let mut regrant_at: Option<Instant> = None;
@@ -681,6 +705,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
                     return;
                 }
+                () = tokio::time::sleep_until(renew.unwrap_or(expires)), if renew.is_some() => {
+                    conn.close("renew", ErrorKind::Retry, "sign in again").await;
+                    return;
+                }
                 () = tokio::time::sleep_until(idle_at) => {
                     conn.close("idle", ErrorKind::Retry, "nothing heard from the device").await;
                     return;
@@ -740,6 +768,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         eph.leave(space).await;
                         self.refollow(conn, session, live, eph).await
                     }
+                    Some(signal::Signal::Reauthenticate(device)) if device == session.device => {
+                        conn.close("reauth", ErrorKind::Retry, "the credential changed: connect again").await
+                    }
                     Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
                         conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
                     }
@@ -752,7 +783,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await
                     }
                     // After `Regranted` the list of spaces goes out again soon ([`REGRANT_AFTER`]).
-                    Some(signal::Signal::Regranted(_) | signal::Signal::AccountErased(_)) | None => true,
+                    Some(
+                        signal::Signal::Regranted(_)
+                        | signal::Signal::AccountErased(_)
+                        | signal::Signal::Reauthenticate(_),
+                    )
+                    | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
@@ -926,6 +962,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
                 return true;
             }
+        }
+        if conn.read_only && !reads(&msg) {
+            conn.error_about(ErrorKind::Forbidden, "this credential is read-only", msg.about()).await;
+            return true;
         }
         let op = op_name(&msg);
         let start = Instant::now();
@@ -1226,6 +1266,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Closes the open connections of a removed device (after [`Server::revoke_device`]).
     pub async fn publish_device_removed(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
         self.signal(tenant, account, signal::Signal::DeviceRemoved(device)).await;
+    }
+
+    /// Has the open connections of `device` sign in again (its credential was revoked or rotated, #191): each closes
+    /// with `retry`, and the device's next `Hello` is judged by the credential as it is now. Other devices of the
+    /// account are not disturbed.
+    pub async fn publish_reauthenticate(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
+        self.signal(tenant, account, signal::Signal::Reauthenticate(device)).await;
     }
 
     /// Closes every open connection of an erased account.

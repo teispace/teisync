@@ -346,6 +346,9 @@ device whose schema version is newer than its own (`upgrade_required`, and the d
 so the new schema goes to every server node first and the apps built with it ship after. Between the two the server
 must take what the old apps write, and every device must merge it as the others do.
 
+A worked migration (a field added, one renamed with an alias, one deprecated, a backfill, the rollout) is in
+[schema-evolution.md](schema-evolution.md).
+
 `teisync schema check <old> <new>` (`teisync_schema::evolution::check`) compares two versions: collections by id,
 fields by tag (what the wire carries), and names where backends, device tables and generated code use them. It
 reports each change as **compatible**, **needs care** (why, what to do, and the steps it adds to the rollout) or
@@ -1658,6 +1661,14 @@ Change capture from an app's existing database (Postgres logical replication, My
   - **Removing a device** (`DELETE /v1/devices/{id}`) ends every session bound to it and closes its connections;
     a removed registered device can't refresh or sign in bound to its id again. A member removed from a space leaves
     its live topic at once on every open connection, and the presence it shared there clears.
+- **API keys for server devices** (#191): `tsk_<key id>_<secret>` (256 random bits), made, listed, rotated and
+  revoked through `/v1/admin/api-keys`, shown once. A key signs in as one tenant's account and device (its `Hello`
+  must name that device) on sync and over HTTP; the account's memberships are its space scope, and `read_only`
+  limits it to reading frames on sync and to HTTP routes marked as reads. Storage keeps the key id and SHA-256 of the
+  secret (`api_keys`; migration 0035 on Postgres and SQLite, 0031 on MySQL), erased with the account. Revoking or
+  rotating sends the device a `Reauthenticate` signal: its connections close and sign in again under the key as it
+  is now; a key's connections re-sign in hourly regardless. The session exchange takes issuer tokens only, so no
+  session outlives a key.
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
@@ -2600,4 +2611,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
 | 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
 | 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as needing care (backends that read the old name take the new one first), not breaking. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |
+| 2026-12-21 | §5.2: docs/schema-evolution.md, a worked migration: a field added for a type change, a rename through an alias, a deprecation, a backfill through the admin API (server mutations, #167, aren't built yet), retiring, and the rollout; golden checker cases follow its schemas | The example migration #162 asks for (#162, part 3) |
+| 2026-12-21 | §8.3: API keys for server devices (`/v1/admin/api-keys`: create, list, rotate with grace, revoke; `tsk_` keys, SHA-256 at rest, bound to a tenant, account and device, optionally read-only), `Principal::read_only` enforced on sync frames and HTTP routes (read routes opt in), a `Reauthenticate` account signal, `teisync_api_key_auth_total{result}`; `api_keys` table on all three backends | Servers sign in without a person's token (#191) |
 | 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |

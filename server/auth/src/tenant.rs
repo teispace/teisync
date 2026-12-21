@@ -277,6 +277,8 @@ fn principal(cfg: &TenantConfig, claims: &Claims, now_ms: u64) -> Result<Princip
         expires_at_ms: exp.saturating_mul(1000),
         scopes: scopes(claims),
         roles: roles(cfg, claims),
+        read_only: false,
+        renew_at_ms: None,
     })
 }
 

@@ -37,8 +37,24 @@ pub(crate) fn limited(r: &Refusal) -> Response {
 pub(crate) struct RateLimited(pub(crate) &'static str);
 
 /// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate. A
-/// token bound to a device that was removed is refused, even before it expires.
+/// token bound to a device that was removed is refused, even before it expires, and so is a read-only credential
+/// (`403`): only routes that read take one, through [`principal_read`], so a new route is closed to it by default.
 pub(crate) async fn principal<A: Authenticator, S: SyncStore>(
+    auth: &A,
+    store: &S,
+    clock: &dyn Clock,
+    limiter: &Limiter,
+    headers: &HeaderMap,
+) -> Result<Principal, Response> {
+    let p = principal_read(auth, store, clock, limiter, headers).await?;
+    if p.read_only {
+        return Err(fail(StatusCode::FORBIDDEN, "this credential is read-only"));
+    }
+    Ok(p)
+}
+
+/// [`principal`] for a route that only reads: a read-only credential is welcome too.
+pub(crate) async fn principal_read<A: Authenticator, S: SyncStore>(
     auth: &A,
     store: &S,
     clock: &dyn Clock,
