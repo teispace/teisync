@@ -376,6 +376,17 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("api_key_create", self.0.api_key_create(k)).await
     }
 
+    async fn api_key_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ApiKeyRow>, StoreError> {
+        timed("api_key_rotate", self.0.api_key_rotate(t, old, new, old_ends_ms, now_ms)).await
+    }
+
     async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {
         timed("api_key", self.0.api_key(id)).await
     }

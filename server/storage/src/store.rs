@@ -710,6 +710,18 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Stores a new API key (#191). Its id is random; a clash fails as the database refuses it.
     fn api_key_create(&self, key: ApiKeyRow) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Rotates the tenant's key `old` in one transaction: stores `new` and ends `old` at `old_ends_ms` (unless it
+    /// ends earlier), only while `old` works at `now_ms`. The old key as it is afterwards; `None`, with nothing
+    /// stored, when the tenant has no such key working now.
+    fn api_key_rotate(
+        &self,
+        tenant: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
+
     /// The API key with `id`, in whatever tenant (ids are unique), ended or not.
     fn api_key(&self, id: [u8; 16]) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
 

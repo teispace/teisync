@@ -326,7 +326,8 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     headers: &HeaderMap,
     body: BatchIn,
 ) -> Response {
-    let p = match principal(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
+    // Downloads only read: a read-only credential may make them.
+    let p = match principal_read(&*f.auth, &*f.store, &*f.clock, &f.limiter, headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -341,6 +342,9 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         "download" => false,
         _ => return fail(StatusCode::BAD_REQUEST, "operation must be upload or download"),
     };
+    if upload && p.read_only {
+        return fail(StatusCode::FORBIDDEN, "this credential is read-only");
+    }
     if upload {
         let space = match f.can_add(&p, &body.space).await {
             Ok(s) => s,

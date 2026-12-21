@@ -18,6 +18,7 @@
 //! loses them and a rotated one's connections learn when it ends. Every change goes to the audit log
 //! (`api_key.create`, `api_key.rotate`, `api_key.revoke`), naming the key by its id only.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -37,9 +38,11 @@ use teisync_telemetry::metrics;
 
 use crate::admin::{Admin, fail, parse, store_fail};
 
-/// A sync connection signed in with a key signs in again at least this often, whatever the key's end: a backstop
-/// for a revocation whose signal was lost.
-const CONNECTION_MS: u64 = 60 * 60 * 1000;
+/// A sync connection signed in with a key signs in again at least this often (closing with `retry`, so the device
+/// reconnects on its own): a backstop for a revocation whose signal was lost.
+const RENEW_MS: u64 = 60 * 60 * 1000;
+/// The furthest a key's connection is told it expires, for a key that doesn't.
+const FAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 /// The longest a rotated key keeps working beside its successor.
 const MAX_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// The most keys one list returns.
@@ -52,6 +55,8 @@ const MAX_NAME: usize = 255;
 pub(crate) struct ServerAuth<S> {
     pub jwt: Arc<TenantAuthenticator>,
     pub store: Arc<S>,
+    /// The configured tenants: a key of a tenant the server no longer serves is refused, as its tokens are.
+    pub tenants: HashSet<TenantId>,
 }
 
 /// The issuers' authenticator (alone, for the session exchange) and the server's, which takes API keys besides.
@@ -59,8 +64,9 @@ pub(crate) fn authenticators<S>(
     tenants: Vec<teisync_auth::TenantConfig>,
     store: &Arc<S>,
 ) -> Result<(Arc<TenantAuthenticator>, Arc<ServerAuth<S>>), AuthError> {
+    let ids = tenants.iter().map(|t| t.tenant).collect();
     let jwt = Arc::new(TenantAuthenticator::new(tenants)?);
-    Ok((jwt.clone(), Arc::new(ServerAuth { jwt, store: store.clone() })))
+    Ok((jwt.clone(), Arc::new(ServerAuth { jwt, store: store.clone(), tenants: ids })))
 }
 
 impl<S: SyncStore> Authenticator for ServerAuth<S> {
@@ -86,20 +92,25 @@ impl<S: SyncStore> ServerAuth<S> {
         if !hashes_match(&row.hash, &hash) {
             return (Err(AuthError::InvalidApiKey), "wrong_secret");
         }
+        if !self.tenants.contains(&row.tenant) {
+            return (Err(AuthError::InvalidApiKey), "unknown");
+        }
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         if !row.live_at(now) {
             return (Err(AuthError::InvalidApiKey), "ended");
         }
         let ends = row.ends_ms().and_then(|t| u64::try_from(t).ok()).unwrap_or(u64::MAX);
+        let renew_at = now_ms.saturating_add(RENEW_MS);
         let principal = Principal {
             tenant: row.tenant,
             account: row.account,
             subject: format!("api-key:{}", hex(&row.id)),
             device: Some(row.device),
-            expires_at_ms: ends.min(now_ms.saturating_add(CONNECTION_MS)),
+            expires_at_ms: ends.min(now_ms.saturating_add(FAR_MS)),
             scopes: Vec::new(),
             roles: Vec::new(),
             read_only: row.read_only,
+            renew_at_ms: (renew_at < ends).then_some(renew_at),
         };
         (Ok(principal), "ok")
     }
@@ -290,17 +301,19 @@ async fn rotate<S: SyncStore, A: Authenticator, B: Bus>(
         Some(k) if k.tenant == tenant => k,
         _ => return Err(fail(StatusCode::NOT_FOUND, "no such API key")),
     };
-    if !old.live_at(now) {
+    let key = new_api_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let new = ApiKeyRow { id: key.id, hash: key.hash, created_ms: now, ended_ms: None, ..old.clone() };
+    let ends = now.saturating_add(i64::try_from(grace_secs * 1000).unwrap_or(i64::MAX));
+    // One transaction: the successor exists exactly when the old key got its end.
+    let rotated = a.store.api_key_rotate(tenant, id, new.clone(), ends, now).await.map_err(|e| store_fail(&e))?;
+    if rotated.is_none() {
         return Err(fail(StatusCode::CONFLICT, "the key has ended: make a new one"));
     }
-    let (new, key) = issue(&*a.store, ApiKeyRow { created_ms: now, ended_ms: None, ..old.clone() }).await?;
-    let ends = now.saturating_add(i64::try_from(grace_secs * 1000).unwrap_or(i64::MAX));
-    a.store.api_key_end(tenant, id, ends).await.map_err(|e| store_fail(&e))?;
     // Connections on the old key sign in again, and so learn when it ends.
     a.gw.publish_reauthenticate(tenant, old.account, old.device).await;
     let detail = serde_json::json!({ "new": hex(&new.id), "old_ends_ms": ends });
     a.audit(rid, Some(tenant), "api_key.rotate", hex(&id), detail).await;
-    Ok(with_secret(&new, &key))
+    Ok(with_secret(&new, &key.token))
 }
 
 /// Lowercase hex.
@@ -310,4 +323,68 @@ fn hex(b: &[u8]) -> String {
         let _ = write!(s, "{x:02x}");
         s
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use teisync_foundation::AccountId;
+    use teisync_storage_sqlite::SqliteStore;
+
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    #[tokio::test]
+    async fn keys_sign_in_while_they_work_in_a_served_tenant() {
+        let path = std::env::temp_dir().join(format!("teisync-api-keys-{}.db", uuid_like()));
+        let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+        store.migrate().await.unwrap();
+        let (served, gone) = (TenantId::new_random(), TenantId::new_random());
+        let cfg = |t| {
+            let keys = teisync_auth::KeySource::Static(vec![teisync_auth::StaticKey::Hs256DevOnly {
+                kid: None,
+                secret: vec![7; 32],
+            }]);
+            teisync_auth::TenantConfig::new(t, "https://auth.test", vec!["x".into()], keys)
+        };
+        let (_, auth) = authenticators(vec![cfg(served)], &store).unwrap();
+        let mut keys = Vec::new();
+        for (tenant, ends) in
+            [(served, None), (served, Some(NOW as i64 - 1)), (gone, None), (served, Some(NOW as i64 + 60_000))]
+        {
+            let k = new_api_key().unwrap();
+            let row = ApiKeyRow {
+                id: k.id,
+                tenant,
+                account: AccountId::new_random(),
+                device: DeviceId::new_random(),
+                name: "test".into(),
+                hash: k.hash,
+                read_only: true,
+                created_ms: NOW as i64 - 10,
+                expires_ms: None,
+                ended_ms: ends,
+            };
+            store.api_key_create(row.clone()).await.unwrap();
+            keys.push((k.token, row));
+        }
+        let (live, row) = &keys[0];
+        let p = auth.authenticate(live, NOW).await.unwrap();
+        assert_eq!((p.tenant, p.account, p.device, p.read_only), (row.tenant, row.account, Some(row.device), true));
+        assert_eq!(p.renew_at_ms, Some(NOW + RENEW_MS), "never-ending keys sign in again hourly");
+        assert_eq!(p.expires_at_ms, NOW + FAR_MS);
+        let ending = auth.authenticate(&keys[3].0, NOW).await.unwrap();
+        assert_eq!((ending.expires_at_ms, ending.renew_at_ms), (NOW + 60_000, None), "it ends before the renewal");
+        assert_eq!(auth.authenticate(&keys[1].0, NOW).await.unwrap_err(), AuthError::InvalidApiKey, "ended");
+        assert_eq!(auth.authenticate(&keys[2].0, NOW).await.unwrap_err(), AuthError::InvalidApiKey, "tenant gone");
+        // Anything else is the issuers' to judge.
+        assert_eq!(auth.authenticate("a.b.c", NOW).await.unwrap_err(), AuthError::Malformed);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn uuid_like() -> String {
+        hex(&new_api_key().unwrap().id)
+    }
 }

@@ -413,11 +413,13 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   as its bearer token, on sync and over HTTP. The key signs in as that account's `device` (a new id when left out;
   the process's `Hello` must name it). Give a service its own account and make it a member of only the spaces it
   needs: memberships are a key's space scope. `read_only` keys may only read: pulls and subscriptions on sync, and
-  `GET` of records, devices and file usage over HTTP; anything else is `403`. `GET /v1/admin/api-keys?tenant=…`
+  over HTTP reading records, devices, file usage, file downloads, account cards and invite lists; anything else is
+  `403`. A read-only key can't register a device key, so it never gets private spaces' keys. `GET /v1/admin/api-keys?tenant=…`
   (`&subject=…` for one account) lists them without secrets. `POST /v1/admin/api-keys/{id}/rotate?tenant=…` with
   `{"grace_secs"}` (up to 7 days) gives a new key with the same scope and ends the old one after the grace;
   `DELETE /v1/admin/api-keys/{id}?tenant=…` ends a key now. Both close the device's open connections at once, so
-  a revoked key loses them; a key's connections sign in again at least hourly anyway. A key can't be exchanged for a
+  a revoked key loses them; a key's connections sign in again at least hourly anyway (closing with `retry`, so the
+  SDK reconnects by itself). A key of a tenant no longer in `[[tenants]]` is refused. A key can't be exchanged for a
   session. Only a SHA-256 of the secret is stored; making, rotating and revoking are audited (`api_key.*`), and
   `teisync_api_key_auth_total{result}` counts sign-ins (watch `wrong_secret` and `unknown`).
 - **Audit log**: `GET /v1/admin/audit` lists admin actions and device removals.

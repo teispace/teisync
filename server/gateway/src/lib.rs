@@ -14,7 +14,8 @@
 //!    except in spaces that sync by rules, and pokes every sync-rule bucket the commit changed;
 //! 4. forwards bus events to the device, and a poke after lost events; a poke on a bucket a sync-rule subscription
 //!    reads sends the device that bucket's new rows, from where the connection last left it;
-//! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
+//! 5. closes with `Unauthorized` when the token expires, with `Retry` when a long-lived credential is due to sign in
+//!    again ([`teisync_auth::Principal::renew_at_ms`]), after [`Timeouts::idle`] with nothing from the device,
 //!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
 //!
 //! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
@@ -579,6 +580,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // 3–5.
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
+        let renew = principal
+            .renew_at_ms
+            .map(|at| tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(self.clock.now_ms())));
         let mut idle_at = Instant::now() + self.timeouts.idle;
         // When to send the account's list of spaces again, after something about them changed.
         let mut regrant_at: Option<Instant> = None;
@@ -699,6 +703,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
                 () = tokio::time::sleep_until(expires) => {
                     conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
+                    return;
+                }
+                () = tokio::time::sleep_until(renew.unwrap_or(expires)), if renew.is_some() => {
+                    conn.close("renew", ErrorKind::Retry, "sign in again").await;
                     return;
                 }
                 () = tokio::time::sleep_until(idle_at) => {

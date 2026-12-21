@@ -300,6 +300,28 @@ async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_m
     .my()
 }
 
+/// Stores an API key.
+async fn insert_api_key<Q: Queryable>(q: &mut Q, k: ApiKeyRow) -> Result<(), StoreError> {
+    let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
+    q.exec_drop(
+        format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+        (
+            b(&k.id),
+            b(k.tenant.as_bytes()),
+            b(k.account.as_bytes()),
+            b(k.device.as_bytes()),
+            k.name,
+            b(&k.hash),
+            k.read_only,
+            int(k.created_ms),
+            opt(k.expires_ms),
+            opt(k.ended_ms),
+        ),
+    )
+    .await
+    .my()
+}
+
 /// The stored outcomes of `ids`, unknown ones left out.
 async fn known_changes<Q: Queryable>(
     q: &mut Q,
@@ -1612,25 +1634,34 @@ impl SyncStore for MyStore {
     }
 
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
-        c.exec_drop(
-            format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-            (
-                b(&k.id),
-                b(k.tenant.as_bytes()),
-                b(k.account.as_bytes()),
-                b(k.device.as_bytes()),
-                k.name,
-                b(&k.hash),
-                k.read_only,
-                int(k.created_ms),
-                opt(k.expires_ms),
-                opt(k.ended_ms),
-            ),
+        insert_api_key(&mut self.conn().await?, k).await
+    }
+
+    async fn api_key_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ApiKeyRow>, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let select = format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?");
+        let row: Option<Row> = tx.exec_first(format!("{select} FOR UPDATE"), (b(t.as_bytes()), b(&old))).await.my()?;
+        if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
+            return Ok(None);
+        }
+        insert_api_key(&mut tx, new).await?;
+        tx.exec_drop(
+            "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
+            (int(old_ends_ms), int(old_ends_ms), b(t.as_bytes()), b(&old)),
         )
         .await
-        .my()
+        .my()?;
+        let row: Option<Row> = tx.exec_first(select, (b(t.as_bytes()), b(&old))).await.my()?;
+        let ended = row.as_ref().map(row::api_key).transpose()?.ok_or_else(|| corrupt("API key"))?;
+        tx.commit().await.my()?;
+        Ok(Some(ended))
     }
 
     async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {

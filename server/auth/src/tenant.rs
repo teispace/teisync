@@ -278,6 +278,7 @@ fn principal(cfg: &TenantConfig, claims: &Claims, now_ms: u64) -> Result<Princip
         scopes: scopes(claims),
         roles: roles(cfg, claims),
         read_only: false,
+        renew_at_ms: None,
     })
 }
 

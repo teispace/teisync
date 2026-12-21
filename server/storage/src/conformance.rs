@@ -2810,10 +2810,25 @@ pub async fn api_keys_store_list_and_end<S: SyncStore>(store: &S) {
     assert_eq!(store.api_key_end(t, [0; 16], NOW_MS).await.unwrap(), None);
     assert_eq!(store.api_key_end(t, k2.id, NOW_MS + 5000).await.unwrap().unwrap().ends_ms(), Some(NOW_MS + 1000));
 
+    // Rotating: the successor is stored and the old key ends, at once; only a key that works now, in its tenant.
+    let k4 = api_key(t, b, NOW_MS + 3);
+    let next = ApiKeyRow { created_ms: NOW_MS + 4, ..api_key(t, b, NOW_MS + 4) };
+    assert_eq!(store.api_key_rotate(other_t, k4.id, next.clone(), NOW_MS + 60, NOW_MS).await.unwrap(), None);
+    store.api_key_create(k4.clone()).await.unwrap();
+    assert_eq!(store.api_key_rotate(other_t, k4.id, next.clone(), NOW_MS + 60, NOW_MS).await.unwrap(), None);
+    let old = store.api_key_rotate(t, k4.id, next.clone(), NOW_MS + 60, NOW_MS).await.unwrap().unwrap();
+    assert_eq!(old.ended_ms, Some(NOW_MS + 60));
+    assert_eq!(store.api_key(next.id).await.unwrap(), Some(next.clone()));
+    let late = api_key(t, b, NOW_MS + 5);
+    assert_eq!(store.api_key_rotate(t, k4.id, late.clone(), NOW_MS + 90, NOW_MS + 60).await.unwrap(), None);
+    assert_eq!(store.api_key(late.id).await.unwrap(), None, "nothing stored for a key that has ended");
+    assert_eq!(store.api_key(k4.id).await.unwrap().unwrap().ended_ms, Some(NOW_MS + 60));
+
     // Erasing the account erases its keys, and only its.
     store.account_erase(t, a, format!("keys-{a}"), false, vec![]).await.unwrap();
     assert_eq!(store.api_key(k1.id).await.unwrap(), None);
-    assert_eq!(store.api_keys(t, None, 10).await.unwrap(), vec![k3]);
+    assert_eq!(store.api_keys(t, None, 10).await.unwrap().len(), 3, "b's three keys stay");
+    assert!(store.api_keys(t, Some(b), 10).await.unwrap().contains(&k3));
 }
 
 /// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the

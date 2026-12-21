@@ -199,6 +199,28 @@ const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = $1 AND o.state
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > $2)
      ORDER BY o.id LIMIT $3";
 
+/// Stores an API key.
+async fn insert_api_key<C: GenericClient>(c: &C, k: &ApiKeyRow) -> Result<(), StoreError> {
+    c.execute(
+        &format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"),
+        &[
+            &&k.id[..],
+            &&k.tenant.as_bytes()[..],
+            &&k.account.as_bytes()[..],
+            &&k.device.as_bytes()[..],
+            &k.name,
+            &&k.hash[..],
+            &k.read_only,
+            &k.created_ms,
+            &k.expires_ms,
+            &k.ended_ms,
+        ],
+    )
+    .await
+    .pg()?;
+    Ok(())
+}
+
 /// Writes outbox events about space `s` (nil: none); `seq` gives the seq each carries.
 async fn insert_events<C: GenericClient>(
     c: &C,
@@ -1558,26 +1580,44 @@ impl SyncStore for PgStore {
     }
 
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                &format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"),
-                &[
-                    &&k.id[..],
-                    &&k.tenant.as_bytes()[..],
-                    &&k.account.as_bytes()[..],
-                    &&k.device.as_bytes()[..],
-                    &k.name,
-                    &&k.hash[..],
-                    &k.read_only,
-                    &k.created_ms,
-                    &k.expires_ms,
-                    &k.ended_ms,
-                ],
+        insert_api_key(&self.client().await?, &k).await
+    }
+
+    async fn api_key_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ApiKeyRow>, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&old[..]];
+        let row = tx
+            .query_opt(
+                &format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = $1 AND id = $2 FOR UPDATE"),
+                &key,
             )
             .await
             .pg()?;
-        Ok(())
+        if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
+            return Ok(None);
+        }
+        insert_api_key(&tx, &new).await?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, $3), $3) WHERE tenant_id = $1 AND id = $2
+                     RETURNING {API_KEY_COLUMNS}"
+                ),
+                &[&&t.as_bytes()[..], &&old[..], &old_ends_ms],
+            )
+            .await
+            .pg()?;
+        let ended = row::api_key(&row)?;
+        tx.commit().await.pg()?;
+        Ok(Some(ended))
     }
 
     async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {

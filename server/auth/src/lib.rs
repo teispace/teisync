@@ -57,6 +57,10 @@ pub struct Principal {
     /// The credential may only read: on sync, only reading frames; over HTTP, only routes marked as reads (a
     /// read-only API key, #191).
     pub read_only: bool,
+    /// When a connection must sign in again although the credential stays valid (Unix milliseconds): a backstop
+    /// for long-lived credentials such as API keys, whose revocation is checked at sign-in. The connection then
+    /// closes with `retry`, so the device reconnects on its own. `None` for tokens that simply expire.
+    pub renew_at_ms: Option<u64>,
 }
 
 /// Checks a bearer token and says who it belongs to.

@@ -33,7 +33,7 @@ use teisync_storage::{StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, limited, principal, unhex, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, limited, principal, principal_read, unhex, unhex_vec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +102,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     Path(space): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal_read(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

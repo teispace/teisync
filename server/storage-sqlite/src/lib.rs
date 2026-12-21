@@ -269,6 +269,27 @@ fn insert_events(
 }
 
 /// Schedules a garbage-collection look at `blob` at `due_ms`; a later time already set wins.
+/// Stores an API key.
+fn insert_api_key(conn: &Connection, k: &ApiKeyRow) -> Result<(), StoreError> {
+    conn.execute(
+        &format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+        params![
+            k.id,
+            k.tenant.as_bytes(),
+            k.account.as_bytes(),
+            k.device.as_bytes(),
+            k.name,
+            k.hash,
+            k.read_only,
+            k.created_ms,
+            k.expires_ms,
+            k.ended_ms
+        ],
+    )
+    .db()?;
+    Ok(())
+}
+
 fn gc_schedule(conn: &Connection, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
     conn.prepare_cached(
         "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?1, ?2, ?3)
@@ -1860,24 +1881,39 @@ impl SyncStore for SqliteStore {
     }
 
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| insert_api_key(conn, &k)).await
+    }
+
+    async fn api_key_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ApiKeyRow>, StoreError> {
         call(&self.writer, move |conn| {
-            conn.execute(
-                &format!("INSERT INTO api_keys ({API_KEY_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
-                params![
-                    k.id,
-                    k.tenant.as_bytes(),
-                    k.account.as_bytes(),
-                    k.device.as_bytes(),
-                    k.name,
-                    k.hash,
-                    k.read_only,
-                    k.created_ms,
-                    k.expires_ms,
-                    k.ended_ms
-                ],
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let select = format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ?1 AND id = ?2");
+            let current = {
+                let mut stmt = tx.prepare_cached(&select).db()?;
+                one(&mut stmt, params![t.as_bytes(), old], |r| row::api_key(r))?
+            };
+            if !current.is_some_and(|k| k.live_at(now_ms)) {
+                return Ok(None);
+            }
+            insert_api_key(&tx, &new)?;
+            tx.execute(
+                "UPDATE api_keys SET ended_ms = MIN(COALESCE(ended_ms, ?3), ?3) WHERE tenant_id = ?1 AND id = ?2",
+                params![t.as_bytes(), old, old_ends_ms],
             )
             .db()?;
-            Ok(())
+            let ended = {
+                let mut stmt = tx.prepare_cached(&select).db()?;
+                one(&mut stmt, params![t.as_bytes(), old], |r| row::api_key(r))?
+            };
+            tx.commit().db()?;
+            ended.ok_or_else(|| corrupt("API key")).map(Some)
         })
         .await
     }
