@@ -309,6 +309,18 @@ it, so each of its fields needs `update` instead; `Set`, `Resolve`, `Add`, set, 
 (any edit restores there). A change is refused whole (`forbidden`) unless one role its author holds may make every
 op. `read` in a table is `visibility = "roles:[…]"` on the collection or the group's fields (§6.3.2). File uploads
 take the kind's `write_roles` as changes do.
+- **Expressions** (#166 part 2, `crates/schema/src/cel.rs`). `create_if`, `update_if` and `delete_if` on a table,
+  and `create_if` and `update_if` on a field group (replacing the collection's for its fields), are CEL-syntax
+  expressions an op must pass as well as the role list: `create_if = "has(new.signature) && size(new.work) > 0"`.
+  They see one op: `op`, `role`, `record`, `new` (the values it writes, by field name) and `changed`; never the
+  stored record, which the server and each device may hold at different points, not the account (devices know a
+  private space's authors by identity key) and not the kind (a device may not know it yet). The subset: literals, lists and maps, arithmetic, comparisons,
+  `in`, `&&`, `||` (left to right), `?:`, fields, indexing, `has`, `size`, `startsWith`, `endsWith`, `contains`; no
+  macros, comprehensions or regular expressions. The schema compiles each to a versioned stack bytecode (`IR_VERSION`
+  1, jumps only forward) that one interpreter runs on the server and on devices, within bounds: 1 KiB of source,
+  512 instructions, 32 levels, a stack of 64 (checked when it compiles and loads) and a cost budget of 4096 per run,
+  which charges what comparisons and built values read; the op's values are read in place, never copied. Any error
+  refuses the op. A role change rotates whenever an expression reads `role`. `edit_restores` takes no `delete_if`.
 - **Readable spaces.** The server checks each plain change against the author's role, the space's kind and the
   records it holds; a mutation with a handler is the handler's to judge. Devices push and the server's refusal
   goes to "Couldn't sync" (`forbidden`): the server is current on roles, a device may be a handshake behind.
@@ -2601,3 +2613,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as needing care (backends that read the old name take the new one first), not breaking. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |
 | 2026-12-21 | §5.2: docs/schema-evolution.md, a worked migration: a field added for a type change, a rename through an alias, a deprecation, a backfill through the admin API (server mutations, #167, aren't built yet), retiring, and the rollout; golden checker cases follow its schemas | The example migration #162 asks for (#162, part 3) |
 | 2026-12-21 | §8.3: API keys for server devices (`/v1/admin/api-keys`: create, list, rotate with grace, revoke; `tsk_` keys, SHA-256 at rest, bound to a tenant, account and device, optionally read-only), `Principal::read_only` enforced on sync frames and HTTP routes (read routes opt in), a `Reauthenticate` account signal, `teisync_api_key_auth_total{result}`; `api_keys` table on all three backends | Servers sign in without a person's token (#191) |
+| 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |

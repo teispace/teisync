@@ -8,11 +8,12 @@ use teisync_merge::{DeletePolicy, MergeKind};
 
 use teisync_foundation::Value;
 
+use crate::cel::Program;
 use crate::model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
     UploadMode,
 };
-use crate::permits::{BUILT_IN_ROLES, FIRST_APP_ROLE, FieldGroup, Permits};
+use crate::permits::{BUILT_IN_ROLES, FIRST_APP_ROLE, FieldGroup, Permits, Rule};
 use crate::protect::{self, FieldClass, ServerEncrypt};
 use crate::rules::{
     DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, MembershipSource, Since, SpaceKind, Stream, SyncMode, Test, Who,
@@ -134,6 +135,12 @@ struct RawAccess {
     #[serde(default)]
     delete: Option<Vec<RoleRef>>,
     #[serde(default)]
+    create_if: Option<String>,
+    #[serde(default)]
+    update_if: Option<String>,
+    #[serde(default)]
+    delete_if: Option<String>,
+    #[serde(default)]
     groups: BTreeMap<String, RawGroup>,
 }
 
@@ -147,6 +154,10 @@ struct RawGroup {
     create: Option<Vec<RoleRef>>,
     #[serde(default)]
     update: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create_if: Option<String>,
+    #[serde(default)]
+    update_if: Option<String>,
 }
 
 /// A role as a table names it: its id, or its name.
@@ -570,12 +581,20 @@ fn permits_of(
         }
         Ok(Visibility::Roles(ids))
     };
+    let rule = |source: Option<&str>, what: &str| -> Result<Option<Rule>, SchemaError> {
+        source
+            .map(|src| {
+                let program = Program::compile(src).map_err(|e| at(format!("{what}: {e}")))?;
+                Ok(Rule { source: src.to_string(), program })
+            })
+            .transpose()
+    };
     if let Some(r) = &ra.read {
         *visibility = read(r, "the collection", visibility)?;
     }
     // An edit brings a deleted record back there, so whoever may edit may restore: a delete list can't hold.
-    if rc.edit_restores && ra.delete.is_some() {
-        return Err(at("edit_restores lets any edit restore a record: no delete list there".into()));
+    if rc.edit_restores && (ra.delete.is_some() || ra.delete_if.is_some()) {
+        return Err(at("edit_restores lets any edit restore a record: no delete list or delete_if there".into()));
     }
     let kind = rc.kind.as_str();
     if kind != "table" && !ra.groups.is_empty() {
@@ -606,14 +625,22 @@ fn permits_of(
                 }
             }
         }
-        let group =
-            FieldGroup { fields: tags, create: writing(rg.create.as_ref())?, update: writing(rg.update.as_ref())? };
+        let group = FieldGroup {
+            fields: tags,
+            create: writing(rg.create.as_ref())?,
+            update: writing(rg.update.as_ref())?,
+            create_if: rule(rg.create_if.as_deref(), &format!("group `{gname}`: create_if"))?,
+            update_if: rule(rg.update_if.as_deref(), &format!("group `{gname}`: update_if"))?,
+        };
         groups.insert(gname.clone(), group);
     }
     Ok(Permits {
         create: writing(ra.create.as_ref())?,
         update: writing(ra.update.as_ref())?,
         delete: writing(ra.delete.as_ref())?,
+        create_if: rule(ra.create_if.as_deref(), "create_if")?,
+        update_if: rule(ra.update_if.as_deref(), "update_if")?,
+        delete_if: rule(ra.delete_if.as_deref(), "delete_if")?,
         groups,
     })
 }

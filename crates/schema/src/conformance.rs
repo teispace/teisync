@@ -64,8 +64,11 @@ pub enum CaseOp {
         rec: String,
         /// The field.
         field: String,
+        /// The value (text or an integer); a sample of the field's type when not given.
+        #[serde(default)]
+        value: Option<CaseValue>,
     },
-    /// Adds 1 to a counter field of `rec`.
+    /// Adds `delta` (default 1) to a counter field of `rec`.
     Add {
         /// The collection.
         coll: String,
@@ -73,6 +76,9 @@ pub enum CaseOp {
         rec: String,
         /// The field.
         field: String,
+        /// What it adds (default 1).
+        #[serde(default)]
+        delta: Option<i64>,
     },
     /// Deletes `rec`.
     Delete {
@@ -109,6 +115,26 @@ pub enum CaseOp {
         /// The key.
         key: String,
     },
+}
+
+/// A value a case gives.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CaseValue {
+    /// An integer.
+    Int(i64),
+    /// Text.
+    Text(String),
+}
+
+impl CaseValue {
+    /// As a field value.
+    pub fn value(&self) -> Value {
+        match self {
+            Self::Int(n) => Value::I64(*n),
+            Self::Text(t) => Value::Text(t.clone()),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -232,11 +258,18 @@ impl CaseOp {
                 rec: record_id(rec),
                 fields: fields.iter().map(|f| field(f)).collect::<Result<_, _>>()?,
             },
-            Self::Set { rec, field: f, .. } => {
-                let (tag, value) = field(f)?;
-                Op::Set { coll: c.id, rec: record_id(rec), tag, value }
+            Self::Set { rec, field: f, value, .. } => {
+                let (tag, sampled) = field(f)?;
+                Op::Set {
+                    coll: c.id,
+                    rec: record_id(rec),
+                    tag,
+                    value: value.as_ref().map_or(sampled, CaseValue::value),
+                }
             }
-            Self::Add { rec, field: f, .. } => Op::Add { coll: c.id, rec: record_id(rec), tag: field(f)?.0, delta: 1 },
+            Self::Add { rec, field: f, delta, .. } => {
+                Op::Add { coll: c.id, rec: record_id(rec), tag: field(f)?.0, delta: delta.unwrap_or(1) }
+            }
             Self::Delete { rec, .. } => Op::Delete { coll: c.id, rec: record_id(rec) },
             Self::Restore { rec, .. } => Op::Restore { coll: c.id, rec: record_id(rec) },
             Self::Append { rec, .. } => {
