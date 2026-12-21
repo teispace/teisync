@@ -1,0 +1,46 @@
+# docs/schema-evolution.md, release 9: the deprecated field retired.
+=== old
+version = 8
+
+[spaces.group]
+sync = "rules"
+
+[collections.ride]
+id = 1
+[collections.ride.fields]
+name       = { tag = 1, type = "text", max = 120, aliases = ["title"] }
+owner      = { tag = 2, type = "uuid", merge = "immutable" }
+distance   = { tag = 3, type = "i64", deprecated = "use distance_m" }
+started    = { tag = 4, type = "i64" }
+distance_m = { tag = 5, type = "f64" }
+
+[streams.my_rides]
+collection = "ride"
+by = { owner = "account" }
+=== new
+version = 9
+
+[spaces.group]
+sync = "rules"
+
+[collections.ride]
+id = 1
+[collections.ride.fields]
+name       = { tag = 1, type = "text", max = 120, aliases = ["title"] }
+owner      = { tag = 2, type = "uuid", merge = "immutable" }
+distance   = { tag = 3, type = "i64", retired = true }
+started    = { tag = 4, type = "i64" }
+distance_m = { tag = 5, type = "f64" }
+
+[streams.my_rides]
+collection = "ride"
+by = { owner = "account" }
+=== report
+schema 8 -> 9: 0 breaking, 0 needing care, 1 compatible
+
+compatible [field_retired] ride.distance: retired
+  Apps on the old schema still write and show it, and the server still accepts it; its tag stays taken.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

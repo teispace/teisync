@@ -234,6 +234,8 @@ created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" 
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
 file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
+pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
+mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 
@@ -297,6 +299,9 @@ device whose schema version is newer than its own (`upgrade_required`, and the d
 so the new schema goes to every server node first and the apps built with it ship after. Between the two the server
 must take what the old apps write, and every device must merge it as the others do.
 
+A worked migration (a field added, one renamed with an alias, one deprecated, a backfill, the rollout) is in
+[schema-evolution.md](schema-evolution.md).
+
 `teisync schema check <old> <new>` (`teisync_schema::evolution::check`) compares two versions: collections by id,
 fields by tag (what the wire carries), and names where backends, device tables and generated code use them. It
 reports each change as **compatible**, **needs care** (why, what to do, and the steps it adds to the rollout) or
@@ -305,9 +310,22 @@ app's CI against the schema of the last release.
 
 | | Changes |
 |---|---|
-| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
-| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a space kind from `rules` to `full` |
-| Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection or field renamed; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
+| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; add an alias; `deprecated`; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
+| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a field renamed keeping its old name in `aliases` (backends that read events, the read API or exports take the new name first); an alias dropped; a space kind from `rules` to `full` |
+| Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection renamed, or a field renamed without its old name in `aliases`; a name or alias given to another field; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
+
+**Renames and deprecations.** The wire carries tags, so a renamed field syncs with apps on the old schema as before;
+names are what changes. A field lists its old names in `aliases` (lower_snake_case, unique among the collection's
+names and aliases, never `id`, and never moved to another field later). The server and devices accept an alias
+wherever a field is named on the way in (backends' JSON ops, device writes, imports of an export made before the
+rename); reads, events and exports use the new name. A device renames an alias's column to the new name when it opens,
+so the column keeps its values and indexes (its raw SQL then uses the new name). Generated code has the new name, and
+a deprecated property and deprecated ops under each alias. Names on the way out change with the deploy, so backends
+that read events, the read API or exports take the new name first: with the old name in `aliases` the checker reports
+a rename as needing care, not breaking; dropping an alias needs care (only once no backend or app version in use names
+the field by it, and a device that skipped every version with the alias gets a new, empty column). `deprecated = true`
+(or the reason) marks a field's generated writes deprecated; it syncs as before until it is retired. Collections have
+no aliases: renaming one stays breaking.
 
 A breaking change is done another way: a new field (or collection) beside the old one, filled from it by a backfill
 (through the admin API in readable and server spaces, by the app in private ones), with the old one retired once no
@@ -2456,7 +2474,6 @@ Frozen items are settled now. Additive ones land in the phase shown.
 
 | Date | Change | Why |
 |---|---|---|
-| 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
 | 2026-12-04 | v1 draft | Owner: our own open-source engine, built on the first apps' schedule |
 | 2026-12-05 | v2.1: fit check, rules/realtime/ops and SDK research folded in (§11, §14) | Owner: research everything, general open-source tool, built first for us |
 | 2026-12-05 | §4.2: `immutable` keeps the earliest stamp; `max`/`min` use a total order; sets remember removed adds; review picks settle by stamp | Property tests found orders that didn't converge (#11) |
@@ -2554,5 +2571,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-19 | §14.2 B4: a share link's live part: a link names an ephemeral channel of its space (`ShareOptions::live`, `CreateShareRequest.live_channel` field 8); sending devices attach copies sealed under `HKDF(secret, "teisync/v1/link/live")` (AES-256-GCM, binding link id, channel, device and seq) in `Ephemeral.links` (field 10, `LinkCopy`) or HTTP `links`, relayed on the link's bus topic; the status says only whether a link has a live part; holders follow with `POST /v1/shares/{tenant}/{id}/live` and proof of an open (`SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`, kept in new columns `live_channel`, `live_proof`) as server-sent events; a revoke ends streams at once, a check every 5 s and the expiry otherwise; followers count as watchers; `Client::add_live_share(space, channel, url)`, `live_shares`, `drop_live_share`, `follow_share`; C ABI 300 to 302; the reader page follows | Teiride's responder and spectator links show the rider's live location without an account, and the server holds only ciphertext (#173) |
 | 2026-12-19 | §8.3, §8.4: rate limits on `governor` (GCRA over the server clock) with address and device scopes, connects (`[limits.connect]`: the upgrade per address, `Hello` per device, account and tenant) and the admin API (`[limits.admin]`, per address); narrowest scope first; `[[limits.tenant]]` rates; `trusted_proxies` for `X-Forwarded-For`; cluster-wide buckets in one Valkey Lua script when the bus is Valkey (`cluster`, `cluster_timeout_ms`), falling back to per-node buckets with a 5 s pause, a warning and `teisync_rate_limit_fallback_total`; `teisync_rate_limited_total{scope, route}`; client.v1 `Error.retry_after_ms` (field 3), `Error::retry_after` in the SDK, `retryAfterMs` in Swift and Kotlin | Abuse protection per address, device and account across a cluster (#192) |
 | 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
+| 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
+| 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as needing care (backends that read the old name take the new one first), not breaking. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |
+| 2026-12-21 | §5.2: docs/schema-evolution.md, a worked migration: a field added for a type change, a rename through an alias, a deprecation, a backfill through the admin API (server mutations, #167, aren't built yet), retiring, and the rollout; golden checker cases follow its schemas | The example migration #162 asks for (#162, part 3) |
 | 2026-12-21 | §8.3: API keys for server devices (`/v1/admin/api-keys`: create, list, rotate with grace, revoke; `tsk_` keys, SHA-256 at rest, bound to a tenant, account and device, optionally read-only), `Principal::read_only` enforced on sync frames and HTTP routes (read routes opt in), a `Reauthenticate` account signal, `teisync_api_key_auth_total{result}`; `api_keys` table on all three backends | Servers sign in without a person's token (#191) |
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |

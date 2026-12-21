@@ -268,6 +268,10 @@ lock on Postgres, `GET_LOCK` on MySQL), so several nodes starting together apply
 
 Rolling back a release that migrated means restoring the backup taken in step 1.
 
+The app's schema (`schema = …`) changes on its own schedule: deploy a new one to every node before the apps built with
+it ship, after `teisync schema check` in the app's CI. [Evolving an app's schema](schema-evolution.md) has the rules
+and a worked migration.
+
 `SELECT max(version) FROM teisync_migrations;` (Postgres and MySQL) says which migrations a database has: compare it
 before and after to know whether a release migrated. A binary older than the database starts anyway (it applies
 only migrations it knows and doesn't refuse newer ones), so swapping the binary back is enough when nothing

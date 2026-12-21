@@ -251,11 +251,12 @@ impl Store {
                 let Some(c) = coll(CollectionKind::Table, false) else { return Ok(None) };
                 let mut fields = Vec::new();
                 for (name, v) in j["fields"].as_object().into_iter().flatten() {
-                    let Some(f) = c.fields.get(name).filter(|f| !f.retired) else {
+                    // An export made before a rename names the field by an alias.
+                    let Some(f) = c.field_named(name).filter(|f| !f.retired) else {
                         n.skipped += 1;
                         continue;
                     };
-                    fields.push((name.clone(), json_value(&f.ty, v, file).map_err(|e| format!("{name}: {e}"))?));
+                    fields.push((f.name.clone(), json_value(&f.ty, v, file).map_err(|e| format!("{name}: {e}"))?));
                 }
                 n.records += 1;
                 Item::Record { coll: c.name.clone(), id: id("id")?, fields, deleted: j["deleted"] == true }

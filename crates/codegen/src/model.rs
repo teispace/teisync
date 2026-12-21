@@ -50,6 +50,21 @@ pub(crate) struct Field {
     pub(crate) writes: Writes,
     /// Its schema type and merge kind, for docs.
     pub(crate) doc: String,
+    /// Its old names, each with a deprecated accessor and deprecated ops in code.
+    pub(crate) aliases: Vec<Alias>,
+    /// Deprecated (the reason, or empty): its ops are marked deprecated.
+    pub(crate) deprecated: Option<String>,
+}
+
+/// An old name of a field (schema `aliases`), as code spells it.
+#[derive(Debug)]
+pub(crate) struct Alias {
+    /// The old name in the schema.
+    pub(crate) name: String,
+    /// Its property in code (`lowerCamel`, escaped when a keyword).
+    pub(crate) prop: String,
+    /// Its name inside method names (`UpperCamel`).
+    pub(crate) upper: String,
 }
 
 impl Field {
@@ -115,6 +130,27 @@ const OWN: [&str; 3] = ["space", "id", "deleted"];
 pub(crate) fn is_identifier(s: &str) -> bool {
     let mut c = s.chars();
     c.next().is_some_and(|f| f.is_ascii_alphabetic()) && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A property name, in backticks when it is one of the language's keywords.
+fn escape(plain: String, reserved: &[&str]) -> String {
+    if reserved.contains(&plain.as_str()) { format!("`{plain}`") } else { plain }
+}
+
+/// A property as plain text, for messages: without the backticks a keyword gets.
+pub(crate) fn unescaped(prop: &str) -> &str {
+    prop.trim_matches('`')
+}
+
+/// `text` inside a doc comment, on one line, never closing it or opening another (Kotlin's comments nest).
+pub(crate) fn doc_text(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").replace("*/", "* /").replace("/*", "/ *")
+}
+
+/// `text` inside a double-quoted string literal of Swift, or of Kotlin (where `$` starts a template), on one line.
+pub(crate) fn quoted(text: &str, kotlin: bool) -> String {
+    let text = text.replace('\\', "\\\\").replace('"', "\\\"").replace(['\n', '\r'], " ");
+    if kotlin { text.replace('$', "\\$") } else { text }
 }
 
 /// `task_log` → `TaskLog`.
@@ -188,8 +224,22 @@ pub(crate) fn records(schema: &Schema, reserved: &[&str]) -> Result<Vec<Record>,
                     f.name, c.name
                 )));
             }
-            let prop = if reserved.contains(&plain.as_str()) { format!("`{plain}`") } else { plain };
+            let prop = escape(plain, reserved);
             let merge = format!("{:?}", f.merge).to_lowercase();
+            let mut aliases = Vec::new();
+            for a in &f.aliases {
+                if !is_identifier(a) {
+                    return Err(CodegenError::Name(a.clone()));
+                }
+                let plain = lower_camel(a);
+                if !props.insert(plain.clone()) {
+                    return Err(CodegenError::Clash(format!(
+                        "alias `{a}` of `{}.{}` becomes `{plain}`, which another field or the record itself uses",
+                        c.name, f.name
+                    )));
+                }
+                aliases.push(Alias { name: a.clone(), prop: escape(plain, reserved), upper: upper_camel(a) });
+            }
             fields.push(Field {
                 name: f.name.clone(),
                 prop,
@@ -197,6 +247,8 @@ pub(crate) fn records(schema: &Schema, reserved: &[&str]) -> Result<Vec<Record>,
                 doc: format!("{}, merged {merge}", type_doc(&f.ty)),
                 ty: f.ty.clone(),
                 writes: writes(f.merge),
+                aliases,
+                deprecated: f.deprecated.clone(),
             });
         }
         out.push(Record { collection: c.name.clone(), id: c.id.0, name, fields });

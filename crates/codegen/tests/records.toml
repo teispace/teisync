@@ -1,15 +1,15 @@
-# The schema the SDKs' record tests use: every field type and merge kind, and field names that are keywords in
-# Swift (`func`) and Kotlin (`val`).
+# The schema the SDKs' record tests use: every field type and merge kind, field names that are keywords in
+# Swift (`func`, and the alias `default`) and Kotlin (`val`), a renamed field's old name, and a deprecated field.
 version = 3
 
 [collections.todo]
 id = 1
 [collections.todo.fields]
 title = { tag = 1, type = "text", merge = "review" }
-estimate_hours = { tag = 2, type = "f64", merge = "max" }
+estimate_hours = { tag = 2, type = "f64", merge = "max", aliases = ["estimate"] }
 votes = { tag = 3, type = "i64", merge = "counter" }
 done = { tag = 4, type = "bool" }
-raw = { tag = 5, type = "bytes" }
+raw = { tag = 5, type = "bytes", deprecated = "use \"photo\" instead; it costs $0" }
 project_id = { tag = 6, type = "uuid" }
 owner = { tag = 7, type = "ref<user_profile>" }
 photo = { tag = 8, type = "blob" }
@@ -21,7 +21,7 @@ grid = { tag = 13, type = "list<list<i64>>" }
 
 [collections.user_profile]
 id = 2
-fields = { func = { tag = 1, type = "text" }, val = { tag = 2, type = "i64" } }
+fields = { func = { tag = 1, type = "text", aliases = ["default"] }, val = { tag = 2, type = "i64" } }
 
 [collections.prefs]
 id = 3

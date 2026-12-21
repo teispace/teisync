@@ -213,6 +213,13 @@ pub struct Field {
     /// Device-only (`local = true`): written and read like any field, never uploaded, and kept on this device
     /// across merges (in a side table).
     pub local: bool,
+    /// Names it had before a rename (`aliases = ["distance"]`), still accepted wherever a field is named on the way
+    /// in: backends' JSON ops, device writes, imports. Reads, events and exports use [`Field::name`]. A device renames
+    /// an alias's column to the name when it opens (design §5.2).
+    pub aliases: Vec<String>,
+    /// Deprecated (`deprecated = true`, or the reason as text): it still syncs, and generated code marks its writes
+    /// deprecated. `Some("")` when no reason is given.
+    pub deprecated: Option<String>,
 }
 
 /// One collection.
@@ -289,6 +296,11 @@ pub enum OnDelete {
 }
 
 impl Collection {
+    /// A field by its name or one of its [aliases](Field::aliases), as callers name fields on the way in.
+    pub fn field_named(&self, name: &str) -> Option<&Field> {
+        self.fields.get(name).or_else(|| self.fields.values().find(|f| f.aliases.iter().any(|a| a == name)))
+    }
+
     /// A field by tag.
     pub fn field_by_tag(&self, tag: FieldTag) -> Option<&Field> {
         self.fields.values().find(|f| f.tag == tag)
