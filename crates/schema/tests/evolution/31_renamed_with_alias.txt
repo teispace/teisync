@@ -10,14 +10,15 @@ version = 2
 id = 1
 fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, speed = { tag = 2, type = "f64", deprecated = "use pace" } }
 === report
-schema 1 -> 2: 0 breaking, 0 needing care, 2 compatible
+schema 1 -> 2: 0 breaking, 1 needing care, 1 compatible
 
-compatible [field_renamed] ride.distance_m: renamed from `distance` (tag 1), which stays an alias
-  Backends and device writes may still use the old name, devices rename its column when they open, and generated code keeps deprecated accessors under it. Drop the alias once nothing uses it.
+needs care [field_renamed] ride.distance_m: renamed from `distance` (tag 1), which stays an alias
+  Backends and device writes may still use the old name, devices rename its column when they open, and generated code keeps deprecated accessors under it. What the server sends out names it by the new name from the deploy on: events, the read API and exports.
 
 compatible [field_deprecated] ride.speed: deprecated no -> "use pace"
   It syncs as before; generated code marks its writes deprecated. Retire it once no app version in use writes it.
 
 rollout:
-1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
-2. (after) Release the apps built with the new schema.
+1. (before) Update the backends that read `ride.distance` from events, the read API or exports to take `distance_m` as well.
+2. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+3. (after) Release the apps built with the new schema.

@@ -668,12 +668,20 @@ impl Checker<'_> {
     fn renamed(&mut self, at: &str, n: &Collection, of: &Field, nf: &Field) {
         if nf.aliases.contains(&of.name) {
             self.care(
-                Verdict::Compatible,
+                Verdict::NeedsCare,
                 "field_renamed",
                 at,
                 format!("renamed from `{}` (tag {}), which stays an alias", of.name, of.tag.0),
                 "Backends and device writes may still use the old name, devices rename its column when they open, \
-                 and generated code keeps deprecated accessors under it. Drop the alias once nothing uses it.",
+                 and generated code keeps deprecated accessors under it. What the server sends out names it by the \
+                 new name from the deploy on: events, the read API and exports.",
+            );
+            self.step(
+                Phase::Before,
+                format!(
+                    "Update the backends that read `{}.{}` from events, the read API or exports to take `{}` as well.",
+                    n.name, of.name, nf.name
+                ),
             );
             return;
         }
@@ -725,7 +733,8 @@ impl Checker<'_> {
                 self.push(Verdict::Compatible, "alias_added", at, format!("alias `{a}` added"));
             }
         }
-        if of.deprecated != nf.deprecated {
+        // Retiring a deprecated field may drop the deprecation: the retirement says it all.
+        if of.deprecated != nf.deprecated && (of.retired || !nf.retired) {
             let show = |d: &Option<String>| match d.as_deref() {
                 None => "no".to_owned(),
                 Some("") => "yes".to_owned(),
