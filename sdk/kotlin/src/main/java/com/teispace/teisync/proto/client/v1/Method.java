@@ -1154,6 +1154,15 @@ public enum Method
    * <code>METHOD_FETCH_VARIANT_TO_PATH = 342;</code>
    */
   METHOD_FETCH_VARIANT_TO_PATH(342),
+  /**
+   * <pre>
+   * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+   * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+   * </pre>
+   *
+   * <code>METHOD_SEARCH = 350;</code>
+   */
+  METHOD_SEARCH(350),
   UNRECOGNIZED(-1),
   ;
 
@@ -2295,6 +2304,15 @@ public enum Method
    * <code>METHOD_FETCH_VARIANT_TO_PATH = 342;</code>
    */
   public static final int METHOD_FETCH_VARIANT_TO_PATH_VALUE = 342;
+  /**
+   * <pre>
+   * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+   * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+   * </pre>
+   *
+   * <code>METHOD_SEARCH = 350;</code>
+   */
+  public static final int METHOD_SEARCH_VALUE = 350;
 
 
   @java.lang.Override
@@ -2455,6 +2473,7 @@ public enum Method
       case 340: return METHOD_FILE_INFO;
       case 341: return METHOD_FETCH_VARIANT;
       case 342: return METHOD_FETCH_VARIANT_TO_PATH;
+      case 350: return METHOD_SEARCH;
       default: return null;
     }
   }

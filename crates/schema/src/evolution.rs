@@ -409,6 +409,7 @@ impl Checker<'_> {
         self.visibility(at, o, n, None);
         self.fields(o, n);
         self.indexes(at, o, n);
+        self.fts(at, o, n);
     }
 
     fn kv_log(&mut self, at: &str, o: &Collection, n: &Collection) {
@@ -560,6 +561,23 @@ impl Checker<'_> {
         }
         for name in n.indexes.keys().filter(|k| !o.indexes.contains_key(*k)) {
             self.push(Verdict::Compatible, "index_added", at, format!("index `{name}` added"));
+        }
+    }
+
+    /// The fields full-text search reads (`fts`), compared by tag so a rename alone isn't a change.
+    fn fts(&mut self, at: &str, o: &Collection, n: &Collection) {
+        let tags = |c: &Collection| -> Vec<Option<FieldTag>> {
+            c.fts.iter().map(|f| c.fields.get(f).map(|f| f.tag)).collect()
+        };
+        if tags(o) != tags(n) {
+            self.care(
+                Verdict::Compatible,
+                "fts_changed",
+                at,
+                format!("fts [{}] -> [{}]", o.fts.join(", "), n.fts.join(", ")),
+                "Each device rebuilds the collection's search index from the records it holds when it first opens \
+                 with the new schema.",
+            );
         }
     }
 

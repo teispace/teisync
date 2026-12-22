@@ -238,6 +238,7 @@ pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the 
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
+# fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
 
 [collections.profile]
 id = 14
@@ -366,7 +367,7 @@ app's CI against the schema of the last release.
 
 | | Changes |
 |---|---|
-| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; add an alias; `deprecated`; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
+| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; add an alias; `deprecated`; `load`, `retention_days`, `class`, `variants`, `fts` (devices rebuild their search index); raise a `max`, a channel limit or a kv `ttl_ms` |
 | Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `min_rules` (older apps stop sealing and opening in private spaces once an admin's device signs it), `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a field renamed keeping its old name in `aliases` (backends that read events, the read API or exports take the new name first); an alias dropped; a space kind from `rules` to `full` |
 | Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection renamed, or a field renamed without its old name in `aliases`; a name or alias given to another field; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
 
@@ -2677,7 +2678,15 @@ Frozen items are settled now. Additive ones land in the phase shown.
       and APNs placeholder; each platform it leaves out, and the relay, are the server's.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
-    - devices: SQLite FTS5 inside the encrypted database;
+    - devices: SQLite FTS5 inside the encrypted database (done for devices, #185): a table collection's
+      `fts = ["title", "notes"]` (live `text`, `list<text>` or `set<text>` fields) gives it an index `_ts_fts_<id>`
+      that triggers on `c_<name>` keep in step in the same transaction, so local writes, remote applies, snapshots,
+      evictions, purges and visibility drops all update it; records in Trash aren't indexed, and it holds only what
+      the device holds (fields withheld from the account never arrive; `local` fields, which never leave the device,
+      are indexed there). A schema that changes `fts` rebuilds it as the store opens. `Client::search(space, collection,
+      text, limit)` (and `search_snippets`) returns record ids best first (BM25): every word must match, the last as a
+      prefix while typing; FTS5 syntax in the text is taken as words. It never asks the server, so it works offline and
+      in private spaces. C ABI 350 (350 to 359 are search's);
     - server: Postgres full-text search by default, with tantivy for self-hosts and Meilisearch as an option.
 - **B7 and H:**
   - **Operations:**
@@ -2825,4 +2834,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1: the HTTP API (admin and device routes) is described in OpenAPI 3.1, generated from the handlers (`docs/openapi.json`, `teisync-server openapi`); tests fail when a route has no description, when the committed file is stale, or when a running server answers outside it | Backends in any language call the admin API (#196) |
 | 2026-12-22 | §8.1: clients for the HTTP API are generated from `docs/openapi.json` in CI with pinned generators (TypeScript: `openapi-typescript` and `openapi-fetch`; Python: `openapi-python-client`), smoke-tested against a running server and uploaded as artefacts, not committed (`clients/`). Connect/gRPC from `teisync.admin.v1` protos is deferred: JSON over HTTP reaches every language and the description gives generators the shapes; revisit when a backend needs a server stream or gRPC interop | Generated clients for backends, without a second API surface to keep equal (#196) |
 | 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
+| 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §5, §9: variants made on the device (#176 part 3): `variants = { name = { max, format } }` on blob fields (`Field::variant_specs`); attached for a field, an image gets each variant as its own file in the original's mode, recorded in `BlobRef.variants` with `dims`; `file_info`, `fetch_variant`, `fetch_variant_to_path` (C ABI 340–342, `FileMode` `EXTERNAL` = 4); releasing a file releases its variants; the SDK's `variants` feature (`image`: JPEG, PNG, WebP) is off in the mobile libraries (+0.34 MiB compressed on Android arm64); video posters deferred | Lists need thumbnails without downloading originals; the server never decodes images |

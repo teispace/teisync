@@ -1230,6 +1230,29 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.dismiss_left_spaces(&spaces).map_err(sdk)?;
             pb::DismissLeftSpacesReply {}.encode_to_vec()
         }
+        Ok(Method::Search) => {
+            let r: pb::SearchRequest = decode(req)?;
+            let space = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };
+            let hits = match r.snippet {
+                Some(s) => {
+                    let marks =
+                        teisync::Snippet { open: s.open, close: s.close, ellipsis: s.ellipsis, tokens: s.tokens };
+                    client.search_snippets(space, &r.collection, &r.text, r.limit, &marks)
+                }
+                None => client.search(space, &r.collection, &r.text, r.limit),
+            }
+            .map_err(sdk)?;
+            let hits = hits
+                .into_iter()
+                .map(|h| pb::SearchHit {
+                    space: h.space.as_bytes().to_vec(),
+                    id: h.id.as_bytes().to_vec(),
+                    score: h.score,
+                    snippet: h.snippet,
+                })
+                .collect();
+            pb::SearchReply { hits }.encode_to_vec()
+        }
         Ok(Method::Quarantined) => {
             decode::<pb::QuarantinedRequest>(req)?;
             let held = client.read(Store::quarantined).map_err(sdk)?;
