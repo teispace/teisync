@@ -76,6 +76,7 @@ pub const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
+fts = ["title", "tags"]
 [collections.note.fields]
 title = { tag = 1, type = "text" }
 odo   = { tag = 2, type = "i64", merge = "max" }
@@ -88,6 +89,7 @@ id = 2
 kind = "kv"
 [collections.task]
 id = 3
+fts = ["status", "title"]
 [collections.task.fields]
 owner  = { tag = 1, type = "uuid" }
 status = { tag = 2, type = "text" }
@@ -1843,6 +1845,7 @@ impl Sim {
         }
         self.report.board_held = held;
         self.check_orders()?;
+        self.check_search()?;
         // The private space: every device that holds its key agrees.
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
@@ -1860,6 +1863,35 @@ impl Sim {
                         return Err(format!("dev{i} and dev{j} differ in the private space"));
                     }
                     Some(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every device's search indexes hold exactly the live records of their collection, with the text the table
+    /// holds (#185): the triggers kept them in step through every write, apply, snapshot, eviction and drop.
+    fn check_search(&self) -> R<()> {
+        for (i, d) in self.devs.iter().enumerate() {
+            // What each indexed column holds: text as is, a set's items joined.
+            let items =
+                "(CASE WHEN json_valid(r.tags) THEN (SELECT group_concat(value, ' ') FROM json_each(r.tags)) END)";
+            for (coll, id, cols) in [("note", 1, ["r.title", items]), ("task", 3, ["r.status", "r.title"])] {
+                let sql = format!(
+                    "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
+                     (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
+                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {} AND f.c1 IS {})",
+                    cols[0], cols[1]
+                );
+                let row = d.store.query(&sql, &[]).map_err(|e| format!("dev{i}: {e}"))?;
+                let n = |k: usize| row.first().and_then(|r| r.get(k)).cloned().unwrap_or_default();
+                if n(0) != n(1) || n(0) != n(2) {
+                    return Err(format!(
+                        "dev{i}: {coll}'s search index is out of step: {:?} live records, {:?} indexed, {:?} matching",
+                        n(0),
+                        n(1),
+                        n(2)
+                    ));
                 }
             }
         }

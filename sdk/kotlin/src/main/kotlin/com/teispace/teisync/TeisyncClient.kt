@@ -54,6 +54,7 @@ import com.teispace.teisync.proto.client.v1.ExportSpaceReply
 import com.teispace.teisync.proto.client.v1.ImportSpaceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
+import com.teispace.teisync.proto.client.v1.SearchReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
@@ -173,6 +174,7 @@ import com.teispace.teisync.proto.client.v1.deletePasskeyWrapRequest
 import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
+import com.teispace.teisync.proto.client.v1.searchRequest
 import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.unwatchRequest
@@ -348,6 +350,15 @@ public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 /** A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`. */
 public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
+
+/** A record a search found ([TeisyncClient.search]): `space`, `id`, `score` (BM25, higher is better), `snippet`. */
+public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
+
+/**
+ * How a search marks up each hit's excerpt: `open` and `close` around matched words, `ellipsis` where the text is cut,
+ * `tokens` the most words (0 takes 16, at most 64).
+ */
+public typealias SearchSnippet = com.teispace.teisync.proto.client.v1.SearchSnippet
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** An ask to this account as another account's recovery contact. */
@@ -1155,6 +1166,30 @@ public class TeisyncClient(
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
     public suspend fun quarantined(): List<Quarantined> =
         QuarantinedReply.parseFrom(call(Method.METHOD_QUARANTINED, quarantinedRequest {})).changesList
+
+    /**
+     * Searches the records of table collection [collection] on this device for [text] in its `fts` fields (design §14.2
+     * B6): records holding every word, the last one as a prefix unless the text ends with a space, best first, at most
+     * [limit] (0 takes 20, at most 1000). Case and diacritics don't matter, and FTS5 query syntax is taken as words.
+     * [space] null searches every space; [snippet] asks for an excerpt of each hit. Local: it never asks the server, so it
+     * works offline and a search in a private space stays on the device.
+     */
+    public suspend fun search(
+        collection: String,
+        text: String,
+        space: ByteString? = null,
+        limit: Int = 0,
+        snippet: SearchSnippet? = null,
+    ): List<SearchHit> {
+        val request = searchRequest {
+            if (space != null) this.space = space
+            this.collection = collection
+            this.text = text
+            this.limit = limit
+            if (snippet != null) this.snippet = snippet
+        }
+        return SearchReply.parseFrom(call(Method.METHOD_SEARCH, request)).hitsList
+    }
 
     /** Every live entry of a kv collection in a space, in key order. */
     public suspend fun kvEntries(space: ByteString, collection: String): List<KvEntry> {

@@ -560,6 +560,8 @@ impl Store {
         let path = self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         self.conn.pragma_update(None, "secure_delete", true)?;
         let tx = self.conn.transaction()?;
+        // Search indexes first: their FTS5 shadow tables can't be emptied row by row.
+        crate::fts::drop_all(&tx)?;
         let tables: Vec<String> = {
             let mut st =
                 tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'")?;
