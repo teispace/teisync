@@ -137,3 +137,33 @@ fn a_plaintext_store_refuses_a_key_and_stays_plain() {
     let store = Store::open(&path, schema(), Arc::new(SystemClock)).unwrap();
     assert_eq!(store.device_id(), device);
 }
+
+#[test]
+fn the_search_index_is_inside_the_encrypted_file() {
+    let dir = Dir::new();
+    let path = dir.file("store.db");
+    let key = StoreKey::from_bytes(KEY);
+    let notes = Arc::new(
+        Schema::from_toml(
+            "version = 1\n[collections.note]\nid = 1\nfields = { title = { tag = 1, type = \"text\" } }\nfts = [\"title\"]",
+        )
+        .unwrap(),
+    );
+    let mut store = Store::open_keyed(&path, &key, notes.clone(), Arc::new(SystemClock)).unwrap();
+    let space = store.create_local_space("notes").unwrap();
+    let (id, _) = store.write(space, |w| w.create("note", [("title", MARKER.into())])).unwrap();
+    let hits = store.search(None, "note", "plaintext", 0, None).unwrap();
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![id], "FTS5 runs on SQLite3 Multiple Ciphers");
+    drop(store);
+
+    // Neither the record nor its index terms are readable in the file or its log.
+    for suffix in ["", "-wal"] {
+        let mut f = path.clone().into_os_string();
+        f.push(suffix);
+        if let Ok(bytes) = std::fs::read(&f) {
+            assert!(!bytes.windows(b"plaintext".len()).any(|w| w == b"plaintext"), "{suffix}");
+        }
+    }
+    let store = Store::open_keyed(&path, &key, notes, Arc::new(SystemClock)).unwrap();
+    assert_eq!(store.search(Some(space), "note", "marker ", 0, None).unwrap().len(), 1);
+}

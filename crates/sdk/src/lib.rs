@@ -109,8 +109,8 @@ pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
     Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
-    PendingTarget, PendingTouch, RecordRef, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState,
-    Window, Writer,
+    PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit,
+    SeriesPart, SeriesRange, SeriesRead, Snippet, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -779,6 +779,32 @@ impl Client {
     /// and keeps its data.
     pub fn left_spaces(&self) -> Result<Vec<LeftSpace>, Error> {
         self.read(Store::left_spaces)
+    }
+
+    /// Searches the records of table collection `collection` on this device, in `space` or in every space, for `text`
+    /// (design §14.2 B6): records whose `fts` fields hold every word, the last one as a prefix unless the text ends
+    /// with a space, best first, at most `limit` (0 takes [`SEARCH_DEFAULT_LIMIT`]). It reads the device's own index
+    /// only, so it works offline and a search in a private space never reaches the server. See [`Store::search`].
+    pub fn search(
+        &self,
+        space: Option<SpaceId>,
+        collection: &str,
+        text: &str,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, Error> {
+        self.read(|s| s.search(space, collection, text, limit, None))
+    }
+
+    /// [`Client::search`], with an excerpt of the best-matching field of each hit, marked up as `snippet` says.
+    pub fn search_snippets(
+        &self,
+        space: Option<SpaceId>,
+        collection: &str,
+        text: &str,
+        limit: u32,
+        snippet: &Snippet,
+    ) -> Result<Vec<SearchHit>, Error> {
+        self.read(|s| s.search(space, collection, text, limit, Some(snippet)))
     }
 
     /// Takes spaces off [`Client::left_spaces`] once the app has told the person.

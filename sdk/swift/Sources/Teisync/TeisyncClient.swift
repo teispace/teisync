@@ -99,6 +99,12 @@ public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
 /// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
 public typealias LeftSpace = Teisync_Client_V1_LeftSpace
+/// A record a search found: `space`, `id`, `score` (BM25, higher is better) and `snippet` when one was asked for
+/// (`hasSnippet`).
+public typealias SearchHit = Teisync_Client_V1_SearchHit
+/// How a search marks up each hit's excerpt: `open` and `close` around matched words, `ellipsis` where the text is
+/// cut, `tokens` the most words (0 takes 16, at most 64).
+public typealias SearchSnippet = Teisync_Client_V1_SearchSnippet
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// An ask to this account as another account's recovery contact.
@@ -638,6 +644,24 @@ public final class TeisyncClient: @unchecked Sendable {
         req.args = args
         let reply: Teisync_Client_V1_QueryReply = try await call(.query, req)
         return reply.rows.map(\.values)
+    }
+
+    /// Searches the records of table collection `collection` on this device for `text` in its `fts` fields (design
+    /// §14.2 B6): records holding every word, the last one as a prefix unless the text ends with a space, best first,
+    /// at most `limit` (0 takes 20, at most 1000). Case and diacritics don't matter, and FTS5 query syntax is taken
+    /// as words. `space` nil searches every space; `snippet` asks for an excerpt of each hit. Local: it never asks
+    /// the server, so it works offline and a search in a private space stays on the device.
+    public func search(
+        space: Data? = nil, collection: String, text: String, limit: UInt32 = 0, snippet: SearchSnippet? = nil
+    ) async throws -> [SearchHit] {
+        var req = Teisync_Client_V1_SearchRequest()
+        if let space { req.space = space }
+        req.collection = collection
+        req.text = text
+        req.limit = limit
+        if let snippet { req.snippet = snippet }
+        let reply: Teisync_Client_V1_SearchReply = try await call(.search, req)
+        return reply.hits
     }
 
     /// Every live entry of a kv collection in a space, in key order.

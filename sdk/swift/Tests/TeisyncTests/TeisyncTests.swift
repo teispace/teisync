@@ -9,6 +9,7 @@ id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
   tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
   avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
+fts = ["body", "tags"]
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -44,6 +45,33 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(q.count, 1)
         XCTAssertEqual(q.first?.first?.textValue, "hi from Swift")
         XCTAssertEqual(q.first?.last?.i64Value, 7)
+        client.close()
+    }
+
+    func testSearch() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let (home, work) = (newSpace(), newSpace())
+        let a = try await client.write(space: home, [.create("note", ["body": .text("Trip to Pokhara")])]).created[0]
+        let b = try await client.write(space: work, [.create("note", ["body": .text("Pokhara office")])]).created[0]
+        let both = try await client.search(collection: "note", text: "pokh")
+        XCTAssertEqual(Set(both.map(\.id)), [a, b], "the last word is a prefix, in every space")
+        let inHome = try await client.search(space: home, collection: "note", text: "pokhara trip ")
+        XCTAssertEqual(inHome.map(\.id), [a])
+        XCTAssertEqual(inHome.first?.space, home)
+        XCTAssertFalse(inHome.first?.hasSnippet ?? true)
+        var marks = SearchSnippet()
+        marks.open = "<b>"
+        marks.close = "</b>"
+        let excerpt = try await client.search(space: work, collection: "note", text: "office", snippet: marks)
+        XCTAssertEqual(excerpt.first?.snippet, "Pokhara <b>office</b>")
+        let none = try await client.search(collection: "note", text: "kathmandu")
+        XCTAssertTrue(none.isEmpty)
+        do {
+            _ = try await client.search(collection: "ride", text: "x")
+            XCTFail("ride has no fts fields")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         client.close()
     }
 
