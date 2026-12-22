@@ -850,6 +850,34 @@ impl Checker<'_> {
                 format!("variants [{}] -> [{}]", of.variants.join(", "), nf.variants.join(", ")),
             );
         }
+        if (of.max_bytes, &of.types) != (nf.max_bytes, &nf.types) {
+            let smaller = match (of.max_bytes, nf.max_bytes) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(a), Some(b)) => b < a,
+            };
+            let fewer = !nf.types.is_empty() && (of.types.is_empty() || of.types.iter().any(|t| !nf.types.contains(t)));
+            let what = format!(
+                "file policy max_bytes {} -> {}, types [{}] -> [{}]",
+                opt(of.max_bytes.map(|n| n.to_string()).as_deref()),
+                opt(nf.max_bytes.map(|n| n.to_string()).as_deref()),
+                of.types.join(", "),
+                nf.types.join(", ")
+            );
+            if smaller || fewer {
+                self.care(
+                    Verdict::NeedsCare,
+                    "field_file_policy_tightened",
+                    at,
+                    what,
+                    "The server refuses files past the new limits as soon as it runs this schema: apps on the old \
+                     schema check the old ones, so their uploads of such files fail until they update. Files already \
+                     stored stay.",
+                );
+            } else {
+                self.push(Verdict::Compatible, "field_file_policy_loosened", at, what);
+            }
+        }
         if of.class != nf.class {
             self.care(
                 Verdict::Compatible,

@@ -18,6 +18,7 @@ pub mod cel;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod evolution;
+pub mod files;
 pub mod json;
 mod model;
 mod parse;
@@ -27,6 +28,7 @@ pub mod rules;
 pub mod sqlite;
 pub mod visibility;
 
+pub use files::{FilePolicy, FileRefusal};
 pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
     UploadMode,

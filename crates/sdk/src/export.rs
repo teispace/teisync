@@ -360,7 +360,7 @@ impl Client {
         name: Option<String>,
     ) -> Result<Option<Value>, Error> {
         if let Some(f) = &self.files {
-            return f.attach_reader(space, entry, FileMode::Sealed, media, name).map(Some);
+            return f.attach_reader(space, entry, FileMode::Sealed, media, name, None).map(Some);
         }
         let mut bytes = Vec::new();
         (&mut entry).take(INLINE_MAX as u64 + 1).read_to_end(&mut bytes).map_err(io)?;

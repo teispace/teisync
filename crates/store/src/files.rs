@@ -37,6 +37,11 @@ pub struct NewUpload {
     pub objects: Vec<FileObject>,
     /// The local directory holding one file per object, named by [`staged_name`].
     pub staged: String,
+    /// The blob field the file is for (`collection.field`), whose upload policy the server applies; `None` for a
+    /// file attached without one.
+    pub field: Option<String>,
+    /// The file's media type, sent with the upload (a direct object's `Content-Type`).
+    pub media_type: Option<String>,
 }
 
 /// A queued upload.
@@ -92,7 +97,7 @@ impl Store {
         let now = self.now_ms();
         self.conn.exec(
             "INSERT OR REPLACE INTO _ts_blob (blob, space, size, objects, staged, state, attempts, next_at_ms, error, \
-             created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL, ?7)",
+             created_ms, field, media_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL, ?7, ?8, ?9)",
             params![
                 &u.blob[..],
                 &u.space.as_bytes()[..],
@@ -100,7 +105,9 @@ impl Store {
                 objects,
                 u.staged,
                 QUEUED,
-                i64::try_from(now).unwrap_or(i64::MAX)
+                i64::try_from(now).unwrap_or(i64::MAX),
+                u.field,
+                u.media_type
             ],
         )?;
         Ok(())
@@ -110,7 +117,7 @@ impl Store {
     pub fn due_uploads(&self, limit: usize) -> Result<Vec<Upload>, StoreError> {
         let now = self.now_ms();
         let mut st = self.conn.prepare_cached(
-            "SELECT blob, space, size, objects, staged, attempts FROM _ts_blob \
+            "SELECT blob, space, size, objects, staged, attempts, field, media_type FROM _ts_blob \
              WHERE state = ?1 AND (next_at_ms <= ?2 OR next_at_ms > ?3) ORDER BY created_ms LIMIT ?4",
         )?;
         let late = ms(now.saturating_add(MAX_TRANSFER_WAIT_MS));
@@ -122,10 +129,12 @@ impl Store {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, u32>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         rows.map(|row| {
-            let (blob, space, size, objects, staged, attempts) = row?;
+            let (blob, space, size, objects, staged, attempts, field, media_type) = row?;
             Ok(Upload {
                 new: NewUpload {
                     blob: blob_id(&blob)?,
@@ -133,6 +142,8 @@ impl Store {
                     size: u64::try_from(size).unwrap_or(0),
                     objects: serde_json::from_str(&objects).map_err(|e| StoreError::Corrupt(e.to_string()))?,
                     staged,
+                    field,
+                    media_type,
                 },
                 attempts,
             })
@@ -309,6 +320,8 @@ mod tests {
             size: 3,
             objects: vec![FileObject { kind: "d".into(), name: String::new(), size: 3 }],
             staged: format!("/tmp/{b}"),
+            field: None,
+            media_type: None,
         };
         s.queue_upload(&up(1)).unwrap();
         clock.0.store(1, Ordering::Relaxed);
@@ -345,6 +358,8 @@ mod tests {
             size: 3,
             objects: vec![FileObject { kind: "d".into(), name: String::new(), size: 3 }],
             staged: "/tmp/1".into(),
+            field: Some("post.photo".into()),
+            media_type: Some("image/png".into()),
         };
         s.queue_upload(&up).unwrap();
         s.upload_failed([1; 16], "offline", Some(500)).unwrap();
@@ -387,6 +402,8 @@ mod tests {
             size: 3,
             objects: vec![FileObject { kind: "d".into(), name: String::new(), size: 3 }],
             staged: "/tmp/1".into(),
+            field: Some("post.photo".into()),
+            media_type: Some("image/png".into()),
         };
         s.queue_upload(&up).unwrap();
         s.upload_failed([1; 16], "offline", Some(100 * HOUR + 60_000)).unwrap();

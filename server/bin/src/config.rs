@@ -1497,8 +1497,25 @@ pub(crate) enum Files {
         #[serde(default)]
         secret: String,
     },
-    /// An S3-compatible bucket; credentials, region and endpoint come from `AWS_*` variables.
-    S3 { bucket: String },
+    /// An S3-compatible bucket; credentials, region and endpoint come from `AWS_*` variables. `upload`: `post`
+    /// (S3 POST policies: the store enforces each upload's size and type) or `put` (presigned PUTs, for stores
+    /// without POST policies such as Cloudflare R2: only the commit checks them).
+    S3 {
+        bucket: String,
+        #[serde(default)]
+        upload: S3UploadConfig,
+    },
+}
+
+/// How devices upload to an S3 bucket (`[files] upload`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum S3UploadConfig {
+    /// S3 POST policies.
+    #[default]
+    Post,
+    /// Presigned PUTs.
+    Put,
 }
 
 impl Files {

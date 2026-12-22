@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use axum::serve::{Listener, ListenerExt, TapIo};
 use teisync_auth::TenantAuthenticator;
-use teisync_blobstore::{FsBlobStore, S3BlobStore, fs_routes};
+use teisync_blobstore::{FsBlobStore, S3BlobStore, S3Upload, fs_routes};
 use teisync_bus::{Bus, MemoryBus, ValkeyBus, ValkeyOptions};
 use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
@@ -431,8 +431,12 @@ async fn serve<S: SyncStore, B: Bus>(
             blob_store = Some(fs);
             info!(dir = %dir.display(), "files on the local disk");
         }
-        Some(config::Files::S3 { bucket }) => {
-            let s3 = Arc::new(S3BlobStore::from_env(bucket)?);
+        Some(config::Files::S3 { bucket, upload }) => {
+            let upload = match upload {
+                config::S3UploadConfig::Post => S3Upload::Post,
+                config::S3UploadConfig::Put => S3Upload::Put,
+            };
+            let s3 = Arc::new(S3BlobStore::from_env(bucket)?.with_upload(upload));
             app = app.merge(files_api(&store, &auth, &s3, &clock, &gw, &config.file_policy)?);
             blob_store = Some(s3);
             info!(bucket, "files in S3");

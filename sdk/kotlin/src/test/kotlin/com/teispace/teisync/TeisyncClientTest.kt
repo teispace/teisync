@@ -43,6 +43,7 @@ private val schema = """
     tags = { tag = 3, type = "set<text>" }
     meta = { tag = 4, type = "map<text>" }
     photo = { tag = 5, type = "blob" }
+    avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] }
     [collections.points]
     id = 4
     kind = "append"
@@ -393,6 +394,40 @@ class TeisyncClientTest {
                     fail("files are off")
                 } catch (e: TeisyncException) {
                     assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun attachForAFieldChecksItsUploadPolicy() = test {
+        val dir = kotlin.io.path.createTempDirectory("teisync-policy").toFile()
+        try {
+            TeisyncClient(schema, files = FilesConfig(dir.path, url = "http://127.0.0.1:9")).use { client ->
+                val space = newSpace()
+                try {
+                    client.attachField(space, "card", "avatar", ByteString.copyFrom(ByteArray(11)), "image/png")
+                    fail("over max_bytes")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_TOO_LARGE, e.code)
+                }
+                try {
+                    client.attachField(space, "card", "avatar", ByteString.copyFromUtf8("hi"), "text/plain")
+                    fail("not an image")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+                }
+                val png = ByteString.copyFromUtf8("png")
+                val value = client.attachField(space, "card", "avatar", png, "image/png")
+                assertEquals(png, client.fetch(value))
+                val big = java.io.File(dir, "big.png").apply { writeBytes(ByteArray(11)) }
+                try {
+                    client.attachFieldPath(space, "card", "avatar", big.path, "image/png")
+                    fail("over max_bytes")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_TOO_LARGE, e.code)
                 }
             }
         } finally {

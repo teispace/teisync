@@ -315,6 +315,8 @@ public_url = "https://sync.example.com"
 # docs/operations.md). Devices fetch presigned URLs from AWS_ENDPOINT, so it must be reachable from phones.
 # store = "s3"
 # bucket = "teisync-files"
+# upload = "post"   # S3 POST policies: the store refuses an upload past a blob field's max_bytes or types. "put" for
+#                   # stores without them (Cloudflare R2): presigned PUTs, and only the commit checks the limits.
 
 [file_policy]
 # Every value has a safe default. Devices release a file when no record needs it any more; it stops counting for

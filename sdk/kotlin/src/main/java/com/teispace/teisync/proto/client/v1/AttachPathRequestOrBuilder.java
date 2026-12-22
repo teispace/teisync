@@ -107,4 +107,48 @@ public interface AttachPathRequestOrBuilder extends
    */
   com.google.protobuf.ByteString
       getNameBytes();
+
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   * @return The collection.
+   */
+  java.lang.String getCollection();
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   * @return The bytes for collection.
+   */
+  com.google.protobuf.ByteString
+      getCollectionBytes();
+
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   * @return The field.
+   */
+  java.lang.String getField();
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   * @return The bytes for field.
+   */
+  com.google.protobuf.ByteString
+      getFieldBytes();
 }

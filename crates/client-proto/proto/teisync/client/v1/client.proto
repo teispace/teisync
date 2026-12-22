@@ -826,6 +826,12 @@ message AttachRequest {
   string media_type = 4;
   // Its name, if it has one.
   optional string name = 5;
+  // With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+  // not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+  // upload names the field, so the server applies the same policy. Empty for none.
+  string collection = 6;
+  // The field's name in `collection`.
+  string field = 7;
 }
 
 // The file is staged.
@@ -2019,6 +2025,12 @@ message AttachPathRequest {
   string media_type = 4;
   // Its name, if it has one.
   optional string name = 5;
+  // With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+  // not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+  // upload names the field, so the server applies the same policy. Empty for none.
+  string collection = 6;
+  // The field's name in `collection`.
+  string field = 7;
 }
 
 // Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and

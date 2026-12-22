@@ -3,7 +3,9 @@
 //!
 //! - [`FsBlobStore`]: a directory on the server's disk; its URLs point at [`fs_routes`], which check the signature.
 //!   For single-node deployments, development and tests.
-//! - `S3BlobStore` (feature `s3`): AWS S3, Cloudflare R2, MinIO and other S3-compatible stores.
+//! - `S3BlobStore` (feature `s3`): AWS S3, Cloudflare R2, MinIO and other S3-compatible stores. Uploads go through
+//!   S3 POST policies (`content-length-range` and `Content-Type` conditions), or presigned PUTs for stores
+//!   without them (R2), where only the files API's commit check holds the limits.
 //!
 //! Keys come from `teisync_blobs::object_key` (`{tenant}/b/{blob}/c|m|v|d/…`) and are checked by [`check_key`].
 
@@ -16,7 +18,7 @@ use std::time::Duration;
 
 pub use fs::{FsBlobStore, fs_routes};
 #[cfg(feature = "s3")]
-pub use s3::S3BlobStore;
+pub use s3::{S3BlobStore, S3Upload};
 use teisync_foundation::ErrorKind;
 
 /// An object's bytes, a piece at a time ([`BlobStore::get`]).
@@ -25,14 +27,39 @@ pub type ObjectStream = futures_util::stream::BoxStream<'static, Result<bytes::B
 /// A request the device makes itself.
 #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize)]
 pub struct Presigned {
-    /// `PUT` or `GET`.
+    /// `PUT`, `POST` or `GET`.
     pub method: &'static str,
     /// Where.
     pub url: String,
     /// Headers to send with it.
     pub headers: Vec<(String, String)>,
+    /// `POST` only: the form fields to send, in this order, as a `multipart/form-data` body whose last part is the
+    /// object's bytes, named `file` (an S3 POST policy upload).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<(String, String)>,
     /// When the URL stops working (Unix milliseconds).
     pub expires_at_ms: u64,
+}
+
+/// What an upload URL lets a device store: the store refuses more bytes or another `Content-Type`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PutLimits<'a> {
+    /// The most bytes.
+    pub max_bytes: u64,
+    /// The `Content-Type` the upload must carry, when set (the device is told to send it).
+    pub content_type: Option<&'a str>,
+}
+
+impl<'a> PutLimits<'a> {
+    /// At most `max_bytes`, of any type.
+    pub const fn bytes(max_bytes: u64) -> Self {
+        Self { max_bytes, content_type: None }
+    }
+
+    /// At most `max_bytes` of `content_type`.
+    pub const fn typed(max_bytes: u64, content_type: &'a str) -> Self {
+        Self { max_bytes, content_type: Some(content_type) }
+    }
 }
 
 /// Why a storage call failed.
@@ -45,13 +72,16 @@ pub enum BlobStoreError {
     /// The store failed; try again.
     #[error("object storage: {0}")]
     Backend(String),
+    /// A `Content-Type` an upload URL can't carry (empty, too long or not printable ASCII).
+    #[error("bad content type")]
+    BadContentType,
 }
 
 impl BlobStoreError {
     /// What the caller can do about it.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::BadKey => ErrorKind::Invalid,
+            Self::BadKey | Self::BadContentType => ErrorKind::Invalid,
             Self::Backend(_) => ErrorKind::Retry,
         }
     }
@@ -59,11 +89,12 @@ impl BlobStoreError {
 
 /// Object storage for file bytes.
 pub trait BlobStore: Send + Sync + 'static {
-    /// A URL to upload at most `size` bytes to `key`.
+    /// A URL to upload to `key` within `limits`: at most that many bytes, of that `Content-Type`. Stores that
+    /// can't hold an upload to them refuse nothing here; the files API checks what was stored before it commits.
     fn presign_put(
         &self,
         key: &str,
-        size: u64,
+        limits: PutLimits<'_>,
         ttl: Duration,
     ) -> impl Future<Output = Result<Presigned, BlobStoreError>> + Send;
     /// A URL to download `key`.
