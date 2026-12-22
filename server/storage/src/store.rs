@@ -210,6 +210,11 @@ pub trait SyncStore: Send + Sync + 'static {
     /// space that had released it holds it again. Returns `true` when the space didn't hold it, and only then
     /// writes `events` to the outbox (with the space's head), in the same transaction. A file may be in several
     /// spaces.
+    ///
+    /// `expires_ms`: when the hold ends by its field's retention (design §9), for a hold this call makes (a hold
+    /// already held keeps its own; one whose retention ended at `now_ms` counts as released, and is held again with
+    /// the new one); the file is then scheduled for collection at that time, unless a later time is already set (an
+    /// upload's expiry: objects other devices are still uploading stay until then).
     #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
@@ -219,6 +224,7 @@ pub trait SyncStore: Send + Sync + 'static {
         size: u64,
         account: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -250,6 +256,17 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
         blob: [u8; 16],
         released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Forgets `space`'s hold on `blob` if its retention ended at or before `now_ms` (design §9); returns whether it
+    /// did, and only then writes `events`.
+    fn blob_expire(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 

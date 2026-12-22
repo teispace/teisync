@@ -191,6 +191,8 @@ struct RawField {
     #[serde(default)]
     types: Vec<String>,
     #[serde(default)]
+    retain: Option<String>,
+    #[serde(default)]
     retired: bool,
     #[serde(default)]
     franking: bool,
@@ -908,9 +910,15 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         (_, None) => None,
         (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
     };
-    if (rf.max_bytes.is_some() || !rf.types.is_empty()) && ty != FieldType::Blob {
-        return Err(bad(format!("field `{at}`: only blob fields have `max_bytes` and `types`")));
+    if (rf.max_bytes.is_some() || !rf.types.is_empty() || rf.retain.is_some()) && ty != FieldType::Blob {
+        return Err(bad(format!("field `{at}`: only blob fields have `max_bytes`, `types` and `retain`")));
     }
+    let retain_ms = match rf.retain.as_deref() {
+        None => None,
+        Some(r) => Some(crate::files::parse_retain(r).ok_or_else(|| {
+            bad(format!("field `{at}`: `retain` is a whole number of `s`, `m`, `h` or `d` from 1 second to 36500 days, not `{r}`"))
+        })?),
+    };
     if rf.max_bytes == Some(0) {
         return Err(bad(format!("field `{at}`: `max_bytes` must be at least 1")));
     }
@@ -942,6 +950,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         variants: rf.variants.clone(),
         max_bytes: rf.max_bytes,
         types: rf.types.clone(),
+        retain_ms,
         retired: rf.retired,
         franking: rf.franking,
         class: rf.class,

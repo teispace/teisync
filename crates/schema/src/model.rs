@@ -222,6 +222,9 @@ pub struct Field {
     pub max_bytes: Option<u64>,
     /// Blob fields: the media types a file may have (`types = ["image/*", "application/pdf"]`); empty takes any.
     pub types: Vec<String>,
+    /// Blob fields: how long the server keeps a file after its commit (`retain = "24h"`), in milliseconds; `None`
+    /// keeps it until released (design §9).
+    pub retain_ms: Option<u64>,
     /// Retired: no longer written or shown; its tag stays taken.
     pub retired: bool,
     /// Bytes fields: holds the message franking commitment (design §7.6). In a private space, a change that

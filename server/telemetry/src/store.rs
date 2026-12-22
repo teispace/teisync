@@ -487,9 +487,21 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        timed("blob_attach", self.0.blob_attach(t, s, blob, size, a, now_ms, events)).await
+        timed("blob_attach", self.0.blob_attach(t, s, blob, size, a, now_ms, expires_ms, events)).await
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("blob_expire", self.0.blob_expire(t, s, blob, now_ms, events)).await
     }
 
     async fn blob_release(

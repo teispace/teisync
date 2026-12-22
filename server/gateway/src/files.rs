@@ -25,6 +25,13 @@
 //! file declared with none is stored as `application/octet-stream` under a typed policy. Objects that no field
 //! could take are deleted at the refused commit; others stay for their own commit (another device's upload of the
 //! same file) or the upload expiry.
+//!
+//! **Retention.** A field's `retain` (design §9) gives the hold a commit makes an expiry: past it the file can't be
+//! read through that space (`410`, kind `not_found`; `404` once collected), garbage collection forgets the hold
+//! (`file.removed`) and, once no space holds the file, deletes its objects (not before the upload expiry the
+//! upload request set, so objects another device is still uploading stay). A download answers the file's `expires_at_ms` (the latest
+//! expiry among the holds the caller reads it through; absent when one has none), so devices drop their copies
+//! then.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +94,7 @@ impl Default for FilePolicy {
 pub struct GcReport {
     /// Files looked at.
     pub looked: u64,
-    /// Released holds forgotten after their grace period.
+    /// Holds forgotten: released past their grace period, or past their retention.
     pub purged: u64,
     /// Files whose objects were deleted (no space held them).
     pub deleted: u64,
@@ -422,21 +429,43 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
     }
 
-    async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
+    /// Whether `p` may download `blob`: a member of a space that holds it, its retention not passed. Returns the
+    /// file's expiry for `p`: the latest among those holds, `None` when one of them keeps it (`410` when every
+    /// hold `p` reads it through has expired).
+    async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<Option<i64>, Response> {
         let busy = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
-        let holders = self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
-        for s in holders {
-            if self
+        let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
+        let now = self.clock.now_ms() as i64;
+        let (mut readable, mut expired, mut latest) = (false, false, Some(i64::MIN));
+        for h in holders {
+            let member = self
                 .store
-                .membership(p.tenant, s, p.account)
+                .membership(p.tenant, h.space, p.account)
                 .await
                 .map_err(busy)?
-                .is_some_and(|m| m.state == MemberState::Active)
-            {
-                return Ok(());
+                .is_some_and(|m| m.state == MemberState::Active);
+            if !member {
+                continue;
+            }
+            match h.expires_ms {
+                Some(at) if at <= now => expired = true,
+                Some(at) => {
+                    readable = true;
+                    latest = latest.map(|l| l.max(at));
+                }
+                None => {
+                    readable = true;
+                    latest = None;
+                }
             }
         }
-        Err(fail(StatusCode::NOT_FOUND, "no such file"))
+        if readable {
+            Ok(latest)
+        } else if expired {
+            Err(fail_kind(StatusCode::GONE, ErrorKind::NotFound, "the file expired"))
+        } else {
+            Err(fail(StatusCode::NOT_FOUND, "no such file"))
+        }
     }
 }
 
@@ -457,6 +486,7 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         (status = 200, description = "A URL per object", body = FileUrls),
         (status = 403, description = "No write access to the space, or a read-only credential uploading", body = crate::openapi::Error),
         (status = 404, description = "No such file (download)", body = crate::openapi::Error),
+        (status = 410, description = "The file's retention ended (`kind: not_found`, download)", body = crate::openapi::Error),
         (
             status = 413, description = "An object, or the file, is larger than the field allows (JSON), or the body is over the server's limit (text)",
             content((crate::openapi::Error = "application/json"), (String = "text/plain")),
@@ -510,6 +540,8 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         return fail(StatusCode::FORBIDDEN, "this credential is read-only");
     }
     let mut policy = FieldPolicy::default();
+    // A download's file expiry (retention), for the device to drop its copies then.
+    let mut expires = None;
     if upload {
         let space = match f.can_add(&p, &body.space).await {
             Ok(s) => s,
@@ -539,8 +571,11 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         if let Err(e) = f.store.blob_gc_schedule(p.tenant, *blob.as_bytes(), due).await {
             return unavailable(e);
         }
-    } else if let Err(r) = f.can_read(&p, blob).await {
-        return r;
+    } else {
+        match f.can_read(&p, blob).await {
+            Ok(e) => expires = e,
+            Err(r) => return r,
+        }
     }
     let ttl = f.policy.url_ttl;
     let mut out = Vec::with_capacity(body.objects.len());
@@ -571,7 +606,11 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         }
         out.push(ObjectOut { key, action });
     }
-    Json(serde_json::json!({ "objects": out })).into_response()
+    let mut answer = serde_json::json!({ "objects": out });
+    if let Some(at) = expires {
+        answer["expires_at_ms"] = at.into();
+    }
+    Json(answer).into_response()
 }
 
 /// The URLs of a file's objects.
@@ -580,6 +619,9 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
 struct FileUrls {
     /// In the order asked.
     objects: Vec<ObjectOut>,
+    /// Downloads: when the file stops being readable by its field's retention (Unix milliseconds), the latest
+    /// among the holds the caller reads it through; absent when one of them keeps it. Devices drop copies then.
+    expires_at_ms: Option<u64>,
 }
 
 /// The device's request as an event's actor.
@@ -691,7 +733,8 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         Err(r) => return r,
     };
     let now = f.clock.now_ms() as i64;
-    match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, events).await {
+    let expires = policy.retain_ms.map(|r| now.saturating_add(i64::try_from(r).unwrap_or(i64::MAX)));
+    match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, expires, events).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => unavailable(e),
     }
@@ -867,6 +910,22 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         let holders = self.store.blob_holders(d.tenant, d.blob).await.map_err(|e| e.to_string())?;
         let (mut purged, mut left, mut next) = (0u64, 0usize, None::<i64>);
         for h in holders {
+            // A hold whose retention ended goes, released or not.
+            if h.expires_ms.is_some_and(|at| at <= now) {
+                let events = self
+                    .file_events(FileEvent::Removed, d.tenant, h.space, Actor::system(), &d.blob, h.size)
+                    .await
+                    .map_err(|_| "events unavailable".to_owned())?;
+                if self.store.blob_expire(d.tenant, h.space, d.blob, now, events).await.map_err(|e| e.to_string())? {
+                    purged += 1;
+                } else {
+                    left += 1;
+                }
+                continue;
+            }
+            if let Some(at) = h.expires_ms {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
             match h.released_ms {
                 Some(at) if at <= cutoff => {
                     let events = self
@@ -897,7 +956,7 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             self.blobs.delete_prefix(&prefix).await.map_err(|e| e.to_string())?;
         }
         match next {
-            // Some holds are still within their grace period: look again when the first one ends.
+            // Some holds are still within their grace period or retention: look again when the first one ends.
             Some(due) if left > 0 => self.store.blob_gc_schedule(d.tenant, d.blob, due).await,
             _ => self.store.blob_gc_done(d.tenant, d.blob, d.leased_until_ms).await,
         }
