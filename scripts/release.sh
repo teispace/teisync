@@ -3,6 +3,7 @@
 #
 #   scripts/release.sh check               # the workspace is releasable as is (CI runs this)
 #   scripts/release.sh published           # the crates that go to crates.io, one per line
+#   scripts/release.sh unpublished         # those of them crates.io doesn't have at this version yet
 #   scripts/release.sh prepare 0.2.0       # branch release/v0.2.0 off origin/main: version bump and CHANGELOG
 #   scripts/release.sh tag 0.2.0           # after that branch's PR merged: tag it and push the tag
 #   DRY_RUN=1 scripts/release.sh tag 0.2.0 # every check, but no tag
@@ -59,6 +60,24 @@ check() {
 
 published() {
   cargo metadata --format-version 1 --no-deps --locked | jq -r '.packages[] | select(.publish != []) | .name' | sort
+}
+
+# The published crates whose workspace version isn't on crates.io yet (its sparse index), so a release workflow run
+# that stopped part way publishes only the rest when it runs again.
+unpublished() {
+  local version name index code
+  version="$(workspace_version)"
+  index="$(mktemp)"
+  for name in $(published); do
+    # Every teisync name has four letters or more: the index path is ab/cd/abcd...
+    code="$(curl -sS --retry 3 -o "$index" -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/$name")"
+    case "$code" in
+      200) jq -e --arg v "$version" 'select(.vers == $v)' "$index" >/dev/null || echo "$name" ;;
+      404) echo "$name" ;;
+      *) rm -f "$index"; die "crates.io's index answered $code for $name" ;;
+    esac
+  done
+  rm -f "$index"
 }
 
 prepare() {
@@ -118,7 +137,8 @@ tag() {
 case "${1:-}" in
   check) check ;;
   published) published ;;
+  unpublished) unpublished ;;
   prepare) [[ $# -eq 2 ]] || die "usage: scripts/release.sh prepare <version>"; prepare "$2" ;;
   tag) [[ $# -eq 2 ]] || die "usage: scripts/release.sh tag <version>"; tag "$2" ;;
-  *) sed -n '2,11p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
 esac

@@ -15,6 +15,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && install -D -s target/release/teisync-server /out/teisync-server \
     && install -d -m 0750 -o 65532 -g 65532 /out/var/lib/teisync /out/var/lib/teisync/files
 
+# The binary alone, for the release archives (.github/workflows/release.yml): the same build as the image's, on
+# Debian 12's glibc, so it runs on any Linux with glibc 2.36 or newer.
+#
+#   docker buildx build --target bin --output type=local,dest=out .
+FROM scratch AS bin
+COPY --from=build /out/teisync-server /teisync-server
+
 # distroless/cc: glibc, libgcc, CA certificates and tzdata; no shell and no package manager.
 FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.title="teisync-server" \
