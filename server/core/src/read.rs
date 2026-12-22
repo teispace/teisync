@@ -9,11 +9,13 @@
 //! records its role and the records' subjects let it see, without the fields it may not see. Private spaces are refused: their records are sealed, and only members' devices can open
 //! them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Map, Value as Json, json};
-use teisync_foundation::{AccountId, CollectionId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
+use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
 use teisync_merge::Record;
 use teisync_schema::{Collection, Privacy, Schema};
-use teisync_storage::{MemberState, SpaceMode, SyncStore};
+use teisync_storage::{MemberState, SpaceAuthor, SpaceMode, SyncStore};
 
 use crate::json::value_json;
 use crate::{CoreError, Server};
@@ -58,6 +60,11 @@ pub struct ReadRecord {
     pub seq: Seq,
     /// The merged record.
     pub record: Record,
+    /// The account that created it: the account its create stamp's device writes for (design §14.1, G1). `None`
+    /// when the server wrote it, or the account was erased.
+    pub created_by: Option<AccountId>,
+    /// The account of its newest write, the same way.
+    pub updated_by: Option<AccountId>,
 }
 
 /// A page of records.
@@ -75,7 +82,8 @@ pub struct RecordsPage {
 
 impl RecordsPage {
     /// The page as JSON: `{"collection", "as_of", "next", "records": [{"id", "seq", "deleted", "created_ms",
-    /// "updated_ms", "fields": {"<name>": value}}]}`. Fields go by their schema names (live fields only), with
+    /// "updated_ms", "created_by", "updated_by", "fields": {"<name>": value}}]}`. `created_by` and `updated_by` are
+    /// account ids, `null` when unknown. Fields go by their schema names (live fields only), with
     /// values as the admin API writes them (ids as UUID text, bytes as arrays of numbers, a file as
     /// `{"blob": "<hex>"}`); an unset field is `null`.
     pub fn json(&self, schema: &Schema) -> Json {
@@ -107,6 +115,8 @@ fn record_json(coll: Option<&Collection>, r: &ReadRecord) -> Json {
         "deleted": rec.is_deleted(),
         "created_ms": rec.created.map(|s| s.hlc.ms()),
         "updated_ms": rec.updated.hlc.ms(),
+        "created_by": r.created_by.map(|a| a.to_string()),
+        "updated_by": r.updated_by.map(|a| a.to_string()),
         "fields": fields,
     })
 }
@@ -211,13 +221,58 @@ impl<S: SyncStore> Server<S> {
                     }
                     _ => record,
                 };
-                records.push(ReadRecord { seq: row.seq, record });
+                records.push(ReadRecord { seq: row.seq, record, created_by: None, updated_by: None });
             }
             after = page.next;
             if after.is_none() || records.len() >= limit as usize {
                 break;
             }
         }
+        self.name_authors(tenant, space, &mut records).await?;
         Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
+    }
+
+    /// A page of the accounts the devices that wrote in `space` write for (design §14.1, G1), in device id order
+    /// after `after`, at most `limit` (1 to [`MAX_READ_PAGE`]; out of range is clamped), for `account`: it must be
+    /// allowed to read the space ([`ErrorKind::Forbidden`] otherwise). Devices name the authors of records with it.
+    pub async fn read_authors(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> Result<Vec<SpaceAuthor>, CoreError> {
+        let info =
+            self.store.space(tenant, space).await?.ok_or_else(|| refused(ErrorKind::NotFound, "no such space"))?;
+        let member = self.store.membership(tenant, space, account).await?;
+        if !self.access.can_read(&info, member.as_ref()) {
+            return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        Ok(self.store.space_authors(tenant, space, after, limit.clamp(1, MAX_READ_PAGE)).await?)
+    }
+
+    /// Fills in each record's `created_by` and `updated_by` from the accounts its stamps' devices write for.
+    async fn name_authors(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        records: &mut [ReadRecord],
+    ) -> Result<(), CoreError> {
+        let devices: BTreeSet<DeviceId> =
+            records.iter().flat_map(|r| r.record.created.iter().chain([&r.record.updated]).map(|s| s.device)).collect();
+        let devices: Vec<DeviceId> = devices.into_iter().collect();
+        let accounts: BTreeMap<DeviceId, AccountId> = self
+            .store
+            .space_authors_of(tenant, space, &devices)
+            .await?
+            .into_iter()
+            .map(|a| (a.device, a.account))
+            .collect();
+        for r in records {
+            r.created_by = r.record.created.and_then(|s| accounts.get(&s.device).copied());
+            r.updated_by = accounts.get(&r.record.updated.device).copied();
+        }
+        Ok(())
     }
 }

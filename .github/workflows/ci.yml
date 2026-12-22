@@ -289,6 +289,25 @@ jobs:
           sudo install -m 0755 /bin/true /usr/local/bin/teisync-server
           systemd-analyze verify deploy/systemd/teisync.service
 
+  # The workspace can be released as is (docs/releasing.md): one version everywhere, every crates.io crate packs
+  # (manifest, files, dependencies on published crates only; no build), and the changelog generates.
+  release-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # git-cliff reads the whole history
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
+      - run: scripts/release.sh check
+      - name: Every published crate packs
+        run: |
+          # shellcheck disable=SC2046 # one -p per crate
+          cargo package --locked --no-verify $(scripts/release.sh published | sed 's/^/-p /')
+      - name: The changelog generates
+        run: git cliff --unreleased > /dev/null
+
   deny:
     runs-on: ubuntu-latest
     steps:

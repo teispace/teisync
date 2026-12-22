@@ -117,6 +117,7 @@ pub(crate) fn drop_left(
         "_ts_boot_seen",
         "_ts_resnap",
         "_ts_franking",
+        "_ts_author",
     ] {
         tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
     }

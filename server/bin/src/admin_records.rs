@@ -5,7 +5,7 @@
 //!   one page of a readable or server space's records of `collection` (its name in the server's schema, or its id),
 //!   in record id order, the same JSON as the members' route (`GET /v1/spaces/{space}/records/{collection}`):
 //!   `{"collection", "as_of", "next", "records": [{"id", "seq", "deleted", "created_ms", "updated_ms",
-//!   "fields": {…}}]}`. `limit` is 100 by default and at most 1000; `after` is the previous page's `next`; deleted
+//!   "created_by", "updated_by", "fields": {…}}]}`. `limit` is 100 by default and at most 1000; `after` is the previous page's `next`; deleted
 //!   records come only with `deleted=true`.
 //!
 //! Without `subject` the backend reads every record. With `subject` (and `issuer` when the tenant trusts several) it
