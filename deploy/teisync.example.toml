@@ -148,10 +148,12 @@ listen = "0.0.0.0:9464"
 [events]
 # Events for the app's backend (design §8.5): every accepted change, membership change, device registered or
 # removed, and space created or deleted, written to a durable outbox with the write. Each feed below gets its own
-# copy. Webhooks are posted as {"events": [...]}, signed in the `teisync-signature` header:
-# t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>" with the feed's secret>, and with the Standard Webhooks
-# headers (webhook-id, webhook-timestamp, webhook-signature), which any Standard Webhooks library verifies: give it a
-# `whsec_…` secret as it is, any other secret as `whsec_` + its base64. Check it, reject an old t (replay), and de-duplicate by each event's `id`: delivery is at least once. A 2xx takes the whole post; anything
+# copy. Webhooks are posted as {"events": [...]}, signed with the Standard Webhooks headers (webhook-id,
+# webhook-timestamp, webhook-signature), which any Standard Webhooks library verifies: give it a `whsec_…` secret as
+# it is, any other secret as `whsec_` + its base64. The library rejects an old timestamp (replay); de-duplicate by
+# each event's `id`: delivery is at least once. Posts also carry the older `teisync-signature` header
+# (t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">), deprecated: turn it off per feed with
+# teisync_signature = false once your receiver uses the Standard Webhooks headers. A 2xx takes the whole post; anything
 # else is retried with backoff (Retry-After is honoured), one space's events always in order.
 # member.changed carries the acting account as `by` beside `member`; space.deleted carries `cause` (admin, member or
 # account.erased) and `by`. Feeds can also be defined, pulled, acknowledged and redelivered through
@@ -171,7 +173,10 @@ listen = "0.0.0.0:9464"
 # name = "backend"                         # letters, digits, - _ . (the metrics label)
 # kind = "webhook"                         # or "pull" (no url or secret)
 # url = "https://api.example.com/teisync/events"
-# secret_env = "TEISYNC_WEBHOOK_SECRET"    # or secret = "..." (16 to 256 bytes)
+# secret_env = "TEISYNC_WEBHOOK_SECRET"    # or secret = "..." (16 to 256 bytes; whsec_ + base64 of 32 random bytes is best)
+# old_secret_env = "TEISYNC_WEBHOOK_OLD_SECRET"   # or old_secret = "...": a rotation; it signs webhook-signature
+#                                          # beside the secret while listed, until the receiver uses the new one
+# teisync_signature = true                 # false: no deprecated teisync-signature header, Standard Webhooks only
 # tenant = "0193a1b2-0000-7000-8000-000000000001"   # only this tenant's events
 # kinds = ["record.*", "member.changed", "space.*", "device.*"]   # empty: every kind
 # space_kinds = ["team"]                   # empty: every space kind

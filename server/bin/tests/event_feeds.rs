@@ -77,7 +77,8 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     let (status, out) = call(&addr, "PUT", &format!("/v1/admin/events/feeds/{hook}"), &wh).await;
     assert_eq!(status, 201, "{out}");
     let secret = out["secret"].as_str().unwrap().to_owned();
-    assert_eq!(secret.len(), 64);
+    // A Standard Webhooks secret: whsec_ and 32 bytes in base64.
+    assert!(secret.starts_with("whsec_") && secret.len() == 50, "{secret}");
     let (status, out) = call(&addr, "PUT", &format!("/v1/admin/events/feeds/{hook}"), &wh).await;
     assert_eq!(status, 200, "{out}");
     assert!(out.get("secret").is_none() && out["has_secret"] == true, "{out}");
@@ -97,6 +98,13 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     let path = format!("/v1/admin/events/feeds/{config}");
     assert_eq!(call(&addr, "PUT", &path, &json!({ "kind": "pull" })).await.0, 409);
     assert_eq!(call(&addr, "DELETE", &path, &Value::Null).await.0, 409);
+    // Only an admin webhook's secret rotates here, within 30 days of overlap.
+    assert_eq!(call(&addr, "POST", &format!("{path}/rotate"), &Value::Null).await.0, 409);
+    let rotate = |name: &str| format!("/v1/admin/events/feeds/{name}/rotate");
+    assert_eq!(call(&addr, "POST", &rotate(&pull), &Value::Null).await.0, 409);
+    assert_eq!(call(&addr, "POST", &rotate("nothing-here"), &Value::Null).await.0, 404);
+    assert_eq!(call(&addr, "POST", &rotate(&hook), &json!({ "keep_old_secs": 2_592_001 })).await.0, 400);
+    assert_eq!(call(&addr, "POST", &rotate(&hook), &json!({ "secret": secret })).await.0, 400);
 
     // The list shows every feed, never a secret.
     let (status, out) = call(&addr, "GET", "/v1/admin/events/feeds", &Value::Null).await;
