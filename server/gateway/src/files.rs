@@ -111,8 +111,9 @@ impl<S, A, BS> std::fmt::Debug for Files<S, A, BS> {
 }
 
 /// One object of a file.
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileObject)]
 pub struct ObjectIn {
     /// `c` chunk, `m` manifest, `d` direct bytes, `v` variant.
     pub kind: String,
@@ -124,8 +125,10 @@ pub struct ObjectIn {
     pub size: u64,
 }
 
-#[derive(Deserialize)]
+/// A request for the URLs of a file's objects.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileBatch)]
 struct BatchIn {
     /// `upload` or `download`.
     operation: String,
@@ -134,38 +137,68 @@ struct BatchIn {
     space: String,
     /// The file's id (32 hex).
     blob: String,
+    /// 1 to 1000 objects.
     objects: Vec<ObjectIn>,
 }
 
-#[derive(Deserialize)]
+/// A commit of an uploaded file to a space.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileCommit)]
 struct CommitIn {
+    /// The space that holds the file.
     space: String,
+    /// The file's id (32 hex).
     blob: String,
     /// The file's size, for quotas.
     size: u64,
+    /// Every object of the file (1 to 1000); each must be stored.
     objects: Vec<ObjectIn>,
 }
 
-#[derive(Deserialize)]
+/// A space letting go of a file.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileRelease)]
 struct ReleaseIn {
+    /// The space that no longer needs the file.
     space: String,
+    /// The file's id (32 hex).
     blob: String,
 }
 
-#[derive(Deserialize)]
+/// The query of a usage read.
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 struct UsageIn {
     /// A space to report too (hex or uuid, as elsewhere).
     space: Option<String>,
 }
 
-#[derive(Serialize)]
+/// An object's key, and what to do to move its bytes.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = FileObjectUrl)]
 struct ObjectOut {
+    /// The object's key in the store.
     key: String,
     /// What to do; `null` when the object is already stored (upload).
+    #[schema(value_type = Option<PresignedRequest>)]
     action: Option<Presigned>,
+}
+
+/// A request the device makes itself, to the object store (`teisync_blobstore::Presigned`).
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `Presigned` is what is serialised
+struct PresignedRequest {
+    /// `PUT` or `GET`.
+    method: String,
+    /// Where.
+    url: String,
+    /// Headers to send with it, as `[name, value]` pairs.
+    headers: Vec<Vec<String>>,
+    /// When the URL stops working (Unix milliseconds).
+    expires_at_ms: u64,
 }
 
 /// The routes: `POST /v1/files/batch`, `/commit` and `/release`, and `GET /v1/files/usage`.
@@ -316,6 +349,31 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
     }
 }
 
+/// Gets URLs to upload or download a file's objects.
+///
+/// `POST /v1/files/batch`: devices ask for presigned URLs and move the bytes themselves (design §9). An upload needs
+/// write access to the space; objects already stored get no URL (chunks are content-addressed, so a retry or a
+/// resumed upload sends only what is missing). It schedules the file for collection, so bytes nobody commits don't
+/// stay. A download needs membership of any space that holds the file. Read-only credentials may download, support
+/// access may do both. 503 (`kind: retry`) when the space takes no writes now.
+#[utoipa::path(
+    post,
+    path = "/v1/files/batch",
+    operation_id = "fileUrls",
+    tag = "files",
+    request_body = BatchIn,
+    responses(
+        (status = 200, description = "A URL per object", body = FileUrls),
+        (status = 403, description = "No write access to the space, or a read-only credential uploading", body = crate::openapi::Error),
+        (status = 404, description = "No such file (download)", body = crate::openapi::Error),
+        (
+            status = 413, description = "An object is too large (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (status = 507, description = "A files quota (`kind: quota`) is used up", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn batch<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -401,11 +459,37 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     Json(serde_json::json!({ "objects": out })).into_response()
 }
 
+/// The URLs of a file's objects.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `batch_inner` writes it with `json!`
+struct FileUrls {
+    /// In the order asked.
+    objects: Vec<ObjectOut>,
+}
+
 /// The device's request as an event's actor.
 const fn actor(p: &Principal) -> Actor {
     Actor { source: "device", account: Some(p.account), device: p.device, cause: None }
 }
 
+/// Commits an uploaded file to a space.
+///
+/// `POST /v1/files/commit`: checks the quotas and that every object is stored, then records that the space holds
+/// the file (`file.added`). The account that commits it pays for it. Support access may commit.
+#[utoipa::path(
+    post,
+    path = "/v1/files/commit",
+    operation_id = "commitFile",
+    tag = "files",
+    request_body = CommitIn,
+    responses(
+        (status = 204, description = "Committed"),
+        (status = 403, description = "No write access to the space", body = crate::openapi::Error),
+        (status = 409, description = "An object isn't uploaded yet", body = crate::openapi::Error),
+        (status = 507, description = "A files quota (`kind: quota`) is used up", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -467,6 +551,24 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     }
 }
 
+/// Releases a file from a space.
+///
+/// `POST /v1/files/release`: says a space no longer needs the file (`file.released`): it stops counting for quotas
+/// at once, stays readable through the release grace period, and then goes (`file.removed`; the objects are
+/// deleted when no space holds it). Committing it again before then takes it back. Idempotent: releasing a file the
+/// space doesn't hold answers the same. Support access may release.
+#[utoipa::path(
+    post,
+    path = "/v1/files/release",
+    operation_id = "releaseFile",
+    tag = "files",
+    request_body = ReleaseIn,
+    responses(
+        (status = 204, description = "Released (or not held)"),
+        (status = 403, description = "No write access to the space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn release<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -512,6 +614,23 @@ async fn release_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     }
 }
 
+/// Reads the file bytes the account (and a space) hold, and their quotas.
+///
+/// `GET /v1/files/usage`: how many file bytes the account holds and its quota (its own, set by the app's backend, or
+/// the server's default), and with `space` the same for that space (the caller must be an active member). Released
+/// files don't count. Read-only credentials and support access may read.
+#[utoipa::path(
+    get,
+    path = "/v1/files/usage",
+    operation_id = "fileUsage",
+    tag = "files",
+    params(UsageIn),
+    responses(
+        (status = 200, description = "The bytes and quotas", body = FileUsage),
+        (status = 404, description = "No such space, or the caller isn't an active member", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -546,6 +665,26 @@ async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
         }
     }
     Json(out).into_response()
+}
+
+/// File bytes held, and their quotas.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `usage` writes it with `json!`
+struct FileUsage {
+    /// The account's.
+    account: FileBytes,
+    /// The space's, when the query names one.
+    space: Option<FileBytes>,
+}
+
+/// File bytes held somewhere, and the quota there.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `usage` writes it with `json!`
+struct FileBytes {
+    /// Bytes held (released files don't count).
+    bytes: u64,
+    /// The quota in bytes; `null` for none.
+    quota: Option<u64>,
 }
 
 impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
@@ -648,5 +787,5 @@ fn rand_u32() -> u32 {
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(batch, commit, release, usage))]
 pub(crate) struct Doc;

@@ -55,23 +55,34 @@ use crate::Gateway;
 use crate::devices::refusal;
 use crate::rest::{fail, fail_kind, hex, limited, principal, unhex};
 
-#[derive(Deserialize)]
+/// A share link, as a space admin stores it.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NewShare)]
 struct ShareIn {
+    /// The link's id: 16 bytes, hex.
     id: String,
+    /// The sealed snapshot, base64; 1 MiB at most.
     body: String,
+    /// How long the link lasts: a minute to 30 days, in milliseconds.
     ttl_ms: u64,
+    /// How many times it opens; left out, no cap.
     #[serde(default)]
     max_opens: Option<u32>,
+    /// A PIN check (32 bytes, hex) an open must send.
     #[serde(default)]
     pin_check: Option<String>,
+    /// An ephemeral channel of the space the link's holders also follow.
     #[serde(default)]
     live: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+/// An open of a share link: no body, or the PIN check.
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ShareOpen)]
 struct OpenIn {
+    /// The PIN check (32 bytes, hex), for a link that has a PIN.
     #[serde(default)]
     pin_check: Option<String>,
 }
@@ -173,6 +184,32 @@ async fn live_link<S: SyncStore, A, B>(
     Ok(status)
 }
 
+/// Stores a share link to a space.
+///
+/// `POST /v1/spaces/{space}/shares`: a space admin stores a link (#173, design §14.2 B4). The link key never
+/// reaches the server: it lives in the URL's fragment, and devices post the snapshot already sealed. The link lasts
+/// `ttl_ms` (a minute to 30 days) and opens at most `max_opens` times. With `pin_check` set, an open must send the
+/// same check. 201 with when it lapses and the tenant (which goes in the link). With `live`, its holders also follow
+/// that ephemeral channel of the space; 400 when the schema declares no such channel.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/shares",
+    operation_id = "createShare",
+    tag = "shares",
+    params(("space" = String, Path, description = "The space's id")),
+    request_body = ShareIn,
+    responses(
+        (status = 201, description = "Stored", body = ShareCreated),
+        (status = 403, description = "Not an admin of the space, or (`kind: quota`) the space has 32 live links", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 409, description = "The id is taken", body = crate::openapi::Error),
+        (
+            status = 413, description = "The body is over 1 MiB (JSON), or the request over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+    ),
+    security(("device" = [])),
+)]
 async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -204,6 +241,32 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// A share link just stored.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `create` writes it with `json!`
+struct ShareCreated {
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// The tenant, which goes in the link.
+    tenant: String,
+}
+
+/// Lists a space's live share links.
+///
+/// `GET /v1/spaces/{space}/shares`: the live links, oldest first (never the PIN check).
+#[utoipa::path(
+    get,
+    path = "/v1/spaces/{space}/shares",
+    operation_id = "listShares",
+    tag = "shares",
+    params(("space" = String, Path, description = "The space's id")),
+    responses(
+        (status = 200, description = "The live links", body = ShareList),
+        (status = 403, description = "Not an admin of the space", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -218,6 +281,37 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
         Ok(list) => Json(serde_json::json!({ "shares": shares_json(&list) })).into_response(),
         Err(e) => share_refusal(&e),
     }
+}
+
+/// A space's live share links.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct ShareList {
+    /// Oldest first.
+    shares: Vec<ShareShown>,
+}
+
+/// A share link as the member and admin APIs list it ([`shares_json`]): never the PIN check.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `shares_json` writes it with `json!`
+#[schema(as = ShareLink)]
+struct ShareShown {
+    /// Its id: 16 bytes, hex.
+    id: String,
+    /// The account that made it.
+    created_by: String,
+    /// When it was made (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// How many times it opens; `null` for no cap.
+    max_opens: Option<u32>,
+    /// How many times it was opened.
+    opens: u32,
+    /// Whether opening needs the PIN check.
+    pin: bool,
+    /// Whether wrong PINs locked it.
+    locked: bool,
 }
 
 /// Share links as the member and admin APIs list them (never the PIN check).
@@ -238,6 +332,26 @@ pub fn shares_json(list: &[teisync_storage::ShareLink]) -> Vec<serde_json::Value
         .collect()
 }
 
+/// Revokes a share link.
+///
+/// `DELETE /v1/spaces/{space}/shares/{id}`: the link and its body are deleted, and the next open is a 404; streams
+/// following its live part end at once. 204, or 404 when there is none.
+#[utoipa::path(
+    delete,
+    path = "/v1/spaces/{space}/shares/{id}",
+    operation_id = "revokeShare",
+    tag = "shares",
+    params(
+        ("space" = String, Path, description = "The space's id"),
+        ("id" = String, Path, description = "The link's id: 16 bytes, hex"),
+    ),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 403, description = "Not an admin of the space", body = crate::openapi::Error),
+        (status = 404, description = "No such share link or space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((space, id)): Path<(String, String)>,
@@ -259,6 +373,27 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads a share link's status.
+///
+/// `GET /v1/shares/{tenant}/{id}`: whether it needs a PIN, when it lapses, how many opens it has left, and whether
+/// it has a live part. Counts nothing. A link with a live part answers while it stands, with `opens_left` 0 once its
+/// opens are spent (its holders still follow it). anyone holding the link may call it, without an account. Answers are `Cache-Control: no-store` and allow any origin. It has its own rate limit (`[limits.share]`): per link, and per tenant for links that exist. A link that lapsed, ran out of opens, was revoked, is locked by wrong PINs, whose maker is no longer an admin, or that never existed is 404 alike.
+#[utoipa::path(
+    get,
+    path = "/v1/shares/{tenant}/{id}",
+    operation_id = "shareStatus",
+    tag = "shares",
+    params(
+        ("tenant" = String, Path, description = "The tenant, from the link"),
+        ("id" = String, Path, description = "The link's id: 16 bytes, hex"),
+    ),
+    responses(
+        (status = 200, description = "The link's status", body = ShareStatusShown),
+        (status = 404, description = "No such share link", body = crate::openapi::Error),
+        (status = 429, description = "Over the link's or the tenant's rate", body = crate::openapi::Error),
+    ),
+    security(()),
+)]
 async fn status<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((tenant, id)): Path<(String, String)>,
@@ -279,6 +414,31 @@ async fn status<S: SyncStore, A: Authenticator, B: Bus>(
     })
 }
 
+/// Opens a share link: counts one open and returns the sealed body.
+///
+/// `POST /v1/shares/{tenant}/{id}/open`, with no body or `{"pin_check": "<hex32>"}` (as JSON under any content
+/// type): counts one open and returns the sealed body (`application/octet-stream`). It is a POST so link previews
+/// in chat apps don't spend an open. 401 when the link needs its PIN check and none came; 403 for a wrong one
+/// (counted: 5 and the link stops opening). anyone holding the link may call it, without an account. Answers are `Cache-Control: no-store` and allow any origin. It has its own rate limit (`[limits.share]`): per link, and per tenant for links that exist. A link that lapsed, ran out of opens, was revoked, is locked by wrong PINs, whose maker is no longer an admin, or that never existed is 404 alike.
+#[utoipa::path(
+    post,
+    path = "/v1/shares/{tenant}/{id}/open",
+    operation_id = "openShare",
+    tag = "shares",
+    params(
+        ("tenant" = String, Path, description = "The tenant, from the link"),
+        ("id" = String, Path, description = "The link's id: 16 bytes, hex"),
+    ),
+    request_body(content = Option<OpenIn>, description = "Optional: the PIN check, for a link that has a PIN"),
+    responses(
+        (status = 200, description = "The sealed body", body = SealedBody, content_type = "application/octet-stream"),
+        (status = 401, description = "The link needs its PIN check", body = crate::openapi::Error),
+        (status = 403, description = "A wrong PIN check", body = crate::openapi::Error),
+        (status = 404, description = "No such share link", body = crate::openapi::Error),
+        (status = 429, description = "Over the link's or the tenant's rate", body = crate::openapi::Error),
+    ),
+    security(()),
+)]
 async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((tenant, id)): Path<(String, String)>,
@@ -313,7 +473,28 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     })
 }
 
+/// A share link's status, as anyone holding it sees it.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `status` writes it with `json!`
+#[schema(as = ShareStatus)]
+struct ShareStatusShown {
+    /// Whether opening needs the PIN check.
+    pin: bool,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// Opens left; `null` for no cap.
+    opens_left: Option<u32>,
+    /// Whether it has a live part (not which channel: that is in the sealed body).
+    live: bool,
+}
+
+/// A share link's sealed body: bytes only its holders open.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `open` answers the bytes
+#[schema(value_type = String, format = Binary)]
+struct SealedBody(Vec<u8>);
+
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(create, list, revoke, status, open))]
 pub(crate) struct Doc;

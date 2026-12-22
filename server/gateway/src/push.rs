@@ -49,33 +49,46 @@ const MAX_TOPIC: usize = 256;
 /// The most bytes of a target id.
 const MAX_ID: usize = 64;
 
-#[derive(Deserialize)]
+/// A push target of a device.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = PushTargetSet)]
 struct TargetIn {
+    /// The device; only when the token isn't bound to one (it must then be an active device of the account).
     #[serde(default)]
     device: Option<String>,
+    /// `apns`, `apns_sandbox`, `fcm` or `webpush`.
     platform: String,
+    /// The APNs device token (hex), the FCM registration token, or the Web Push subscription as JSON
+    /// (`{"endpoint", "keys": {"p256dh", "auth"}}`); 1 to 4096 bytes. Never logged or returned.
     token: String,
+    /// The APNs topic (the app's bundle id), for APNs only.
     #[serde(default)]
     topic: Option<String>,
+    /// `device` (the default) or `live_activity` (APNs only).
     #[serde(default)]
     kind: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// The device a request is about, when the token isn't bound to one.
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 struct DeviceQuery {
+    /// The device; only when the token isn't bound to one (it must then be an active device of the account).
     #[serde(default)]
     device: Option<String>,
 }
 
 /// A notification request's body, as members and the admin API send it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = Notify)]
 pub struct NotifyIn {
     /// `"members"`, or a list of account ids.
     pub to: ToIn,
     /// How urgent.
+    #[schema(value_type = NotifyClassName)]
     pub class: NotifyClass,
     /// Replaces earlier notifications with the same key on the device.
     #[serde(default)]
@@ -85,12 +98,29 @@ pub struct NotifyIn {
     pub sealed: String,
     /// Plaintext fields the push shows as they are.
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     pub disclosed: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// How urgent a notification is (`teisync_server_core::NotifyClass`).
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: requests carry it as `NotifyClass`
+#[schema(as = NotifyClass, rename_all = "snake_case")]
+pub(crate) enum NotifyClassName {
+    /// Breaks through Focus and silent mode where the app is allowed to (SOS, crash alerts).
+    Critical,
+    /// Shown at once, through Focus where the user allows it (arrivals, chat mentions).
+    TimeSensitive,
+    /// An ordinary notification.
+    Normal,
+    /// A silent wake-up for the app to sync.
+    Background,
+}
+
 /// Who a notification goes to, as JSON.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(untagged)]
+#[schema(as = NotifyTo)]
 pub enum ToIn {
     /// `"members"`.
     Word(String),
@@ -227,6 +257,27 @@ async fn device_of<S: SyncStore>(store: &S, p: &Principal, named: Option<&str>) 
     }
 }
 
+/// Registers or replaces a push target of a device.
+///
+/// `PUT /v1/push/targets/{id}`: registers or replaces one target of a device (204): where notifications reach it
+/// (design §14.2 B6). `id` names the target on its device (1 to 64 letters, digits, `-`, `_`, `.`). A device holds
+/// at most 8 targets (409 past it). The device is the token's own when it is bound to one; otherwise the body names
+/// it. Removing the device or erasing the account removes its targets.
+#[utoipa::path(
+    put,
+    path = "/v1/push/targets/{id}",
+    operation_id = "putPushTarget",
+    tag = "push",
+    params(("id" = String, Path, description = "The target's name on its device: 1 to 64 letters, digits, `-`, `_`, `.`")),
+    request_body = TargetIn,
+    responses(
+        (status = 204, description = "Registered"),
+        (status = 403, description = "The token is for another device", body = crate::openapi::Error),
+        (status = 404, description = "The device isn't registered", body = crate::openapi::Error),
+        (status = 409, description = "The device has 8 push targets", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_target<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -261,6 +312,27 @@ async fn put_target<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Pushes a notification to members of a space.
+///
+/// `POST /v1/spaces/{space}/notify`: pushes a notification to members of the space (202 with its id and how many
+/// accounts it goes to); see `teisync_server_core::notify`. The caller must be an active member, and so must each
+/// recipient; `members` is every active member but the caller. Limited per account (`limits.notify`). 501 when the
+/// server sends no notifications.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/notify",
+    operation_id = "notifySpace",
+    tag = "push",
+    params(("space" = String, Path, description = "The space's id")),
+    request_body = NotifyIn,
+    responses(
+        (status = 202, description = "Queued", body = NotifyQueued),
+        (status = 403, description = "The caller or a recipient isn't an active member", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 501, description = "The server sends no notifications", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn notify<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -293,6 +365,33 @@ async fn notify<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// A notification queued.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `notify` (and the admin API's) writes it with `json!`
+pub(crate) struct NotifyQueued {
+    /// The notification's id.
+    id: String,
+    /// How many accounts it goes to.
+    recipients: u64,
+}
+
+/// Removes a push target.
+///
+/// `DELETE /v1/push/targets/{id}`: removes it (204, or 404 when it wasn't there). The device is the token's own
+/// when it is bound to one; otherwise the query names it.
+#[utoipa::path(
+    delete,
+    path = "/v1/push/targets/{id}",
+    operation_id = "deletePushTarget",
+    tag = "push",
+    params(("id" = String, Path, description = "The target's name on its device"), DeviceQuery),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "The token is for another device", body = crate::openapi::Error),
+        (status = 404, description = "No such push target, or the device isn't registered", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn delete_target<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -315,6 +414,23 @@ async fn delete_target<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Lists a device's push targets.
+///
+/// `GET /v1/push/targets`: the device's targets, without their tokens. The device is the token's own when it is
+/// bound to one; otherwise the query names it.
+#[utoipa::path(
+    get,
+    path = "/v1/push/targets",
+    operation_id = "listPushTargets",
+    tag = "push",
+    params(DeviceQuery),
+    responses(
+        (status = 200, description = "The device's targets", body = PushTargetList),
+        (status = 403, description = "The token is for another device", body = crate::openapi::Error),
+        (status = 404, description = "The device isn't registered", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Query(q): Query<DeviceQuery>,
@@ -345,9 +461,34 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// A device's push targets.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct PushTargetList {
+    /// Without their tokens.
+    targets: Vec<PushTargetShown>,
+}
+
+/// A push target, without its token.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = PushTarget)]
+struct PushTargetShown {
+    /// Its name on the device.
+    id: String,
+    /// `apns`, `apns_sandbox`, `fcm` or `webpush`.
+    platform: String,
+    /// The APNs topic, `null` for other platforms.
+    topic: Option<String>,
+    /// `device` or `live_activity`.
+    kind: String,
+    /// When it was last registered (Unix milliseconds).
+    updated_ms: i64,
+}
+
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(notify, list, put_target, delete_target))]
 pub(crate) struct Doc;
 
 #[cfg(test)]

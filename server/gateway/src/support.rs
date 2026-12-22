@@ -59,6 +59,23 @@ async fn person<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(p)
 }
 
+/// Lists the support requests for this account.
+///
+/// `GET /v1/support/requests`: this account's requests of support operators to act for it, newest first (at most
+/// 200). `status` is `pending`, `lapsed`, `active`, `ended`, `denied` or `revoked`; `used_ms` is when the access last
+/// signed in. Only the person's own sign-in may call it: not an API key, not support access, not a read-only
+/// credential.
+#[utoipa::path(
+    get,
+    path = "/v1/support/requests",
+    operation_id = "listSupportRequests",
+    tag = "support",
+    responses(
+        (status = 200, description = "The account's requests", body = SupportRequestList),
+        (status = 403, description = "Not the person's own sign-in", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -77,6 +94,69 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// An account's support requests.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct SupportRequestList {
+    /// Newest first.
+    requests: Vec<SupportRequestShown>,
+}
+
+/// A support request as the person and the app's backend see it (`support_shown`): never a secret or hash.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `support_shown` writes it with `json!`
+#[schema(as = SupportRequest)]
+struct SupportRequestShown {
+    /// Its id: 16 bytes, hex.
+    id: String,
+    /// The account it is for.
+    account: String,
+    /// The device the access acts as.
+    device: String,
+    /// Who asks (the operator's name, as the app's backend gave it).
+    operator: String,
+    /// Why, as the app's backend gave it.
+    reason: String,
+    /// Whether the access only reads.
+    read_only: bool,
+    /// `pending`, `lapsed`, `active`, `ended`, `denied` or `revoked`.
+    status: String,
+    /// When it was asked (Unix milliseconds).
+    created_ms: i64,
+    /// When a pending request lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// When it was decided (Unix milliseconds).
+    decided_ms: Option<i64>,
+    /// When an approved access ends (Unix milliseconds).
+    ends_ms: Option<i64>,
+    /// When the access last signed in (Unix milliseconds).
+    used_ms: Option<i64>,
+}
+
+/// Approves, denies or revokes a support request.
+///
+/// `POST /v1/support/requests/{id}/approve`, `…/deny`: decides a pending request (204; 404 when this account has no
+/// such request, 409 when it was decided already or lapsed). `POST /v1/support/requests/{id}/revoke`: ends a pending
+/// or active one: its access token is refused and its connections close. Only the person's own sign-in may decide:
+/// not an API key, not support access, not a read-only credential. Each decision goes to the audit log
+/// (`support.approve`, `support.deny`, `support.revoke`).
+#[utoipa::path(
+    post,
+    path = "/v1/support/requests/{id}/{decision}",
+    operation_id = "decideSupportRequest",
+    tag = "support",
+    params(
+        ("id" = String, Path, description = "The request's id: 16 bytes, hex"),
+        ("decision" = String, Path, description = "`approve`, `deny` or `revoke`"),
+    ),
+    responses(
+        (status = 204, description = "Decided"),
+        (status = 403, description = "Not the person's own sign-in", body = crate::openapi::Error),
+        (status = 404, description = "This account has no such request, or the decision isn't one of the three", body = crate::openapi::Error),
+        (status = 409, description = "It was decided already, lapsed or has ended", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn decide<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((id, decision)): Path<(String, String)>,
@@ -124,5 +204,5 @@ async fn decide<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(list, decide))]
 pub(crate) struct Doc;
