@@ -702,6 +702,23 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.value
     }
 
+    /// Attaches a file for the blob field `collection`.`field`, like `attach(space:_:mode:mediaType:name:)`: stored
+    /// the way the field's `upload` says, and refused at once (`.tooLarge`, or `.invalid` for another type) past
+    /// the field's `max_bytes` or `types`. The upload names the field, so the server applies the same policy.
+    public func attach(
+        space: Data, _ data: Data, collection: String, field: String, mediaType: String, name: String? = nil
+    ) async throws -> Value {
+        var req = Teisync_Client_V1_AttachRequest()
+        req.space = space
+        req.data = data
+        req.collection = collection
+        req.field = field
+        req.mediaType = mediaType
+        if let name { req.name = name }
+        let reply: Teisync_Client_V1_AttachReply = try await call(.attach, req)
+        return reply.value
+    }
+
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
     public func fetch(_ value: Value) async throws -> Data {
         var req = Teisync_Client_V1_FetchRequest()
@@ -826,6 +843,23 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         req.path = path
         req.mode = mode
+        req.mediaType = mediaType
+        if let name { req.name = name }
+        let reply: Teisync_Client_V1_AttachReply = try await call(.attachPath, req)
+        return reply.value
+    }
+
+    /// Attaches the file at `path` for the blob field `collection`.`field`, like
+    /// `attach(space:_:collection:field:mediaType:name:)`, without reading it into memory; its size is checked
+    /// before anything is staged.
+    public func attach(
+        space: Data, path: String, collection: String, field: String, mediaType: String, name: String? = nil
+    ) async throws -> Value {
+        var req = Teisync_Client_V1_AttachPathRequest()
+        req.space = space
+        req.path = path
+        req.collection = collection
+        req.field = field
         req.mediaType = mediaType
         if let name { req.name = name }
         let reply: Teisync_Client_V1_AttachReply = try await call(.attachPath, req)

@@ -244,6 +244,10 @@ pub enum Error {
     /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
     #[error("{0}")]
     NotConfigured(&'static str),
+    /// A file a blob field's upload policy refuses: larger than its `max_bytes`, or of a type its `types` don't
+    /// name.
+    #[error(transparent)]
+    File(#[from] teisync_schema::FileRefusal),
 }
 
 impl Error {
@@ -255,7 +259,8 @@ impl Error {
             Self::Keys(KeysError::Crypto(e)) => e.kind(),
             Self::Keys(KeysError::OtherAccount | KeysError::NotMember) => ErrorKind::Forbidden,
             Self::Keys(KeysError::NoKey) => ErrorKind::NotFound,
-            Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
+            Self::File(teisync_schema::FileRefusal::TooLarge { .. }) => ErrorKind::TooLarge,
+            Self::Keys(_) | Self::NotConfigured(_) | Self::File(_) => ErrorKind::Invalid,
             Self::Network(_) => ErrorKind::Retry,
             Self::Server { kind: Some(kind), .. } => *kind,
             Self::Server { status, .. } => match status {
@@ -1779,7 +1784,38 @@ impl Client {
         media_type: &str,
         name: Option<String>,
     ) -> Result<Value, Error> {
-        self.files()?.attach(space, bytes, mode, media_type, name)
+        self.files()?.attach(space, bytes, mode, media_type, name, None)
+    }
+
+    /// Attaches a file for the blob field `collection`.`field`, like [`Client::attach`]: stored the way the field's
+    /// `upload` says, and refused at once ([`Error::File`]) when it is larger than the field's `max_bytes` or of a
+    /// media type its `types` don't name. The upload names the field, so the server applies the same policy.
+    #[cfg(feature = "files")]
+    pub fn attach_field(
+        &self,
+        space: SpaceId,
+        collection: &str,
+        field: &str,
+        bytes: &[u8],
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach(space, bytes, FileMode::Sealed, media_type, name, Some((collection, field)))
+    }
+
+    /// Attaches the file at `path` for a blob field, like [`Client::attach_field`], without reading it into memory
+    /// (as [`Client::attach_path`]); its size is checked before anything is staged.
+    #[cfg(feature = "files")]
+    pub fn attach_field_path(
+        &self,
+        space: SpaceId,
+        collection: &str,
+        field: &str,
+        path: &std::path::Path,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach_path(space, path, FileMode::Sealed, media_type, name, Some((collection, field)))
     }
 
     /// Attaches the file at `path` like [`Client::attach`], without reading it into memory: it is sealed and
@@ -1794,7 +1830,7 @@ impl Client {
         media_type: &str,
         name: Option<String>,
     ) -> Result<Value, Error> {
-        self.files()?.attach_path(space, path, mode, media_type, name)
+        self.files()?.attach_path(space, path, mode, media_type, name, None)
     }
 
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.

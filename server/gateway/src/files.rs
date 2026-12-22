@@ -14,6 +14,17 @@
 //!
 //! Quotas (`[limits]`): bytes per tenant (each file once), per space, and per account (the account that committed
 //! the file pays; the app's backend may set an account its own quota). Released files don't count.
+//!
+//! **Upload policies.** A request may name the blob field the file is for (`field`, `collection.field`) and its
+//! media type (`media_type`). The field's `max_bytes` and `types` (design §9) then bound it: an upload request
+//! past them is refused before any URL is made, the URLs carry the size and `Content-Type` for the store to
+//! enforce (an S3 POST policy for devices that send forms, `forms`; the `fs` store's signed PUT), and the commit
+//! checks the declared size and type and the bytes actually stored. A request that names no field, or one this
+//! schema has no live blob field for (retired, or from an older app), gets the loosest policy among the schema's
+//! blob fields, so leaving it out gets past no field's limits. `types` bind the type a device declares; a direct
+//! file declared with none is stored as `application/octet-stream` under a typed policy. Objects that no field
+//! could take are deleted at the refused commit; others stay for their own commit (another device's upload of the
+//! same file) or the upload expiry.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +37,9 @@ use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use teisync_auth::{Authenticator, Principal};
 use teisync_blobs::{Addr, BlobId, ObjectKind, blob_prefix, object_key};
-use teisync_blobstore::{BlobStore, Presigned};
+use teisync_blobstore::{BlobStore, Presigned, PutLimits};
 use teisync_foundation::{Clock, ErrorKind, SpaceId};
+use teisync_schema::{FilePolicy as FieldPolicy, FileRefusal};
 use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WRITER, SpaceRef};
 use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, SpaceStatus, StoreError, SyncStore};
 use teisync_telemetry::metrics;
@@ -139,6 +151,15 @@ struct BatchIn {
     blob: String,
     /// 1 to 1000 objects.
     objects: Vec<ObjectIn>,
+    /// The blob field the file is for (`collection.field`, uploads): its upload policy applies.
+    #[serde(default)]
+    field: Option<String>,
+    /// The file's media type (uploads): checked against the field's `types`, and a direct object's `Content-Type`.
+    #[serde(default)]
+    media_type: Option<String>,
+    /// The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs.
+    #[serde(default)]
+    forms: bool,
 }
 
 /// A commit of an uploaded file to a space.
@@ -154,6 +175,12 @@ struct CommitIn {
     size: u64,
     /// Every object of the file (1 to 1000); each must be stored.
     objects: Vec<ObjectIn>,
+    /// As in the upload request.
+    #[serde(default)]
+    field: Option<String>,
+    /// As in the upload request.
+    #[serde(default)]
+    media_type: Option<String>,
 }
 
 /// A space letting go of a file.
@@ -191,12 +218,15 @@ struct ObjectOut {
 #[derive(Debug, utoipa::ToSchema)]
 #[allow(dead_code)] // a description: `Presigned` is what is serialised
 struct PresignedRequest {
-    /// `PUT` or `GET`.
+    /// `PUT`, `POST` or `GET`.
     method: String,
     /// Where.
     url: String,
     /// Headers to send with it, as `[name, value]` pairs.
     headers: Vec<Vec<String>>,
+    /// `POST` only (`forms`): the form fields to send, in this order, as `[name, value]` pairs of a
+    /// `multipart/form-data` body whose last part is the object's bytes, named `file` (an S3 POST policy upload).
+    fields: Option<Vec<Vec<String>>>,
     /// When the URL stops working (Unix milliseconds).
     expires_at_ms: u64,
 }
@@ -224,8 +254,8 @@ fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// The object's key, and whether its size is allowed.
-fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, bool), Response> {
+/// The object's key, and the most bytes an object of its kind may hold.
+fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, u64), Response> {
     let bad = || fail(StatusCode::BAD_REQUEST, "bad object");
     let (kind, max) = match o.kind.as_str() {
         "c" => (ObjectKind::Chunk(Addr(unhex(&o.name).ok_or_else(bad)?)), MAX_CHUNK_BYTES),
@@ -235,10 +265,58 @@ fn key_of(p: &Principal, blob: BlobId, o: &ObjectIn) -> Result<(String, bool), R
         _ => return Err(bad()),
     };
     let key = object_key(p.tenant, blob, kind).map_err(|_| bad())?;
-    Ok((key, o.size <= max))
+    Ok((key, max))
+}
+
+/// The most bytes a sealed file of `max` plaintext bytes stores in its chunks and manifest: sealing adds a header
+/// per chunk, a tag per 64 KiB segment and the manifest, far within this slack. (A direct file stores its size.)
+const fn stored_bound(max: u64) -> u64 {
+    max.saturating_add(max / 256).saturating_add(64 << 10)
+}
+
+/// The `Content-Type` an object's upload must carry: a direct file's media type, when the device names it (else
+/// `application/octet-stream` under a policy with types, none otherwise), and `application/octet-stream` for
+/// sealed objects.
+fn object_type<'a>(o: &ObjectIn, media_type: Option<&'a str>, typed: bool) -> Option<&'a str> {
+    const BYTES: &str = "application/octet-stream";
+    match o.kind.as_str() {
+        "d" => media_type.or(typed.then_some(BYTES)),
+        "c" | "m" => Some(BYTES),
+        _ => None,
+    }
+}
+
+fn too_large(msg: &str) -> Response {
+    metrics().error(ErrorKind::TooLarge);
+    fail_kind(StatusCode::PAYLOAD_TOO_LARGE, ErrorKind::TooLarge, msg)
+}
+
+fn refused(r: &FileRefusal) -> Response {
+    match r {
+        FileRefusal::TooLarge { .. } => too_large(&r.to_string()),
+        _ => fail_kind(StatusCode::UNSUPPORTED_MEDIA_TYPE, ErrorKind::Invalid, &r.to_string()),
+    }
 }
 
 impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
+    /// The upload policy of `field` (`collection.field`, by name or alias), or the loosest one when the request
+    /// names none or a field this schema has no live blob field for (an upload queued before a field was retired
+    /// must not fail for good); open without a schema. `400` for a media type that isn't one.
+    fn upload_policy(&self, field: Option<&str>, media_type: Option<&str>) -> Result<FieldPolicy, Response> {
+        if media_type.is_some_and(|t| !teisync_schema::files::valid_media_type(t)) {
+            return Err(fail(StatusCode::BAD_REQUEST, "bad media type"));
+        }
+        let Some(schema) = &self.schema else { return Ok(FieldPolicy::default()) };
+        let found = field.and_then(|f| f.split_once('.')).and_then(|(c, f)| schema.blob_field(c, f));
+        Ok(found.map_or_else(|| schema.loosest_file_policy(), teisync_schema::Field::file_policy))
+    }
+
+    /// Whether objects of these sizes fit no field of the schema: they can never be committed.
+    fn fits_no_field(&self, direct: u64, sealed: u64) -> bool {
+        let loosest = self.schema.as_ref().map(|s| s.loosest_file_policy()).unwrap_or_default();
+        loosest.max_bytes.is_some_and(|max| direct > max || sealed > stored_bound(max))
+    }
+
     /// The space `p` adds files to. One that takes no writes now answers 503: its status can change back, so the
     /// device keeps the file and tries again.
     async fn can_add(&self, p: &Principal, space: &str) -> Result<SpaceId, Response> {
@@ -331,6 +409,19 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             .map_err(|e| fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), &e.to_string()))
     }
 
+    /// Deletes the objects of a file no field could take, unless a space holds it (it came in under its own
+    /// policy). Only stored bytes decide, never what a request declares, so no writer can delete another device's
+    /// upload by committing it under a stricter field.
+    async fn drop_unfit(&self, p: &Principal, blob: BlobId) {
+        if let Ok(h) = self.store.blob_holders(p.tenant, *blob.as_bytes()).await
+            && h.is_empty()
+            && let Err(e) = self.blobs.delete_prefix(&blob_prefix(p.tenant, blob)).await
+        {
+            // The upload expiry collects them later.
+            tracing::warn!(error = %e, "an oversized file's objects weren't deleted");
+        }
+    }
+
     async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
         let busy = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
         let holders = self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
@@ -367,7 +458,11 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         (status = 403, description = "No write access to the space, or a read-only credential uploading", body = crate::openapi::Error),
         (status = 404, description = "No such file (download)", body = crate::openapi::Error),
         (
-            status = 413, description = "An object is too large (JSON), or the body is over the server's limit (text)",
+            status = 413, description = "An object, or the file, is larger than the field allows (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (
+            status = 415, description = "The file's media type isn't one the field takes (JSON), or the body isn't `application/json` (text)",
             content((crate::openapi::Error = "application/json"), (String = "text/plain")),
         ),
         (status = 507, description = "A files quota (`kind: quota`) is used up", body = crate::openapi::Error),
@@ -414,13 +509,28 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     if upload && p.read_only {
         return fail(StatusCode::FORBIDDEN, "this credential is read-only");
     }
+    let mut policy = FieldPolicy::default();
     if upload {
         let space = match f.can_add(&p, &body.space).await {
             Ok(s) => s,
             Err(r) => return r,
         };
+        policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+        if let Some(t) = body.media_type.as_deref()
+            && !policy.takes_type(t)
+        {
+            return refused(&FileRefusal::Type { media_type: t.to_owned(), allowed: policy.types.join(", ") });
+        }
         // Refused before any bytes move; the commit checks again.
         let bytes = body.objects.iter().fold(0u64, |n, o| n.saturating_add(o.size));
+        let sealed = body.objects.iter().filter(|o| matches!(o.kind.as_str(), "c" | "m"));
+        let sealed = sealed.fold(0u64, |n, o| n.saturating_add(o.size));
+        if policy.max_bytes.is_some_and(|max| sealed > stored_bound(max)) {
+            return too_large("the file is larger than the field allows");
+        }
         if let Err(r) = f.within_quota(&p, space, blob, bytes).await {
             return r;
         }
@@ -435,17 +545,22 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     let ttl = f.policy.url_ttl;
     let mut out = Vec::with_capacity(body.objects.len());
     for o in &body.objects {
-        let (key, size_ok) = match key_of(&p, blob, o) {
+        let (key, mut max) = match key_of(&p, blob, o) {
             Ok(k) => k,
             Err(r) => return r,
         };
         let action = if upload {
-            if !size_ok {
-                return fail(StatusCode::PAYLOAD_TOO_LARGE, "object too large");
+            if o.kind == "d" {
+                max = max.min(policy.max_bytes.unwrap_or(u64::MAX));
             }
+            if o.size > max {
+                return too_large("object too large");
+            }
+            let content_type = object_type(o, body.media_type.as_deref(), !policy.types.is_empty());
+            let limits = PutLimits { max_bytes: o.size, content_type, form: body.forms };
             match f.blobs.head(&key).await {
                 Ok(Some(_)) => None,
-                Ok(None) => f.blobs.presign_put(&key, o.size, ttl).await.ok(),
+                Ok(None) => f.blobs.presign_put(&key, limits, ttl).await.ok(),
                 Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
             }
         } else {
@@ -486,6 +601,14 @@ const fn actor(p: &Principal) -> Actor {
         (status = 204, description = "Committed"),
         (status = 403, description = "No write access to the space", body = crate::openapi::Error),
         (status = 409, description = "An object isn't uploaded yet", body = crate::openapi::Error),
+        (
+            status = 413, description = "The file is larger than the field allows (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (
+            status = 415, description = "The file's media type isn't one the field takes (JSON), or the body isn't `application/json` (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
         (status = 507, description = "A files quota (`kind: quota`) is used up", body = crate::openapi::Error),
     ),
     security(("device" = [])),
@@ -525,19 +648,42 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
         return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
     }
+    let policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    // A declared type must be one the field takes; none declared stores a direct file as bytes (`object_type`).
+    let undeclared = FieldPolicy { types: Vec::new(), ..policy.clone() };
+    let check = match body.media_type.as_deref() {
+        Some(t) => policy.check(body.size, t),
+        None => undeclared.check(body.size, ""),
+    };
+    if let Err(r) = check {
+        return refused(&r);
+    }
     if let Err(r) = f.within_quota(&p, space, blob, body.size).await {
         return r;
     }
+    let (mut direct, mut sealed) = (0u64, 0u64);
     for o in &body.objects {
         let key = match key_of(&p, blob, o) {
             Ok((k, _)) => k,
             Err(r) => return r,
         };
         match f.blobs.head(&key).await {
+            Ok(Some(n)) if o.kind == "d" => direct = direct.saturating_add(n),
+            Ok(Some(n)) if o.kind != "v" => sealed = sealed.saturating_add(n),
             Ok(Some(_)) => {}
             Ok(None) => return fail(StatusCode::CONFLICT, "an object isn't uploaded yet"),
             Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
         }
+    }
+    // What the store holds, whatever the device declared: the limit for stores that can't hold an upload to it.
+    if policy.max_bytes.is_some_and(|max| direct > max || sealed > stored_bound(max)) {
+        if f.fits_no_field(direct, sealed) {
+            f.drop_unfit(&p, blob).await;
+        }
+        return too_large("the stored file is larger than the field allows");
     }
     let id = *blob.as_bytes();
     let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {

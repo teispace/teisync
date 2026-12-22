@@ -6,7 +6,7 @@ use std::sync::Arc;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use sha2::{Digest, Sha256};
 use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, account_id};
-use teisync_blobstore::{FsBlobStore, fs_routes};
+use teisync_blobstore::{BlobStore, FsBlobStore, fs_routes};
 use teisync_foundation::{Clock, SpaceId, SystemClock, TenantId};
 use teisync_gateway::{FilePolicy, Files, files_router};
 use teisync_server_core::{Events, Limiter, Limits, ROLE_ADMIN, ROLE_READER};
@@ -29,17 +29,32 @@ fn token_for(sub: &str, secs: u64) -> String {
 }
 
 async fn http(addr: &str, method: &str, url: &str, auth: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
+    // Sealed objects upload as `application/octet-stream`, as their URLs say.
+    let ty = if method == "PUT" { "application/octet-stream" } else { "application/json" };
+    http_typed(addr, method, url, auth, ty, body).await
+}
+
+async fn http_typed(addr: &str, method: &str, url: &str, auth: Option<&str>, ty: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let path = url.split_once(addr).map_or(url, |(_, p)| p);
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let auth = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    // A server that refuses early (413) answers and closes without reading the body: keep whatever was read.
+    let _ = s.write_all(body).await;
     let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
+    let mut buf = [0u8; 8192];
+    loop {
+        match s.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if !out.is_empty() && e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
     let status = std::str::from_utf8(&out[9..12]).unwrap().parse().unwrap();
     let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     (status, out[at..].to_vec())
@@ -328,6 +343,157 @@ async fn release_quota_usage_and_garbage_collection() {
     assert_eq!(kinds, ["file.added", "file.added", "file.released", "file.added", "file.released", "file.removed"]);
     let first: serde_json::Value = serde_json::from_slice(&evs[0].payload).unwrap();
     assert_eq!((first["blob"].as_str(), first["size"].as_u64()), (Some(hex(&[1; 16]).as_str()), Some(30)));
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // one story, told in order
+async fn upload_policies_bound_size_and_type() {
+    let dir = std::env::temp_dir().join(format!("teisync-files-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = SqliteStore::open(dir.join("db")).await.unwrap();
+    store.migrate().await.unwrap();
+    let store = Arc::new(store);
+    let tenant = TenantId::new_random();
+    let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
+    let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
+    let space = SpaceId::new_v7(1);
+    let members =
+        vec![Member { account: account_id(tenant, ISS, "writer"), role: ROLE_ADMIN, state: MemberState::Active }];
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "t".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members,
+    };
+    store.create_space(tenant, ns).await.unwrap();
+    let schema = teisync_schema::Schema::from_toml(
+        r#"
+version = 1
+[collections.post]
+id = 1
+[collections.post.fields]
+photo = { tag = 1, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] }
+doc = { tag = 2, type = "blob", max_bytes = 100 }
+"#,
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let blobs = Arc::new(FsBlobStore::new(dir.join("objects"), format!("http://{addr}"), [9; 32]));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let files = Arc::new(Files {
+        store,
+        auth: Arc::new(auth),
+        blobs: blobs.clone(),
+        clock: clock.clone(),
+        limiter: Arc::new(Limiter::new(Limits::default(), clock)),
+        events: Arc::new(Events::default()),
+        policy: FilePolicy::default(),
+        schema: Some(Arc::new(schema)),
+    });
+    let app = files_router(files).merge(fs_routes(blobs.clone()));
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    let (batch, commit) = (format!("http://{addr}/v1/files/batch"), format!("http://{addr}/v1/files/commit"));
+    let w = token("writer");
+    // An upload request for one direct object of `size` bytes, with optional `field` and `media_type`.
+    let up = |blob: u8, size: u64, extra: &str| {
+        format!(
+            r#"{{"operation":"upload","space":"{space}","blob":"{}","objects":[{{"kind":"d","size":{size}}}]{extra}}}"#,
+            hex(&[blob; 16])
+        )
+    };
+    let done = |blob: u8, size: u64, extra: &str| {
+        format!(
+            r#"{{"space":"{space}","blob":"{}","size":{size},"objects":[{{"kind":"d"}}]{extra}}}"#,
+            hex(&[blob; 16])
+        )
+    };
+    let photo = r#","field":"post.photo","media_type":"image/png""#;
+    let kind = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).unwrap()["kind"].clone();
+
+    // Refused before any URL: too large, another type, a bad media type.
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(1, 11, photo).as_bytes()).await;
+    assert_eq!((st, kind(&body)), (413, "too_large".into()));
+    let text = r#","field":"post.photo","media_type":"text/plain""#;
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(1, 5, text).as_bytes()).await.0, 415);
+    let bad = r#","field":"post.photo","media_type":"image/png\r\nx: y""#;
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(1, 5, bad).as_bytes()).await.0, 400);
+    // A field this schema doesn't have (retired, or an app's typo) gets the loosest policy, never a refusal for good.
+    let nope = r#","field":"post.nope","media_type":"image/png""#;
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(9, 100, nope).as_bytes()).await.0, 200);
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(9, 101, nope).as_bytes()).await.0, 413);
+    // No declared type (a device's upload queued before it named types): stored as bytes, never as another type.
+    let untyped = r#","field":"post.photo""#;
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(8, 5, untyped).as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["objects"][0]["action"]["headers"], serde_json::json!([["content-type", "application/octet-stream"]]));
+
+    // Within the policy: the URL holds the size and the type, and the store enforces both.
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(1, 5, photo).as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let action = &v["objects"][0]["action"];
+    assert_eq!(action["method"], "PUT");
+    assert_eq!(action["headers"], serde_json::json!([["content-type", "image/png"]]));
+    let put = action["url"].as_str().unwrap().to_owned();
+    assert_eq!(http_typed(&addr, "PUT", &put, None, "text/html", b"<b>!</b>").await.0, 415);
+    assert_eq!(http_typed(&addr, "PUT", &put, None, "image/png", b"png!!!").await.0, 413);
+    assert_eq!(http_typed(&addr, "PUT", &put, None, "image/png", b"png!!").await.0, 200);
+    // A commit that declares more than the field takes, or another type, is refused too; the bytes stay for the
+    // device's own commit (a request's word never deletes them).
+    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 11, photo).as_bytes()).await.0, 413);
+    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 5, text).as_bytes()).await.0, 415);
+    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 5, photo).as_bytes()).await.0, 204);
+
+    // Naming no field gets the loosest policy (`doc`: 100 bytes, any type), never more.
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(2, 101, "").as_bytes()).await.0, 413);
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(2, 50, "").as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let put = v["objects"][0]["action"]["url"].as_str().unwrap().to_owned();
+    assert_eq!(http(&addr, "PUT", &put, None, &[7; 50]).await.0, 200);
+    // A commit for the photo field finds 50 stored bytes, whatever it declares: refused. Another field takes 50
+    // bytes, so they stay (another writer can't delete a device's upload by naming a stricter field).
+    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(2, 5, photo).as_bytes()).await.0, 413);
+    let key = format!("{}/b/{}/d", hex(tenant.as_bytes()), hex(&[2; 16]));
+    assert_eq!(blobs.head(&key).await.unwrap(), Some(50));
+    // Bytes no field could take (a store that doesn't bind sizes, such as presigned PUTs on R2) go at once.
+    let key = format!("{}/b/{}/d", hex(tenant.as_bytes()), hex(&[4; 16]));
+    let path = dir.join("objects").join(&key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, [0u8; 101]).unwrap();
+    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(4, 5, "").as_bytes()).await.0, 413);
+    assert_eq!(blobs.head(&key).await.unwrap(), None);
+
+    // A device that sends forms gets the same limits; the fs store has no forms and answers a signed PUT.
+    let forms = r#","field":"post.photo","media_type":"image/png","forms":true"#;
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(5, 5, forms).as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["objects"][0]["action"]["method"], "PUT");
+
+    // Sealed objects: the chunks and manifest of a file over the field's limit are refused up front.
+    let sealed = format!(
+        r#"{{"operation":"upload","space":"{space}","blob":"{}","field":"post.doc","objects":[{{"kind":"c","name":"{}","size":70000}}, {{"kind":"m","name":"{}","size":100}}]}}"#,
+        hex(&[3; 16]),
+        hex(&[1; 32]),
+        hex(&[2; 32])
+    );
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), sealed.as_bytes()).await.0, 413);
+    let sealed = sealed.replace("70000", "200");
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), sealed.as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["objects"][0]["action"]["headers"], serde_json::json!([["content-type", "application/octet-stream"]]));
 
     task.abort();
     let _ = std::fs::remove_dir_all(dir);

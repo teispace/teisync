@@ -216,6 +216,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         mode: pb::FileMode::Sealed.into(),
         media_type: "image/jpeg".into(),
         name: Some("photo.jpg".into()),
+        ..Default::default()
     };
     let value = alice.ok::<pb::AttachReply>(Method::Attach, &attach).value.unwrap();
     let create = pb::write_op::Op::Create(pb::write_op::Create {

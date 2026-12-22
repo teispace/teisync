@@ -2869,6 +2869,14 @@ public nonisolated struct Teisync_Client_V1_AttachRequest: Sendable {
   /// Clears the value of `name`. Subsequent reads from it will return its default value.
   public mutating func clearName() {self._name = nil}
 
+  /// With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+  /// not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+  /// upload names the field, so the server applies the same policy. Empty for none.
+  public var collection: String = String()
+
+  /// The field's name in `collection`.
+  public var field: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -5679,6 +5687,14 @@ public nonisolated struct Teisync_Client_V1_AttachPathRequest: Sendable {
   public var hasName: Bool {self._name != nil}
   /// Clears the value of `name`. Subsequent reads from it will return its default value.
   public mutating func clearName() {self._name = nil}
+
+  /// With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+  /// not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+  /// upload names the field, so the server applies the same policy. Empty for none.
+  public var collection: String = String()
+
+  /// The field's name in `collection`.
+  public var field: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -9628,7 +9644,7 @@ nonisolated extension Teisync_Client_V1_Window: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Teisync_Client_V1_AttachRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AttachRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}data\0\u{1}mode\0\u{3}media_type\0\u{1}name\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}data\0\u{1}mode\0\u{3}media_type\0\u{1}name\0\u{1}collection\0\u{1}field\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9641,6 +9657,8 @@ nonisolated extension Teisync_Client_V1_AttachRequest: SwiftProtobuf.Message, Sw
       case 3: try { try decoder.decodeSingularEnumField(value: &self.mode) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.mediaType) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self._name) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.collection) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.field) }()
       default: break
       }
     }
@@ -9666,6 +9684,12 @@ nonisolated extension Teisync_Client_V1_AttachRequest: SwiftProtobuf.Message, Sw
     try { if let v = self._name {
       try visitor.visitSingularStringField(value: v, fieldNumber: 5)
     } }()
+    if !self.collection.isEmpty {
+      try visitor.visitSingularStringField(value: self.collection, fieldNumber: 6)
+    }
+    if !self.field.isEmpty {
+      try visitor.visitSingularStringField(value: self.field, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9675,6 +9699,8 @@ nonisolated extension Teisync_Client_V1_AttachRequest: SwiftProtobuf.Message, Sw
     if lhs.mode != rhs.mode {return false}
     if lhs.mediaType != rhs.mediaType {return false}
     if lhs._name != rhs._name {return false}
+    if lhs.collection != rhs.collection {return false}
+    if lhs.field != rhs.field {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -14880,7 +14906,7 @@ nonisolated extension Teisync_Client_V1_PendingReply: SwiftProtobuf.Message, Swi
 
 nonisolated extension Teisync_Client_V1_AttachPathRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AttachPathRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}path\0\u{1}mode\0\u{3}media_type\0\u{1}name\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}path\0\u{1}mode\0\u{3}media_type\0\u{1}name\0\u{1}collection\0\u{1}field\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14893,6 +14919,8 @@ nonisolated extension Teisync_Client_V1_AttachPathRequest: SwiftProtobuf.Message
       case 3: try { try decoder.decodeSingularEnumField(value: &self.mode) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.mediaType) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self._name) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.collection) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.field) }()
       default: break
       }
     }
@@ -14918,6 +14946,12 @@ nonisolated extension Teisync_Client_V1_AttachPathRequest: SwiftProtobuf.Message
     try { if let v = self._name {
       try visitor.visitSingularStringField(value: v, fieldNumber: 5)
     } }()
+    if !self.collection.isEmpty {
+      try visitor.visitSingularStringField(value: self.collection, fieldNumber: 6)
+    }
+    if !self.field.isEmpty {
+      try visitor.visitSingularStringField(value: self.field, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -14927,6 +14961,8 @@ nonisolated extension Teisync_Client_V1_AttachPathRequest: SwiftProtobuf.Message
     if lhs.mode != rhs.mode {return false}
     if lhs.mediaType != rhs.mediaType {return false}
     if lhs._name != rhs._name {return false}
+    if lhs.collection != rhs.collection {return false}
+    if lhs.field != rhs.field {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
