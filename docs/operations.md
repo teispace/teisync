@@ -192,8 +192,8 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `TEISYNC_FRANKING_SECRET` | `[franking]` secret when neither `secret` nor `secret_env` is given | Secret; 32 to 256 bytes |
 | `TEISYNC_OPENBAO_TOKEN` | The OpenBao token (`[field_keys] store = "openbao"`), instead of `token_file` | Secret. teisync doesn't renew it: use a periodic token, or an agent writing `token_file` |
 | `TEISYNC_FIELD_MASTER_KEY` | `[field_keys] master_key` (`store = "local"`) | Secret; 32 bytes as base64. Keep a copy apart from the server: without it nothing encrypted can be read |
-| Any name a `secret_env` gives | `[[events.feeds]] secret_env` and `old_secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET`, `TEISYNC_WEBHOOK_OLD_SECRET` (during a rotation) and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
-| Any name a `key_env` or `credentials_env` gives | `[notify.apns] key_env` (the `.p8` provider key, PEM), `[notify.fcm] credentials_env` (the service account's JSON key), `[notify.webpush] key_env` (the VAPID key, P-256 PEM) | Secrets. The examples use `TEISYNC_APNS_KEY`, `TEISYNC_FCM_CREDENTIALS` and `TEISYNC_VAPID_KEY`; give the `_file` form or the `_env` one, not both; a name that is unset stops the start. Changing the VAPID key ends every Web Push subscription made with the old one |
+| Any name a `secret_env` gives | `[[events.feeds]] secret_env` and `old_secret_env`, `[notify.relay] secret_env` (and a tenant's own, `[notify.tenant.relay] secret_env`), `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET`, `TEISYNC_WEBHOOK_OLD_SECRET` (during a rotation) and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
+| Any name a `key_env` or `credentials_env` gives | `[notify.apns] key_env` (the `.p8` provider key, PEM), `[notify.fcm] credentials_env` (the service account's JSON key), `[notify.webpush] key_env` (the VAPID key, P-256 PEM), and the same keys of a tenant's own senders (`[notify.tenant.apns]`, `[notify.tenant.fcm]`, `[notify.tenant.webpush]`) | Secrets. The examples use `TEISYNC_APNS_KEY`, `TEISYNC_FCM_CREDENTIALS` and `TEISYNC_VAPID_KEY` (a tenant's: `TEISYNC_APNS_KEY_APP2`, and so on); give the `_file` form or the `_env` one, not both; a name that is unset stops the start. Changing the VAPID key ends every Web Push subscription made with the old one |
 | `TEISYNC_ALLOW_DEV_SECRETS` | `1` allows a tenant's `hs256_dev_secret` | Development and CI only; never in production |
 | `RUST_LOG` | `[log] level` | A `tracing` filter (`info`, `info,teisync_gateway=debug`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `[otel] endpoint` | Only with `[otel]` set, in a server built with `--features otel` |
@@ -215,6 +215,15 @@ name instead, so keep the proxy's or the server's egress rules in place. A subsc
 there is dropped, as is one the push service answers 403 (made with another VAPID key), 404 or 410.
 `[notify.webpush] allow_private_endpoints = true` lifts the check for tests and closed networks. At start the server
 logs the VAPID public key browsers subscribe with.
+
+A server that hosts several apps (tenants) may give each its own push credentials: a `[[notify.tenant]]` entry per
+tenant (a `[[tenants]]` id, listed once) with its own `apns`, `fcm`, `webpush` or `relay` tables, shaped like the
+server's, and optionally its own APNs `placeholder`. For each platform a tenant's pushes go to its own sender when it
+has one and to the server's otherwise; what no sender takes goes to the tenant's relay, else the server's. A tenant
+with no entry uses the server's throughout; when the server gives no sender of its own, every tenant needs an entry
+with one. Every key is checked at start, and a bad one stops it as the server's would; a tenant's own VAPID public key
+is logged with its tenant id. The polling, timeout and retry settings stay server-wide, and the push metrics name the
+kind of sender, never the tenant.
 
 ## Several nodes
 
