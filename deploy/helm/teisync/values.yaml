@@ -73,6 +73,10 @@ shutdown:
   drainSeconds: 25
   graceSeconds: 5
 
+# The container's lifecycle hooks. None is needed for a clean drain (shutdown.delaySeconds does a preStop sleep's
+# work); a preStop `sleep` action (Kubernetes 1.30+) here adds its seconds before SIGTERM: add them to graceSeconds.
+lifecycle: {}
+
 # /var/lib/teisync, writable by the server (the root filesystem is read-only): [files] dir with store = "fs", a
 # SQLite file, a local [field_keys] directory. An emptyDir unless enabled; a claim with ReadWriteOnce allows one
 # replica (and the rollout then stops the old pod before starting the new one).
