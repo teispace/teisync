@@ -15,6 +15,12 @@ cargo-fuzz targets (libFuzzer, nightly). They live outside the workspace, so `ca
 | `key_payload` | key events and account cards members post |
 | `recovery` | recovery envelopes, passkey wraps, invite claims, notice headers, and typed recovery and invite codes |
 | `series` | packed series points (ride tracks); what reads packs back the same |
+| `cel` | rule expressions (CEL) and their bytecode: compiled or loaded, run within budget; bytes load back the same |
+| `member_log` | a space's membership log fed signed entries of any action by any of eight accounts, some tampered with |
+| `sealed_change` | sealed changes from a peer or with a bit flipped are refused; seal-then-open of any body, padded |
+| `share_link` | share link bodies and live copies: only the real one opens, only where it was sealed; any payload round-trips |
+| `identity` | identity links, chains and changes, reset notices, contact sets and answers, device certificates, ML-KEM keys |
+| `client_request` | C ABI requests (`teisync.client.v1`) and the conversions the engine makes of their values and points |
 
 ```sh
 cargo install cargo-fuzz
