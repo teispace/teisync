@@ -12,7 +12,9 @@ metadata:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
-  restartPolicy: Never
+  # Asked again while it fails (a Service just made may not route yet), for up to two minutes.
+  restartPolicy: OnFailure
+  activeDeadlineSeconds: 120
   automountServiceAccountToken: false
   securityContext:
     {{- toYaml .Values.podSecurityContext | nindent 4 }}
