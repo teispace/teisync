@@ -16,7 +16,8 @@ prost = { version = "0.14.6", default-features = false, features = ["std", "deri
 serde_json = "1.0.154"
 teisync-blobs = { path = "../crates/blobs" }
 teisync-client = { path = "../crates/client" }
-teisync-crypto = { path = "../crates/crypto" }
+teisync-client-proto = { path = "../crates/client-proto" }
+teisync-crypto = { path = "../crates/crypto", features = ["share"] }
 teisync-foundation = { path = "../crates/foundation" }
 teisync-merge = { path = "../crates/merge" }
 teisync-proto = { path = "../crates/proto" }
@@ -97,6 +98,48 @@ bench = false
 [[bin]]
 name = "recovery"
 path = "fuzz_targets/recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cel"
+path = "fuzz_targets/cel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "member_log"
+path = "fuzz_targets/member_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_change"
+path = "fuzz_targets/sealed_change.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share_link"
+path = "fuzz_targets/share_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity"
+path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_request"
+path = "fuzz_targets/client_request.rs"
 test = false
 doc = false
 bench = false
