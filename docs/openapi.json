@@ -6611,6 +6611,48 @@
         ]
       }
     },
+    "/v1/admin/tenants": {
+      "get": {
+        "tags": [
+          "admin-ops"
+        ],
+        "summary": "Lists the configured tenants and the server's region.",
+        "description": "`GET /v1/admin/tenants`: the configured tenants (a tenant's own token: its own), each with its issuers and its\nresidency label, and the server's region: `{\"region\", \"tenants\": [{\"id\", \"residency\", \"issuers\"}]}`.",
+        "operationId": "listTenants",
+        "responses": {
+          "200": {
+            "description": "The tenants this token reaches, in id order, and the server's region",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
     "/v1/admin/audit": {
       "get": {
         "tags": [
@@ -14545,6 +14587,57 @@
           }
         }
       },
+      "TenantEntry": {
+        "type": "object",
+        "description": "A configured tenant.",
+        "required": [
+          "id",
+          "issuers"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id (UUID)."
+          },
+          "residency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its residency label (`[[tenants]] residency`), if it has one."
+          },
+          "issuers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The issuers of the sign-in tokens it trusts (`iss`)."
+          }
+        }
+      },
+      "TenantList": {
+        "type": "object",
+        "description": "The configured tenants, and the server's region.",
+        "required": [
+          "tenants"
+        ],
+        "properties": {
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The region this server runs in (`region`), if the operator named one."
+          },
+          "tenants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TenantEntry"
+            },
+            "description": "The tenants this token reaches, in id order."
+          }
+        }
+      },
       "TrashPurge": {
         "type": "object",
         "required": [
@@ -14818,7 +14911,7 @@
     },
     {
       "name": "admin-ops",
-      "description": "The audit log and the sync inspector"
+      "description": "The tenants and the server's region, the audit log, and the sync inspector"
     },
     {
       "name": "auth",

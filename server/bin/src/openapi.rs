@@ -34,7 +34,7 @@ use utoipa::openapi::{
         (name = "admin-events", description = "Event feeds (webhooks and pulled feeds) and the external membership feed"),
         (name = "admin-api-keys", description = "API keys for the app's own services"),
         (name = "admin-support", description = "Support access to an account, as the person approves it"),
-        (name = "admin-ops", description = "The audit log and the sync inspector"),
+        (name = "admin-ops", description = "The tenants and the server's region, the audit log, and the sync inspector"),
         (name = "auth", description = "Server sessions: exchange a sign-in token, refresh, log out"),
         (name = "devices", description = "A device's registration and the account's devices"),
         (name = "keys", description = "Private spaces' keys, the account's identity and boxed keys, and account cards"),

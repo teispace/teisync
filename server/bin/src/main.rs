@@ -234,10 +234,29 @@ async fn run<S: SyncStore, B: Bus>(
     shared: Option<Arc<dyn SharedLimits>>,
 ) -> Result<(), BoxError> {
     match mode {
-        Mode::Serve => serve(config, schema, store, bus, shared).await,
+        Mode::Serve => {
+            count_tenants(&config)?;
+            serve(config, schema, store, bus, shared).await
+        }
         Mode::RepairMembers { dry_run } => repair_members(config, schema, store, bus, dry_run).await,
         Mode::DestroyFieldKeys => destroy_field_keys(&config, schema, store).await,
     }
+}
+
+/// Counts the configured tenants by residency label for the metrics, and logs the server's region.
+fn count_tenants(config: &Config) -> Result<(), config::ConfigError> {
+    let residency = config.residency()?;
+    let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for t in config.tenant_ids()? {
+        *counts.entry(residency.tenants.get(&t).map_or("none", String::as_str)).or_default() += 1;
+    }
+    for (label, n) in counts {
+        teisync_telemetry::metrics().tenants(label, n);
+    }
+    if let Some(region) = &residency.region {
+        info!(region, "serving tenants whose data is to live in this region");
+    }
+    Ok(())
 }
 
 /// The server with the keys of `[field_keys]`, checked before anything is read or sealed with the wrong ones, or stored
@@ -277,11 +296,13 @@ fn admin_state<S, A, B>(
     objects: Option<Arc<dyn admin::Objects>>,
 ) -> Result<Option<admin::Admin<S, A, B>>, config::ConfigError> {
     let (token, tenant_tokens) = (config.admin.token.clone(), config.admin.tenant_tokens(&config.tenant_ids()?)?);
+    let residency = config.residency()?;
     Ok((token.is_some() || !tenant_tokens.is_empty()).then(|| admin::Admin {
         store,
         gw,
         token,
         tenant_tokens,
+        residency,
         issuers,
         objects,
     }))
@@ -315,7 +336,15 @@ async fn repair_members<S: SyncStore, B: Bus>(
     let events = events::open(&store, &config.events, &clock).await?;
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(config.core()?).with_events(events);
     let gw = Arc::new(Gateway::new(Arc::new(server), auth, Arc::new(bus), clock));
-    let admin = admin::Admin { store, gw, token: None, tenant_tokens: Vec::new(), issuers, objects: None };
+    let admin = admin::Admin {
+        store,
+        gw,
+        token: None,
+        tenant_tokens: Vec::new(),
+        residency: admin::Residency::default(),
+        issuers,
+        objects: None,
+    };
     let mut out = std::io::stdout();
     let r = admin.repair_members(&config.tenant_ids()?, dry_run, &mut out).await?;
     let summary = serde_json::json!({

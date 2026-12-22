@@ -4,6 +4,9 @@
 listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
 # schema = "/etc/teisync/schema.toml"
+# The region this server and its storage run in (a label, 1 to 32 of a-z, 0-9, -). When set, the server refuses to
+# start with a tenant whose residency names another region. Placement is yours: one deployment per region.
+# region = "eu"
 
 # TLS on the main listener (TLS 1.3 only; X25519MLKEM768, the hybrid post-quantum key exchange, preferred, with
 # X25519 for older clients). Leave out behind a proxy or load balancer that terminates TLS: give that proxy the same
@@ -343,6 +346,9 @@ subject_is_account = true         # `sub` is the account id (a UUID); only when 
 # claim_values = { token_use = "access" }   # claims that must have this exact value (or be a list holding it)
 # audience_claim = "client_id"    # the claim holding the audience when tokens carry no `aud` (Cognito, Clerk's azp)
 # roles_claim = "/realm_access/roles"       # roles into the principal: a claim name or a JSON pointer
+# residency = "eu"     # where this tenant's data is meant to live: a label (1 to 32 of a-z, 0-9, -) shown by
+#                      # GET /v1/admin/tenants, carried in exports and counted in teisync_tenants; it moves no data
+#                      # (docs/operations.md, "Data residency"). Entries of one tenant must agree.
 # One key source per entry. Instead of jwks_url, OpenID Connect discovery (jwks_uri from
 # {issuer}/.well-known/openid-configuration, which must name this issuer):
 # discovery = true
