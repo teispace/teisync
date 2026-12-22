@@ -706,6 +706,8 @@ impl Files {
             let b = teisync_blobs::open_inline(&blob).map_err(invalid)?;
             return tokio::fs::write(dest, b).await.map_err(invalid);
         }
+        // Never from a copy whose retention ended.
+        self.drop_expired();
         let part = dest.with_file_name(format!(
             ".{}.teisync-{}.part",
             dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -988,11 +990,13 @@ async fn capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, Fail> {
     Ok(out)
 }
 
-/// A failed download as the caller sees it: a file whose retention ended (`410`) is gone for good (kind
-/// `not_found`); anything else says why.
+/// A failed download as the caller sees it: a file whose retention ended (`410`, or `404` once the server has
+/// forgotten it) or that no space of the account holds is gone for good (kind `not_found`); anything else says why.
 fn download_failed(why: String) -> Error {
-    if why.starts_with("410") {
-        return Error::Server { status: 410, message: why, kind: Some(ErrorKind::NotFound), retry_after_ms: None };
+    for status in [410, 404] {
+        if why.starts_with(&status.to_string()) {
+            return Error::Server { status, message: why, kind: Some(ErrorKind::NotFound), retry_after_ms: None };
+        }
     }
     invalid(format!("couldn't download the file: {why}"))
 }

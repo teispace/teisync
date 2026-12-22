@@ -1179,16 +1179,21 @@ impl SyncStore for MyStore {
         retried("blob_attach", || async {
             let mut tx = self.write_tx().await?;
             let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
-            let prior: Option<Option<i64>> = tx
+            let prior: Option<(Option<i64>, Option<i64>)> = tx
                 .exec_first(
-                    "SELECT released_ms FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
+                    "SELECT released_ms, expires_ms FROM blobs
+                     WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
                     (tb.clone(), b(&blob), sb.clone()),
                 )
                 .await
                 .my()?;
+            // A hold whose retention ended is gone for reads: committing again takes it back, as a released one.
+            let still_held = |(released, expires): (Option<i64>, Option<i64>)| {
+                released.is_none() && expires.is_none_or(|at| at > now_ms)
+            };
             let added = match prior {
-                Some(None) => false,
-                Some(Some(_)) => {
+                Some(p) if still_held(p) => false,
+                Some(_) => {
                     tx.exec_drop(
                         "UPDATE blobs SET released_ms = NULL, account_id = ?, expires_ms = ?
                          WHERE tenant_id = ? AND blob_id = ? AND space_id = ?",
@@ -1219,13 +1224,7 @@ impl SyncStore for MyStore {
                 }
             };
             if added && let Some(at) = expires_ms {
-                tx.exec_drop(
-                    "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?, ?, ?) AS new
-                     ON DUPLICATE KEY UPDATE due_ms = LEAST(blob_gc.due_ms, new.due_ms)",
-                    (tb, b(&blob), int(at)),
-                )
-                .await
-                .my()?;
+                gc_schedule(&mut tx, t, blob, at).await?;
             }
             if added {
                 let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);

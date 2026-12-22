@@ -1008,8 +1008,7 @@ pub async fn blob_retention<S: SyncStore>(store: &S) {
     let (brief, kept) = ([0x41u8; 16], [0x42u8; 16]);
     let day = 86_400_000;
     let mine = |due: &[crate::BlobGcDue]| due.iter().filter(|d| d.tenant == t).map(|d| d.blob).collect::<Vec<_>>();
-    // An upload request scheduled the file for its upload expiry, later than the retention: the earlier wins.
-    store.blob_gc_schedule(t, brief, NOW_MS + 2 * day).await.unwrap();
+    // An upload request scheduled the file for its upload expiry, earlier than the retention: the later wins.
     assert!(store.blob_attach(t, s, brief, 10, a, NOW_MS, Some(NOW_MS + day), vec![ev(&f, None, 1)]).await.unwrap());
     assert!(store.blob_attach(t, s2, brief, 10, a, NOW_MS, None, vec![]).await.unwrap());
     assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS, None, vec![]).await.unwrap());
@@ -1021,9 +1020,10 @@ pub async fn blob_retention<S: SyncStore>(store: &S) {
     assert!(!store.blob_attach(t, s, brief, 10, a, NOW_MS + 5, Some(NOW_MS + 3 * day), vec![]).await.unwrap());
     let held = store.blob_holders(t, brief).await.unwrap();
     assert_eq!(held.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    store.blob_gc_schedule(t, brief, NOW_MS + 1_000).await.unwrap();
     assert_eq!(mine(&store.blob_gc_lease(NOW_MS + day - 1, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
     let leased = store.blob_gc_lease(NOW_MS + day, 60_000, 1000).await.unwrap();
-    assert_eq!(mine(&leased), vec![brief], "due at the retention, not the upload expiry");
+    assert_eq!(mine(&leased), vec![brief], "due at the retention, not the earlier upload expiry");
 
     // Expiring respects the time and the hold: too early, a hold without retention, then the one that ended.
     assert!(!store.blob_expire(t, s, brief, NOW_MS + day - 1, vec![ev(&f, None, 2)]).await.unwrap());
@@ -1035,12 +1035,23 @@ pub async fn blob_retention<S: SyncStore>(store: &S) {
     assert_eq!(store.blob_spaces(t, brief).await.unwrap(), vec![s2]);
     store.blob_gc_done(t, brief, NOW_MS + day + 60_000).await.unwrap();
 
+    // A hold whose retention ended, not yet collected, is taken back by a new commit with the new retention.
+    assert!(store.blob_attach(t, s2, kept, 5, a, NOW_MS, Some(NOW_MS + day), vec![]).await.unwrap());
+    let back = store.blob_attach(t, s2, kept, 5, a, NOW_MS + day, Some(NOW_MS + 3 * day), vec![ev(&f, None, 5)]);
+    assert!(back.await.unwrap(), "expired: held again");
+    let h = store.blob_holders(t, kept).await.unwrap();
+    assert_eq!(h.iter().find(|h| h.space == s2).unwrap().expires_ms, Some(NOW_MS + 3 * day));
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3, 5]);
+
     // Released, then committed again: the new retention.
     assert!(store.blob_release(t, s, kept, NOW_MS, NOW_MS + 30 * day, vec![]).await.unwrap());
     assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS + 1, Some(NOW_MS + 7 * day), vec![]).await.unwrap());
     let h = store.blob_holders(t, kept).await.unwrap();
-    assert_eq!((h[0].released_ms, h[0].expires_ms), (None, Some(NOW_MS + 7 * day)));
-    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 7 * day, 1, 1000).await.unwrap()), vec![kept]);
+    let h = h.iter().find(|h| h.space == s).unwrap();
+    assert_eq!((h.released_ms, h.expires_ms), (None, Some(NOW_MS + 7 * day)));
+    // The release's later collection time stands: the hold's expiry is looked at then.
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 7 * day, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 30 * day, 1, 1000).await.unwrap()), vec![kept]);
 }
 
 /// Device keys: the identity is pinned at the first device, keys don't change, revoked devices stay out.

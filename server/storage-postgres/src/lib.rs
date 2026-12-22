@@ -1113,7 +1113,7 @@ impl SyncStore for PgStore {
                      VALUES ($1, $2, $3, $4, $5, $6, $7)
                      ON CONFLICT (tenant_id, blob_id, space_id) DO UPDATE
                        SET released_ms = NULL, account_id = excluded.account_id, expires_ms = excluded.expires_ms
-                       WHERE blobs.released_ms IS NOT NULL
+                       WHERE blobs.released_ms IS NOT NULL OR blobs.expires_ms <= excluded.created_ms
                      RETURNING 1",
                 )
                 .await
@@ -1125,14 +1125,7 @@ impl SyncStore for PgStore {
                 .pg()?
                 .is_empty();
             if added && let Some(at) = expires_ms {
-                let stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES ($1, $2, $3)
-                         ON CONFLICT (tenant_id, blob_id) DO UPDATE SET due_ms = least(blob_gc.due_ms, excluded.due_ms)",
-                    )
-                    .await
-                    .pg()?;
-                tx.execute(&stmt, &[&tb, &&blob[..], &at]).await.pg()?;
+                gc_schedule(&tx, t, blob, at).await?;
             }
             if added {
                 let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);

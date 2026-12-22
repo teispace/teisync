@@ -826,15 +826,21 @@ impl SyncStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            let prior: Option<Option<i64>> = tx
-                .prepare_cached("SELECT released_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3")
+            let prior: Option<(Option<i64>, Option<i64>)> = tx
+                .prepare_cached(
+                    "SELECT released_ms, expires_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
+                )
                 .db()?
-                .query_row(params![t.as_bytes(), blob, s.as_bytes()], |r| r.get(0))
+                .query_row(params![t.as_bytes(), blob, s.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
                 .db()?;
+            // A hold whose retention ended is gone for reads: committing again takes it back, as a released one.
+            let still_held = |(released, expires): (Option<i64>, Option<i64>)| {
+                released.is_none() && expires.is_none_or(|at| at > now_ms)
+            };
             let added = match prior {
-                Some(None) => false,
-                Some(Some(_)) => {
+                Some(p) if still_held(p) => false,
+                Some(_) => {
                     tx.execute(
                         "UPDATE blobs SET released_ms = NULL, account_id = ?4, expires_ms = ?5
                          WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
@@ -854,13 +860,7 @@ impl SyncStore for SqliteStore {
                 }
             };
             if added && let Some(at) = expires_ms {
-                tx.prepare_cached(
-                    "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (tenant_id, blob_id) DO UPDATE SET due_ms = min(due_ms, excluded.due_ms)",
-                )
-                .db()?
-                .execute(params![t.as_bytes(), blob, at])
-                .db()?;
+                gc_schedule(&tx, t, blob, at)?;
             }
             if added {
                 let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);

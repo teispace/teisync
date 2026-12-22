@@ -27,8 +27,9 @@
 //! same file) or the upload expiry.
 //!
 //! **Retention.** A field's `retain` (design §9) gives the hold a commit makes an expiry: past it the file can't be
-//! read through that space (`410`, kind `not_found`), garbage collection forgets the hold (`file.removed`) and,
-//! once no space holds the file, deletes its objects. A download answers the file's `expires_at_ms` (the latest
+//! read through that space (`410`, kind `not_found`; `404` once collected), garbage collection forgets the hold
+//! (`file.removed`) and, once no space holds the file, deletes its objects (not before the upload expiry the
+//! upload request set, so objects another device is still uploading stay). A download answers the file's `expires_at_ms` (the latest
 //! expiry among the holds the caller reads it through; absent when one has none), so devices drop their copies
 //! then.
 

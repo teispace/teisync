@@ -212,8 +212,9 @@ pub trait SyncStore: Send + Sync + 'static {
     /// spaces.
     ///
     /// `expires_ms`: when the hold ends by its field's retention (design §9), for a hold this call makes (a hold
-    /// already held keeps its own); the file is then scheduled for collection at that time, unless an earlier time
-    /// is already set.
+    /// already held keeps its own; one whose retention ended at `now_ms` counts as released, and is held again with
+    /// the new one); the file is then scheduled for collection at that time, unless a later time is already set (an
+    /// upload's expiry: objects other devices are still uploading stay until then).
     #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
