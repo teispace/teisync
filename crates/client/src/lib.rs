@@ -18,6 +18,7 @@
 mod engine;
 mod keys;
 mod msg;
+mod policy;
 mod seal;
 
 pub use engine::{Action, Event, PUSH_BATCH, PUSH_BATCH_BYTES, SyncEngine, SyncStatus};

@@ -2324,6 +2324,9 @@ enum PrivateState {
   PRIVATE_STATE_NOT_ADMIN = 5;
   // Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
   PRIVATE_STATE_NOT_MEMBER = 6;
+  // The space's rules policy needs a newer schema than this app's: the device neither seals nor opens there, and
+  // its writes wait, until the app updates.
+  PRIVATE_STATE_NEEDS_UPDATE = 7;
 }
 
 // The state.

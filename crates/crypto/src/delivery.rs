@@ -538,6 +538,8 @@ pub enum KeyPayload {
     Epoch(SignedWrap),
     /// A child space's epoch key, for every member of its parent. Opaque to the server.
     Child(ChildWrap),
+    /// The space's rules policy for one epoch, signed by an admin (design §7.3): public, the server enforces it.
+    Policy(crate::policy::Policy),
 }
 
 /// How a [`KeyPayload`] is encoded: format-1 kinds keep their tags, format 2 adds new ones.
@@ -549,6 +551,7 @@ enum PayloadWire {
     DeviceV2(CertV2),
     EpochV2(WrapV2),
     Child(ChildWrap),
+    Policy(crate::policy::Policy),
 }
 
 impl KeyPayload {
@@ -565,6 +568,7 @@ impl KeyPayload {
                 Versioned::V1(w) => PayloadWire::Epoch(w),
             },
             Self::Child(w) => PayloadWire::Child(w.clone()),
+            Self::Policy(p) => PayloadWire::Policy(p.clone()),
         };
         bytes_of(&wire, "key event")
     }
@@ -579,6 +583,7 @@ impl KeyPayload {
             PayloadWire::Epoch(w) => Self::Epoch(SignedWrap::from_v1(w)),
             PayloadWire::EpochV2(w) => Self::Epoch(SignedWrap::from_v2(w)),
             PayloadWire::Child(w) => Self::Child(w),
+            PayloadWire::Policy(p) => Self::Policy(p),
         })
     }
 
@@ -587,6 +592,7 @@ impl KeyPayload {
         match self {
             Self::Epoch(w) => w.epoch(),
             Self::Child(w) => w.epoch(),
+            Self::Policy(p) => p.epoch(),
             Self::Member(_) | Self::Device(_) => 0,
         }
     }

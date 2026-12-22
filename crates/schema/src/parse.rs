@@ -323,6 +323,12 @@ impl Schema {
     #[allow(clippy::too_many_lines)] // one pass over the declarations, in order
     fn validate(raw: &RawSchema) -> Result<Self, SchemaError> {
         let spaces = validate_spaces(&raw.spaces)?;
+        if let Some(k) = spaces.values().find(|k| k.min_rules > raw.version) {
+            return Err(bad(format!(
+                "space kind `{}`: min_rules {} is above the schema's version {}",
+                k.name, k.min_rules, raw.version
+            )));
+        }
         let mut ids = BTreeSet::new();
         let names: BTreeSet<&str> = raw.collections.keys().map(String::as_str).collect();
         let mut collections = BTreeMap::new();
@@ -438,6 +444,8 @@ struct RawSpace {
     members: Option<String>,
     #[serde(default)]
     roles: BTreeMap<String, u16>,
+    #[serde(default)]
+    min_rules: u32,
 }
 
 #[derive(Deserialize)]
@@ -528,7 +536,9 @@ fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, 
             Some("external") => MembershipSource::External,
             Some(m) => return Err(bad(format!("space kind `{name}`: unknown members `{m}` (members, external)"))),
         };
-        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members, roles: rs.roles.clone() });
+        let roles = rs.roles.clone();
+        let min_rules = rs.min_rules;
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members, roles, min_rules });
     }
     Ok(out)
 }

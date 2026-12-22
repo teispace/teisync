@@ -44,11 +44,14 @@ use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
 use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice, seal_notice};
+use teisync_crypto::policy::{Policy, PolicyTerms};
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode};
+use teisync_schema::Schema;
 use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
+use crate::policy::{MAX_POLICY_BATCH, SpacePolicy};
 use crate::seal::{Keyring, Writers};
 
 /// Why a keyring operation failed.
@@ -125,6 +128,10 @@ struct State {
     chain: Vec<IdentityLink>,
     /// Spaces opened private here ([`StoreKeyring::open_private`]) whose key log hasn't reached this device yet.
     starts: BTreeSet<SpaceId>,
+    /// The rules policies taken, per space (design §7.3).
+    policies: BTreeMap<SpaceId, SpacePolicy>,
+    /// Each private space's kind, from the handshakes: an admin's device makes the space's rules policy from it.
+    kinds: BTreeMap<SpaceId, String>,
 }
 
 /// A member's move to a new identity in a private space ([`StoreKeyring::identity_changes`]): the same account,
@@ -173,6 +180,9 @@ pub struct Invitation {
 /// A keyring stored in the device database.
 pub struct StoreKeyring {
     account: Arc<AccountKeys>,
+    /// The device's schema: the rules an admin's device signs into a space's policy, and the version checked against
+    /// a policy's minimum.
+    schema: Arc<Schema>,
     device: Arc<DeviceKeys>,
     device_id: DeviceId,
     state: RwLock<State>,
@@ -200,6 +210,7 @@ const PENDING_ROOT: &str = "pending-root";
 const RESETS: &str = "resets";
 const STARTS: &str = "starts";
 const CHILDREN: &str = "parked-children";
+const POLICIES: &str = "rules-policies";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
 /// The most wraps of spaces with a parent kept waiting for the parent's key; the oldest go first.
@@ -342,14 +353,30 @@ impl StoreKeyring {
         if let Some(b) = store.keyring_secret(IDENTITY_CHAIN)? {
             st.chain = chain_from_bytes(&b)?;
         }
+        Self::load_policies(store, &mut st)?;
         st.top_up = !st.boxes.is_empty();
         Ok(Self {
             account,
+            schema: store.shared_schema(),
             device: Arc::new(device),
             device_id,
             state: RwLock::new(st),
             retired: AtomicBool::new(false),
         })
+    }
+
+    /// The rules policies taken, and the kinds of the spaces with a log (design §7.3).
+    fn load_policies(store: &Store, st: &mut State) -> Result<(), KeysError> {
+        if let Some(b) = store.keyring_secret(POLICIES)? {
+            st.policies =
+                crate::policy::from_bytes(&b).ok_or(KeysError::Crypto(CryptoError::Malformed("rules policies")))?;
+        }
+        for space in st.logs.keys() {
+            if let Some(kind) = store.space_kind(*space)? {
+                st.kinds.insert(*space, kind);
+            }
+        }
+        Ok(())
     }
 
     fn read<T>(&self, f: impl FnOnce(&State) -> T) -> Option<T> {
@@ -755,7 +782,124 @@ impl StoreKeyring {
         if log.member(&self.account.identity_public()).is_some() {
             out.extend(self.wrap_to_all(log, &key)?);
         }
+        // An admin signs the new epoch's rules policy with it, so the server enforces it from the start (design §7.3).
+        // Only where a policy is held already: a server from before policies refuses the whole batch over one.
+        let policy = self.read(|s| {
+            s.policies.contains_key(&space).then(|| self.epoch_policy(s, space, log, &key, 1, true)).flatten()
+        });
+        if let Some(p) = policy.flatten() {
+            out.push(KeyPayload::Policy(p).to_bytes()?);
+        }
         Ok(Some(out))
+    }
+
+    /// The rules policy this account would sign for `key`'s epoch of `space` (by `log`), numbered `ahead` past the
+    /// newest held: when it is an admin there, its schema isn't older than the space's minimum, and the epoch is owed
+    /// one ([`crate::policy::owed`]; `current`: the log's newest epoch, which also carries a raised minimum).
+    fn epoch_policy(
+        &self,
+        s: &State,
+        space: SpaceId,
+        log: &Log,
+        key: &EpochKey,
+        ahead: u64,
+        current: bool,
+    ) -> Option<Policy> {
+        let me = self.account.identity_public();
+        if log.member(&me).is_none_or(|m| m.role != ROLE_ADMIN) || log.deleted() {
+            return None;
+        }
+        let kind = s.kinds.get(&space)?;
+        let held = s.policies.get(&space).cloned().unwrap_or_default();
+        let version = self.schema.version;
+        if version < held.min_rules {
+            return None;
+        }
+        let min_rules = held.min_rules.max(self.schema.min_rules(kind));
+        let writes = crate::policy::writes_for(&self.schema, kind, key);
+        let raise = current && min_rules > held.min_rules;
+        if !crate::policy::owed(held.epochs.get(&key.epoch), &writes, version, raise) {
+            return None;
+        }
+        let terms =
+            PolicyTerms { space, version: held.version + ahead, epoch: key.epoch, rules: version, min_rules, writes };
+        Policy::new(&self.account, terms).ok()
+    }
+
+    /// The rules policies this account owes `space` as one of its admins (design §7.3): one for each epoch this
+    /// device holds a key of that has none, or one made from older rules than this device's, newest first and at most
+    /// [`MAX_POLICY_BATCH`] at a time; the newest epoch's also raises the space's minimum to the schema's
+    /// `min_rules`. `None` when nothing is owed (or this account isn't an admin, or the epoch is about to change).
+    /// Another admin's device may post the same numbers first: the server keeps one, and the other's conflict needs
+    /// nothing more.
+    pub fn policy_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        let policies = self
+            .read(|s| {
+                let log = s.logs.get(&space)?;
+                if log.pending_rotation() {
+                    return None;
+                }
+                let newest = log.epoch();
+                let mut out = Vec::new();
+                let keys = s.epochs.range((space, 0)..=(space, newest)).rev();
+                for (_, key) in keys {
+                    let ahead = out.len() as u64 + 1;
+                    let current = key.epoch == newest;
+                    // An older epoch with a policy needs one only when this device's rules are newer.
+                    let skip = !current
+                        && s.policies
+                            .get(&space)
+                            .and_then(|p| p.epochs.get(&key.epoch))
+                            .is_some_and(|h| h.rules >= self.schema.version);
+                    if !skip && let Some(p) = self.epoch_policy(s, space, log, key, ahead, current) {
+                        out.push(p);
+                    }
+                    if out.len() >= MAX_POLICY_BATCH {
+                        break;
+                    }
+                }
+                Some(out)
+            })
+            .flatten()
+            .unwrap_or_default();
+        if policies.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(policies.into_iter().map(|p| KeyPayload::Policy(p).to_bytes()).collect::<Result<_, _>>()?))
+    }
+
+    /// The newest rules policy this device took for `space` (design §7.3): its number and the space's minimum rules
+    /// version. `None` when it took none.
+    pub fn rules_policy(&self, space: SpaceId) -> Option<(u64, u32)> {
+        self.read(|s| s.policies.get(&space).map(|p| (p.version, p.min_rules))).flatten()
+    }
+
+    /// Notes `space`'s kind (from the handshake's grants as the device stored them), for the rules policy an admin's
+    /// device signs; the handshake tells the keyring too ([`Keyring::granted`]).
+    pub fn note_kind(&self, space: SpaceId, kind: &str) {
+        self.write(|s| {
+            if s.kinds.get(&space).is_none_or(|k| k != kind) {
+                s.kinds.insert(space, kind.to_owned());
+            }
+        });
+    }
+
+    /// The kind of a private space, as the keyring knows it (from the handshakes).
+    pub fn kind_of(&self, space: SpaceId) -> Option<String> {
+        self.read(|s| s.kinds.get(&space).cloned()).flatten()
+    }
+
+    /// The private spaces whose log names this account an admin: [`Self::policy_events`] may owe them policies.
+    pub fn admin_spaces(&self) -> Vec<SpaceId> {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            s.logs
+                .iter()
+                .filter(|(_, l)| l.member(&me).is_some_and(|m| m.role == ROLE_ADMIN))
+                .map(|(s, _)| *s)
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// The key of `space`'s newest epoch by its log, when this account is a member of its own there and may seal with
@@ -1497,6 +1641,21 @@ impl StoreKeyring {
                 };
                 Some(Applied::Epoch(self.seal_epoch(&key)?, key))
             }
+            KeyPayload::Policy(p) => {
+                // Signed by an admin by the log as it stands where the policy comes, for an epoch the log has reached,
+                // and never below what this device holds (design §7.3).
+                let log = st.logs.get(&space)?;
+                let held = st.policies.get(&space);
+                if p.space() != space
+                    || p.verify().is_err()
+                    || log.member(&p.author()).is_none_or(|m| m.role != ROLE_ADMIN)
+                    || p.epoch() > log.epoch()
+                    || held.is_some_and(|h| p.version() <= h.version || p.min_rules() < h.min_rules)
+                {
+                    return None;
+                }
+                Some(Applied::Policy(p))
+            }
             _ => None,
         }
     }
@@ -1611,6 +1770,7 @@ enum Applied {
     Child(Vec<u8>),
     Claim(Vec<u8>),
     Reset(Vec<u8>),
+    Policy(Policy),
 }
 
 fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
@@ -1701,6 +1861,10 @@ impl Keyring for StoreKeyring {
         .unwrap_or(false)
     }
 
+    fn min_rules(&self, space: SpaceId) -> u32 {
+        self.read(|s| s.policies.get(&space).map(|p| p.min_rules)).flatten().unwrap_or(0)
+    }
+
     fn own_role(&self, space: SpaceId) -> Option<u16> {
         let me = self.account.identity_public();
         self.read(|s| s.logs.get(&space).and_then(|l| l.member(&me)).map(|m| m.role)).flatten()
@@ -1716,6 +1880,11 @@ impl Keyring for StoreKeyring {
     /// plain, so it stays private (and its writes stay on this device) until the app discards them; the next
     /// handshake looks again. The pending start is kept either way, as the record that it was asked for.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
+        self.write(|s| {
+            for g in grants.iter().filter(|g| g.mode == SpaceMode::Private) {
+                s.kinds.insert(g.space, g.kind.clone());
+            }
+        });
         let opened = self.read(|s| s.starts.clone()).unwrap_or_default();
         for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened.contains(&g.space)) {
             let space = g.space;
@@ -1735,6 +1904,7 @@ impl Keyring for StoreKeyring {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per kind of event, to store and then to hold
     fn receive(&self, store: &mut Store, space: SpaceId, seq: Seq, payload: &[u8]) -> Result<bool, StoreError> {
         // Moved to another root key: what arrives now is sealed again under the new one when the client reopens.
         if self.retired.load(Ordering::Relaxed) {
@@ -1783,6 +1953,11 @@ impl Keyring for StoreKeyring {
                 parked.push((space, p.to_bytes().map_err(|_| StoreError::Corrupt("key event".into()))?));
                 store.set_keyring_secret(PARKED, &parked_bytes(&parked))?;
             }
+            Some(Applied::Policy(p)) => {
+                let mut all = self.read(|s| s.policies.clone()).unwrap_or_default();
+                all.entry(space).or_default().take(p);
+                store.set_keyring_secret(POLICIES, &crate::policy::to_bytes(&all))?;
+            }
             Some(Applied::Child(p)) => {
                 let mut children = self.read(|s| s.children.clone()).unwrap_or_default();
                 children.push((space, p.clone()));
@@ -1829,6 +2004,7 @@ impl Keyring for StoreKeyring {
                 }
                 Some(Applied::Claim(b)) => s.claims.push((space, b)),
                 Some(Applied::Reset(b)) => s.resets.push((space, b)),
+                Some(Applied::Policy(p)) => s.policies.entry(space).or_default().take(&p),
                 // Kept above.
                 Some(Applied::Child(_)) | None => {}
             }
@@ -2498,6 +2674,202 @@ mod tests {
         assert!(open(space, &by_rita, &again, &[ROLE_ADMIN, 2, 3]).is_ok());
     }
 
+    /// A private space's rules policy (design §7.3): only an admin's is taken, never a lower number or minimum; a
+    /// rotation by a member who isn't an admin leaves the new epoch without one until an admin's device signs it; an
+    /// admin's own rotation brings it; a newer schema's minimum keeps older devices from sealing and opening.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one story
+    fn a_rules_policy_comes_from_admins_follows_rotations_and_never_goes_down() {
+        use teisync_crypto::policy::{PolicyWrite, writes_digest};
+
+        use crate::seal::{SealError, open, seal};
+        const V1: &str = r#"
+version = 1
+[spaces.workshop]
+write_roles = ["admin", "mechanic", "learner"]
+roles = { mechanic = 4, learner = 5 }
+[collections.service]
+id = 1
+access = { create = ["mechanic"], update = [], delete = [] }
+[collections.service.fields]
+work = { tag = 1, type = "text" }
+[collections.note]
+id = 2
+[collections.note.fields]
+title = { tag = 1, type = "text" }
+"#;
+        let v2 = V1.replace("version = 1", "version = 2").replace("write_roles", "min_rules = 2\nwrite_roles");
+        let open_store = |text: &str| {
+            Store::open_in_memory(Arc::new(Schema::from_toml(text).unwrap()), Arc::new(SystemClock)).unwrap()
+        };
+        let [mut sa, mut sb, mut sc, mut sd] = [V1, V1, V1, v2.as_str()].map(open_store);
+        let ring = |s: &mut Store| StoreKeyring::open(s, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        // Alice and Dave are admins (Dave's app has the newer schema), Bob a mechanic, Carol a learner.
+        let (alice, bob, carol, dave) = (ring(&mut sa), ring(&mut sb), ring(&mut sc), ring(&mut sd));
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        for (k, role) in [(&bob, 4), (&carol, 5), (&dave, ROLE_ADMIN)] {
+            log.extend(alice.add_events(space, &k.card().unwrap(), role).unwrap());
+            catch_up(&alice, &mut sa, space, &log);
+        }
+        let grant = SpaceGrant {
+            space,
+            kind: "workshop".into(),
+            mode: SpaceMode::Private,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        };
+        let dev_a = sa.device_id();
+        let mut all = [(&alice, &mut sa), (&bob, &mut sb), (&carol, &mut sc), (&dave, &mut sd)];
+        let sync = |log: &mut Vec<Vec<u8>>, events: Vec<Vec<u8>>, all: &mut [(&StoreKeyring, &mut Store)]| {
+            log.extend(events);
+            for (k, s) in all.iter_mut() {
+                catch_up(k, s, space, log);
+            }
+        };
+        for (k, s) in &mut all {
+            k.granted(s, std::slice::from_ref(&grant)).unwrap();
+        }
+        sync(&mut log, vec![], &mut all);
+        let certs = [&alice, &bob, &carol, &dave].map(|k| k.device_event(2).unwrap()).to_vec();
+        sync(&mut log, certs, &mut all);
+
+        // Before any policy: nothing restricts the server; Alice owes epoch 0 one, Bob (no admin) none.
+        assert_eq!(alice.rules_policy(space), None);
+        assert!(bob.policy_events(space).unwrap().is_none());
+        let first = alice.policy_events(space).unwrap().unwrap();
+        assert_eq!(first.len(), 1);
+        let KeyPayload::Policy(p) = KeyPayload::from_bytes(&first[0]).unwrap() else { panic!("a policy") };
+        let ek0 = alice.epoch(space, 0).unwrap();
+        assert_eq!((p.version(), p.epoch(), p.rules(), p.min_rules()), (1, 0, 1, 0));
+        assert_eq!(p.roles_for(&ek0.blind("service")), Some([4].as_slice()));
+        assert_eq!(p.roles_for(&ek0.blind("note")), None, "every writing role: write_roles decide");
+        sync(&mut log, first, &mut all);
+        assert_eq!(bob.rules_policy(space), Some((1, 0)));
+        assert!(alice.policy_events(space).unwrap().is_none(), "nothing owed");
+
+        // Not from a member who isn't an admin, and never a lower or equal number.
+        let terms =
+            |version, epoch, min_rules, writes| PolicyTerms { space, version, epoch, rules: 1, min_rules, writes };
+        let forged = Policy::new(bob.account(), terms(9, 0, 0, vec![])).unwrap();
+        let again = Policy::new(alice.account(), terms(1, 0, 0, vec![])).unwrap();
+        sync(&mut log, [forged, again].map(|p| KeyPayload::Policy(p).to_bytes().unwrap()).to_vec(), &mut all);
+        assert_eq!(carol.rules_policy(space), Some((1, 0)), "neither was taken");
+
+        // Carol leaves; Bob, who isn't an admin, starts the next epoch: it has no policy until an admin signs one.
+        sync(&mut log, carol.leave_events(space).unwrap(), &mut all);
+        let rotate = bob.rotate_events(space).unwrap().unwrap();
+        assert!(rotate.iter().all(|e| !matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Policy(_)))));
+        sync(&mut log, rotate, &mut all);
+        assert_eq!(alice.current(space).unwrap().epoch, 1);
+        let resign = alice.policy_events(space).unwrap().unwrap();
+        let KeyPayload::Policy(p) = KeyPayload::from_bytes(&resign[0]).unwrap() else { panic!("a policy") };
+        let ek1 = alice.epoch(space, 1).unwrap();
+        assert_eq!((resign.len(), p.version(), p.epoch()), (1, 2, 1), "the new epoch only");
+        assert_eq!(p.roles_for(&ek1.blind("service")), Some([4].as_slice()));
+        // Dave's device may race Alice's to it: the same number, which the server takes once.
+        let raced = dave.policy_events(space).unwrap().unwrap();
+        let KeyPayload::Policy(r) = KeyPayload::from_bytes(&raced[0]).unwrap() else { panic!("a policy") };
+        assert_eq!((r.version(), r.epoch()), (2, 1));
+        sync(&mut log, resign, &mut all);
+        assert_eq!(bob.rules_policy(space).unwrap().0, 2);
+
+        // An admin's own rotation brings the new epoch's policy in the same batch.
+        let removal = alice.remove_events(space, bob.account().identity_public()).unwrap();
+        let policies: Vec<_> = removal
+            .iter()
+            .filter_map(|e| match KeyPayload::from_bytes(e) {
+                Ok(KeyPayload::Policy(p)) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(policies.len(), 1, "the rotation and its policy together");
+        assert_eq!((policies[0].epoch(), policies[0].version()), (2, 3));
+        sync(&mut log, removal, &mut all);
+        assert_eq!(alice.rules_policy(space), Some((3, 0)));
+        assert!(alice.policy_events(space).unwrap().is_none());
+
+        // Dave's app is newer and its kind says min_rules = 2: it signs the raise into the current epoch.
+        let raise = dave.policy_events(space).unwrap().unwrap();
+        let KeyPayload::Policy(p) = KeyPayload::from_bytes(&raise[0]).unwrap() else { panic!("a policy") };
+        let ek2 = dave.epoch(space, 2).unwrap();
+        assert_eq!((raise.len(), p.version(), p.epoch(), p.rules(), p.min_rules()), (1, 4, 2, 2, 2));
+        assert_eq!(
+            p.writes_digest(),
+            writes_digest(&[PolicyWrite { collection: ek2.blind("service"), roles: vec![4] }])
+        );
+        let note = |n| {
+            let op = teisync_merge::Op::Create {
+                coll: teisync_foundation::CollectionId(2),
+                rec: teisync_foundation::RecordId::new_v7(n),
+                fields: vec![],
+            };
+            teisync_merge::ChangeSet {
+                change_id: teisync_foundation::ChangeId::new_random(),
+                space_id: space,
+                device_id: dev_a,
+                device_seq: teisync_foundation::DeviceSeq(n),
+                base_seq: Seq::ZERO,
+                hlc: teisync_foundation::Hlc::new(1_000 + n, 0),
+                schema: 1,
+                mutation: None,
+                ops: vec![op],
+            }
+        };
+        let schema_a = Schema::from_toml(V1).unwrap();
+        let by_alice = seal(note(1), &alice, &schema_a).unwrap();
+        sync(&mut log, raise, &mut all);
+        assert_eq!(alice.rules_policy(space), Some((4, 2)));
+        // Alice's app is older now: she neither seals nor opens there, and signs nothing.
+        assert_eq!(seal(note(2), &alice, &schema_a), Err(SealError::Outdated(2)));
+        let rules_a = schema_a.kind_rules(Some("workshop"));
+        assert_eq!(open(space, &by_alice, &alice, &rules_a), Err(SealError::Outdated(2)));
+        assert!(alice.policy_events(space).unwrap().is_none());
+        // A header that names another collection than the body's first op: the server would check the wrong one, so
+        // no member opens it.
+        let mut disguised = note(3);
+        disguised.ops = vec![teisync_merge::Op::Create {
+            coll: teisync_foundation::CollectionId(1),
+            rec: teisync_foundation::RecordId::new_v7(3),
+            fields: vec![],
+        }];
+        let body =
+            prost::Message::encode_to_vec(&teisync_proto::pb::ChangeSetMsg::try_from(disguised.clone()).unwrap());
+        let input = teisync_crypto::sealed::SealInput {
+            change_id: disguised.change_id,
+            device: disguised.device_id,
+            device_seq: 3,
+            hlc: disguised.hlc,
+            collection: "note",
+            prev_hash: [0; 32],
+            exposed: BTreeMap::new(),
+            ext: BTreeMap::new(),
+            body: &body,
+        };
+        let key = dave.epoch(space, 2).unwrap();
+        let sealed = teisync_crypto::sealed::SealedChange::seal(&key, &alice.device_keys().unwrap(), &input).unwrap();
+        let schema_d = Schema::from_toml(&v2).unwrap();
+        let rules_d = schema_d.kind_rules(Some("workshop"));
+        assert_eq!(
+            open(space, &crate::seal::Envelope::Sealed(sealed), &dave, &rules_d),
+            Err(SealError::Mismatch("the sealed body disagrees with its blinded collection"))
+        );
+        // Dave's newer app opens what she sealed before.
+        assert!(open(space, &by_alice, &dave, &rules_d).is_ok());
+        // A later policy with a lower minimum is a downgrade: not taken.
+        let lower = Policy::new(dave.account(), PolicyTerms { rules: 2, ..terms(5, 2, 1, vec![]) }).unwrap();
+        sync(&mut log, vec![KeyPayload::Policy(lower).to_bytes().unwrap()], &mut all);
+        assert_eq!(dave.rules_policy(space), Some((4, 2)));
+
+        // Held across a restart.
+        let again =
+            StoreKeyring::open(&mut sd, Arc::new(AccountKeys::from_root(dave.account().root().clone()))).unwrap();
+        assert_eq!(again.rules_policy(space), Some((4, 2)));
+        assert_eq!(again.min_rules(space), 2);
+    }
+
     /// The rule cases (design §14.1 Rules) in a private space: the server can't read a sealed change's ops, so each
     /// member's device checks every op against a role its author held in the change's epoch or later.
     #[test]
@@ -2542,6 +2914,19 @@ mod tests {
             let held = |_, r| seeded.contains(&r);
             let got = open(space, &env, &alice, &HeldRules::new(schema.kind_rules(Some(&case.kind)), &held));
             assert_eq!(got.as_ref().err(), (!case.allowed).then_some(&SealError::NotWriter), "{}", case.name);
+            // The policy an admin's device signs for the case's kind, as the server applies it to the sealed header
+            // (design §7.3): the case's `sealed` answer.
+            let key = alice.current(space).unwrap();
+            let writes = crate::policy::writes_for(schema, &case.kind, &key);
+            let terms = PolicyTerms { space, version: n, epoch: key.epoch, rules: 1, min_rules: 0, writes };
+            let policy = Policy::new(alice.account(), terms).unwrap();
+            let teisync_crypto::sealed::SealedChange { header, .. } = match &env {
+                crate::seal::Envelope::Sealed(s) => s.clone(),
+                crate::seal::Envelope::Plain(_) => panic!("sealed"),
+            };
+            let server = schema.kind_rules(Some(&case.kind)).writes(case.role)
+                && policy.roles_for(&header.collection).is_none_or(|r| r.contains(&case.role));
+            assert_eq!(server, case.sealed, "{}: as the server sees it sealed", case.name);
         }
 
         // The mechanic becomes a learner, which can't append service entries: a new epoch starts with it.

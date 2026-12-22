@@ -73,6 +73,15 @@ public enum PrivateState
    * <code>PRIVATE_STATE_NOT_MEMBER = 6;</code>
    */
   PRIVATE_STATE_NOT_MEMBER(6),
+  /**
+   * <pre>
+   * The space's rules policy needs a newer schema than this app's: the device neither seals nor opens there, and
+   * its writes wait, until the app updates.
+   * </pre>
+   *
+   * <code>PRIVATE_STATE_NEEDS_UPDATE = 7;</code>
+   */
+  PRIVATE_STATE_NEEDS_UPDATE(7),
   UNRECOGNIZED(-1),
   ;
 
@@ -134,6 +143,15 @@ public enum PrivateState
    * <code>PRIVATE_STATE_NOT_MEMBER = 6;</code>
    */
   public static final int PRIVATE_STATE_NOT_MEMBER_VALUE = 6;
+  /**
+   * <pre>
+   * The space's rules policy needs a newer schema than this app's: the device neither seals nor opens there, and
+   * its writes wait, until the app updates.
+   * </pre>
+   *
+   * <code>PRIVATE_STATE_NEEDS_UPDATE = 7;</code>
+   */
+  public static final int PRIVATE_STATE_NEEDS_UPDATE_VALUE = 7;
 
 
   @java.lang.Override
@@ -163,6 +181,7 @@ public enum PrivateState
       case 4: return PRIVATE_STATE_NOT_PRIVATE_ON_SERVER;
       case 5: return PRIVATE_STATE_NOT_ADMIN;
       case 6: return PRIVATE_STATE_NOT_MEMBER;
+      case 7: return PRIVATE_STATE_NEEDS_UPDATE;
       default: return null;
     }
   }
