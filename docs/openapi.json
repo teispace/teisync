@@ -6500,6 +6500,1362 @@
         ]
       }
     },
+    "/v1/admin/events/feeds": {
+      "get": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Lists the event feeds with their backlog.",
+        "operationId": "listEventFeeds",
+        "responses": {
+          "200": {
+            "description": "Every feed with its backlog; secrets are never returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventFeeds"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/feeds/{feed}": {
+      "put": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Creates or replaces an event feed.",
+        "description": "A webhook given no secret keeps its old one, or gets a new one, returned this once. Feeds from the configuration\nfile can't be changed here.",
+        "operationId": "putEventFeed",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventFeedPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Replaced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventFeed"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventFeed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The feed is defined in the server's configuration file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Deletes an event feed and its events.",
+        "operationId": "deleteEventFeed",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted, with its events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedDeleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The feed is defined in the server's configuration file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/feeds/{feed}/rotate": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Rotates a webhook feed's signing secret.",
+        "description": "The new secret is returned this once when the server makes it; the old one keeps signing beside it for\n`keep_old_secs`. An empty body takes the defaults.",
+        "operationId": "rotateEventFeedSecret",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EventFeedRotate"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated; `secret` is set when the server made it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventFeed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not a webhook, or defined in the configuration file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/{feed}": {
+      "get": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Reads a feed's events by state, a page at a time.",
+        "description": "Pending events by default; `state=dead` lists its dead letters. Reading doesn't lease or acknowledge.",
+        "operationId": "readEvents",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "`pending` (default), `delivered` or `dead`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "A position: events after it.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most events returned (default 100, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of events in position order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedEventPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/{feed}/lease": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Leases a pull feed's due events to this consumer.",
+        "description": "They stay this consumer's for `lease_secs`; those not acknowledged by then are due again.",
+        "operationId": "leaseEvents",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EventLease"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The leased events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeasedEvents"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A webhook feed: the server delivers it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/{feed}/ack": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Acknowledges a pull feed's events as handled.",
+        "operationId": "ackEvents",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventAck"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Acknowledged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AckedEvents"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A webhook feed: the server delivers it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/{feed}/redeliver": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Sends a feed's dead letters again.",
+        "description": "Every dead letter with an empty body, or those `events` names.",
+        "operationId": "redeliverEvents",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/DeadLetterPick"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The dead letters are pending again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequeuedEvents"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/{feed}/discard": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Deletes a feed's dead letters.",
+        "description": "Those `events` names, or every one with `all: true`.",
+        "operationId": "discardEvents",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/DeadLetterPick"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The dead letters are deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscardedEvents"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/events/{feed}/replay": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Replays a feed's delivered events and dead letters from a cursor.",
+        "description": "From `after` a position, up to `until`, or `since_ms` a time; at most `limit` and the feed's free room. When\n`next` is set, replay again from it.",
+        "operationId": "replayEvents",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "description": "The feed's name: 1 to 64 letters, digits, `-`, `_` or `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EventReplay"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The events are pending again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayedEvents"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The feed is full: let it drain first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/membership/events": {
+      "post": {
+        "tags": [
+          "admin-events"
+        ],
+        "summary": "Applies a batch of membership events from an external authority.",
+        "description": "A CloudEvents batch of `teisync.member.set` events (one event alone is taken too), at most 1000. Each applies only\nas the next of its stream (`source` and space); the answer has one result per event, in order. See the module\ndocs.",
+        "operationId": "feedMemberships",
+        "requestBody": {
+          "description": "A CloudEvents batch (a JSON array), or one event",
+          "content": {
+            "application/cloudevents-batch+json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MembershipEvent"
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MembershipEvent"
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One result per event, in order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipEventResults"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/inspect": {
+      "get": {
+        "tags": [
+          "admin-ops"
+        ],
+        "summary": "Inspects why an account's devices do or don't sync.",
+        "description": "`GET /v1/admin/inspect`: see the module docs. The account's devices with the checklist per device, its open\nconnections on every node that answered, its spaces, recent refusals, limits, timers, API keys and support\nrequests: ids, states, counts and times, never a private value. Audited as `inspect.account`.",
+        "operationId": "inspectAccount",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID text).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "description": "The account id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "Or the subject it signs in with, and its issuer when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer `subject` is from; needed only when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "description": "Only this device.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the server knows of the account's sync",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inspection"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/limits": {
+      "get": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Reads a space's limits and the bytes it stores.",
+        "description": "`GET /v1/admin/spaces/{space}/limits?tenant=…`: `{\"bytes\", \"records\", \"stored_bytes\"}`.",
+        "operationId": "getSpaceLimits",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID text).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The limits and what the space stores",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Sets a space's limits.",
+        "description": "`PUT /v1/admin/spaces/{space}/limits`: replaces the space's limits (see the module docs).",
+        "operationId": "setSpaceLimits",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceLimitsPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/account": {
+      "put": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Makes a space count toward another account.",
+        "description": "`PUT /v1/admin/spaces/{space}/account`: `{\"previous\"}`, the account the space counted toward before.",
+        "operationId": "setSpaceAccount",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceAccountPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Moved; the account it counted toward before",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceAccountMoved"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The new account's limit is reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/accounts/{account}/limits": {
+      "get": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Reads an account's limits and what its spaces hold.",
+        "description": "`GET /v1/admin/accounts/{account}/limits?tenant=…`: `{\"bytes\", \"spaces\", \"records\", \"used\": {\"bytes\", \"spaces\",\n\"records\"}}`.",
+        "operationId": "getAccountLimits",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The account id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID text).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The limits and what the account's spaces hold",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Sets an account's limits.",
+        "description": "`PUT /v1/admin/accounts/{account}/limits`: replaces the account's limits (see the module docs).",
+        "operationId": "setAccountLimits",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The account id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountLimitsPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/accounts/{account}/usage/rebuild": {
+      "post": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Counts what an account's spaces hold again.",
+        "description": "`POST /v1/admin/accounts/{account}/usage/rebuild`: counts what the account's spaces hold again and answers it.",
+        "operationId": "rebuildAccountUsage",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The account id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UsageRebuild"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What its spaces hold, counted again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountUsage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
     "/v1/admin/spaces/{space}/records/{collection}": {
       "get": {
         "tags": [
@@ -7574,6 +8930,94 @@
           }
         }
       },
+      "AccountLimits": {
+        "type": "object",
+        "description": "An account's limits, and what its spaces hold.",
+        "required": [
+          "records",
+          "used"
+        ],
+        "properties": {
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most bytes of changes its spaces may store together; `null`: no limit.",
+            "minimum": 0
+          },
+          "spaces": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most spaces a device may make that count toward it; `null`: no limit.",
+            "minimum": 0
+          },
+          "records": {
+            "type": "object",
+            "description": "The most live records per table collection across its spaces, by name.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "used": {
+            "$ref": "#/components/schemas/AccountUsage",
+            "description": "What its spaces hold."
+          }
+        }
+      },
+      "AccountLimitsPut": {
+        "type": "object",
+        "description": "An account's limits, replacing what it had; leaving all out removes them.",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID text)."
+          },
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most bytes of changes the account's spaces may store together.",
+            "minimum": 0
+          },
+          "spaces": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most spaces a device may make that count toward the account.",
+            "minimum": 0
+          },
+          "records": {
+            "type": "object",
+            "description": "The most live records per table collection across the account's spaces, by name.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "AccountQuota": {
         "type": "object",
         "description": "An account's file bytes and quota.",
@@ -7633,6 +9077,56 @@
           }
         },
         "additionalProperties": false
+      },
+      "AccountUsage": {
+        "type": "object",
+        "description": "What an account's spaces hold together.",
+        "required": [
+          "bytes",
+          "spaces",
+          "records"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes of changes its spaces store.",
+            "minimum": 0
+          },
+          "spaces": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spaces that count toward it.",
+            "minimum": 0
+          },
+          "records": {
+            "type": "object",
+            "description": "Live records per table collection across its readable and server spaces, by name.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AckedEvents": {
+        "type": "object",
+        "description": "How many events were acknowledged.",
+        "required": [
+          "acked"
+        ],
+        "properties": {
+          "acked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events handled now (already handled or unknown ones aren't counted).",
+            "minimum": 0
+          }
+        }
       },
       "AdminRecord": {
         "type": "object",
@@ -8191,6 +9685,29 @@
           }
         }
       },
+      "DeadLetterPick": {
+        "type": "object",
+        "description": "Which dead letters a redelivery or discard takes.",
+        "properties": {
+          "events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "The events' positions (`pos`)."
+          },
+          "all": {
+            "type": "boolean",
+            "description": "Discard: every dead letter."
+          }
+        },
+        "additionalProperties": false
+      },
       "DeviceEntry": {
         "type": "object",
         "description": "One of the account's devices.",
@@ -8400,6 +9917,21 @@
           }
         }
       },
+      "DiscardedEvents": {
+        "type": "object",
+        "description": "How many dead letters went.",
+        "required": [
+          "discarded"
+        ],
+        "properties": {
+          "discarded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dead letters deleted.",
+            "minimum": 0
+          }
+        }
+      },
       "EphemeralBatch": {
         "type": "object",
         "description": "A batch of ephemeral messages.",
@@ -8555,6 +10087,725 @@
             ],
             "format": "int64",
             "description": "With `429`: how long to wait before trying again, in milliseconds (`Retry-After` has it in whole seconds,\nrounded up).",
+            "minimum": 0
+          }
+        }
+      },
+      "EventAck": {
+        "type": "object",
+        "description": "Events a pull consumer handled.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "The events' positions (`pos`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EventFeed": {
+        "type": "object",
+        "description": "A feed's definition as shown, with its name: never its secrets.",
+        "required": [
+          "name",
+          "kind",
+          "on_full",
+          "has_secret",
+          "teisync_signature",
+          "origin"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The feed's name."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EventFeedKind",
+            "description": "Webhook or pull."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Webhooks: where it posts."
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this tenant's events."
+          },
+          "kinds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these event kinds (absent: all)."
+          },
+          "space_kinds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events about spaces of these kinds (absent: all)."
+          },
+          "spaces": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events about these spaces (absent: all)."
+          },
+          "collections": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only record and entry events of these collections (absent: all)."
+          },
+          "values": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Collections whose field values the events carry."
+          },
+          "max_pending": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most undelivered events it holds (absent: the server's default).",
+            "minimum": 0
+          },
+          "on_full": {
+            "$ref": "#/components/schemas/EventFeedOnFull",
+            "description": "What happens when it is full."
+          },
+          "format": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EventFeedFormat",
+                "description": "Webhooks: how posts are shaped (absent: `teisync`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "has_secret": {
+            "type": "boolean",
+            "description": "Whether it has a signing secret."
+          },
+          "old_secrets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EventFeedOldSecret"
+            },
+            "description": "Secrets still signing beside the current one after a rotation (absent: none)."
+          },
+          "teisync_signature": {
+            "type": "boolean",
+            "description": "Webhooks: whether posts also carry the deprecated `teisync-signature` header."
+          },
+          "origin": {
+            "$ref": "#/components/schemas/EventFeedOrigin",
+            "description": "Where it was defined."
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A secret the server just made: returned this once, never again."
+          }
+        }
+      },
+      "EventFeedFormat": {
+        "type": "string",
+        "description": "How a webhook feed's posts are shaped.",
+        "enum": [
+          "teisync",
+          "cloudevents",
+          "cloudevents_structured",
+          "cloudevents_binary"
+        ]
+      },
+      "EventFeedKind": {
+        "type": "string",
+        "description": "How a feed is consumed.",
+        "enum": [
+          "webhook",
+          "pull"
+        ]
+      },
+      "EventFeedListed": {
+        "type": "object",
+        "description": "A feed as listed: its definition (or why it can't be read) and its backlog.",
+        "required": [
+          "name",
+          "updated_ms",
+          "pending",
+          "delivered",
+          "dead",
+          "full",
+          "dropped"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The feed's name."
+          },
+          "updated_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was last defined, in Unix milliseconds."
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events waiting to be delivered.",
+            "minimum": 0
+          },
+          "delivered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events delivered and kept.",
+            "minimum": 0
+          },
+          "dead": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dead letters: events that ran out of tries.",
+            "minimum": 0
+          },
+          "oldest_pending_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the oldest pending event was made (Unix milliseconds)."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Whether it holds `max_pending` undelivered events (on this node's last count)."
+          },
+          "dropped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events it missed while full (`on_full: drop`), on this node since it started.",
+            "minimum": 0
+          },
+          "invalid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the stored definition can't be read (then the definition's fields are absent)."
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EventFeedKind",
+                "description": "Webhook or pull."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Webhooks: where it posts."
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this tenant's events."
+          },
+          "kinds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these event kinds (absent: all)."
+          },
+          "space_kinds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events about spaces of these kinds (absent: all)."
+          },
+          "spaces": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events about these spaces (absent: all)."
+          },
+          "collections": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only record and entry events of these collections (absent: all)."
+          },
+          "values": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Collections whose field values the events carry."
+          },
+          "max_pending": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most undelivered events it holds (absent: the server's default).",
+            "minimum": 0
+          },
+          "on_full": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EventFeedOnFull",
+                "description": "What happens when it is full."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "format": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EventFeedFormat",
+                "description": "Webhooks: how posts are shaped (absent: `teisync`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "has_secret": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether it has a signing secret."
+          },
+          "old_secrets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EventFeedOldSecret"
+            },
+            "description": "Secrets still signing beside the current one after a rotation."
+          },
+          "teisync_signature": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Webhooks: whether posts also carry the deprecated `teisync-signature` header."
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EventFeedOrigin",
+                "description": "Where it was defined."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "EventFeedOldSecret": {
+        "type": "object",
+        "description": "A secret a webhook signed with before a rotation, as shown: only when it stops signing.",
+        "properties": {
+          "until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it stops signing, in Unix milliseconds; `null`: while it is listed (a feed from the configuration file)."
+          }
+        }
+      },
+      "EventFeedOnFull": {
+        "type": "string",
+        "description": "What happens to new events while a feed holds `max_pending` undelivered ones.",
+        "enum": [
+          "drop",
+          "block"
+        ]
+      },
+      "EventFeedOrigin": {
+        "type": "string",
+        "description": "Where a feed was defined.",
+        "enum": [
+          "admin",
+          "config"
+        ]
+      },
+      "EventFeedPut": {
+        "type": "object",
+        "description": "A feed's definition as the admin API takes it.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/EventFeedKind",
+            "description": "`webhook` (default): the server posts to `url`; `pull`: the backend leases and acknowledges."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Webhooks: where to post (`https://…`; `http://` only for local development)."
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Webhooks: the signing secret; absent: the feed keeps its secret, or a new `whsec_` one is made and returned\nthis once."
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this tenant's events (UUID text); absent: every tenant's."
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these event kinds (`record.changed`, or `record.*`); empty: all."
+          },
+          "space_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events about spaces of these kinds; empty: all."
+          },
+          "spaces": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events about these spaces (UUID text); empty: all."
+          },
+          "collections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only record and entry events of these collections; empty: all."
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Collections whose field values the events carry (`*`: every one); readable and server spaces only."
+          },
+          "max_pending": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most undelivered events the feed holds before `on_full` applies; absent: the server's default.",
+            "minimum": 0
+          },
+          "on_full": {
+            "$ref": "#/components/schemas/EventFeedOnFull",
+            "description": "What happens to new events while the feed is full: `drop` (default) or `block`."
+          },
+          "format": {
+            "$ref": "#/components/schemas/EventFeedFormat",
+            "description": "Webhooks: `teisync` (default), `cloudevents`, `cloudevents_structured` or `cloudevents_binary`."
+          },
+          "teisync_signature": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Webhooks: whether posts also carry the deprecated `teisync-signature` header (default true)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EventFeedRotate": {
+        "type": "object",
+        "description": "A webhook secret rotation.",
+        "properties": {
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new secret; absent: a new `whsec_` one, returned this once."
+          },
+          "keep_old_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the current secret keeps signing beside the new one (default a day, at most 30 days; 0: a clean cut,\nwhich also ends every earlier rotation's window).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "EventFeeds": {
+        "type": "object",
+        "description": "Every feed.",
+        "required": [
+          "feeds"
+        ],
+        "properties": {
+          "feeds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EventFeedListed"
+            },
+            "description": "The feeds, by name."
+          }
+        }
+      },
+      "EventLease": {
+        "type": "object",
+        "description": "A lease of a pull feed's due events.",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most events leased (default 100, at most 1000).",
+            "minimum": 0
+          },
+          "lease_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the events stay this consumer's; unacknowledged ones go again after it (default 60).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "EventReplay": {
+        "type": "object",
+        "description": "Which delivered events and dead letters a replay queues again.",
+        "properties": {
+          "after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Events positioned after this one (default: from the start of what is kept).",
+            "minimum": 0
+          },
+          "until": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Events positioned up to this one, inclusive.",
+            "minimum": 0
+          },
+          "since_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Events created at or after this time, in Unix milliseconds (an event's `at_ms`)."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most events queued (default and at most 10,000).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "FeedDeleted": {
+        "type": "object",
+        "description": "Whether a feed was deleted.",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean",
+            "description": "Whether it existed and is gone now, with its events."
+          }
+        }
+      },
+      "FeedEvent": {
+        "type": "object",
+        "description": "An event as the admin API shows it (design §8.5): the event's own fields, which depend on its `kind` (`space`,\n`collection`, `record`, `account`, `fields`…), plus where it stands in the feed.",
+        "required": [
+          "id",
+          "kind",
+          "at_ms",
+          "tenant",
+          "seq",
+          "pos",
+          "attempts",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The event's id (a UUID), the same in every feed and on every try."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What happened: `record.changed`, `member.changed`, `space.created`, …"
+          },
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When, in Unix milliseconds.",
+            "minimum": 0
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who made it happen: `device`, `admin`, `server`."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its number in the feed's sequence.",
+            "minimum": 0
+          },
+          "pos": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its position in the feed: what `after`, acknowledgements and dead-letter calls name.",
+            "minimum": 0
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Delivery tries so far.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `delivered` or `dead`."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last delivery error, if any."
+          }
+        }
+      },
+      "FeedEventPage": {
+        "type": "object",
+        "description": "A page of a feed's events.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedEvent"
+            },
+            "description": "The events, in position order."
+          },
+          "next": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The position to pass as `after` for the next page; `null` on the last.",
             "minimum": 0
           }
         }
@@ -8792,6 +11043,355 @@
         },
         "additionalProperties": false
       },
+      "InspectCheck": {
+        "type": "object",
+        "description": "A step of a device's checklist.",
+        "required": [
+          "step",
+          "status",
+          "cause",
+          "detail"
+        ],
+        "properties": {
+          "step": {
+            "type": "string",
+            "description": "`registered`, `not_revoked`, `connected`, `spaces`, `caught_up`, `pushes`, `rate_limit`, `refusals` or\n`push_notifications`."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warn` or `fail`."
+          },
+          "cause": {
+            "type": "string",
+            "description": "A code for why."
+          },
+          "detail": {
+            "type": "string",
+            "description": "A line for a person."
+          }
+        }
+      },
+      "InspectDevice": {
+        "type": "object",
+        "description": "A device of the account, and its checklist.",
+        "required": [
+          "device",
+          "connected",
+          "push_targets",
+          "checks"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "The device id."
+          },
+          "registered_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it registered its key (Unix milliseconds); `null` when it never did."
+          },
+          "revoked_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was removed (Unix milliseconds)."
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "Whether it has an open sync connection on a node that answered."
+          },
+          "last_seen": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What the nodes last knew of it: `device`, `connected_ms`, `closed_ms`, `close_reason`, `schema`, `positions`."
+          },
+          "push_targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InspectPushTarget"
+            },
+            "description": "Its push targets."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InspectCheck"
+            },
+            "description": "The checklist, in order."
+          }
+        }
+      },
+      "InspectNodes": {
+        "type": "object",
+        "description": "How many nodes there are and how many answered in time.",
+        "required": [
+          "up",
+          "answered"
+        ],
+        "properties": {
+          "up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Nodes known to be up.",
+            "minimum": 0
+          },
+          "answered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Nodes that answered.",
+            "minimum": 0
+          }
+        }
+      },
+      "InspectPushTarget": {
+        "type": "object",
+        "description": "A push target of a device, with its last result: never its token.",
+        "required": [
+          "id",
+          "platform",
+          "removed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The target's name on the device."
+          },
+          "platform": {
+            "type": "string",
+            "description": "`apns`, `fcm`, `webpush`, …"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target's kind; `null` for one deleted after its push service said it was gone."
+          },
+          "updated_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was last set (Unix milliseconds); `null` for a deleted one."
+          },
+          "removed": {
+            "type": "boolean",
+            "description": "Whether it was deleted after its push service said it was gone."
+          },
+          "last_result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last push's result on any node that answered."
+          },
+          "last_result_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When that result came (Unix milliseconds).",
+            "minimum": 0
+          },
+          "last_sent_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When a push last went out to it (Unix milliseconds).",
+            "minimum": 0
+          }
+        }
+      },
+      "InspectSpace": {
+        "type": "object",
+        "description": "A space the account is, was, or is asked to be in.",
+        "required": [
+          "space",
+          "kind",
+          "mode",
+          "status",
+          "role",
+          "state",
+          "head",
+          "floor"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Its kind."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`private`, `readable` or `server`."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `read_only`, `frozen`, `archived` or `deleting`."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its parent."
+          },
+          "role": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The account's role there.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "The account's membership state."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the membership ends (Unix milliseconds)."
+          },
+          "head": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The space's log head.",
+            "minimum": 0
+          },
+          "floor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Where its log starts (compacted below).",
+            "minimum": 0
+          },
+          "key_head": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Its key log's head (private spaces).",
+            "minimum": 0
+          }
+        }
+      },
+      "Inspection": {
+        "type": "object",
+        "description": "What the server knows of an account's sync (design §14.2 B7).",
+        "required": [
+          "tenant",
+          "account",
+          "at_ms",
+          "node",
+          "nodes",
+          "devices",
+          "connections",
+          "spaces",
+          "spaces_truncated",
+          "events",
+          "limits",
+          "timers",
+          "api_keys",
+          "support"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account."
+          },
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When this was gathered (Unix milliseconds).",
+            "minimum": 0
+          },
+          "node": {
+            "type": "string",
+            "description": "The node that answered."
+          },
+          "nodes": {
+            "$ref": "#/components/schemas/InspectNodes",
+            "description": "The nodes asked."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InspectDevice"
+            },
+            "description": "Every device anyone knows of (or the one asked for)."
+          },
+          "connections": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Open sync connections on every node that answered: `node`, `id`, `device`, `since_ms`, `last_in_ms`,\n`last_out_ms`, `read_only`, `schema`, `spaces`, `positions`, `subscriptions`."
+          },
+          "spaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InspectSpace"
+            },
+            "description": "The spaces."
+          },
+          "spaces_truncated": {
+            "type": "boolean",
+            "description": "Whether `spaces` stopped at 500."
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Recent refusals, oldest last seen first: `what`, `op`, `kind`, `device`, `space`, `message`,\n`retry_after_ms`, `count`, `first_ms`, `last_ms`."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/AccountLimits",
+            "description": "The account's limits and use."
+          },
+          "timers": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Its scheduled notifications: `name`, `space`, `due_ms`, `silence_ms`, `created_ms`, `heard_ms`, `on_channel`."
+          },
+          "api_keys": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Its API keys: `id`, `device`, `name`, `read_only`, `created_ms`, `expires_ms`, `ended_ms`, `live`."
+          },
+          "support": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Its support requests (state only): `id`, `device`, `operator`, `state`, `read_only`, `created_ms`,\n`expires_ms`, `decided_ms`, `ends_ms`, `used_ms`."
+          }
+        }
+      },
       "Invite": {
         "type": "object",
         "description": "An open invitation.",
@@ -8921,6 +11521,22 @@
               "minimum": 0
             },
             "description": "Each event's position in the space's key log, in the order given."
+          }
+        }
+      },
+      "LeasedEvents": {
+        "type": "object",
+        "description": "Events leased to this consumer.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedEvent"
+            },
+            "description": "The due events, held for `lease_secs`; acknowledge each by `pos`."
           }
         }
       },
@@ -9219,6 +11835,146 @@
           }
         },
         "additionalProperties": false
+      },
+      "MembershipEvent": {
+        "type": "object",
+        "description": "A CloudEvents 1.0 event that sets one membership of a space whose kind takes its members from outside.",
+        "required": [
+          "id",
+          "type",
+          "source",
+          "subject",
+          "sequence",
+          "data"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The event's id, echoed in its result."
+          },
+          "type": {
+            "type": "string",
+            "description": "`teisync.member.set`."
+          },
+          "source": {
+            "type": "string",
+            "description": "The authority: with the space, the stream the event is ordered in (1 to 255 bytes)."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The space's id."
+          },
+          "sequence": {
+            "description": "The event's number in its stream (1, 2, 3…): a decimal string or a number."
+          },
+          "specversion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The CloudEvents version (`1.0`); not checked."
+          },
+          "data": {
+            "$ref": "#/components/schemas/MembershipEventData",
+            "description": "The membership."
+          }
+        }
+      },
+      "MembershipEventData": {
+        "type": "object",
+        "description": "The membership a `teisync.member.set` event sets.",
+        "required": [
+          "tenant",
+          "subject",
+          "role",
+          "state"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID text)."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The subject (`sub`) the account signs in with."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer that subject is from; needed only when the tenant trusts several."
+          },
+          "role": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 admin, 2 writer, 3 reader, or a role the space kind declares.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `removed` or `banned`."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When an active membership ends (Unix milliseconds)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MembershipEventResult": {
+        "type": "object",
+        "description": "One event's result.",
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The event's id."
+          },
+          "status": {
+            "type": "string",
+            "description": "`applied`, `duplicate` (already applied: nothing changed), `out_of_order` (send from `expected`) or `refused`\n(it can't apply, and took its place in the stream)."
+          },
+          "expected": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With `out_of_order`: the number the stream expects next.",
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `refused`: why."
+          }
+        }
+      },
+      "MembershipEventResults": {
+        "type": "object",
+        "description": "The results of a batch, one per event, in order.",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MembershipEventResult"
+            },
+            "description": "One result per event, in the order sent."
+          }
+        }
       },
       "NewApiKey": {
         "type": "object",
@@ -10146,6 +12902,45 @@
         },
         "additionalProperties": false
       },
+      "ReplayedEvents": {
+        "type": "object",
+        "description": "What a replay queued.",
+        "required": [
+          "requeued"
+        ],
+        "properties": {
+          "requeued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events pending again.",
+            "minimum": 0
+          },
+          "next": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Where to replay from next (`after`) when more may follow; `null` when the replay is done.",
+            "minimum": 0
+          }
+        }
+      },
+      "RequeuedEvents": {
+        "type": "object",
+        "description": "How many events are pending again.",
+        "required": [
+          "requeued"
+        ],
+        "properties": {
+          "requeued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events pending again.",
+            "minimum": 0
+          }
+        }
+      },
       "Scheduled": {
         "type": "object",
         "description": "An armed timer, without what it sends.",
@@ -10862,6 +13657,40 @@
           }
         }
       },
+      "SpaceAccountMoved": {
+        "type": "object",
+        "description": "The account a space counted toward before.",
+        "properties": {
+          "previous": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account it counted toward before; `null`: none."
+          }
+        }
+      },
+      "SpaceAccountPut": {
+        "type": "object",
+        "description": "The account a space counts toward.",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID text)."
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account the space counts toward from now on; `null` for none."
+          }
+        },
+        "additionalProperties": false
+      },
       "SpaceCreated": {
         "type": "object",
         "description": "A space just made.",
@@ -10916,6 +13745,78 @@
             "description": "Its field key is left: delete the space again to destroy it."
           }
         }
+      },
+      "SpaceLimits": {
+        "type": "object",
+        "description": "A space's limits, and what it stores.",
+        "required": [
+          "records",
+          "stored_bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most bytes of changes the space may store; `null`: no limit.",
+            "minimum": 0
+          },
+          "records": {
+            "type": "object",
+            "description": "The most live records per table collection, by name (by id for one the schema doesn't know).",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "stored_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The bytes of changes the space stores.",
+            "minimum": 0
+          }
+        }
+      },
+      "SpaceLimitsPut": {
+        "type": "object",
+        "description": "A space's limits, replacing what it had; leaving both out removes them.",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID text)."
+          },
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most bytes of changes the space may store.",
+            "minimum": 0
+          },
+          "records": {
+            "type": "object",
+            "description": "The most live records per table collection, by name.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "SpacePage": {
         "type": "object",
@@ -11296,6 +14197,20 @@
             "minimum": 0
           }
         }
+      },
+      "UsageRebuild": {
+        "type": "object",
+        "description": "The tenant a call acts in.",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID text)."
+          }
+        },
+        "additionalProperties": false
       },
       "WindowPublished": {
         "type": "object",

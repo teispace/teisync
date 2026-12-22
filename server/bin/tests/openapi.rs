@@ -81,7 +81,8 @@ fn check(spec: &Value, schema: &Value, v: &Value, at: &str) -> Result<(), String
     }
     let allowed = types(schema);
     let actual = type_of(v);
-    if !allowed.is_empty() && !allowed.contains(&actual) && !(actual == "integer" && allowed.contains(&"number")) {
+    let fits = allowed.contains(&actual) || actual == "integer" && allowed.contains(&"number");
+    if !allowed.is_empty() && !fits {
         return Err(format!("{at}: {actual} where the description says {allowed:?}: {v}"));
     }
     if let Some(options) = schema.get("enum").and_then(Value::as_array)
@@ -155,12 +156,24 @@ fn sample(spec: &Value, schema: &Value, name: &str) -> Value {
     }
 }
 
+/// Bodies that get further than a sample would, so that more answers are successes whose bodies are checked.
+fn chosen(id: &str, space: &str) -> Option<Value> {
+    Some(match id {
+        "putEventFeed" => json!({ "kind": "pull", "tenant": TENANT }),
+        "setSpaceStatus" => json!({ "tenant": TENANT, "status": "active" }),
+        "putWindow" => json!({ "tenant": TENANT, "space": space, "ids": [] }),
+        "leaseEvents" => json!({ "limit": 10 }),
+        _ => return None,
+    })
+}
+
 /// Text for a path or query parameter: the tenant, a name, or a fresh id.
 fn param(name: &str, space: &str) -> String {
     match name {
         "tenant" => TENANT.to_owned(),
         "space" => space.to_owned(),
-        "feed" | "stream" | "name" | "collection" | "method" | "decision" | "credential" => "contract".to_owned(),
+        "collection" => "note".to_owned(),
+        "feed" | "stream" | "name" | "method" | "decision" | "credential" => "contract".to_owned(),
         _ => uuid::Uuid::now_v7().to_string(),
     }
 }
@@ -195,9 +208,12 @@ async fn call(spec: &Value, addr: &str, method: &str, path: &str, op: &Value, sp
     if !query.is_empty() {
         url = format!("{url}?{}", query.join("&"));
     }
-    let body = op
-        .pointer("/requestBody/content/application~1json/schema")
-        .map_or_else(String::new, |s| sample(spec, s, "").to_string());
+    let body = match chosen(id, space) {
+        Some(b) => b.to_string(),
+        None => op
+            .pointer("/requestBody/content/application~1json/schema")
+            .map_or_else(String::new, |s| sample(spec, s, "").to_string()),
+    };
     let security = op["security"].to_string();
     let bearer = if security.contains("\"admin\"") {
         Some(ADMIN.to_owned())
