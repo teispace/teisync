@@ -64,6 +64,33 @@ async fn topics_are_isolated() {
     nothing_pending(&mut so).await;
 }
 
+/// Two tenants with the same space id, the same bucket and the same watcher ids share no channel and no key
+/// (#198): the tenant leads every name.
+#[tokio::test]
+async fn tenants_with_the_same_ids_share_nothing() {
+    let Some(url) = url() else { return };
+    let (node_a, node_b) = (ValkeyBus::connect(&url).await.unwrap(), ValkeyBus::connect(&url).await.unwrap());
+    let space = SpaceId::new_v7(1);
+    let (ta, tb) = (TenantId::new_random(), TenantId::new_random());
+    for (a, b) in [
+        (Topic::space(ta, space), Topic::space(tb, space)),
+        (Topic::bucket(ta, space, "watch:location"), Topic::bucket(tb, space, "watch:location")),
+        (Topic::account(ta, teisync_foundation::AccountId::from_bytes(*space.as_bytes())), Topic::space(ta, space)),
+    ] {
+        assert_ne!(a.channel(), b.channel());
+        let (mut sa, mut sb) = (node_a.subscribe(&a).await.unwrap(), node_b.subscribe(&b).await.unwrap());
+        node_b.publish(BusEvent::change(b.clone(), Seq(1), Bytes::from_static(b"b's"))).await.unwrap();
+        assert_eq!(
+            next(&mut sb).await,
+            Delivery::Event(BusEvent::change(b.clone(), Seq(1), Bytes::from_static(b"b's")))
+        );
+        nothing_pending(&mut sa).await;
+        node_b.watch(&b, "phone", Duration::from_secs(5)).await.unwrap();
+        assert_eq!(node_a.watchers(&a, "").await.unwrap(), 0, "{a:?} sees no watcher of {b:?}");
+        node_b.unwatch(&b, "phone").await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn dropping_the_last_subscription_unsubscribes_upstream() {
     let Some(url) = url() else { return };

@@ -39,7 +39,7 @@ pub use authors::Author;
 pub use cipher::StoreKey;
 pub use error::StoreError;
 pub use export::{ExportCounts, FileIn, FileOut};
-pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
+pub use files::{FileObject, MAX_TRANSFER_WAIT_MS, NewUpload, Release, Upload, UploadState, staged_name};
 pub use franking::Franked;
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
 pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};

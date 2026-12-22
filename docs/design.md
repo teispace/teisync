@@ -1878,7 +1878,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   nothing new.
 - **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
   storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
-  space kinds, spaces (ids; up to 100) and collections. A space or space-kind filter leaves out events about no space.
+  space kinds, spaces (ids; up to 100; only with a tenant, as space ids are per tenant) and collections. A space or
+  space-kind filter leaves out events about no space.
   A definition with a newer field doesn't parse on an older server, which skips that feed: upgrade every node before
   using one. Each feed gets its own row per event it takes, with its own delivery state
   (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
@@ -2627,7 +2628,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 - **B7 and H:**
   - **Operations:**
     - a separate admin listener;
-    - a sync inspector that never shows private values;
+    - a sync inspector that never shows private values (done, #194);
     - a deletion ledger outside the main database, re-applied after a restore;
     - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
     - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
@@ -2760,5 +2761,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; copies first, tombstones only once the server took them; idempotent; a private space is left once the server has every move and refused none; files stay held by the source. A device operation, no wire op | A member leaving with their own records (#156) |
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
 | 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |
+| 2026-12-22 | §8.5, §8.1: tenant isolation checked end to end (`server/bin/tests/tenancy.rs`: every client and admin route across two tenants, with every credential kind and colliding ids); a feed's `spaces` filter needs its `tenant`; `/v1/auth/refresh` and `/v1/auth/logout` charge only the address's rate, not the tenant named in an unchecked token | Multi-tenancy (#198, part 1) |
 | 2026-12-22 | §14.2 B6: per-tenant push credentials: `[[notify.tenant]]` (`id`, a configured tenant listed once; optional `apns`, `fcm`, `webpush`, `relay` tables shaped like the server's, and `placeholder`); for each platform the tenant's own adapter when it gives one, else the server's, then the tenant's relay, else the server's; checked at start; metrics labels stay the kind of sender, never the tenant; polling and retries stay server-wide | Multi-tenancy (#198, per-tenant push credentials) |
+| 2026-12-22 | §14.2 B7: the sync inspector: `GET /v1/admin/inspect` (an account's devices, connections on every node, spaces with head against each device's position, recent refusals, push results, limits, timers, API keys and support requests, and a checklist per device naming the cause) and a static page at `/v1/admin/inspector`; per-node memory merged over the bus; redacted by the classes of the security model §6.9 | Operators debugging "my phone doesn't sync" without private values (#194) |
 | 2026-12-22 | §5, §7.3: the rules policy of private spaces (#166 part 3): `KeyPayload::Policy` (new wire tag 6, admin-signed, per epoch: collections blinded under the epoch with the roles that may write them, a policy `version` and the minimum rules version `min_rules`), storage key kind 6, `key_event_last` and `KeyBatch::policy_after` (all three backends); the server refuses a sealed change whose header collection the epoch's policy keeps from the author's role, and holds back sealed changes from a session older than `min_rules` (`upgrade_required`, retryable); devices take a policy only from an admin, never lower, refuse to seal or open below `min_rules` (`PrivateState::NeedsUpdate`, client proto value 7) and refuse a header whose collection isn't the first op's; admins' devices sign policies on their own, and with their own rotations; schema `min_rules` per space kind. A non-admin's rotation leaves the new epoch on `write_roles` at the server until an admin's device signs its policy | The server enforces what it can see of the rules in private spaces, and the rules can't be downgraded (#166) |

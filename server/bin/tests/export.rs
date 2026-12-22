@@ -213,7 +213,7 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
             w.kv_put("prefs", b"lang", "ne", None)?;
             w.kv_put("prefs", b"old", "x", None)?;
             w.append("log", vec![Value::from("opened"), Value::I64(7)])?;
-            w.create("secret", [("pin", "4321".into())])?;
+            w.create("secret", [("pin", "pin-4321-withheld".into())])?;
             let r = w.create("ride", [("name", "Nagarkot loop".into()), ("gate", "9182-code".into())])?;
             Ok((e, torn, r))
         })
@@ -256,7 +256,7 @@ async fn the_server_exports_a_readable_space_that_a_device_imports() {
     assert_eq!(manifest["withheld"], serde_json::json!(["secret"]));
     let mut data = String::new();
     std::io::Read::read_to_string(&mut zip.by_name("data.jsonl").unwrap(), &mut data).unwrap();
-    assert!(!data.contains("4321"), "a private collection's values stay on the server");
+    assert!(!data.contains("pin-4321-withheld"), "a private collection's values stay on the server");
     assert!(!data.contains("9182-code") && !data.contains("gate"), "a secret field isn't exported");
 
     // A device imports it into a local space that reads the same.
