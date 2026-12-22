@@ -1915,13 +1915,28 @@ impl Client {
         }
     }
 
-    /// Where this device's upload of a file stands (`None`: not uploaded from here).
+    /// Where this device's upload of a file stands (`None`: not uploaded from here), its variants' uploads included:
+    /// done once all are, failed when any failed for good, else queued (with the original's attempts and error).
     #[cfg(feature = "files")]
     pub fn upload_state(&self, value: &Value) -> Result<Option<UploadState>, Error> {
         let Value::Blob(b) = value else { return Ok(None) };
         let blob =
             teisync_blobs::BlobRef::from_bytes(b).map_err(|e| Error::Store(StoreError::Invalid(e.to_string())))?;
-        self.read(|s| s.upload_state(*blob.blob_id.as_bytes()))
+        let variants: Vec<[u8; 16]> = blob.variants.values().map(|v| *v.blob_id.as_bytes()).collect();
+        self.read(|s| {
+            let Some(own) = s.upload_state(*blob.blob_id.as_bytes())? else { return Ok(None) };
+            let mut state = own;
+            for v in &variants {
+                match (s.upload_state(*v)?, &state) {
+                    (Some(f @ UploadState::Failed(_)), _) => return Ok(Some(f)),
+                    (Some(UploadState::Queued { .. }), UploadState::Done) => {
+                        state = UploadState::Queued { attempts: 0, error: None };
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(state))
+        })
     }
 
     #[cfg(feature = "files")]

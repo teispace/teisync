@@ -2234,14 +2234,17 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   (longest side 16–4096 pixels, never scaled up; `jpeg` (the default, quality 80), `png` or lossless `webp`); the
   older `variants = ["thumb_256"]` names variants something else makes. When a file is attached for the field
   (`attach_field`), the device decodes it if it is an image (at most 64 MiB, sides up to 16384 pixels, 256 MiB per
-  decode; anything else gets no variants and attaches as it is), makes each variant and attaches it as its own file
-  in the original's mode (a sealed original gets sealed variants, a direct one direct variants), under the field's
-  upload policy, and records them in the reference's `variants` map (with `dims`), so they sync with the record.
-  `file_info` reads a reference (size, type, name, pixel size, variant names, mode) without the network, and
-  `fetch_variant` / `fetch_variant_to_path` fetch one variant without the original: a list shows thumbnails
-  without downloading originals. Releasing a file releases its variants. Devices make variants for direct files
-  too: the sync server never decodes images, which keeps a large parser of untrusted input and its CPU off the
-  nodes, and an app that wants server-side transcodes gets `file.added` and does them in its backend. Making
+  decode; 24 MiB and 160 MiB on iOS and Android; anything else gets no variants and attaches as it is), turns it
+  upright by its EXIF orientation, makes each variant and attaches it as its own file in the original's mode (a
+  sealed original gets sealed variants, a direct one direct variants), under the field's upload policy, and records
+  them in the reference's `variants` map (with `dims`), so they sync with the record. The work is done in the attach
+  call, as sealing is. `file_info` reads a reference (size, type, name, pixel size, variant names, mode) without the
+  network, and `fetch_variant` / `fetch_variant_to_path` fetch one variant without the original: a list shows
+  thumbnails without downloading originals; a variant the server doesn't hold (its upload refused) reads as absent.
+  `upload_state` is done once the original and its variants are. Releasing a file releases its variants. Devices
+  make variants for direct files too: the sync server never decodes images, which keeps a large parser of untrusted
+  input and its CPU off the nodes. Each variant is a file of its own to the files API, so `file.added` fires for it
+  as for its original (events don't yet say which file a variant belongs to). Making
   variants needs the SDK's `variants` feature (the pure-Rust `image` crate, JPEG, PNG and WebP); it adds about
   0.34 MiB compressed to the Android library, past the 4 MB budget, so the mobile libraries build without it and an
   app turns it on (`teisync-capi`'s or `teisync-jni`'s `variants`) when it needs thumbnails made on the device;

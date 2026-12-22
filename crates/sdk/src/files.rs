@@ -595,9 +595,13 @@ impl Files {
 
     /// The bytes of `value`'s variant `name`, fetched like any file (from this device, or downloaded and checked)
     /// without the original; `None` when the file has no such variant.
+    /// A variant whose own upload never reached the server (refused, or a quota) reads as absent too.
     pub(crate) async fn fetch_variant(&self, value: &BlobRefBytes, name: &str) -> Result<Option<Vec<u8>>, Error> {
         let Some(v) = variant_of(value, name)? else { return Ok(None) };
-        self.fetch(&v).await.map(Some)
+        match self.fetch(&v).await {
+            Err(e) if e.kind() == teisync_foundation::ErrorKind::NotFound => Ok(None),
+            r => r.map(Some),
+        }
     }
 
     /// Writes `value`'s variant `name` to `dest` like [`Files::fetch_to_path`]; `false` when the file has no such
@@ -609,7 +613,10 @@ impl Files {
         dest: &Path,
     ) -> Result<bool, Error> {
         let Some(v) = variant_of(value, name)? else { return Ok(false) };
-        self.fetch_to_path(&v, dest).await.map(|()| true)
+        match self.fetch_to_path(&v, dest).await {
+            Err(e) if e.kind() == teisync_foundation::ErrorKind::NotFound => Ok(false),
+            r => r.map(|()| true),
+        }
     }
 
     /// Starts the worker for `files` on the current runtime. It holds the files only weakly and ends when the
@@ -984,9 +991,7 @@ impl Files {
         if let Ok(b) = tokio::fs::read(self.cached(&id)).await {
             return Ok(b);
         }
-        let net = |f: Fail| match f {
-            Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
-        };
+        let net = download_error;
         let staged = self.staging(&id);
         let plain = match &blob.body {
             Body::Direct { .. } => {
@@ -1121,8 +1126,20 @@ fn kept(e: impl std::fmt::Display) -> (Error, bool) {
 
 /// A network failure: the partial file stays for the next attempt.
 fn retry(f: Fail) -> (Error, bool) {
+    (download_error(f), true)
+}
+
+/// A download that failed: the server's `404` (no such file here, or not stored) as kind `not_found`, the rest as
+/// before.
+fn download_error(f: Fail) -> Error {
     match f {
-        Fail::Retry(why) | Fail::Never(why) => (invalid(format!("couldn't download the file: {why}")), true),
+        Fail::Retry(why) | Fail::Never(why) if why.starts_with("404") => Error::Server {
+            status: 404,
+            message: format!("couldn't download the file: {why}"),
+            kind: Some(teisync_foundation::ErrorKind::NotFound),
+            retry_after_ms: None,
+        },
+        Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
     }
 }
 
