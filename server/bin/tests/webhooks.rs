@@ -94,7 +94,7 @@ impl Receiver {
                     _ => (200, ""),
                 }
             }
-            "/ce" | "/rot" => (200, ""),
+            "/ce" | "/ces" | "/ceb" | "/rot" => (200, ""),
             _ => (500, ""),
         };
         self.posts.lock().unwrap().push(Post { path, headers, body, status });
@@ -122,7 +122,11 @@ fn verify(post: &Post) {
     assert_eq!(v1, want, "signature of {}", post.body);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     assert!(now.abs_diff(t.parse().unwrap()) < 300, "t={t}");
-    let json = if post.path == "/ce" { "application/cloudevents-batch+json" } else { "application/json" };
+    let json = match post.path.as_str() {
+        "/ce" => "application/cloudevents-batch+json",
+        "/ces" => "application/cloudevents+json",
+        _ => "application/json",
+    };
     assert_eq!(post.headers.get("content-type").map(String::as_str), Some(json));
     verify_standard(post);
 }
@@ -202,6 +206,18 @@ url = "http://{hook}/ce"
 secret = "{SECRET}"
 kinds = ["space.created"]
 format = "cloudevents"
+[[events.feeds]]
+name = "ces-{run8}"
+url = "http://{hook}/ces"
+secret = "{SECRET}"
+kinds = ["space.created"]
+format = "cloudevents_structured"
+[[events.feeds]]
+name = "ceb-{run8}"
+url = "http://{hook}/ceb"
+secret = "{SECRET}"
+kinds = ["space.created"]
+format = "cloudevents_binary"
 "#
     );
     let env = [("TEISYNC_TEST_HOOK_SECRET", SECRET)];
@@ -313,6 +329,42 @@ format = "cloudevents"
         .await,
         "{cloud:?}"
     );
+
+    // One CloudEvent per post: structured (the event as the body) and binary (attributes as ce-* headers, the
+    // teisync event as the body).
+    let one_each = |path: &str, space: SpaceId| {
+        receiver.posts(path).into_iter().find(|p| {
+            let v: Value = serde_json::from_str(&p.body).unwrap();
+            let data = if path == "/ces" { &v["data"] } else { &v };
+            data["space"] == space.to_string()
+        })
+    };
+    assert!(
+        common::eventually(|| [a, b].iter().all(|s| one_each("/ces", *s).is_some() && one_each("/ceb", *s).is_some()))
+            .await
+    );
+    for space in [a, b] {
+        let post = one_each("/ces", space).unwrap();
+        verify(&post);
+        let ce: Value = serde_json::from_str(&post.body).unwrap();
+        assert!(ce.is_object(), "one event, not a batch: {ce}");
+        assert_eq!((ce["specversion"].as_str(), ce["type"].as_str()), (Some("1.0"), Some("teisync.space.created")));
+        assert_eq!((&ce["id"], &ce["subject"]), (&ce["data"]["id"], &ce["data"]["space"]));
+
+        let post = one_each("/ceb", space).unwrap();
+        verify(&post);
+        let data: Value = serde_json::from_str(&post.body).unwrap();
+        let header = |k: &str| post.headers.get(k).map(String::as_str);
+        assert_eq!((header("ce-specversion"), header("ce-type")), (Some("1.0"), Some("teisync.space.created")));
+        assert_eq!((header("ce-id"), header("ce-subject")), (data["id"].as_str(), Some(space.to_string().as_str())));
+        assert_eq!(header("ce-source"), Some(format!("/teisync/tenants/{TENANT}").as_str()));
+        assert!(
+            header("ce-time").is_some_and(|t| t.ends_with('Z')) && header("ce-datacontenttype").is_none(),
+            "{:?}",
+            post.headers
+        );
+        assert_eq!((data["kind"].as_str(), data["seq"].as_u64().is_some()), (Some("space.created"), true));
+    }
 
     let delivered = format!("teisync_events_delivered_total{{feed=\"{good}\"}}");
     assert!(metric(&server.metrics, &delivered).await.is_some());

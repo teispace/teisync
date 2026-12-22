@@ -35,6 +35,8 @@ pub(crate) const WEBHOOK_ID: &str = "webhook-id";
 pub(crate) const WEBHOOK_TIMESTAMP: &str = "webhook-timestamp";
 /// Standard Webhooks: `v1,<base64 HMAC-SHA256 of "<id>.<timestamp>.<body>">`, one per live secret, space-separated.
 pub(crate) const WEBHOOK_SIGNATURE: &str = "webhook-signature";
+/// The most posts at once of a one-event format (one per space; each space's events go in order).
+const PARALLEL_POSTS: usize = 16;
 /// Events deleted per purge call.
 const PURGE_BATCH: u32 = 10_000;
 /// How often delivered events and dead letters past their retention are deleted.
@@ -220,6 +222,9 @@ pub(crate) struct Worker<S> {
     s: Settings,
 }
 
+/// Events a post didn't deliver, and why.
+type Failed = (Vec<OutboxEvent>, Failure);
+
 /// A post that didn't go through.
 struct Failure {
     /// Why, as kept with the events (the admin API shows it): with the start of the receiver's reply.
@@ -378,6 +383,7 @@ impl<S: SyncStore> Worker<S> {
             }
             // After a failure, one event at a time until the receiver takes one again.
             let limit = if failures > 0 { 1 } else { self.s.batch };
+            let leased_at = Instant::now();
             let leased = match self.store.outbox_lease(&id, self.now(), lease_ms, limit).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -390,24 +396,78 @@ impl<S: SyncStore> Worker<S> {
                 tokio::time::sleep(self.s.poll).await;
                 continue;
             }
-            let pos: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
-            match self.post(&feed, &leased).await {
-                Ok(()) => {
-                    failures = 0;
-                    // If this fails the lease runs out and the events go again: at least once.
-                    if let Err(e) = self.store.outbox_ack(&id, &pos, self.now()).await {
-                        warn!(feed = id.0, "acknowledging delivered events: {e}");
-                    }
+            let (delivered, failed) = if feed.spec.format.one_per_post() && leased.len() > 1 {
+                // Start no post that could outlast the lease.
+                let deadline = leased_at + Duration::from_millis(lease_ms as u64).saturating_sub(self.s.timeout * 2);
+                self.post_each(&feed, leased, deadline).await
+            } else {
+                match self.post(&feed, &leased).await {
+                    Ok(()) => (leased.iter().map(|e| e.pos).collect(), Vec::new()),
+                    Err(f) => (Vec::new(), vec![(leased, f)]),
                 }
-                Err(f) => {
-                    failures = failures.saturating_add(1);
-                    self.failed(&id, &leased, &f).await;
-                    let pause = backoff(failures, self.s.max_backoff).max(f.retry_after.unwrap_or_default());
-                    info!(feed = id.0, error = f.logged, pause_ms = pause.as_millis() as u64, "webhook post failed");
-                    tokio::time::sleep(pause.min(self.s.max_backoff)).await;
-                }
+            };
+            // If this fails the lease runs out and the events go again: at least once.
+            if !delivered.is_empty()
+                && let Err(e) = self.store.outbox_ack(&id, &delivered, self.now()).await
+            {
+                warn!(feed = id.0, "acknowledging delivered events: {e}");
+            }
+            if failed.is_empty() {
+                failures = 0;
+                continue;
+            }
+            failures = failures.saturating_add(1);
+            let mut pause = backoff(failures, self.s.max_backoff);
+            for (events, f) in &failed {
+                self.failed(&id, events, f).await;
+                pause = pause.max(f.retry_after.unwrap_or_default());
+                info!(feed = id.0, error = f.logged, pause_ms = pause.as_millis() as u64, "webhook post failed");
+            }
+            tokio::time::sleep(pause.min(self.s.max_backoff)).await;
+        }
+    }
+
+    /// Posts leased events of a one-event format: each space's in order, several spaces at once, and none started
+    /// after `deadline`, so every post ends within the lease. Returns the delivered positions and each failed event;
+    /// a space's events after a failed (or unstarted) one stay leased and come again when the lease ends, behind it.
+    async fn post_each(
+        &self,
+        feed: &Feed,
+        leased: Vec<OutboxEvent>,
+        deadline: Instant,
+    ) -> (Vec<OutboxPos>, Vec<Failed>) {
+        use futures_util::StreamExt;
+        let mut spaces: Vec<Vec<OutboxEvent>> = Vec::new();
+        for ev in leased {
+            match spaces.iter_mut().find(|g| g[0].tenant == ev.tenant && g[0].space == ev.space) {
+                Some(g) => g.push(ev),
+                None => spaces.push(vec![ev]),
             }
         }
+        let runs: Vec<(Vec<OutboxPos>, Option<Failed>)> = futures_util::stream::iter(spaces)
+            .map(|events| async move {
+                let mut done = Vec::new();
+                for ev in events {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    match self.post(feed, std::slice::from_ref(&ev)).await {
+                        Ok(()) => done.push(ev.pos),
+                        Err(f) => return (done, Some((vec![ev], f))),
+                    }
+                }
+                (done, None)
+            })
+            .buffer_unordered(PARALLEL_POSTS)
+            .collect()
+            .await;
+        let mut delivered = Vec::new();
+        let mut failed = Vec::new();
+        for (done, f) in runs {
+            delivered.extend(done);
+            failed.extend(f);
+        }
+        (delivered, failed)
     }
 
     /// Schedules the failed events' next attempts, or gives up on those out of attempts.
@@ -443,12 +503,34 @@ impl<S: SyncStore> Worker<S> {
         let (Some(url), false) = (&feed.spec.url, secrets.is_empty()) else {
             return Err(fail("the feed has no url or secret".into()));
         };
-        let (body, content_type) = if feed.spec.format == Format::Cloudevents {
-            let list: Vec<_> = events.iter().map(cloud_event).collect();
-            (serde_json::to_vec(&list), "application/cloudevents-batch+json")
-        } else {
-            let list: Vec<_> = events.iter().map(|e| render(e, false)).collect();
-            (serde_json::to_vec(&json!({ "events": list })), "application/json")
+        // Binary mode: the CloudEvent's attributes as headers (the signed body holds the same values).
+        let mut ce_headers = Vec::new();
+        let (body, content_type) = match (feed.spec.format, events) {
+            (Format::Cloudevents, _) => {
+                let list: Vec<_> = events.iter().map(cloud_event).collect();
+                (serde_json::to_vec(&list), "application/cloudevents-batch+json")
+            }
+            (Format::CloudeventsStructured, [one]) => {
+                (serde_json::to_vec(&cloud_event(one)), "application/cloudevents+json")
+            }
+            (Format::CloudeventsBinary, [one]) => {
+                let ce = cloud_event(one);
+                if let Some(attrs) = ce.as_object() {
+                    for (k, v) in attrs.iter().filter(|(k, _)| !matches!(k.as_str(), "data" | "datacontenttype")) {
+                        if let Some(v) = v.as_str() {
+                            ce_headers.push((format!("ce-{k}"), v.to_owned()));
+                        }
+                    }
+                }
+                (serde_json::to_vec(&render(one, false)), "application/json")
+            }
+            (Format::CloudeventsStructured | Format::CloudeventsBinary, _) => {
+                return Err(fail("a one-event format got several events".into()));
+            }
+            _ => {
+                let list: Vec<_> = events.iter().map(|e| render(e, false)).collect();
+                (serde_json::to_vec(&json!({ "events": list })), "application/json")
+            }
         };
         let body = body.map_err(|e| fail(e.to_string()))?;
         let t = self.clock.now_ms() / 1000;
@@ -462,6 +544,9 @@ impl<S: SyncStore> Worker<S> {
             .header(WEBHOOK_TIMESTAMP, t.to_string())
             .header(WEBHOOK_SIGNATURE, standard_sign(&secrets, &id, t, &body))
             .header(FEED, &feed.id.0);
+        for (name, value) in &ce_headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
         if feed.spec.teisync_signature {
             req = req.header(SIGNATURE, sign(secrets[0].as_bytes(), t, &body));
         }

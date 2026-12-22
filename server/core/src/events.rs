@@ -78,9 +78,20 @@ pub enum Format {
     /// A [CloudEvents 1.0](https://cloudevents.io) batch, `application/cloudevents-batch+json`: an array of events
     /// whose `data` is the teisync event (see [`cloud_event`]).
     Cloudevents,
+    /// One CloudEvent per post in structured mode, `application/cloudevents+json`: the event of [`cloud_event`], for
+    /// receivers that don't take batches.
+    CloudeventsStructured,
+    /// One CloudEvent per post in binary mode: its attributes in `ce-*` headers and the teisync event as the
+    /// `application/json` body.
+    CloudeventsBinary,
 }
 
 impl Format {
+    /// Whether each post carries one event.
+    pub const fn one_per_post(self) -> bool {
+        matches!(self, Self::CloudeventsStructured | Self::CloudeventsBinary)
+    }
+
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
     fn is_default(&self) -> bool {
         *self == Self::Teisync
@@ -1120,6 +1131,20 @@ mod cloud_tests {
         assert_eq!(c["datacontenttype"], "application/json");
         assert_eq!(c["data"]["seq"], 3);
         assert_eq!(c["data"]["kind"], "record.changed");
+    }
+
+    #[test]
+    fn cloudevents_modes_are_named_and_post_one_event() {
+        for (name, format, one) in [
+            ("teisync", Format::Teisync, false),
+            ("cloudevents", Format::Cloudevents, false),
+            ("cloudevents_structured", Format::CloudeventsStructured, true),
+            ("cloudevents_binary", Format::CloudeventsBinary, true),
+        ] {
+            let spec: FeedSpec = serde_json::from_str(&format!(r#"{{"format":"{name}"}}"#)).unwrap();
+            assert_eq!((spec.format, spec.format.one_per_post()), (format, one), "{name}");
+        }
+        assert!(serde_json::from_str::<FeedSpec>(r#"{"format":"cloudevents-binary"}"#).is_err());
     }
 
     #[test]

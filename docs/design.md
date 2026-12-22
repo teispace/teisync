@@ -1890,8 +1890,13 @@ from **events**, so it can notify, index, moderate, count and audit.
   delivery is **at least once**, and receivers de-duplicate by `id`. A feed with `format = "cloudevents"` posts a
   [CloudEvents 1.0](https://cloudevents.io) batch instead (`application/cloudevents-batch+json`, an array): each
   element has `specversion` `1.0`, the event's `id`, `type` `teisync.<kind>`, `source` `/teisync/tenants/<tenant>`,
-  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. The
-  headers and signatures are the same.
+  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. For
+  receivers that don't take batches (Knative, Eventarc), `format = "cloudevents_structured"` posts one such event
+  per request (`application/cloudevents+json`) and `"cloudevents_binary"` one per request in binary mode: the
+  attributes as `ce-specversion`, `ce-id`, `ce-source`, `ce-type`, `ce-subject` and `ce-time` headers and the
+  teisync event as the `application/json` body. The signatures cover the body, which holds every value the `ce-*`
+  headers repeat: verify, then read the body. The headers and signatures are the same. Each lease's events go out
+  up to 16 posts at once, one space's at a time and in order, none started too late to end within the lease.
 - **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
   at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
   and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
@@ -2703,3 +2708,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space when they first log its change (`space_authors`, all three backends) and refuse another account's change under a device id bound to someone else in the tenant, an erased account's or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |
 | 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; copies first, tombstones only once the server took them; idempotent; a private space is left once the server has every move and refused none; files stay held by the source. A device operation, no wire op | A member leaving with their own records (#156) |
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
+| 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |

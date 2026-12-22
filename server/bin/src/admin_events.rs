@@ -91,7 +91,7 @@ pub(crate) struct FeedIn {
     max_pending: Option<u64>,
     #[serde(default)]
     on_full: OnFull,
-    /// Webhooks: `teisync` (default) or `cloudevents`.
+    /// Webhooks: `teisync` (default), `cloudevents`, `cloudevents_structured` or `cloudevents_binary`.
     #[serde(default)]
     format: Format,
     /// Webhooks: whether posts also carry the deprecated `teisync-signature` header (default true).
