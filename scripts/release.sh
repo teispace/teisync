@@ -123,6 +123,9 @@ tag() {
   toml="$(git show "$commit:Cargo.toml" | sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p')"
   [[ "$toml" == "$version" ]] || die "$commit has version $toml, not $version"
   [[ "$(git show "$commit:CHANGELOG.md")" == *"## [$version]"* ]] || die "$commit's CHANGELOG.md has no $version section"
+  # A tag nothing builds would spend the version: tags are never moved or reused.
+  git cat-file -e "$commit:.github/workflows/release.yml" 2>/dev/null ||
+    die "$commit has no .github/workflows/release.yml to publish the tag"
 
   if [[ -n "${DRY_RUN:-}" ]]; then
     echo "would tag $commit as v$version and push the tag"
