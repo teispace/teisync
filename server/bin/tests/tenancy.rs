@@ -480,6 +480,7 @@ async fn the_admin_api_acts_only_in_the_tenant_it_names() {
         format!("/v1/admin/support/requests?{q}&subject={acct}"),
         format!("/v1/admin/spaces/{s}/limits?{q}"),
         format!("/v1/admin/accounts/{acct}/quota?{q}"),
+        format!("/v1/admin/inspect?{q}&account={acct}"),
     ] {
         let (status, out) = http(&addr, "GET", &path, ADMIN, "").await;
         assert!(status == 200 || refused(status), "GET {path}: {status} {out}");
@@ -672,6 +673,7 @@ async fn a_tenants_admin_token_acts_for_that_tenant_only() {
         ("GET", format!("/v1/admin/spaces/{s}/limits?{qa}"), String::new()),
         ("GET", format!("/v1/admin/accounts/{acct}/quota?{qa}"), String::new()),
         ("GET", format!("/v1/admin/audit?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/inspect?{qa}&subject={}", a.alice), String::new()),
         ("GET", format!("/v1/admin/api-keys?{qa}&subject={}", a.alice), String::new()),
         ("GET", format!("/v1/admin/support/requests?{qa}&subject={}", a.alice), String::new()),
         ("PUT", format!("/v1/admin/spaces/{s}/status"), in_a(json!({ "status": "frozen" }))),
