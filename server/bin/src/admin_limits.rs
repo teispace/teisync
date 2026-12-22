@@ -162,14 +162,14 @@ fn table_ids(
 }
 
 /// Counts by collection name (the id, for one the schema doesn't know).
-fn by_name(schema: Option<&Schema>, counts: &BTreeMap<CollectionId, u64>) -> BTreeMap<String, u64> {
+pub(crate) fn by_name(schema: Option<&Schema>, counts: &BTreeMap<CollectionId, u64>) -> BTreeMap<String, u64> {
     counts
         .iter()
         .map(|(id, n)| (schema.and_then(|s| s.by_id(*id)).map_or_else(|| id.0.to_string(), |c| c.name.clone()), *n))
         .collect()
 }
 
-fn usage_json(schema: Option<&Schema>, u: &AccountUsage) -> serde_json::Value {
+pub(crate) fn usage_json(schema: Option<&Schema>, u: &AccountUsage) -> serde_json::Value {
     serde_json::json!({ "bytes": u.bytes, "spaces": u.spaces, "records": by_name(schema, &u.records) })
 }
 

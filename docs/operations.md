@@ -457,6 +457,21 @@ re-pushing those changes automatically (design §12, "Server restored from backu
   (`&subject=…`) lists requests. Every step is audited (`support.request`, `.approve`, `.deny`, `.exchange`,
   `.revoke`), and `teisync_support_auth_total{result}` counts sign-ins. Support access never gets private spaces'
   keys, and can't be exchanged for a session.
+- **"My phone doesn't sync"** (the sync inspector, #194): open `/v1/admin/inspector` in a browser, paste the admin
+  token (kept in the tab's memory only, never saved or put in the address) and the account id or subject (and the
+  device, if known). For each device it walks a checklist and flags the most likely cause: registered → not removed
+  → connected now → a member of its spaces → caught up (its position against each space's head) → pushes accepted
+  (changes refused, with the reason and how many) → not rate-limited → no other refusals (an app newer than the
+  server's schema, `upgrade_required`) → push notifications reach it (the last result per target: `sent`, `gone`,
+  `retry`, `failed`). Below that: open connections on every node (since when, last frames each way, subscriptions
+  and bucket positions), spaces (membership, status, head and key head), recent events, limits, timers, API keys and
+  support requests. The same answer, as JSON, is `GET /v1/admin/inspect?tenant=…&account=…` (or `subject=…&issuer=…`,
+  and `&device=…` for one device); each `checks` step has a `status` (`ok`, `warn`, `fail`) and a `cause` code to
+  script against. It shows ids, states, counts, times and the server's own error messages, never a record value, a
+  payload, a token or a key. Each node keeps its connections and the account's last 64 kinds of event in memory
+  (repeats are counted), so a restart forgets them; the answer says how many nodes answered (`nodes`) within 750 ms.
+  Every lookup is audited (`inspect.account`). Quarantined changes wait on the device, out of the server's sight: a
+  private space whose key head is past what the device pulled is what that looks like here.
 - **Audit log**: `GET /v1/admin/audit` lists admin actions and device removals.
 - **Repair memberships** added by subject before `subject_is_account`: `teisync-server repair-members --dry-run`,
   then without `--dry-run`.

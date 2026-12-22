@@ -293,6 +293,13 @@ Rules that hold this up:
 - `x-request-id` from a caller is kept only when short and plain (1 to 64 letters, digits, `.`, `-`, `_`);
   otherwise the server makes its own.
 
+The sync inspector (#194, `GET /v1/admin/inspect` and its page) shows operators the same classes as the logs: ids,
+words the server chose, counts and times, and the server's error messages. Of push targets it shows the platform and
+the outcome's word (`sent`, `gone`, `retry`, `failed`), never the token or the service's reply; of API keys and support
+requests their states and times, never a secret's hash or the request's reason; of subscriptions the stream's name,
+never its parameters. `server/bin/tests/inspector.rs` plants values, a push token, an API key, a support token and a
+private space's plaintext and checks that no answer carries any of them.
+
 `server/bin/tests/redaction.rs` runs the flows that handle these classes (the sync handshake, a readable write sent
 to a webhook with its values and echoed back by the receiver, a private-space write, a device with a push target, a
 sealed notification through the relay, a session exchange and refresh, admin calls including a feed defined with its
