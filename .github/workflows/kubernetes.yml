@@ -176,7 +176,8 @@ jobs:
           helm install teisync deploy/helm/teisync -n teisync -f deploy/helm/teisync/ci/kind-values.yaml \
             --wait --timeout 5m
           kubectl -n teisync get pods -o wide
-          helm test teisync -n teisync --logs
+          # The test pod is deleted when it passes; when it fails it stays, and the Logs step shows it.
+          helm test teisync -n teisync
       - name: Devices on different pods sync
         run: .github/kind/sync-across-pods.sh
       - name: A rolling restart drains, and the new pods sync
@@ -196,6 +197,7 @@ jobs:
           for p in $(kubectl -n teisync get pods -o name); do
             echo "::group::$p"
             kubectl -n teisync logs "$p" --all-containers --tail=200 || true
+            kubectl -n teisync logs "$p" --all-containers --tail=50 --previous 2>/dev/null || true
             echo "::endgroup::"
           done
           # What the Services answer from inside the cluster.
