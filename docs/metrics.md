@@ -113,6 +113,7 @@ the sizes SQLite serves. Every node samples the same database: take the `max` ac
 | `notify_scheduled_armed` | gauge | | Scheduled notifications armed (dead-man and check-in timers), as last sampled |
 | `notify_scheduled_overdue_seconds` | gauge | | How far past its due time the earliest timer is, as last sampled (0 when none is late) |
 | `notify_scheduled_fired_total` | counter | `result` | Timers the timer loop handled |
+| `tenants` | gauge | `residency` (the operator's labels, `none` when unlabelled) | Configured tenants per residency label, set at startup (#198) |
 
 `sender` is who sent the push: `apns`, `fcm`, `webpush`, `relay` (the app's backend), or `none` when nothing is configured for
 the target's platform (such pushes fail at once). `class` is the notification's class: `critical`,
