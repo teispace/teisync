@@ -1,7 +1,7 @@
 //! A space as JSON lines (`application/x-ndjson`), streamed a page at a time so a large space never sits in memory:
 //!
 //! ```text
-//! {"type":"space", "id", "tenant", "kind", "mode", "status", "parent", "head", "floor", "created_ms"}
+//! {"type":"space", "id", "tenant", "residency"?, "kind", "mode", "status", "parent", "head", "floor", "created_ms"}
 //! {"type":"member", "account", "role", "state"}                                   … every member
 //! {"type":"change", "seq", "change_id", "device", "device_seq", "hlc", "body"}    … kept kv changes below the floor,
 //!                                                                                   then the log up to `head`
@@ -45,6 +45,8 @@ struct Export<S> {
     store: Arc<S>,
     tenant: TenantId,
     space: SpaceInfo,
+    /// The tenant's residency label (`[[tenants]] residency`), carried on the space line.
+    residency: Option<String>,
     collections: Vec<CollectionId>,
     /// The kv collections that keep only their latest entries.
     latest: Vec<CollectionId>,
@@ -86,6 +88,9 @@ impl<S: SyncStore> Export<S> {
             Phase::Space => {
                 let mut v = crate::admin::space_json(t, &self.space);
                 v["type"] = "space".into();
+                if let Some(r) = &self.residency {
+                    v["residency"] = r.clone().into();
+                }
                 line(&mut out, &v);
                 self.phase = Phase::Members(None);
             }
@@ -174,16 +179,16 @@ impl<S: SyncStore> Export<S> {
     }
 }
 
-/// The export's body. `collections` are the schema's (records exist only with a schema), `latest` its kv
-/// collections that keep only their latest entries.
+/// The export's body. `residency` is the tenant's label; `collections` are the schema's (records exist only with a
+/// schema), `latest` its kv collections that keep only their latest entries.
 pub(crate) fn body<S: SyncStore>(
     store: Arc<S>,
-    tenant: TenantId,
+    (tenant, residency): (TenantId, Option<String>),
     space: SpaceInfo,
     collections: Vec<CollectionId>,
     latest: Vec<CollectionId>,
 ) -> Body {
-    let state = Export { store, tenant, space, collections, latest, phase: Phase::Space, counts: [0; 3] };
+    let state = Export { store, tenant, space, residency, collections, latest, phase: Phase::Space, counts: [0; 3] };
     Body::from_stream(stream(state))
 }
 
@@ -269,6 +274,7 @@ mod tests {
             store: store.clone(),
             tenant: t,
             space: info,
+            residency: None,
             collections: vec![],
             latest: vec![CollectionId(5)],
             phase: Phase::Space,
