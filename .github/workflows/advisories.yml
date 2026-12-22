@@ -1,0 +1,77 @@
+name: advisories
+
+# RustSec advisories (and yanked crates) against main's Cargo.lock, every day. The `deny` job in ci.yml checks every
+# pull request and push with the same deny.toml, but an advisory published between them would otherwise wait for the
+# next pull request to fail. Here it fails this run and opens an issue (area/security), or comments on the open one
+# when the findings change; the first clean run closes it.
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: advisories
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny
+      - id: deny
+        run: |
+          set +e
+          cargo deny --color never check advisories 2>&1 | tee "$RUNNER_TEMP/deny.txt"
+          echo "status=${PIPESTATUS[0]}" >>"$GITHUB_OUTPUT"
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STATUS: ${{ steps.deny.outputs.status }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="cargo-deny: an advisory affects main"
+          open="$(gh issue list --state open --label area/security --search "in:title \"$title\"" \
+            --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
+          if [[ "$STATUS" == 0 ]]; then
+            if [[ -n "$open" ]]; then
+              gh issue close "$open" --comment "cargo-deny's advisories check passes on main again: $RUN"
+            fi
+            exit 0
+          fi
+
+          # The findings: each error's headline, the Cargo.lock line of the crate it names, and the advisory id.
+          findings="$(grep -E '^error\[|^[[:space:]]*[0-9]+ │ [a-z]|├ ID: ' "$RUNNER_TEMP/deny.txt" | awk '!seen[$0]++' || true)"
+          [[ -n "$findings" ]] || findings="$(tail -n 20 "$RUNNER_TEMP/deny.txt")"
+          marker="<!-- findings $(sha256sum <<<"$findings" | cut -c1-16) -->"
+          {
+            echo "The daily \`cargo deny check advisories\` on \`main\` fails: $RUN"
+            echo
+            echo '```'
+            echo "$findings"
+            echo '```'
+            echo
+            echo "Fix it by updating the crate (\`cargo update -p <crate>\`), or, if teisync isn't affected, by"
+            echo "ignoring the advisory in \`deny.toml\` with the reason. Until then the \`deny\` check fails every pull"
+            echo "request. This issue closes itself when the check passes."
+            echo
+            echo "$marker"
+          } >"$RUNNER_TEMP/body.md"
+
+          if [[ -z "$open" ]]; then
+            gh issue create --title "$title" --label area/security --body-file "$RUNNER_TEMP/body.md"
+          else
+            said="$(gh issue view "$open" --comments --json body,comments --jq '.body, .comments[].body')"
+            [[ "$said" == *"$marker"* ]] || gh issue comment "$open" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          exit 1

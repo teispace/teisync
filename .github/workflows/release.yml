@@ -53,6 +53,8 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       latest: ${{ steps.meta.outputs.latest }}
       epoch: ${{ steps.meta.outputs.epoch }}
+      rust-image: ${{ steps.meta.outputs.rust-image }}
+      runtime-image: ${{ steps.meta.outputs.runtime-image }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -84,6 +86,14 @@ jobs:
             echo "prerelease=$prerelease"
             echo "latest=$latest"
             echo "epoch=$(git log -1 --format=%ct)"
+            # The Dockerfile's base images, pinned by digest for both architectures' builds and named in the
+            # release notes: what rebuilding this release bit for bit needs (docs/supply-chain.md).
+            for arg in RUST_IMAGE RUNTIME_IMAGE; do
+              ref="$(sed -n "s/^ARG $arg=//p" Dockerfile)"
+              digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)"
+              [[ "$digest" == sha256:* ]] || { echo "::error::no digest for $ref"; exit 1; }
+              echo "$(tr '_A-Z' '-a-z' <<<"$arg")=$ref@$digest"
+            done
           } >>"$GITHUB_OUTPUT"
           echo "teisync $version: publish=$publish prerelease=$prerelease latest=$latest" >>"$GITHUB_STEP_SUMMARY"
 
@@ -106,6 +116,8 @@ jobs:
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.epoch }}
+      RUST_IMAGE: ${{ needs.meta.outputs.rust-image }}
+      RUNTIME_IMAGE: ${{ needs.meta.outputs.runtime-image }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -115,7 +127,8 @@ jobs:
         run: docker buildx create --use --name release --driver docker-container
       - name: Binary
         run: |
-          docker buildx build --target bin --build-arg SOURCE_DATE_EPOCH --output type=local,dest=out .
+          docker buildx build --target bin --build-arg SOURCE_DATE_EPOCH --build-arg RUST_IMAGE \
+            --build-arg RUNTIME_IMAGE --output type=local,dest=out .
           name="teisync-server-$VERSION-linux-$ARCH"
           mkdir -p dist "$name"
           cp out/teisync-server LICENSE-APACHE LICENSE-MIT README.md "$name/"
@@ -127,7 +140,8 @@ jobs:
       - name: Image (an OCI archive)
         run: |
           # BuildKit's own provenance is off: it carries build times, and the release attests with GitHub's instead.
-          docker buildx build --platform "linux/$ARCH" --build-arg SOURCE_DATE_EPOCH --provenance=false \
+          docker buildx build --platform "linux/$ARCH" --build-arg SOURCE_DATE_EPOCH --build-arg RUST_IMAGE \
+            --build-arg RUNTIME_IMAGE --provenance=false \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --output "type=oci,dest=image-$ARCH.tar,rewrite-timestamp=true" .
@@ -275,6 +289,9 @@ jobs:
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       PUBLISH: ${{ needs.meta.outputs.publish }}
+      EPOCH: ${{ needs.meta.outputs.epoch }}
+      RUST_IMAGE: ${{ needs.meta.outputs.rust-image }}
+      RUNTIME_IMAGE: ${{ needs.meta.outputs.runtime-image }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -330,6 +347,11 @@ jobs:
             echo "  --certificate-identity https://github.com/teispace/teisync/.github/workflows/release.yml@refs/tags/v$VERSION \\"
             echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
             echo '```'
+            echo
+            echo "## Build inputs"
+            echo
+            echo "The server was built from \`$GITHUB_SHA\` with \`SOURCE_DATE_EPOCH=$EPOCH\`, \`RUST_IMAGE=$RUST_IMAGE\`"
+            echo "and \`RUNTIME_IMAGE=$RUNTIME_IMAGE\`; docs/supply-chain.md says how to rebuild it and compare."
             echo
             echo "The \`.cdx.json\` files are CycloneDX SBOMs; [docs/supply-chain.md](https://github.com/teispace/teisync/blob/v$VERSION/docs/supply-chain.md) says what each covers."
           } >release/NOTES.md
