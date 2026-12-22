@@ -34,7 +34,7 @@ use axum::routing::{post, put};
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{AccountId, CollectionId, SpaceId, TenantId};
+use teisync_foundation::{AccountId, CollectionId, SpaceId};
 use teisync_gateway::RequestId;
 use teisync_schema::{CollectionKind, Schema};
 use teisync_storage::{AccountLimits, AccountUsage, SpaceLimits, SpaceMode, SyncStore};
@@ -100,8 +100,8 @@ async fn set_limits<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body): Json<LimitsIn>,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &body.tenant)?, parse::<SpaceId>("space", &space)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&body.tenant)?, parse::<SpaceId>("space", &space)?))
     })();
     let (tenant, space) = match parsed {
         Ok(p) => p,
@@ -154,8 +154,8 @@ async fn get_limits<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&q.tenant)?, parse::<SpaceId>("space", &space)?))
     })();
     let (tenant, space) = match parsed {
         Ok(p) => p,
@@ -259,8 +259,8 @@ async fn set_account_limits<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body): Json<AccountLimitsIn>,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        let ids = (parse::<TenantId>("tenant", &body.tenant)?, parse::<AccountId>("account", &account)?);
+        let scope = a.guard(&headers)?;
+        let ids = (scope.tenant(&body.tenant)?, parse::<AccountId>("account", &account)?);
         Ok::<_, Response>((ids, table_ids(a.gw.server.schema().map(|s| &**s), &body.records)?))
     })();
     let ((tenant, account), records) = match parsed {
@@ -298,8 +298,8 @@ async fn get_account_limits<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<AccountId>("account", &account)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&q.tenant)?, parse::<AccountId>("account", &account)?))
     })();
     let (tenant, account) = match parsed {
         Ok(p) => p,
@@ -381,8 +381,8 @@ async fn rebuild_usage<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body): Json<TenantIn>,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &body.tenant)?, parse::<AccountId>("account", &account)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&body.tenant)?, parse::<AccountId>("account", &account)?))
     })();
     let (tenant, account) = match parsed {
         Ok(p) => p,
@@ -434,9 +434,9 @@ async fn set_space_account<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body): Json<SpaceAccountIn>,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let account = body.account.as_deref().map(|x| parse::<AccountId>("account", x)).transpose()?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &body.tenant)?, parse::<SpaceId>("space", &space)?, account))
+        Ok::<_, Response>((scope.tenant(&body.tenant)?, parse::<SpaceId>("space", &space)?, account))
     })();
     let (tenant, space, account) = match parsed {
         Ok(p) => p,

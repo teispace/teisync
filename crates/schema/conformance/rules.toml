@@ -6,6 +6,11 @@
 # Ops: create (fields: the names given a value; existing = true: the record is there already), set (value: text or
 # an integer), add (a counter; delta), delete, restore, append, kv_put, kv_del. A record an op changes is there
 # before the change. Collections may have expressions (`create_if`, `update_if`, `delete_if`, design §14.1 Rules).
+#
+# `sealed` (default `ok`) is what a server answers for the same change sealed in a private space whose rules policy
+# an admin signed (design §7.3): it sees the author's role and the first op's collection, blinded under the epoch,
+# and refuses a role the policy doesn't list for that collection (or one outside `write_roles`). It never refuses
+# what devices take; what it lets through, members' devices refuse (`expect`).
 
 schema = '''
 version = 1
@@ -70,6 +75,7 @@ kind = "workshop"
 role = "learner"
 ops = [{ op = "create", coll = "service", rec = "s1", fields = ["work"] }]
 expect = "forbidden"
+sealed = "forbidden"
 
 [[case]]
 name = "even an admin can't append a service entry"
@@ -77,6 +83,7 @@ kind = "workshop"
 role = "admin"
 ops = [{ op = "create", coll = "service", rec = "s1", fields = ["work"] }]
 expect = "forbidden"
+sealed = "forbidden"
 
 [[case]]
 name = "an unsigned service entry is refused by its expression"
@@ -105,6 +112,7 @@ kind = "workshop"
 role = "admin"
 ops = [{ op = "delete", coll = "service", rec = "s0" }]
 expect = "forbidden"
+sealed = "forbidden"
 
 [[case]]
 name = "a learner renames a bike"
@@ -241,6 +249,7 @@ kind = "workshop"
 role = "writer"
 ops = [{ op = "create", coll = "note", rec = "n1", fields = ["title"] }]
 expect = "forbidden"
+sealed = "forbidden"
 
 [[case]]
 name = "a writer writes a notes space"
@@ -255,6 +264,7 @@ kind = "notes"
 role = "reader"
 ops = [{ op = "set", coll = "note", rec = "n0", field = "title" }]
 expect = "forbidden"
+sealed = "forbidden"
 
 [[case]]
 name = "a mechanic appends to the log"

@@ -32,12 +32,12 @@ use teisync_auth::{
     AuthError, Authenticator, Credential, OpaqueKind, Principal, hashes_match, new_opaque, new_opaque_for, parse_opaque,
 };
 use teisync_bus::Bus;
-use teisync_foundation::{DeviceId, TenantId};
+use teisync_foundation::DeviceId;
 use teisync_gateway::{RequestId, support_shown};
 use teisync_storage::{SupportChange, SupportRequest, SupportState, SyncStore};
 use teisync_telemetry::metrics;
 
-use crate::admin::{Admin, fail, parse, store_fail};
+use crate::admin::{Admin, fail, store_fail};
 use crate::api_keys::{ServerAuth, hex, key_id};
 
 /// RFC 8693's grant type.
@@ -210,8 +210,8 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<CreateIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &body.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&body.tenant)?;
     let account = a.account(tenant, body.issuer.as_deref(), &body.subject)?;
     let operator = text("operator", &body.operator, MAX_OPERATOR)?.to_owned();
     let reason = text("reason", &body.reason, MAX_REASON)?.to_owned();
@@ -269,8 +269,8 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     Query(q): Query<ListQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let account = q.subject.as_deref().map(|s| a.account(tenant, q.issuer.as_deref(), s)).transpose()?;
     let rows = a.store.support_requests(tenant, account, LIST_LIMIT).await.map_err(|e| store_fail(&e))?;
     let now = crate::admin::now_ms() as i64;
@@ -379,8 +379,8 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let id = key_id(&id)?;
     let now = crate::admin::now_ms() as i64;
     let changed =
@@ -455,9 +455,9 @@ async fn exchange<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Form(body): Form<ExchangeIn>,
 ) -> Response {
-    if a.guard(&headers).is_err() {
+    let Ok(client) = a.guard(&headers) else {
         return oauth(StatusCode::UNAUTHORIZED, "invalid_client", "the admin token authenticates the client");
-    }
+    };
     let bad = |e, d| oauth(StatusCode::BAD_REQUEST, e, d);
     if body.grant_type.as_deref() != Some(TOKEN_EXCHANGE) {
         return bad("unsupported_grant_type", "only token exchange");
@@ -476,8 +476,9 @@ async fn exchange<S: SyncStore, A: Authenticator, B: Bus>(
     }
     let parsed = body.subject_token.as_deref().and_then(|t| parse_opaque(OpaqueKind::SupportRequest, t));
     let Some((id, hash)) = parsed else { return bad("invalid_grant", "not a support request token") };
+    // A tenant's own admin token exchanges only its tenant's requests; another's reads as no such request.
     let row = match a.store.support_request(id).await {
-        Ok(Some(r)) if hashes_match(&r.request_hash, &hash) => r,
+        Ok(Some(r)) if hashes_match(&r.request_hash, &hash) && client.check(r.tenant).is_ok() => r,
         Ok(_) => return bad("invalid_grant", "not a support request token"),
         Err(e) => return store_fail(&e),
     };

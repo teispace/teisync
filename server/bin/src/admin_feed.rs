@@ -39,7 +39,7 @@ use teisync_server_core::events::SpaceRef;
 use teisync_server_core::{Actor, CoreError};
 use teisync_storage::{FeedStep, Member, MemberState, SpaceMode, SpaceUpdate, StoreError, SyncStore};
 
-use crate::admin::{Admin, fail, now_ms};
+use crate::admin::{Admin, Scope, fail, now_ms};
 
 /// The most events in one post.
 const MAX_EVENTS: usize = 1000;
@@ -162,9 +162,10 @@ async fn feed<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = a.guard(&headers) {
-        return r;
-    }
+    let scope = match a.guard(&headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let events: Vec<Value> = match serde_json::from_slice::<Value>(&body) {
         Ok(Value::Array(list)) => list,
         Ok(one @ Value::Object(_)) => vec![one],
@@ -180,7 +181,7 @@ async fn feed<S: SyncStore, A: Authenticator, B: Bus>(
         let id = raw.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let outcome = match serde_json::from_value::<Event>(raw) {
             Ok(_) if id.is_empty() => Outcome::Refused("an event needs an id".into()),
-            Ok(e) => a.feed_one(e, &mut tenants).await,
+            Ok(e) => a.feed_one(scope, e, &mut tenants).await,
             Err(e) => Outcome::Refused(format!("not a teisync.member.set event: {e}")),
         };
         results.push(match outcome {
@@ -202,7 +203,7 @@ async fn feed<S: SyncStore, A: Authenticator, B: Bus>(
 }
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
-    async fn feed_one(&self, e: Event, tenants: &mut std::collections::BTreeSet<TenantId>) -> Outcome {
+    async fn feed_one(&self, scope: Scope, e: Event, tenants: &mut std::collections::BTreeSet<TenantId>) -> Outcome {
         let refused = |why: &str| Outcome::Refused(why.to_owned());
         if e.kind != "teisync.member.set" {
             return refused("type must be teisync.member.set");
@@ -218,6 +219,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         else {
             return refused("subject must be a space id, and data.tenant a tenant id");
         };
+        if scope.check(tenant).is_err() {
+            return refused("this admin token acts for another tenant");
+        }
         if e.source.is_empty() || e.source.len() > 255 {
             return refused("source must be 1 to 255 bytes");
         }

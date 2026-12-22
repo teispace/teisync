@@ -11,13 +11,13 @@ use teisync_foundation::{
 use teisync_storage::{
     AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
     BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
-    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -854,6 +854,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
         timed("membership_log", self.0.membership_log(t, s)).await
+    }
+
+    async fn key_event_last(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        epoch: Option<u32>,
+    ) -> Result<Option<StoredKeyEvent>, StoreError> {
+        timed("key_event_last", self.0.key_event_last(t, s, kind, epoch)).await
     }
 
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {

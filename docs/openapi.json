@@ -5068,6 +5068,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -5114,6 +5117,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "Unknown tenant",
@@ -5203,6 +5209,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such space",
             "content": {
@@ -5276,6 +5285,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such space",
             "content": {
@@ -5347,6 +5359,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such space",
@@ -5456,6 +5471,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such space",
             "content": {
@@ -5515,6 +5533,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such space, or unknown tenant",
@@ -5604,6 +5625,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such space",
@@ -5706,6 +5730,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such space",
@@ -5943,6 +5970,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such collection",
             "content": {
@@ -6039,6 +6069,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such collection, parent or series",
             "content": {
@@ -6128,6 +6161,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "Unknown tenant",
             "content": {
@@ -6196,6 +6232,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "413": {
             "$ref": "#/components/responses/TooLarge"
           },
@@ -6240,7 +6279,7 @@
           {
             "name": "tenant",
             "in": "query",
-            "description": "The tenant; without it, every tenant that trusts `issuer`.",
+            "description": "The tenant; without it, every tenant that trusts `issuer` (a tenant's admin token: its own).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6265,6 +6304,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "Nothing to erase (already erased, or never seen), or no tenant trusts the issuer: both mean done",
@@ -6320,7 +6362,7 @@
           {
             "name": "tenant",
             "in": "query",
-            "description": "The tenant; without it, every tenant that trusts `issuer`.",
+            "description": "The tenant; without it, every tenant that trusts `issuer` (a tenant's admin token: its own).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6345,6 +6387,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "The account or device is unknown or already gone",
@@ -6404,6 +6449,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No tenant trusts the issuer",
@@ -6483,6 +6531,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -6534,6 +6585,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "413": {
             "$ref": "#/components/responses/TooLarge"
           },
@@ -6569,7 +6623,7 @@
           {
             "name": "tenant",
             "in": "query",
-            "description": "The tenant (UUID); every tenant's entries without it",
+            "description": "The tenant (UUID); without it, every tenant's entries (a tenant's admin token: its own)",
             "required": false,
             "schema": {
               "type": "string"
@@ -6613,6 +6667,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -6651,6 +6708,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -6671,7 +6731,7 @@
           "admin-events"
         ],
         "summary": "Creates or replaces an event feed.",
-        "description": "A webhook given no secret keeps its old one, or gets a new one, returned this once. Feeds from the configuration\nfile can't be changed here.",
+        "description": "A webhook given no secret keeps its old one, or gets a new one, returned this once. Feeds from the configuration\nfile can't be changed here.\n\nA tenant's admin token defines pull feeds of its own tenant only: at most 16, each holding no more than the\nserver's `max_pending`.",
         "operationId": "putEventFeed",
         "parameters": [
           {
@@ -6721,8 +6781,18 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "description": "A tenant's admin token naming another tenant, or defining a webhook (a tenant's token defines pull feeds only)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "409": {
-            "description": "The feed is defined in the server's configuration file",
+            "description": "The feed is defined in the server's configuration file, its name is taken by a feed this token can't see, or the tenant already defines 16 feeds",
             "content": {
               "application/json": {
                 "schema": {
@@ -6786,6 +6856,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such feed",
@@ -6872,6 +6945,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such feed",
@@ -6983,6 +7059,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such feed",
             "content": {
@@ -7058,6 +7137,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such feed",
@@ -7146,6 +7228,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such feed",
@@ -7242,6 +7327,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such feed",
             "content": {
@@ -7327,6 +7415,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such feed",
             "content": {
@@ -7411,6 +7502,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such feed",
@@ -7501,6 +7595,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
@@ -7597,6 +7694,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "Unknown tenant",
             "content": {
@@ -7666,6 +7766,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such space",
             "content": {
@@ -7726,6 +7829,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such space",
@@ -7805,6 +7911,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No such space",
@@ -7894,6 +8003,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -7944,6 +8056,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
@@ -8013,6 +8128,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
@@ -8237,6 +8355,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such space",
             "content": {
@@ -8308,6 +8429,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "No such share link",
             "content": {
@@ -8369,6 +8493,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No key of this subject was destroyed",
@@ -8439,6 +8566,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "409": {
             "description": "The server has no `[field_keys]`",
@@ -8518,6 +8648,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "Unknown tenant",
             "content": {
@@ -8582,6 +8715,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "Unknown tenant",
@@ -8653,6 +8789,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "The tenant has no such key",
@@ -8746,6 +8885,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "The tenant has no such key",
@@ -8844,6 +8986,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "Unknown tenant",
             "content": {
@@ -8908,6 +9053,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "Unknown tenant",
@@ -8979,6 +9127,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "description": "No pending or active support request with this id",
@@ -9065,6 +9216,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
@@ -10056,7 +10210,7 @@
               "string",
               "null"
             ],
-            "description": "The tenant; without it, every tenant that trusts `issuer`."
+            "description": "The tenant; without it, every tenant that trusts `issuer` (a tenant's admin token: its own)."
           },
           "issuer": {
             "type": [
@@ -10752,7 +10906,7 @@
               "string",
               "null"
             ],
-            "description": "Only this tenant's events (UUID text); absent: every tenant's."
+            "description": "Only this tenant's events (UUID text); absent: every tenant's (a tenant's admin token: its own)."
           },
           "kinds": {
             "type": "array",
@@ -14538,7 +14692,7 @@
         }
       },
       "Forbidden": {
-        "description": "The credential can't do this: a read-only credential on a route that writes, support access on a route that touches keys or devices, or an account the route's rules refuse",
+        "description": "The credential can't do this: a tenant's admin token naming another tenant, a read-only credential on a route that writes, support access on a route that touches keys or devices, or an account the route's rules refuse",
         "content": {
           "application/json": {
             "schema": {
@@ -14628,7 +14782,7 @@
       "admin": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The server's admin token (`[admin] token`)"
+        "description": "The server's admin token (`[admin] token`), which acts on every tenant, or a tenant's own (`[[admin.tenant]]`), which acts on that tenant only: a route naming another tenant answers 403, and one that may leave the tenant out means the token's own"
       },
       "device": {
         "type": "http",

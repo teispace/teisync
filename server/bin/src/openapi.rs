@@ -92,7 +92,14 @@ fn common(doc: &mut Spec) {
     let bearer = |what: &str| {
         SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).description(Some(what)).build())
     };
-    components.add_security_scheme("admin", bearer("The server's admin token (`[admin] token`)"));
+    components.add_security_scheme(
+        "admin",
+        bearer(
+            "The server's admin token (`[admin] token`), which acts on every tenant, or a tenant's own \
+             (`[[admin.tenant]]`), which acts on that tenant only: a route naming another tenant answers 403, and one \
+             that may leave the tenant out means the token's own",
+        ),
+    );
     components.add_security_scheme(
         "device",
         bearer(
@@ -124,7 +131,7 @@ fn common(doc: &mut Spec) {
         (
             "Forbidden",
             ResponseBuilder::new()
-                .description("The credential can't do this: a read-only credential on a route that writes, support access on a route that touches keys or devices, or an account the route's rules refuse")
+                .description("The credential can't do this: a tenant's admin token naming another tenant, a read-only credential on a route that writes, support access on a route that touches keys or devices, or an account the route's rules refuse")
                 .content("application/json", error())
                 .build(),
         ),
@@ -176,7 +183,10 @@ fn common(doc: &mut Spec) {
 fn add_common(op: &mut Operation) {
     let signed = op.security.as_ref().is_some_and(|s| s.iter().any(|r| *r != SecurityRequirement::default()));
     let device = SecurityRequirement::new("device", Vec::<String>::new());
+    let admin = SecurityRequirement::new("admin", Vec::<String>::new());
     let as_device = op.security.as_ref().is_some_and(|s| s.contains(&device));
+    // A tenant's admin token is refused another tenant's.
+    let as_admin = op.security.as_ref().is_some_and(|s| s.contains(&admin));
     let has_body = op.request_body.is_some();
     let mut add = |status: &str, name: &str| {
         op.responses.responses.entry(status.to_owned()).or_insert_with(|| RefOr::Ref(Ref::from_response_name(name)));
@@ -185,7 +195,7 @@ fn add_common(op: &mut Operation) {
     if signed {
         add("401", "Unauthorized");
     }
-    if as_device {
+    if as_device || as_admin {
         add("403", "Forbidden");
     }
     if has_body {

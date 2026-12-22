@@ -20,7 +20,7 @@ operator.
 | **Epoch keys** of private spaces | Devices, sealed at rest under the AVK (`seal_at_rest` in `crates/client/src/keys.rs`) | Wrapped to member accounts only (hybrid HPKE) |
 | **Recovery material** (recovery code, passkey wrap, contact shares) | Envelopes on the server; secrets with the user and their contacts | 128-bit codes, the passkey PRF, Shamir shares sealed to contacts (§4.4) |
 | **Sessions and tokens** | Access tokens on devices; refresh token hashes on the server | Signatures, short lifetimes, rotation with reuse detection (`server/auth/src/sessions.rs`) |
-| **The admin token** | The app's backend and the server config | Constant-time comparison (`server/bin/src/admin.rs` `allowed`) |
+| **The admin tokens** (the server's, and one per tenant) | The operator, each app's backend, and the server config | Constant-time comparison of every token (`server/bin/src/admin.rs` `guard`); a tenant's token acts for its tenant only (`Scope`) |
 | **Metadata**: who is in which space, when, how much | The server | Not hidden from the server (§5) |
 
 ## 2. Actors
@@ -171,7 +171,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228) | `server/gateway` `principal` |
 | Stolen or leaked API key | S | 256-bit random secret, stored as SHA-256 only (no slow hash needed at that entropy); bound to one tenant, account and device; optionally read-only (sync reads only, HTTP routes marked as reads only, so new routes refuse it by default); revocation refuses it on every route and closes the device's connections on every node at once, with an hourly re-sign-in as a backstop; never exchangeable for a session; refused once its tenant leaves the configuration; `tsk_` prefix for secret scanners; shown once. An unknown key costs one indexed lookup before any per-account limit: where clients are untrusted, turn on the address scope of `[limits]` | `server/bin/src/api_keys.rs`; `server/gateway/src/rest.rs` `principal`; `lib.rs` `reads` |
 | Support staff act for a user without consent, or beyond it | S/E/R | Nothing is issued until the user approves on their own device with their own sign-in (an API key or support access can't approve); the access token is opaque (`tss_`), stored as SHA-256, checked on every use, read-only unless the request asked for more and the user approved that request, bounded to the approved window (at most 24 h), acts as its own device of the account, can't become a session, and over HTTP is taken only by data routes that opt in (the read API, files), never keys, recovery, identity, devices or links, so it never gets the account's keys; the user sees when it was last used and revokes it at once; the request token (`tsr_`) is useless without approval and the admin token; every step audited | `server/bin/src/support.rs`; `server/gateway/src/support.rs`; `SupportRequest::apply` |
-| Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `allowed` |
+| Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `guard` |
 | One client floods the API or sync | D | GCRA rates per address, connection, device, account and tenant (§8.3), cluster-wide through Valkey; judged narrowest first, so a client refused at its own scope can't drain a shared bucket; `X-Forwarded-For` only from `trusted_proxies`; per-node limits (never open) when Valkey is down | `server/core/src/limits.rs`, `server/gateway/src/ip_gate.rs` |
 
 ### 6.2 Private spaces (crates/crypto, crates/client)
@@ -181,6 +181,8 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Server reads content | I | XChaCha20-Poly1305 under epoch keys; the header is AAD | `sealed.rs` |
 | Server or member forges a change as another device | S/T | Ed25519 by the device's DSK over header, nonce and ciphertext; the DSK is certified by the account identity; devices check the certificate's account is a member | `sealed.rs` `open`; `keys.rs` `check` (`KeyPayload::Device`) |
 | Server delivers a change from an account that may not write (a reader, a removed or demoted member) | E | Devices open a sealed change only if the certifying account held a role in the space kind's `write_roles` from the change's epoch on; removals and demotions start a new epoch. Bounded, not closed, for removed members and revoked devices (R1) | `seal.rs` `open`; `keys.rs` `may_write`; `membership.rs` `held_since` |
+| A writer gets a change in a collection its role may not write past the server | E | The admin-signed rules policy of the change's epoch lists the restricted collections blinded under the epoch, with their roles; the server refuses a sealed change whose header names one its author's role isn't listed for. Devices refuse a header whose collection isn't the first op's, and check every op. Not closed: the header names the first op's collection only, and an epoch started by a member who isn't an admin has no policy until an admin's device signs one (R1) | `server/core/src/lib.rs` `check`, `policies_for`; `crypto/src/policy.rs`; `client/src/seal.rs` `open` |
+| An app on older rules writes, or reads, a private space after the rules tightened (a downgrade) | E/T | The policy carries a minimum rules version (the space kind's `min_rules`): the server holds back sealed changes from sessions on an older schema, and devices on one neither seal nor open there. Devices and the server take a policy only from an admin, with a higher number and a minimum not lower than the one held | `server/core/src/keys.rs` `post_keys`; `client/src/keys.rs` `check`, `min_rules`; `client/src/seal.rs` |
 | Server changes the header (space, device, time) | T | The header is AAD and signed; devices also check the body agrees with the header, the series index and the franking slot | `crates/client/src/seal.rs` `open` |
 | Server adds a member to a private space | E | Membership is a hash-chained log signed by admins. The server's member table controls delivery only; an account the log doesn't name gets no epoch key | `membership.rs` |
 | Server rolls back or forks the key log | T | Hash chain and indexes. A fork shows as a conflict on devices that saw the other branch. It is not detected across devices that never compare (R3) | `membership.rs` |
@@ -250,7 +252,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 
 | Threat | | Mitigation |
 |---|---|---|
-| Leaked admin token | E | Full control of readable data and accounts, but no keys to private content. Rotate the token; every call is audited |
+| Leaked admin token | E | Full control of readable data and accounts, but no keys to private content. Rotate the token; every call is audited. A tenant's own token (`[[admin.tenant]]`) reaches only that tenant, so one app's backend leaking its token exposes no other app's data |
 | Admin removes a device to cut a user off | D | By design (sign-out). Audited; the user's other devices rekey (#150) |
 | Admin erases an account | D | By design; audited |
 
@@ -322,6 +324,10 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   - The same holds per op where a collection has an `access` table (#166): a sealed op opens only if its author
     held a role that may make it from the change's epoch on, and a role change that takes a right away starts a new
     epoch.
+  - What the server enforces of those tables (the rules policy, #166) is a check on the header's collection, the first
+    op's, per epoch. An epoch a member who isn't an admin started has no policy until an admin's device is online and
+    signs one; until then the server checks `write_roles` there only, and keeps what it took in that window. Devices
+    check the full rules either way, so this bounds what the server stores and relays, not what members accept.
   - The space kind a device checks against is the one the server lists at the handshake: an app whose kinds give
     different roles the right to write trusts the server for which kind a space is.
   - A device certified before devices kept the certifying account (stores from before #246) is checked on its

@@ -707,6 +707,10 @@ impl<S: SyncStore> Server<S> {
         let mut removed = Vec::new();
         // Epochs whose key the parent's members wait for: the batch that starts them brings it.
         let mut unsealed = std::collections::BTreeSet::new();
+        // The space's rules policy as held (version, minimum), read when the batch brings one.
+        let mut policy: Option<(u64, u32)> = None;
+        // The seq of the stored policy that was read: the append checks no other came meanwhile.
+        let mut policy_after = None;
         for payload in payloads {
             let p = KeyPayload::from_bytes(&payload).map_err(|_| invalid("a key event can't be read"))?;
             let mut ev = NewKeyEvent {
@@ -883,6 +887,36 @@ impl<S: SyncStore> Server<S> {
                     ev.kind = KeyEventKind::Epoch;
                     unsealed.remove(&w.epoch());
                 }
+                KeyPayload::Policy(p) => {
+                    p.verify().map_err(|_| invalid("rules policy: the signature doesn't verify"))?;
+                    if p.author() != identity {
+                        return Err(refused(ErrorKind::Forbidden, "a rules policy signed by another account"));
+                    }
+                    if log.member(&identity).is_none_or(|m| m.role != ROLE_ADMIN) {
+                        return Err(refused(ErrorKind::Forbidden, "only an admin signs the space's rules policy"));
+                    }
+                    if p.space() != space || p.epoch() > log.epoch() {
+                        return Err(invalid("a rules policy for another space or a future epoch"));
+                    }
+                    let (version, min_rules) = if let Some(held) = policy {
+                        held
+                    } else {
+                        let held = self.policy_event(tenant, space, None).await?;
+                        policy_after = Some(held.as_ref().map_or(Seq::ZERO, |(seq, _)| *seq));
+                        held.map_or((0, 0), |(_, h)| (h.version(), h.min_rules()))
+                    };
+                    // Never back down (design §14.1 Rules): not stored at or below the number held, or with a lower
+                    // minimum. Only an admin signs one, so that is a device behind on the log (another admin's came
+                    // first): it syncs and builds it again.
+                    if p.version() <= version || p.min_rules() < min_rules {
+                        return Err(refused(
+                            ErrorKind::Conflict,
+                            "the space holds a newer rules policy: sync its keys and try again",
+                        ));
+                    }
+                    policy = Some((p.version(), p.min_rules()));
+                    ev.kind = KeyEventKind::Policy;
+                }
                 _ => return Err(invalid("an unknown key event")),
             }
             batch.events.push(ev);
@@ -891,6 +925,7 @@ impl<S: SyncStore> Server<S> {
         if !unsealed.is_empty() {
             return Err(invalid("a space under a parent needs its new key sealed for the parent's members"));
         }
+        batch.policy_after = policy_after;
         let moved = match batch.parent {
             ParentUpdate::Keep => None,
             ParentUpdate::Attach(_) | ParentUpdate::Detach => Some(info.parent),

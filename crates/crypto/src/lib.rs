@@ -36,6 +36,7 @@ pub mod keys;
 pub mod link;
 pub mod membership;
 pub mod notice;
+pub mod policy;
 pub mod pq;
 mod prim;
 pub mod recovery;

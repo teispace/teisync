@@ -161,28 +161,9 @@ fn form_encode(v: &str) -> String {
         .collect()
 }
 
-/// Exchanges an approved support request for its access token (RFC 8693).
+/// Exchanges an approved support request for its access token (RFC 8693), as the server's admin.
 async fn support_token(addr: &str, request_token: &str) -> (u16, Value) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let form = [
-        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
-        ("subject_token", request_token),
-        ("subject_token_type", "urn:teisync:params:oauth:token-type:support-request"),
-        ("scope", "read"),
-    ];
-    let body = form.iter().map(|(k, v)| format!("{k}={}", form_encode(v))).collect::<Vec<_>>().join("&");
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "POST /v1/admin/support/token HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {ADMIN}\r\n\
-         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    s.write_all(req.as_bytes()).await.unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).await.unwrap();
-    let status = out[9..12].parse().unwrap();
-    let (_, rest) = out.split_once("\r\n\r\n").unwrap();
-    (status, json_of(rest))
+    support_token_with(addr, ADMIN, request_token).await
 }
 
 /// The body of Alice's note. It must never appear in anything tenant B is answered.
@@ -499,6 +480,7 @@ async fn the_admin_api_acts_only_in_the_tenant_it_names() {
         format!("/v1/admin/support/requests?{q}&subject={acct}"),
         format!("/v1/admin/spaces/{s}/limits?{q}"),
         format!("/v1/admin/accounts/{acct}/quota?{q}"),
+        format!("/v1/admin/inspect?{q}&account={acct}"),
     ] {
         let (status, out) = http(&addr, "GET", &path, ADMIN, "").await;
         assert!(status == 200 || refused(status), "GET {path}: {status} {out}");
@@ -651,4 +633,199 @@ http = {{ tenant = {{ per_sec = 1, burst = 5 }} }}
     let (status, out) = http(&addr, "GET", "/v1/devices", &token(&subject("victim")), "").await;
     assert_eq!(status, 200, "the tenant's budget is untouched: {out}");
     drop(server);
+}
+
+/// Tenant A's and tenant B's own admin tokens (`[[admin.tenant]]`).
+const ADMIN_A: &str = "tenant-a's-own-admin-token-long-enough";
+const ADMIN_B: &str = "tenant-b's-own-admin-token-long-enough";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one matrix: every admin route with a tenant's own token
+async fn a_tenants_admin_token_acts_for_that_tenant_only() {
+    let extra = format!(
+        "{}\n[[admin.tenant]]\nid = \"{TENANT}\"\ntoken = \"{ADMIN_A}\"\n[[admin.tenant]]\nid = \"{TENANT_B}\"\ntoken_env = \"TENANCY_ADMIN_B\"\n",
+        extra()
+    );
+    let opts = common::Options { extra: &extra, env: &[("TENANCY_ADMIN_B", ADMIN_B)], ..Default::default() };
+    let server = common::start_with(SCHEMA, &opts).await;
+    let addr = server.addr.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let a = set_up_a(&server, &schema).await;
+    let (s, acct, dev) = (a.space, a.account.clone(), a.device);
+    let qa = format!("tenant={TENANT}");
+
+    // B's token on A's tenant: refused everywhere, before anything is read or changed.
+    let in_a = |mut v: Value| {
+        v["tenant"] = TENANT.into();
+        v.to_string()
+    };
+    let key = json!({ "tenant": TENANT, "subject": a.alice, "name": "exporter" });
+    let (status, out) = http(&addr, "POST", "/v1/admin/api-keys", ADMIN_A, &key.to_string()).await;
+    assert_eq!(status, 201, "A's token works in A: {out}");
+    let key_id = json_of(&out)["id"].as_str().unwrap().to_owned();
+    let routes: Vec<(&str, String, String)> = vec![
+        ("POST", "/v1/admin/spaces".to_owned(), in_a(json!({ "kind": "notes", "mode": "readable" }))),
+        ("GET", format!("/v1/admin/spaces?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/spaces/{s}/members?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/spaces/{s}/export?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/spaces/{s}/records/note?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/spaces/{s}/shares?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/spaces/{s}/limits?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/accounts/{acct}/quota?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/audit?{qa}"), String::new()),
+        ("GET", format!("/v1/admin/inspect?{qa}&subject={}", a.alice), String::new()),
+        ("GET", format!("/v1/admin/api-keys?{qa}&subject={}", a.alice), String::new()),
+        ("GET", format!("/v1/admin/support/requests?{qa}&subject={}", a.alice), String::new()),
+        ("PUT", format!("/v1/admin/spaces/{s}/status"), in_a(json!({ "status": "frozen" }))),
+        ("PUT", format!("/v1/admin/spaces/{s}/parent"), in_a(json!({ "parent": null }))),
+        (
+            "PUT",
+            format!("/v1/admin/spaces/{s}/members"),
+            in_a(json!({ "members": [{ "subject": a.alice, "role": 1, "removed": true }] })),
+        ),
+        ("POST", format!("/v1/admin/spaces/{s}/changes"), in_a(json!({ "ops": [] }))),
+        (
+            "POST",
+            format!("/v1/admin/spaces/{s}/notify?{qa}"),
+            json!({ "to": "members", "class": "normal", "sealed": "00" }).to_string(),
+        ),
+        ("DELETE", format!("/v1/admin/spaces/{s}/shares/{}?{qa}", a.share), String::new()),
+        ("PUT", format!("/v1/admin/spaces/{s}/limits"), in_a(json!({ "bytes": 1 }))),
+        ("PUT", format!("/v1/admin/accounts/{acct}/quota"), in_a(json!({ "file_bytes": 1 }))),
+        ("POST", "/v1/admin/api-keys".to_owned(), in_a(json!({ "subject": a.alice, "name": "x" }))),
+        ("DELETE", format!("/v1/admin/api-keys/{key_id}?{qa}"), String::new()),
+        ("POST", format!("/v1/admin/api-keys/{key_id}/rotate?{qa}"), String::new()),
+        (
+            "POST",
+            "/v1/admin/support/requests".to_owned(),
+            in_a(json!({ "subject": a.alice, "operator": "o", "reason": "r" })),
+        ),
+        ("DELETE", format!("/v1/admin/support/requests/{}?{qa}", a.support), String::new()),
+        ("DELETE", format!("/v1/admin/accounts/{}/devices/{dev}?{qa}", a.alice), String::new()),
+        (
+            "POST",
+            "/v1/admin/devices/remove".to_owned(),
+            in_a(json!({ "devices": [{ "subject": a.alice, "device": dev.to_string() }] })),
+        ),
+        ("POST", "/v1/admin/trash/purge".to_owned(), in_a(json!({ "older_than_days": 1 }))),
+        ("PUT", "/v1/admin/windows/top".to_owned(), in_a(json!({ "space": s.to_string(), "key": "k", "ids": [] }))),
+        ("PUT", format!("/v1/admin/accounts/{acct}/limits"), in_a(json!({ "bytes": 1 }))),
+        ("GET", format!("/v1/admin/accounts/{acct}/limits?{qa}"), String::new()),
+        ("POST", format!("/v1/admin/accounts/{acct}/usage/rebuild"), in_a(json!({}))),
+        ("PUT", format!("/v1/admin/spaces/{s}/account"), in_a(json!({ "account": acct }))),
+        ("GET", format!("/v1/admin/spaces/{s}/series/note/{}?{qa}", hex16()), String::new()),
+        ("DELETE", format!("/v1/admin/subjects/{acct}/key?{qa}"), String::new()),
+        ("PUT", format!("/v1/admin/subjects/{acct}/key?{qa}"), String::new()),
+        ("DELETE", format!("/v1/admin/spaces/{s}?{qa}"), String::new()),
+        ("DELETE", format!("/v1/admin/accounts/{}?{qa}", a.alice), String::new()),
+    ];
+    for (method, path, body) in &routes {
+        let body = if body.is_empty() && *method == "POST" { "{}" } else { body.as_str() };
+        let (status, out) = http(&addr, method, path, ADMIN_B, body).await;
+        assert_eq!(status, 403, "{method} {path}: {out}");
+        assert!(out.contains("another tenant"), "{method} {path}: {out}");
+    }
+    assert_eq!(
+        http(&addr, "GET", &format!("/v1/admin/spaces?{qa}"), "no-such-admin-token-xxxxxxxxxxxxxxxx", "").await.0,
+        401
+    );
+
+    // Where the tenant may be left out, it is the token's own: B's audit log, B's account (with Alice's id).
+    let (status, out) = http(&addr, "GET", "/v1/admin/audit?limit=1000", ADMIN_B, "").await;
+    assert_eq!(status, 200, "{out}");
+    assert!(!out.contains(&s.to_string()) && !out.contains(TENANT), "only B's entries: {out}");
+    let (status, out) = http(&addr, "GET", "/v1/admin/audit?limit=1000", ADMIN_A, "").await;
+    assert_eq!(status, 200, "{out}");
+    assert!(out.contains("api_key.create") && !out.contains(TENANT_B), "{out}");
+    let (status, out) =
+        http(&addr, "DELETE", &format!("/v1/admin/accounts/{acct}?issuer={ISSUER_B}"), ADMIN_B, "").await;
+    assert!(status == 204 || status == 404, "erases only B's account: {status} {out}");
+
+    // Feeds: a tenant's token makes feeds of its tenant, and sees and drains only those.
+    let pull = json!({ "kind": "pull" });
+    let (feed_a, feed_b, feed_all) = (format!("a-{}", hex16()), format!("b-{}", hex16()), format!("all-{}", hex16()));
+    let put = |tok: &'static str, name: String, body: Value| {
+        let addr = addr.clone();
+        async move { http(&addr, "PUT", &format!("/v1/admin/events/feeds/{name}"), tok, &body.to_string()).await }
+    };
+    let (status, out) = put(ADMIN_A, feed_a.clone(), pull.clone()).await;
+    assert_eq!(status, 201, "{out}");
+    assert_eq!(json_of(&out)["tenant"], TENANT, "limited to A's events");
+    assert_eq!(put(ADMIN_B, feed_b.clone(), json!({ "kind": "pull", "tenant": TENANT })).await.0, 403);
+    assert_eq!(put(ADMIN_B, feed_b.clone(), pull.clone()).await.0, 201);
+    assert_eq!(put(ADMIN, feed_all.clone(), pull.clone()).await.0, 201, "the server's token: every tenant");
+    let hook = json!({ "kind": "webhook", "url": "http://169.254.169.254/latest", "secret": "a-webhook-secret-16+" });
+    assert_eq!(put(ADMIN_B, feed_b.clone(), hook).await.0, 403, "webhooks (posts from inside) are the operator's");
+    assert_eq!(put(ADMIN_B, feed_b.clone(), json!({ "kind": "pull", "max_pending": u64::MAX })).await.0, 400);
+    assert_eq!(
+        put(ADMIN, feed_b.clone(), json!({ "kind": "pull", "tenant": TENANT })).await.0,
+        409,
+        "a feed's events stay with its tenant: it doesn't move to another"
+    );
+    assert_eq!(put(ADMIN_B, feed_a.clone(), pull.clone()).await.0, 409, "A's feed isn't B's to replace");
+    assert_eq!(put(ADMIN_B, feed_all.clone(), pull.clone()).await.0, 409, "nor the server's");
+    let (_, listed) = http(&addr, "GET", "/v1/admin/events/feeds", ADMIN_B, "").await;
+    assert!(listed.contains(&feed_b) && !listed.contains(&feed_a) && !listed.contains(&feed_all), "{listed}");
+    for (method, path) in [
+        ("GET", format!("/v1/admin/events/{feed_a}")),
+        ("POST", format!("/v1/admin/events/{feed_a}/lease")),
+        ("POST", format!("/v1/admin/events/{feed_all}/lease")),
+        ("POST", format!("/v1/admin/events/{feed_a}/redeliver")),
+        ("POST", format!("/v1/admin/events/{feed_a}/replay")),
+        ("DELETE", format!("/v1/admin/events/feeds/{feed_a}")),
+    ] {
+        let (status, out) = http(&addr, method, &path, ADMIN_B, "{}").await;
+        assert_eq!(status, 404, "{method} {path}: {out}");
+    }
+    let (status, out) = http(&addr, "POST", &format!("/v1/admin/events/{feed_b}/lease"), ADMIN_B, "{}").await;
+    assert_eq!(status, 200, "{out}");
+
+    // Support access: B's token can't exchange A's request, even with its request token.
+    let ask = json!({ "tenant": TENANT, "subject": a.alice, "operator": "sam@a", "reason": "ticket" });
+    let (_, out) = http(&addr, "POST", "/v1/admin/support/requests", ADMIN_A, &ask.to_string()).await;
+    let asked = json_of(&out);
+    let id = asked["id"].as_str().unwrap();
+    let (status, _) = http(&addr, "POST", &format!("/v1/support/requests/{id}/approve"), &a.token, "").await;
+    assert_eq!(status, 204);
+    let request_token = asked["request_token"].as_str().unwrap();
+    assert_eq!(support_token_with(&addr, ADMIN_B, request_token).await.0, 400, "B's token: invalid_grant");
+    assert_eq!(support_token_with(&addr, ADMIN_A, request_token).await.0, 200, "A's own token");
+
+    // The membership feed takes only the token's tenant's events.
+    let event = json!([{ "specversion": "1.0", "id": hex16(), "source": "https://idp.test", "type": "teisync.member.set",
+        "subject": s.to_string(), "sequence": 1, "data": { "tenant": TENANT, "subject": a.alice, "role": 2, "state": "removed" } }]);
+    let (status, out) = http(&addr, "POST", "/v1/admin/membership/events", ADMIN_B, &event.to_string()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(json_of(&out)["results"][0]["status"], "refused", "{out}");
+
+    // A's own token works in A, and A is as it was.
+    a_is_intact(&addr, &a).await;
+    let (status, out) = http(&addr, "GET", &format!("/v1/admin/spaces/{s}/members?{qa}"), ADMIN_A, "").await;
+    assert_eq!(status, 200, "{out}");
+    drop(a.client);
+    drop(server);
+}
+
+/// [`support_token`] with `admin` as the client's token.
+async fn support_token_with(addr: &str, admin: &str, request_token: &str) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let form = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+        ("subject_token", request_token),
+        ("subject_token_type", "urn:teisync:params:oauth:token-type:support-request"),
+        ("scope", "read"),
+    ];
+    let body = form.iter().map(|(k, v)| format!("{k}={}", form_encode(v))).collect::<Vec<_>>().join("&");
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /v1/admin/support/token HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {admin}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out[9..12].parse().unwrap();
+    let (_, rest) = out.split_once("\r\n\r\n").unwrap();
+    (status, json_of(rest))
 }
