@@ -51,32 +51,46 @@ const MAX_BUCKETS: usize = 100_000;
 /// How often the buckets that are full again are forgotten, at most.
 const SWEEP_EVERY_MS: u64 = 10_000;
 
-#[derive(Deserialize)]
+/// A batch of ephemeral messages.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EphemeralBatch)]
 struct BatchIn {
+    /// At most 64.
     messages: Vec<MessageIn>,
 }
 
-#[derive(Deserialize)]
+/// One ephemeral message.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EphemeralMessage)]
 struct MessageIn {
+    /// The space whose connected members get it.
     space: String,
+    /// A channel the schema declares.
     channel: String,
+    /// The payload, hex (sealed by the device in a private space).
     #[serde(default)]
     payload: String,
+    /// How long it holds (milliseconds).
     #[serde(default)]
     ttl_ms: u32,
+    /// The sender's sequence number: of messages on the same space and channel, only the newest goes.
     #[serde(default)]
     seq: u64,
+    /// Copies sealed for the share links that follow the channel.
     #[serde(default)]
     links: Vec<LinkIn>,
 }
 
 /// A copy of the message sealed for a share link that follows the channel.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EphemeralLinkCopy)]
 struct LinkIn {
+    /// The share link's id: 16 bytes, hex.
     id: String,
+    /// The copy, sealed for the link, hex.
     payload: String,
 }
 
@@ -158,6 +172,32 @@ fn refused(kind: ErrorKind, why: &str) -> serde_json::Value {
     json!({ "status": "refused", "kind": kind.code(), "error": why })
 }
 
+/// Sends a batch of ephemeral messages.
+///
+/// `POST /v1/ephemeral`: for a device the system keeps in the background, where it can't hold a socket open (live
+/// location from a phone in a pocket): sends a batch of at most 64 messages to the members connected to each space,
+/// as `Ephemeral` frames stamped with the token's device and account. One result per message, in the order sent;
+/// `watchers` (on `sent` and `dropped`) is how many other devices watch the channel now, so a phone can post less
+/// often while nobody does. `status` is `sent` (handed to the space's connections), `superseded` (a newer message
+/// in the batch on the same space and channel went instead), `dropped` (over the channel's rate) or `refused` (the
+/// message is wrong: `kind` and `error` say how). The token must be bound to a device (server-issued sessions are);
+/// a token without one gets 403.
+#[utoipa::path(
+    post,
+    path = "/v1/ephemeral",
+    operation_id = "sendEphemeral",
+    tag = "ephemeral",
+    request_body = BatchIn,
+    responses(
+        (status = 200, description = "One result per message, in the order sent", body = EphemeralResults),
+        (status = 403, description = "The token isn't bound to a device", body = crate::openapi::Error),
+        (
+            status = 413, description = "More than 64 messages (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+    ),
+    security(("device" = [])),
+)]
 async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -235,6 +275,33 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
     metrics().request("ephemeral_http", true, start.elapsed());
     Json(json!({ "results": results })).into_response()
 }
+
+/// What became of each message of a batch.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `publish` writes it with `json!`
+struct EphemeralResults {
+    /// One per message, in the order sent.
+    results: Vec<EphemeralResult>,
+}
+
+/// What became of one message.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `publish` writes it with `json!`
+struct EphemeralResult {
+    /// `sent`, `superseded`, `dropped` or `refused`.
+    status: String,
+    /// With `sent` and `dropped`, when the bus can say: how many other devices watch the channel now.
+    watchers: Option<u64>,
+    /// With `refused`: the error's kind.
+    kind: Option<String>,
+    /// With `refused`: why.
+    error: Option<String>,
+}
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(publish))]
+pub(crate) struct Doc;
 
 #[cfg(test)]
 mod tests {

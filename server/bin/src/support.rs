@@ -115,19 +115,30 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin)
 }
 
-#[derive(Deserialize)]
+/// A request for support access to an account.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NewSupportRequest)]
 pub(crate) struct CreateIn {
+    /// The tenant (UUID).
     tenant: String,
+    /// The account, by the subject it signs in with.
     subject: String,
+    /// The issuer of that subject; needed only when the tenant trusts several.
     #[serde(default)]
     issuer: Option<String>,
+    /// Who acts for the user, as the user will see it (1 to 255 bytes).
     operator: String,
+    /// Why, as the user will see it (1 to 1024 bytes).
     reason: String,
+    /// Read-only access (the default) or read and write.
     #[serde(default = "yes")]
+    #[schema(default = true)]
     read_only: bool,
+    /// How long access lasts once approved, in seconds (3600 by default, 60 to 86400).
     #[serde(default)]
     ttl_secs: Option<u64>,
+    /// How long the request waits for the user, in seconds (86400 by default, 60 to 604800).
     #[serde(default)]
     wait_secs: Option<u64>,
 }
@@ -136,19 +147,25 @@ const fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct ListQuery {
+    /// The tenant (UUID).
     tenant: String,
+    /// Only the requests for the account that signs in with this subject.
     #[serde(default)]
     subject: Option<String>,
+    /// The issuer of that subject; needed only when the tenant trusts several.
     #[serde(default)]
     issuer: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct TenantQuery {
+    /// The tenant (UUID).
     tenant: String,
 }
 
@@ -170,6 +187,23 @@ fn secs(what: &str, value: Option<u64>, default: u64, max: u64) -> Result<i64, R
     Ok(i64::try_from(v * 1000).unwrap_or(i64::MAX))
 }
 
+/// Asks for support access to an account.
+///
+/// `POST /v1/admin/support/requests`: the user sees the request on their devices and approves or denies it. 201 with
+/// `request_token` (`tsr_…`), shown this once, which `POST /v1/admin/support/token` exchanges for access once
+/// approved. Audited (`support.request`).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/support/requests",
+    operation_id = "createSupportRequest",
+    tag = "admin-support",
+    request_body = CreateIn,
+    responses(
+        (status = 201, description = "Asked; `request_token` is shown only here", body = SupportRequestCreated, headers(("Cache-Control" = String, description = "`no-store`"))),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -214,6 +248,22 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(no_store((StatusCode::CREATED, Json(body)).into_response()))
 }
 
+/// Lists support requests.
+///
+/// `GET /v1/admin/support/requests?tenant=…[&subject=…&issuer=…]`: the tenant's requests (or one account's), at most
+/// 1000, without secrets.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/support/requests",
+    operation_id = "adminListSupportRequests",
+    tag = "admin-support",
+    params(ListQuery),
+    responses(
+        (status = 200, description = "The requests", body = SupportRequestsOut),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Query(q): Query<ListQuery>,
@@ -228,6 +278,100 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "requests": shown })).into_response())
 }
 
+/// Support requests as the backend lists them.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = AdminSupportRequests)]
+struct SupportRequestsOut {
+    /// The requests.
+    requests: Vec<SupportRequestOut>,
+}
+
+/// A support request as the user and the backend see it (`teisync_gateway::support_shown`): never a secret.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `teisync_gateway::support_shown` writes it with `json!`
+#[schema(as = AdminSupportRequest)]
+struct SupportRequestOut {
+    /// The request's id (32 hex digits).
+    id: String,
+    /// The account it is for (UUID).
+    account: String,
+    /// The device support access signs in as (UUID).
+    device: String,
+    /// Who acts for the user.
+    operator: String,
+    /// Why.
+    reason: String,
+    /// Whether access only reads.
+    read_only: bool,
+    /// `pending`, `lapsed` (never decided in time), `active`, `ended`, `denied` or `revoked`.
+    status: String,
+    /// When it was asked (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses unless decided (Unix milliseconds).
+    expires_ms: i64,
+    /// When the user decided (Unix milliseconds); `null` until then.
+    #[schema(required = true)]
+    decided_ms: Option<i64>,
+    /// When approved access ends (Unix milliseconds); `null` unless approved.
+    #[schema(required = true)]
+    ends_ms: Option<i64>,
+    /// When support access last signed in (Unix milliseconds, to the minute); `null` before.
+    #[schema(required = true)]
+    used_ms: Option<i64>,
+}
+
+/// A support request just made, with its request token.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `create` writes it with `json!`
+struct SupportRequestCreated {
+    /// The request's id (32 hex digits).
+    id: String,
+    /// The account it is for (UUID).
+    account: String,
+    /// The device support access signs in as (UUID).
+    device: String,
+    /// Who acts for the user.
+    operator: String,
+    /// Why.
+    reason: String,
+    /// Whether access only reads.
+    read_only: bool,
+    /// `pending`, `lapsed` (never decided in time), `active`, `ended`, `denied` or `revoked`.
+    status: String,
+    /// When it was asked (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses unless decided (Unix milliseconds).
+    expires_ms: i64,
+    /// When the user decided (Unix milliseconds); `null` until then.
+    #[schema(required = true)]
+    decided_ms: Option<i64>,
+    /// When approved access ends (Unix milliseconds); `null` unless approved.
+    #[schema(required = true)]
+    ends_ms: Option<i64>,
+    /// When support access last signed in (Unix milliseconds, to the minute); `null` before.
+    #[schema(required = true)]
+    used_ms: Option<i64>,
+    /// The request token (`tsr_…`), shown only this once: `POST /v1/admin/support/token` exchanges it.
+    request_token: String,
+}
+
+/// Revokes a support request.
+///
+/// `DELETE /v1/admin/support/requests/{id}?tenant=…`: a pending request can't be approved, and active access is
+/// refused at once and its connections close. Audited (`support.revoke`).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/support/requests/{id}",
+    operation_id = "adminRevokeSupportRequest",
+    tag = "admin-support",
+    params(("id" = String, Path, description = "The request's id (32 hex digits)"), TenantQuery),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "No pending or active support request with this id", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(id): Path<String>,
@@ -250,15 +394,24 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
 }
 
 /// RFC 8693 §2.1's request, form-encoded.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = SupportTokenExchange)]
 pub(crate) struct ExchangeIn {
+    /// `urn:ietf:params:oauth:grant-type:token-exchange`.
     grant_type: Option<String>,
+    /// The request token (`tsr_…`).
     subject_token: Option<String>,
+    /// `urn:teisync:params:oauth:token-type:support-request`.
     subject_token_type: Option<String>,
+    /// `urn:ietf:params:oauth:token-type:access_token` when given.
     requested_token_type: Option<String>,
+    /// When given, what the user approved: `read`, or `read write`.
     scope: Option<String>,
+    /// Refused: the operator is named when the request is made.
     actor_token: Option<String>,
+    /// Refused: the token is for this server only.
     resource: Option<String>,
+    /// Refused: the token is for this server only.
     audience: Option<String>,
 }
 
@@ -274,6 +427,28 @@ fn no_store(mut r: Response) -> Response {
     r
 }
 
+/// Exchanges an approved support request's token for support access.
+///
+/// `POST /v1/admin/support/token` (RFC 8693 token exchange, form-encoded; the admin token authenticates the client):
+/// the answer's `access_token` (`tss_…`) signs in as the request's `device` of the user's account, on sync and over
+/// HTTP, until the approved window ends. Exchanging again replaces the earlier access token. Errors are OAuth errors
+/// (RFC 6749 §5.2). Audited (`support.exchange`).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/support/token",
+    operation_id = "exchangeSupportToken",
+    tag = "admin-support",
+    request_body(content = ExchangeIn, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Support access (RFC 8693 §2.2.1)", body = SupportAccessToken, headers(("Cache-Control" = String, description = "`no-store`"))),
+        (status = 400, description = "An OAuth error: `unsupported_grant_type`, `invalid_request`, `invalid_target`, `invalid_grant` (not a request token, or not approved, or access ended) or `invalid_scope`; plain text when the form doesn't parse", content(
+            (OAuthError = "application/json"),
+            (String = "text/plain"),
+        )),
+        (status = 401, description = "`invalid_client`: the admin token is missing or wrong", body = OAuthError),
+    ),
+    security(("admin" = [])),
+)]
 async fn exchange<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -335,3 +510,36 @@ async fn exchange<S: SyncStore, A: Authenticator, B: Bus>(
     });
     no_store(Json(body).into_response())
 }
+
+/// Support access, as RFC 8693 §2.2.1 issues it.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `exchange` writes it with `json!`
+struct SupportAccessToken {
+    /// The access token (`tss_…`): a bearer credential, on sync and over HTTP.
+    access_token: String,
+    /// `urn:ietf:params:oauth:token-type:access_token`.
+    issued_token_type: String,
+    /// `Bearer`.
+    token_type: String,
+    /// Seconds until the approved window ends.
+    expires_in: i64,
+    /// `read`, or `read write`.
+    scope: String,
+    /// The device the token signs in as (UUID).
+    device: String,
+}
+
+/// An OAuth error (RFC 6749 §5.2).
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `oauth` writes it with `json!`
+struct OAuthError {
+    /// The error code (`invalid_grant`, …).
+    error: String,
+    /// What went wrong, for a person.
+    error_description: String,
+}
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(create, list, revoke, exchange))]
+pub(crate) struct Doc;

@@ -55,6 +55,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
+utoipa.workspace = true
 # The export archive (design §8b).
 zip.workspace = true
 

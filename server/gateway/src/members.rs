@@ -22,6 +22,26 @@ pub fn members_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S,
     axum::Router::new().route("/v1/spaces/{space}/requests", post(ask::<S, A, B>)).with_state(gw)
 }
 
+/// Asks to join a space.
+///
+/// `POST /v1/spaces/{space}/requests`: 202 when the request is stored (an admin decides through the admin API), 200
+/// when the account is in the space already; 403 for a banned account, 400 for a private space, 404 for no such
+/// space.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/requests",
+    operation_id = "askToJoinSpace",
+    tag = "spaces",
+    params(("space" = String, Path, description = "The space id (UUID)")),
+    responses(
+        (status = 200, description = "The account is in the space already"),
+        (status = 202, description = "The request is stored for an admin to decide"),
+        (status = 403, description = "The account is banned from the space", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 409, description = "The request conflicts with the account's membership", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn ask<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -42,3 +62,8 @@ async fn ask<S: SyncStore, A: Authenticator, B: Bus>(
         Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(ask))]
+pub(crate) struct Doc;
