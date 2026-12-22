@@ -10,6 +10,7 @@ public typealias ErrorCode = Teisync_Client_V1_ErrorCode
 public typealias Row = Teisync_Client_V1_Row
 public typealias WriteOp = Teisync_Client_V1_WriteOp
 public typealias WriteReply = Teisync_Client_V1_WriteReply
+public typealias LeaveWithReply = Teisync_Client_V1_LeaveWithReply
 public typealias ChangesItem = Teisync_Client_V1_ChangesItem
 public typealias Value = Teisync_Sync_V1_ValueMsg
 public typealias MutationCall = Teisync_Client_V1_MutationCall
@@ -1508,6 +1509,25 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_LeaveRequest()
         req.space = space
         let _: Teisync_Client_V1_LeaveReply = try await call(.leave, req)
+    }
+
+    /// Leaves `from` with the records this account created there (#156): each moves to `to` with the same id and its
+    /// values as merged (other members' edits included), leaving a tombstone in `from` that names `to`, at most 200
+    /// records per change. Records others created stay, and so do key-value entries and series chunks; only records
+    /// this device holds move. The copies in `to` go first and the server takes them (it waits up to `timeout`
+    /// seconds in all; sync must be on) before `from` lets go; a refused copy (`refused`) stops it there. It leaves
+    /// `from` when it is private and nothing was refused. Files of moved records stay held by `from` alone. A readable or server space's membership is the
+    /// app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
+    /// it moves nothing twice. Throws `.invalid` before the account is known (the first connection, or `accountRoot`
+    /// for a private space) or when `from` and `to` are the same.
+    public func leaveWith(from: Data, to: Data, timeout: TimeInterval = 30) async throws -> LeaveWithReply {
+        guard timeout.isFinite, timeout >= 0 else { throw TeisyncError(.invalid, "timeout must be a finite number of seconds, 0 or more") }
+        var req = Teisync_Client_V1_LeaveWithRequest()
+        req.from = from
+        req.to = to
+        // Past 10^15 seconds it waits as long as it takes.
+        req.timeoutMs = UInt64(min(timeout, 1e15) * 1000)
+        return try await call(.leaveWith, req)
     }
 
     /// Asks to join the readable or server space `space` (a club, a team): the app's backend decides, and the space

@@ -1118,6 +1118,15 @@ public enum Method
    * <code>METHOD_REVOKE_SUPPORT = 323;</code>
    */
   METHOD_REVOKE_SUPPORT(323),
+  /**
+   * <pre>
+   * LeaveWithRequest -&gt; LeaveWithReply. Moves the records this account created in a space to another space, then
+   * leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
+   * </pre>
+   *
+   * <code>METHOD_LEAVE_WITH = 330;</code>
+   */
+  METHOD_LEAVE_WITH(330),
   UNRECOGNIZED(-1),
   ;
 
@@ -2223,6 +2232,15 @@ public enum Method
    * <code>METHOD_REVOKE_SUPPORT = 323;</code>
    */
   public static final int METHOD_REVOKE_SUPPORT_VALUE = 323;
+  /**
+   * <pre>
+   * LeaveWithRequest -&gt; LeaveWithReply. Moves the records this account created in a space to another space, then
+   * leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
+   * </pre>
+   *
+   * <code>METHOD_LEAVE_WITH = 330;</code>
+   */
+  public static final int METHOD_LEAVE_WITH_VALUE = 330;
 
 
   @java.lang.Override
@@ -2379,6 +2397,7 @@ public enum Method
       case 321: return METHOD_APPROVE_SUPPORT;
       case 322: return METHOD_DENY_SUPPORT;
       case 323: return METHOD_REVOKE_SUPPORT;
+      case 330: return METHOD_LEAVE_WITH;
       default: return null;
     }
   }

@@ -315,6 +315,9 @@ enum Method {
   // RevokeSupportRequest -> RevokeSupportReply. Ends a pending or active support request: its access is refused at
   // once. Needs the network.
   METHOD_REVOKE_SUPPORT = 323;
+  // LeaveWithRequest -> LeaveWithReply. Moves the records this account created in a space to another space, then
+  // leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
+  METHOD_LEAVE_WITH = 330;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1710,6 +1713,37 @@ message DeclineRequest {
 
 // The invitation was declined.
 message DeclineReply {}
+
+// Leaves a space with the records this account created there (design §14.1 G1, #156): each moves to `to` with the
+// same id and its values as merged (other members' edits included), and leaves a tombstone in `from` naming `to`,
+// in changes of at most 200 records. Records others created stay, and so do key-value entries and series chunks;
+// only records this device holds move. The copies in `to` go first and the server takes them (it waits up to
+// `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
+// private space it then leaves, unless the server refused a change of the move.
+// A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
+// to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
+// it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a
+// private space without OpenRequest.account_root) or `from` and `to` are the same.
+message LeaveWithRequest {
+  // The space to leave (16 bytes).
+  bytes from = 1;
+  // The space the records go to (16 bytes).
+  bytes to = 2;
+  // How long to wait for the server, in milliseconds.
+  uint64 timeout_ms = 3;
+}
+
+// What it did.
+message LeaveWithReply {
+  // The records this call marked as moved in `from`.
+  uint64 moved = 1;
+  // Changes of the two spaces the server didn't have yet when it stopped waiting.
+  uint64 pending = 2;
+  // Whether it left the space.
+  bool left = 3;
+  // Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+  uint64 refused = 4;
+}
 
 // Leaves a private space. The account stops receiving it at once, and its devices drop the space
 // (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
