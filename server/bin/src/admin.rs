@@ -123,7 +123,7 @@ pub(crate) struct ExportQuery {
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct EraseQuery {
-    /// The tenant; without it, every tenant that trusts `issuer`.
+    /// The tenant; without it, every tenant that trusts `issuer` (a tenant's admin token: its own).
     tenant: Option<String>,
     /// The issuer the subject is from; needed without `tenant`, or when the tenant trusts several.
     issuer: Option<String>,
@@ -1538,7 +1538,7 @@ const MAX_REMOVE_BATCH: usize = 1000;
 #[serde(deny_unknown_fields)]
 #[schema(as = DevicesRemove)]
 pub(crate) struct RemoveDevicesIn {
-    /// The tenant; without it, every tenant that trusts `issuer`.
+    /// The tenant; without it, every tenant that trusts `issuer` (a tenant's admin token: its own).
     tenant: Option<String>,
     /// The issuer the subjects are from.
     issuer: Option<String>,
@@ -1862,7 +1862,7 @@ struct AccountQuota {
     operation_id = "readAuditLog",
     tag = "admin-ops",
     params(
-        ("tenant" = Option<String>, Query, description = "The tenant (UUID); every tenant's entries without it"),
+        ("tenant" = Option<String>, Query, description = "The tenant (UUID); without it, every tenant's entries (a tenant's admin token: its own)"),
         ("after" = Option<String>, Query, description = "The last entry id of the page before (its `next`)"),
         ("limit" = Option<u32>, Query, description = "The most entries a page holds: 100 by default, at most 1000"),
     ),

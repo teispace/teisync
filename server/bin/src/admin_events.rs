@@ -84,7 +84,7 @@ pub(crate) struct FeedIn {
     /// Webhooks: the signing secret; absent: the feed keeps its secret, or a new `whsec_` one is made and returned
     /// this once.
     secret: Option<String>,
-    /// Only this tenant's events (UUID text); absent: every tenant's.
+    /// Only this tenant's events (UUID text); absent: every tenant's (a tenant's admin token: its own).
     tenant: Option<String>,
     /// Only these event kinds (`record.changed`, or `record.*`); empty: all.
     #[serde(default)]
@@ -649,6 +649,9 @@ async fn list_feeds<S: SyncStore, A: Authenticator, B: Bus>(
 ///
 /// A webhook given no secret keeps its old one, or gets a new one, returned this once. Feeds from the configuration
 /// file can't be changed here.
+///
+/// A tenant's admin token defines pull feeds of its own tenant only: at most 16, each holding no more than the
+/// server's `max_pending`.
 #[utoipa::path(
     put,
     path = "/v1/admin/events/feeds/{feed}",
@@ -659,7 +662,8 @@ async fn list_feeds<S: SyncStore, A: Authenticator, B: Bus>(
     responses(
         (status = 200, description = "Replaced", body = EventFeed),
         (status = 201, description = "Created", body = EventFeed),
-        (status = 409, description = "The feed is defined in the server's configuration file", body = teisync_gateway::openapi::Error),
+        (status = 403, description = "A tenant's admin token naming another tenant, or defining a webhook (a tenant's token defines pull feeds only)", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "The feed is defined in the server's configuration file, its name is taken by a feed this token can't see, or the tenant already defines 16 feeds", body = teisync_gateway::openapi::Error),
     ),
     security(("admin" = [])),
 )]

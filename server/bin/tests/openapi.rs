@@ -17,14 +17,26 @@ id = 1
 fields = { body = { tag = 1, type = "text" } }
 "#;
 
-/// Sessions on, so that `/v1/auth/*` is served.
-const SESSIONS: &str = r#"
+/// Sessions on, so that `/v1/auth/*` is served; and a second tenant with its own admin token, which every admin
+/// operation is called with too, on the first tenant's ids.
+const EXTRA: &str = r#"
 [sessions]
 issuer = "https://sync.test"
 key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
 access_ttl_secs = 600
 refresh_ttl_secs = 86400
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-0000000000b2"
+issuer = "https://other.test"
+audiences = ["teisync"]
+hs256_dev_secret = "another-tenant's-secret-long-enough"
+[[admin.tenant]]
+id = "0193a1b2-0000-7000-8000-0000000000b2"
+token = "the-other-tenant's-own-admin-token"
 "#;
+
+/// The second tenant's own admin token (`EXTRA`).
+const OTHER_ADMIN: &str = "the-other-tenant's-own-admin-token";
 
 fn spec() -> Value {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
@@ -191,8 +203,15 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// Calls `method path` as the operation's security says, and checks the answer against the description.
-async fn call(spec: &Value, addr: &str, method: &str, path: &str, op: &Value, space: &str) -> Result<u16, String> {
+/// Calls `method path` as the operation's security says, an admin operation with the token `admin`, and checks the
+/// answer against the description.
+async fn call(
+    spec: &Value,
+    addr: &str,
+    (method, path, op): (&str, &str, &Value),
+    space: &str,
+    admin: &str,
+) -> Result<u16, String> {
     let id = op["operationId"].as_str().unwrap_or(path);
     let mut url = path.to_owned();
     let mut query = Vec::new();
@@ -216,7 +235,7 @@ async fn call(spec: &Value, addr: &str, method: &str, path: &str, op: &Value, sp
     };
     let security = op["security"].to_string();
     let bearer = if security.contains("\"admin\"") {
-        Some(ADMIN.to_owned())
+        Some(admin.to_owned())
     } else if security.contains("\"device\"") {
         Some(token(&common::subject("contract")))
     } else {
@@ -228,7 +247,8 @@ async fn call(spec: &Value, addr: &str, method: &str, path: &str, op: &Value, sp
         tokio::time::timeout(Duration::from_secs(20), http_full(addr, method, &url, &headers, &body))
             .await
             .map_err(|_| format!("{id} ({method} {url}): no answer in 20 s"))?;
-    let at = format!("{id} ({method} {url} {body}) answered {status}");
+    let who = if admin == ADMIN { "" } else { " with another tenant's admin token" };
+    let at = format!("{id} ({method} {url} {body}){who} answered {status}");
     if status == 405 || status == 404 && text.is_empty() {
         return Err(format!("{at}: no such route"));
     }
@@ -268,7 +288,7 @@ fn operations(spec: &Value) -> Vec<(String, String, Value)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_server_answers_as_described() {
     let spec = spec();
-    let opts = common::Options { extra: SESSIONS, ..common::Options::default() };
+    let opts = common::Options { extra: EXTRA, ..common::Options::default() };
     let server = common::start_with(SCHEMA, &opts).await;
     let addr = server.addr.clone();
 
@@ -291,10 +311,15 @@ async fn the_server_answers_as_described() {
 
     let mut failures = Vec::new();
     let mut answered = 0;
-    for known in [false, true] {
-        let space = if known { space.clone() } else { uuid::Uuid::now_v7().to_string() };
+    // An unknown space and the real one with the server's admin token, then the real one with the other tenant's
+    // (only the admin operations: a tenant's own token is refused another tenant's).
+    let unknown = uuid::Uuid::now_v7().to_string();
+    for (space, admin) in [(&unknown, ADMIN), (&space, ADMIN), (&space, OTHER_ADMIN)] {
         for (method, path, op) in operations(&spec) {
-            match call(&spec, &addr, &method, &path, &op, &space).await {
+            if admin == OTHER_ADMIN && !path.starts_with("/v1/admin/") {
+                continue;
+            }
+            match call(&spec, &addr, (&method, &path, &op), space, admin).await {
                 Ok(_) => answered += 1,
                 Err(e) => failures.push(e),
             }
