@@ -10,6 +10,2680 @@
     "version": "1"
   },
   "paths": {
+    "/v1/recovery/contacts": {
+      "get": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Reads the caller's recovery contact set.",
+        "description": "`GET /v1/recovery/contacts`: the caller's contact set (404 when none).",
+        "operationId": "getRecoveryContacts",
+        "responses": {
+          "200": {
+            "description": "The set",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryContacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The account keeps no recovery contacts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Keeps the caller's recovery contact set.",
+        "description": "`PUT /v1/recovery/contacts`: keeps the caller's contact set, signed by its identity (204).",
+        "operationId": "setRecoveryContacts",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryContactsSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Kept"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The set isn't signed by the account's identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Forgets the caller's recovery contact set.",
+        "description": "`DELETE /v1/recovery/contacts`: forgets it (204; 404 when none).",
+        "operationId": "deleteRecoveryContacts",
+        "responses": {
+          "204": {
+            "description": "Forgotten"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The account keeps no recovery contacts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/asks": {
+      "get": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Lists the open recovery asks the caller is in.",
+        "description": "`GET /v1/recovery/asks`: the open asks the caller is the owner or the contact of, oldest first (`side`: `owner`\nor `contact`, the caller's).",
+        "operationId": "listRecoveryAsks",
+        "responses": {
+          "200": {
+            "description": "The open asks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryAskList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Asks a recovery contact for its share.",
+        "description": "`POST /v1/recovery/asks`: the owner's new device asks the contact whose identity is `contact` for its share\n(201; 403 `quota` past eight open). The server relays; it never sees a share.",
+        "operationId": "openRecoveryAsk",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryAskOpen"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Opened",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryAskOpened"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Past eight open asks (`quota`), or refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such contact, or the account keeps no contacts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An ask with that id exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/asks/{id}": {
+      "get": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Reads one recovery ask.",
+        "description": "`GET /v1/recovery/asks/{id}`: one ask with the steps taken (`challenge`, `reveal`, `answer`, each `null` until\nset); for the contact also the owner's contact set (`contacts`), to open its share.",
+        "operationId": "getRecoveryAsk",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The ask's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ask",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryAsk"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such open ask, or the owner keeps no contacts any more",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Ends a recovery ask.",
+        "description": "`DELETE /v1/recovery/asks/{id}`: ends an ask, from either side (204).",
+        "operationId": "cancelRecoveryAsk",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The ask's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such open ask",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/asks/{id}/challenge": {
+      "put": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Sets a recovery ask's challenge.",
+        "description": "`PUT /v1/recovery/asks/{id}/challenge`: the contact's nonce (204; 409 when one was set).",
+        "operationId": "challengeRecoveryAsk",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The ask's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryAskNonce"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Only the contact sets it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such open ask",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A challenge was set already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/asks/{id}/reveal": {
+      "put": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Reveals the owner's nonce.",
+        "description": "`PUT /v1/recovery/asks/{id}/reveal`: the owner's nonce, checked against its commitment (204; 400 and the ask\nends when it doesn't match).",
+        "operationId": "revealRecoveryAsk",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The ask's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryAskNonce"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Revealed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Only the owner reveals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such open ask",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Out of order, or revealed already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/asks/{id}/answer": {
+      "put": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Answers a recovery ask.",
+        "description": "`PUT /v1/recovery/asks/{id}/answer`: the contact's answer, checked against its identity and the ask's transcript\n(204; 403 when it isn't the contact's).",
+        "operationId": "answerRecoveryAsk",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The ask's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryAskAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Answered"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The answer isn't the contact's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such open ask",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Out of order, or answered already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Lists the account's devices.",
+        "description": "`GET /v1/devices`: the account's devices, oldest first. The account checks each certificate itself (they are\nsigned by its identity); a device that revokes another hands the account's new box key to the active ones. A\nread-only credential may call it.",
+        "operationId": "listDevices",
+        "responses": {
+          "200": {
+            "description": "The account's devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Registers this device's signing key.",
+        "description": "`POST /v1/devices`: registers this device's signing key, and publishes the account's card (its box key, signed\nby the same identity) when given (204). Do it once after sign-in, before pushing to or joining private spaces.",
+        "operationId": "registerDevice",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceRegistration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Registered"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The certificate or card is refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/devices/{device}": {
+      "delete": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Removes one of the account's devices.",
+        "description": "`DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone): its key stops working, its\nserver-issued sessions end (refresh tokens bound to it stop working), its open connections close, and it can't\nconnect again (204, or 404 when there was neither an active registration nor a session to end).",
+        "operationId": "removeDevice",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "path",
+            "description": "The device id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such active device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Creates a private space.",
+        "description": "`POST /v1/spaces`: creates a private space with the caller as its only member and admin (201; 200 when the\ncaller already made it; 409 when the id is taken).",
+        "operationId": "createPrivateSpace",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPrivateSpace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The caller made it already"
+          },
+          "201": {
+            "description": "Created"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Refused, or over the account's `spaces` limit (`quota`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The id is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/keys": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Appends key events to a private space.",
+        "description": "`POST /v1/spaces/{space}/keys`: appends key events in one transaction: membership entries, device certificates,\nwrapped epoch keys (409 when another admin changed the membership first: pull the space's keys and build the\nchange again). Leaving (`Leave`, signed by the leaver), handing over a role (`SetRole`, by an admin) and the\nrotation that follows a leave (`Rotate` and its wrapped keys, by any remaining member) go here too; the log's\nrules decide who may.",
+        "operationId": "postKeyEvents",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeyEvents"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Appended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyEventsPosted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The log's rules refuse an event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The membership changed first: pull the keys and build the change again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/delete": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Deletes a private space.",
+        "description": "`POST /v1/spaces/{space}/delete`: deletes a private space on an admin's signed `Delete` entry (the log's next\none). The entry goes to every member's connections, then the space and everything in it are erased and its\nfiles left to garbage collection (403 when the signer isn't an admin; 409 when the log moved on, or the space\nwas deleted with another entry). Repeating the same entry after a failure finishes the erase.",
+        "operationId": "deletePrivateSpace",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrivateSpaceDelete"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateSpaceDeleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The signer isn't an admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The log moved on, or the space was deleted with another entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{account}/card": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Reads an account's card.",
+        "description": "`GET /v1/accounts/{account}/card`: an account's card (404 when it has none). Members use it to add the account\nto a space. A read-only credential may call it.",
+        "operationId": "getAccountCard",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The account id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountCardOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The account has no card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/account/box": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Reads the caller's account box.",
+        "description": "`GET /v1/account/box`: the caller's account box (404 while the account has none). A device takes its grant\nfrom it.",
+        "operationId": "getAccountBox",
+        "responses": {
+          "200": {
+            "description": "The box",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountBoxOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The account has no account box",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Moves the caller's account to a new box key.",
+        "description": "`PUT /v1/account/box`: moves the caller's account to a random box key after it revoked a device (design §7.3):\nthe new card and the `AccountBox` that seals the key to each device the account keeps (204; 409 when the account\nalready has a newer one).",
+        "operationId": "setAccountBox",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountBoxSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The account already has a newer one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/account/identity": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Reads the caller's newest identity change.",
+        "description": "`GET /v1/account/identity`: the caller's newest identity change (404 when it has none, or when the newest is a\nfresh start). A device the account kept opens its new root key from it.",
+        "operationId": "getIdentityChange",
+        "responses": {
+          "200": {
+            "description": "The change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityChangeOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No identity change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Moves the caller's account to a new identity.",
+        "description": "`PUT /v1/account/identity`: \"lock everything\" (design §7.3). The change must start at the pinned identity and\nthe card be the new identity's; `device` (the caller's, as its token names it) and the devices the change hands\nthe new root key to stay, every other device is removed and its connections closed, and every recovery envelope\ngoes (403 when the change starts at another identity).",
+        "operationId": "changeIdentity",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityChangeSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicesRevoked"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The change starts at another identity, or the device isn't the token's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused: the identity moved on",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/account/reset": {
+      "put": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Starts the caller's account fresh.",
+        "description": "`PUT /v1/account/reset`: \"start fresh\" (design §7.3), on its sign-in alone, when every device and the recovery\ncode are lost: the account is re-pinned to the card's identity, every device removed and its connections closed,\nevery recovery envelope deleted, and each private space the account is in gets a reset notice (404 when the\naccount has no keys yet; 409 when the card is the current identity). Only the identity provider's step-up guards\nit.",
+        "operationId": "resetAccount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountReset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicesRevoked"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The account has no keys yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The card is the current identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/account/keys": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Says whether the caller's account has keys.",
+        "description": "`GET /v1/account/keys`: true once a device of the account registered its card. A new phone asks it before it\nholds any key, to offer \"recover or link\" or \"create a key\"; the answer says nothing else about the account.",
+        "operationId": "accountHasKeys",
+        "responses": {
+          "200": {
+            "description": "Whether it has keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountHasKeys"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/{method}": {
+      "get": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Reads the caller's recovery envelope for a method.",
+        "description": "`GET /v1/recovery/{method}`: the caller's envelope (404 when it has none). A new device signs in, fetches it and\nopens it with the secret.",
+        "operationId": "getRecoveryEnvelope",
+        "parameters": [
+          {
+            "name": "method",
+            "in": "path",
+            "description": "The recovery method's name (not starting `passkey-`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The envelope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryEnvelopeOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No envelope for this method",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Stores the caller's recovery envelope for a method.",
+        "description": "`PUT /v1/recovery/{method}`: stores the caller's recovery envelope for a method (design §7.4): the account root\nkey sealed under a secret the server never sees, signed by the account. Methods starting `passkey-` are refused.",
+        "operationId": "setRecoveryEnvelope",
+        "parameters": [
+          {
+            "name": "method",
+            "in": "path",
+            "description": "The recovery method's name (not starting `passkey-`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryEnvelopeSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Another identity signed it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/passkeys/{credential}": {
+      "get": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Reads a passkey wrap.",
+        "description": "`GET /v1/recovery/passkeys/{credential}`: the wrap (404 when there is none).",
+        "operationId": "getPasskeyWrap",
+        "parameters": [
+          {
+            "name": "credential",
+            "in": "path",
+            "description": "Hex of the credential's 32-byte ref (SHA-256 of the WebAuthn credential id)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The wrap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyWrapOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No passkey wrap for this credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Stores a passkey wrap.",
+        "description": "`PUT /v1/recovery/passkeys/{credential}`: stores the caller's passkey wrap for a credential. 400 when the wrap\nnames another credential, 403 when another identity signed it, 403 (`quota`) at 16.",
+        "operationId": "setPasskeyWrap",
+        "parameters": [
+          {
+            "name": "credential",
+            "in": "path",
+            "description": "Hex of the credential's 32-byte ref (SHA-256 of the WebAuthn credential id)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyWrapSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Another identity signed it, or 16 are stored (`quota`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Removes a passkey wrap.",
+        "description": "`DELETE /v1/recovery/passkeys/{credential}`: removes it (204; 404 when there was none).",
+        "operationId": "deletePasskeyWrap",
+        "parameters": [
+          {
+            "name": "credential",
+            "in": "path",
+            "description": "Hex of the credential's 32-byte ref (SHA-256 of the WebAuthn credential id)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No passkey wrap for this credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/recovery/passkeys": {
+      "get": {
+        "tags": [
+          "recovery"
+        ],
+        "summary": "Lists the credentials holding a passkey wrap.",
+        "description": "`GET /v1/recovery/passkeys`: the credentials holding a wrap.",
+        "operationId": "listPasskeys",
+        "responses": {
+          "200": {
+            "description": "The credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/links": {
+      "get": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Lists the account's open link requests.",
+        "description": "`GET /v1/links`: the account's open requests, oldest first.",
+        "operationId": "listLinks",
+        "responses": {
+          "200": {
+            "description": "The open requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Opens a request to link this new device.",
+        "description": "`POST /v1/links`: the new device opens a request (201; 403 `quota` past three open; 404 when the account has no\ndevice yet). The server relays and checks; it never sees a key.",
+        "operationId": "openLink",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkOpen"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Opened",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkOpened"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Past three open requests (`quota`), or refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The account has no device yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A request with that id exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/links/{id}": {
+      "get": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Reads one link request.",
+        "description": "`GET /v1/links/{id}`: one request with the steps taken: `challenge`, `reveal`, `answer` (each `null` until set).",
+        "operationId": "getLink",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Link"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such open request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Ends a link request.",
+        "description": "`DELETE /v1/links/{id}`: ends a request (204).",
+        "operationId": "cancelLink",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such open request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/links/{id}/challenge": {
+      "put": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Sets a link request's challenge.",
+        "description": "`PUT /v1/links/{id}/challenge`: the trusted device's nonce (204; 409 when one was set).",
+        "operationId": "challengeLink",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkNonce"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such open request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A challenge was set already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/links/{id}/reveal": {
+      "put": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Reveals the new device's nonce.",
+        "description": "`PUT /v1/links/{id}/reveal`: the new device's nonce, checked against its commitment (204; 400 and the request\nends when it doesn't match).",
+        "operationId": "revealLink",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkNonce"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Revealed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such open request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Out of order, or revealed already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/links/{id}/answer": {
+      "put": {
+        "tags": [
+          "links"
+        ],
+        "summary": "Answers a link request.",
+        "description": "`PUT /v1/links/{id}/answer`: the trusted device's answer, checked against the account's identity and the\nrequest's transcript (204; 403 when it isn't the account's).",
+        "operationId": "answerLink",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id: 16 bytes of hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Answered"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The answer isn't the account's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such open request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Out of order, or answered already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/requests": {
+      "post": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Asks to join a space.",
+        "description": "`POST /v1/spaces/{space}/requests`: 202 when the request is stored (an admin decides through the admin API), 200\nwhen the account is in the space already; 403 for a banned account, 400 for a private space, 404 for no such\nspace.",
+        "operationId": "askToJoinSpace",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The account is in the space already"
+          },
+          "202": {
+            "description": "The request is stored for an admin to decide"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The account is banned from the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request conflicts with the account's membership",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/auth/exchange": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Exchanges an ID token for a server session.",
+        "description": "`POST /v1/auth/exchange`: checks the ID token (in the body, so the route takes no `Authorization`) like any sync\ntoken, once, and answers an access token and a refresh token (lifetimes in seconds). The access token is what the\ndevice sends to sync and the HTTP APIs; `device` (a UUID) binds it to that device. A removed registered device\ncan't sign in again bound to its id (403). The answer is never cached (`Cache-Control: no-store`).",
+        "operationId": "exchangeSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionExchange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The session's tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionTokens"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "The ID token is refused: sign in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This device was removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "description": "Over the HTTP rate limit",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/auth/refresh": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Refreshes a server session.",
+        "description": "`POST /v1/auth/refresh`: the refresh token is in the body (no `Authorization`). Answers as the exchange does, with\na new refresh token; the old one stops working. Sending the old token again within 30 seconds of that refresh,\nwhile the new one is unused, answers the very same pair: the device lost the first answer. Any other reuse signs\nthat sign-in out everywhere (someone has a copy), and answers 401, as does a removed device's token.",
+        "operationId": "refreshSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRefresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The session's new tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionTokens"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "The refresh token is refused: sign in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "description": "Over the HTTP rate limit",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Ends a server session.",
+        "description": "`POST /v1/auth/logout`: ends the sign-in the refresh token (in the body, no `Authorization`) belongs to; 204, also\nwhen it was already gone.",
+        "operationId": "logoutSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRefresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Signed out (or already gone)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "description": "Over the HTTP rate limit",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/v1/admin/spaces": {
       "get": {
         "tags": [
@@ -1569,10 +4243,1081 @@
           }
         ]
       }
+    },
+    "/v1/admin/spaces/{space}/records/{collection}": {
+      "get": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Reads a page of a space's records.",
+        "description": "`GET /v1/admin/spaces/{space}/records/{collection}`: a page of a readable or server space's records of\n`collection`, in record id order, as the backend or (with `subject`) on behalf of an account, which then sees only\nwhat its access rules let through. Every read answered goes to the audit log (`records.read`).",
+        "operationId": "adminReadRecords",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "collection",
+            "in": "path",
+            "description": "The collection's name in the server's schema, or its id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant the space is in (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The previous page's `next`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most records to return (100 by default, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "deleted",
+            "in": "query",
+            "description": "Include deleted records (Trash).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "Read on behalf of the account that signs in with this subject.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer that subject is from; needed only when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminRecordsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The account may not read the space, or the space syncs by rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space or collection, or the server has no schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space (sealed), or a `privacy = \"private\"` collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A stored record is damaged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/shares": {
+      "get": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Lists a space's share links.",
+        "description": "`GET /v1/admin/spaces/{space}/shares?tenant=…`: the space's live share links, oldest first, as members list them.",
+        "operationId": "adminListShares",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant the space is in (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The live share links",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminShareLinks"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/shares/{id}": {
+      "delete": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Revokes a share link.",
+        "description": "`DELETE /v1/admin/spaces/{space}/shares/{id}?tenant=…`: the link and its body are deleted, the next open is a\n404, and streams following its live part end at once. Audited (`share.revoke`).",
+        "operationId": "adminRevokeShare",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The share link's id (32 hex digits)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant the space is in (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such share link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/subjects/{id}/key": {
+      "put": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Lets a subject whose field key was destroyed have new values.",
+        "description": "`PUT /v1/admin/subjects/{id}/key?tenant=…`: new values go under a new key (the person came back); the old values\nstay unreadable. Audited (`subject.renew`).",
+        "operationId": "renewSubjectKey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The subject: an account id, or any id the app gives a person (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Renewed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No key of this subject was destroyed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The server has no `[field_keys]`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Destroys a subject's field key.",
+        "description": "`DELETE /v1/admin/subjects/{id}/key?tenant=…`: every `server_encrypt = \"subject_key\"` value of the subject's, in\nany space and any backup, can't be opened again and reads as null, and new ones are refused. 204, also when it\nwas destroyed before; on 503 it isn't done yet: ask again. Audited (`subject.shred`).",
+        "operationId": "shredSubjectKey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The subject: an account id, or any id the app gives a person (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Destroyed (or destroyed before)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The server has no `[field_keys]`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/api-keys": {
+      "get": {
+        "tags": [
+          "admin-api-keys"
+        ],
+        "summary": "Lists API keys.",
+        "description": "`GET /v1/admin/api-keys?tenant=…[&subject=…&issuer=…]`: the tenant's keys (or one account's), newest first, at most\n1000, without secrets.",
+        "operationId": "listApiKeys",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "Only the keys of the account that signs in with this subject.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer of that subject; needed only when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeys"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin-api-keys"
+        ],
+        "summary": "Makes an API key.",
+        "description": "`POST /v1/admin/api-keys`: a key for the account the subject names, bound to `device` (a new random one when left\nout). 201 with `key`, shown this once. Audited (`api_key.create`).",
+        "operationId": "createApiKey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewApiKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Made; `key` is shown only here",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the key is shown only here"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyIssued"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/api-keys/{id}": {
+      "delete": {
+        "tags": [
+          "admin-api-keys"
+        ],
+        "summary": "Revokes an API key.",
+        "description": "`DELETE /v1/admin/api-keys/{id}?tenant=…`: ends the key now; the device's open connections sign in again at once\n(and fail). Audited (`api_key.revoke`).",
+        "operationId": "revokeApiKey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The key's id (32 hex digits)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The tenant has no such key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/api-keys/{id}/rotate": {
+      "post": {
+        "tags": [
+          "admin-api-keys"
+        ],
+        "summary": "Rotates an API key.",
+        "description": "`POST /v1/admin/api-keys/{id}/rotate?tenant=…`: a new key with the same scope; the old one ends after `grace_secs`.\nThe body may be left out. 201 with the new `key`, shown this once. Audited (`api_key.rotate`).",
+        "operationId": "rotateApiKey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The key's id (32 hex digits)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ApiKeyRotation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The new key; `key` is shown only here",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the key is shown only here"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyIssued"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The tenant has no such key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key has ended: make a new one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/support/requests": {
+      "get": {
+        "tags": [
+          "admin-support"
+        ],
+        "summary": "Lists support requests.",
+        "description": "`GET /v1/admin/support/requests?tenant=…[&subject=…&issuer=…]`: the tenant's requests (or one account's), at most\n1000, without secrets.",
+        "operationId": "adminListSupportRequests",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "Only the requests for the account that signs in with this subject.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer of that subject; needed only when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSupportRequests"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin-support"
+        ],
+        "summary": "Asks for support access to an account.",
+        "description": "`POST /v1/admin/support/requests`: the user sees the request on their devices and approves or denies it. 201 with\n`request_token` (`tsr_…`), shown this once, which `POST /v1/admin/support/token` exchanges for access once\napproved. Audited (`support.request`).",
+        "operationId": "createSupportRequest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSupportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Asked; `request_token` is shown only here",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupportRequestCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/support/requests/{id}": {
+      "delete": {
+        "tags": [
+          "admin-support"
+        ],
+        "summary": "Revokes a support request.",
+        "description": "`DELETE /v1/admin/support/requests/{id}?tenant=…`: a pending request can't be approved, and active access is\nrefused at once and its connections close. Audited (`support.revoke`).",
+        "operationId": "adminRevokeSupportRequest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id (32 hex digits)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No pending or active support request with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/support/token": {
+      "post": {
+        "tags": [
+          "admin-support"
+        ],
+        "summary": "Exchanges an approved support request's token for support access.",
+        "description": "`POST /v1/admin/support/token` (RFC 8693 token exchange, form-encoded; the admin token authenticates the client):\nthe answer's `access_token` (`tss_…`) signs in as the request's `device` of the user's account, on sync and over\nHTTP, until the approved window ends. Exchanging again replaces the earlier access token. Errors are OAuth errors\n(RFC 6749 §5.2). Audited (`support.exchange`).",
+        "operationId": "exchangeSupportToken",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/SupportTokenExchange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Support access (RFC 8693 §2.2.1)",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupportAccessToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An OAuth error: `unsupported_grant_type`, `invalid_request`, `invalid_target`, `invalid_grant` (not a request token, or not approved, or access ended) or `invalid_scope`; plain text when the form doesn't parse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_client`: the admin token is missing or wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
     }
   },
   "components": {
     "schemas": {
+      "AccountBoxOut": {
+        "type": "object",
+        "description": "The caller's account box.",
+        "required": [
+          "box"
+        ],
+        "properties": {
+          "box": {
+            "type": "string",
+            "description": "Hex of its `AccountBox`."
+          }
+        }
+      },
+      "AccountBoxSet": {
+        "type": "object",
+        "description": "The account's new card and box, after it revoked a device.",
+        "required": [
+          "card",
+          "box"
+        ],
+        "properties": {
+          "card": {
+            "type": "string",
+            "description": "Hex of the account's new `AccountCard`."
+          },
+          "box": {
+            "type": "string",
+            "description": "Hex of the `AccountBox` that seals the new box key to each device the account keeps."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AccountCardOut": {
+        "type": "object",
+        "description": "An account's card.",
+        "required": [
+          "card"
+        ],
+        "properties": {
+          "card": {
+            "type": "string",
+            "description": "Hex of its `AccountCard`."
+          }
+        }
+      },
+      "AccountHasKeys": {
+        "type": "object",
+        "description": "Whether the caller's account has keys.",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "boolean",
+            "description": "True once a device of the account registered its card."
+          }
+        }
+      },
       "AccountQuota": {
         "type": "object",
         "description": "An account's file bytes and quota.",
@@ -1618,6 +5363,448 @@
           }
         },
         "additionalProperties": false
+      },
+      "AccountReset": {
+        "type": "object",
+        "description": "A fresh start.",
+        "required": [
+          "card"
+        ],
+        "properties": {
+          "card": {
+            "type": "string",
+            "description": "Hex of the new identity's `AccountCard`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AdminRecord": {
+        "type": "object",
+        "description": "One record as a read returns it.",
+        "required": [
+          "id",
+          "seq",
+          "deleted",
+          "created_ms",
+          "updated_ms",
+          "created_by",
+          "updated_by",
+          "fields"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The record id (UUID)."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The log position of the record's latest change.",
+            "minimum": 0
+          },
+          "deleted": {
+            "type": "boolean",
+            "description": "Whether the record is deleted (in Trash)."
+          },
+          "created_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was created (Unix milliseconds), when known.",
+            "minimum": 0
+          },
+          "updated_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it last changed (Unix milliseconds).",
+            "minimum": 0
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account that created it, when known."
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account that last changed it, when known."
+          },
+          "fields": {
+            "type": "object",
+            "description": "The collection's live fields by name, each its value as JSON or `null`."
+          }
+        }
+      },
+      "AdminRecordsPage": {
+        "type": "object",
+        "description": "A page of records (`teisync_server_core::RecordsPage::json`).",
+        "required": [
+          "collection",
+          "as_of",
+          "next",
+          "records"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "description": "The collection's name in the server's schema (its id, as text, when the schema doesn't name it)."
+          },
+          "as_of": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The space's head when the page was read: a record may be newer (its `seq` says so).",
+            "minimum": 0
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the next page starts (pass it as `after`); `null` on the last page."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminRecord"
+            },
+            "description": "The records, in record id order."
+          }
+        }
+      },
+      "AdminShareLink": {
+        "type": "object",
+        "description": "A share link as lists show it (`teisync_gateway::shares_json`): never what it holds.",
+        "required": [
+          "id",
+          "created_by",
+          "created_ms",
+          "expires_ms",
+          "max_opens",
+          "opens",
+          "pin",
+          "locked"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The link's id (32 hex digits)."
+          },
+          "created_by": {
+            "type": "string",
+            "description": "The account that made it."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was made (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it stops opening (Unix milliseconds)."
+          },
+          "max_opens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most times it opens; `null` for no limit.",
+            "minimum": 0
+          },
+          "opens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many times it has opened.",
+            "minimum": 0
+          },
+          "pin": {
+            "type": "boolean",
+            "description": "Whether it asks for a PIN."
+          },
+          "locked": {
+            "type": "boolean",
+            "description": "Whether too many wrong PINs have locked it."
+          }
+        }
+      },
+      "AdminShareLinks": {
+        "type": "object",
+        "description": "A space's live share links.",
+        "required": [
+          "shares"
+        ],
+        "properties": {
+          "shares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminShareLink"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
+      "AdminSupportRequest": {
+        "type": "object",
+        "description": "A support request as the user and the backend see it (`teisync_gateway::support_shown`): never a secret.",
+        "required": [
+          "id",
+          "account",
+          "device",
+          "operator",
+          "reason",
+          "read_only",
+          "status",
+          "created_ms",
+          "expires_ms",
+          "decided_ms",
+          "ends_ms",
+          "used_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The request's id (32 hex digits)."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account it is for (UUID)."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device support access signs in as (UUID)."
+          },
+          "operator": {
+            "type": "string",
+            "description": "Who acts for the user."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Whether access only reads."
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `lapsed` (never decided in time), `active`, `ended`, `denied` or `revoked`."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was asked (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses unless decided (Unix milliseconds)."
+          },
+          "decided_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the user decided (Unix milliseconds); `null` until then."
+          },
+          "ends_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When approved access ends (Unix milliseconds); `null` unless approved."
+          },
+          "used_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When support access last signed in (Unix milliseconds, to the minute); `null` before."
+          }
+        }
+      },
+      "AdminSupportRequests": {
+        "type": "object",
+        "description": "Support requests as the backend lists them.",
+        "required": [
+          "requests"
+        ],
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminSupportRequest"
+            },
+            "description": "The requests."
+          }
+        }
+      },
+      "ApiKey": {
+        "type": "object",
+        "description": "An API key as lists show it (`shown`): never its secret or hash.",
+        "required": [
+          "id",
+          "tenant",
+          "account",
+          "device",
+          "name",
+          "read_only",
+          "created_ms",
+          "expires_ms",
+          "ended_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The key's id (32 hex digits)."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account it signs in as (UUID)."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device it signs in as (UUID)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Whether it only reads."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was made (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it stops working (Unix milliseconds); `null` for never."
+          },
+          "ended_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was revoked, or when it ends after a rotation (Unix milliseconds); `null` while neither."
+          }
+        }
+      },
+      "ApiKeyIssued": {
+        "type": "object",
+        "description": "A key just made or rotated: as lists show it, and the key itself.",
+        "required": [
+          "id",
+          "tenant",
+          "account",
+          "device",
+          "name",
+          "read_only",
+          "created_ms",
+          "expires_ms",
+          "ended_ms",
+          "key"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The key's id (32 hex digits)."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account it signs in as (UUID)."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device it signs in as (UUID)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Whether it only reads."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was made (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it stops working (Unix milliseconds); `null` for never."
+          },
+          "ended_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`null`: a new key hasn't ended."
+          },
+          "key": {
+            "type": "string",
+            "description": "The key (`tsk_…`), shown only this once: a bearer credential, on sync and over HTTP."
+          }
+        }
+      },
+      "ApiKeyRotation": {
+        "type": "object",
+        "description": "How a rotation goes.",
+        "properties": {
+          "grace_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the old key keeps working beside the new one, in seconds (0 by default, at most 604800: 7 days).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApiKeys": {
+        "type": "object",
+        "description": "The keys a list shows.",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApiKey"
+            },
+            "description": "Newest first."
+          }
+        }
       },
       "AuditEntry": {
         "type": "object",
@@ -1706,6 +5893,75 @@
             "minimum": 0
           }
         }
+      },
+      "DeviceEntry": {
+        "type": "object",
+        "description": "One of the account's devices.",
+        "required": [
+          "device",
+          "cert",
+          "created_ms"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "The device id (UUID)."
+          },
+          "cert": {
+            "type": "string",
+            "description": "Hex of its postcard `DeviceCert`."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was registered (Unix milliseconds)."
+          },
+          "revoked_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was removed (Unix milliseconds), or `null` while it is active."
+          }
+        }
+      },
+      "DeviceList": {
+        "type": "object",
+        "description": "The account's devices.",
+        "required": [
+          "devices"
+        ],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceEntry"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
+      "DeviceRegistration": {
+        "type": "object",
+        "description": "A device's registration.",
+        "required": [
+          "cert"
+        ],
+        "properties": {
+          "cert": {
+            "type": "string",
+            "description": "Hex of the postcard `DeviceCert`: this device's signing key, certified by the account's identity."
+          },
+          "card": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Hex of the account's `AccountCard` (its box key, signed by the same identity), to publish it too."
+          }
+        },
+        "additionalProperties": false
       },
       "DeviceRemoval": {
         "type": "object",
@@ -1831,6 +6087,22 @@
           }
         }
       },
+      "DevicesRevoked": {
+        "type": "object",
+        "description": "The devices a new identity or a fresh start removed.",
+        "required": [
+          "revoked"
+        ],
+        "properties": {
+          "revoked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Their ids (UUIDs)."
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "description": "An error, as every route answers one: `{\"error\": \"…\"}`, with a `kind` on some, and `retry_after_ms` on a rate\nlimit.",
@@ -1857,6 +6129,251 @@
             "format": "int64",
             "description": "With `429`: how long to wait before trying again, in milliseconds (`Retry-After` has it in whole seconds,\nrounded up).",
             "minimum": 0
+          }
+        }
+      },
+      "IdentityChangeOut": {
+        "type": "object",
+        "description": "The caller's newest identity change.",
+        "required": [
+          "change"
+        ],
+        "properties": {
+          "change": {
+            "type": "string",
+            "description": "Hex of the postcard `IdentityChange`."
+          }
+        }
+      },
+      "IdentityChangeSet": {
+        "type": "object",
+        "description": "A move to a new identity.",
+        "required": [
+          "change",
+          "card",
+          "device"
+        ],
+        "properties": {
+          "change": {
+            "type": "string",
+            "description": "Hex of a postcard `IdentityChange`, starting at the pinned identity."
+          },
+          "card": {
+            "type": "string",
+            "description": "Hex of the new identity's `AccountCard`."
+          },
+          "device": {
+            "type": "string",
+            "description": "The caller's device id (UUID), as its token names it: it stays."
+          }
+        },
+        "additionalProperties": false
+      },
+      "KeyEvents": {
+        "type": "object",
+        "description": "Key events to append.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Each the hex of a postcard `KeyPayload`: membership entries, device certificates, wrapped epoch keys."
+          }
+        },
+        "additionalProperties": false
+      },
+      "KeyEventsPosted": {
+        "type": "object",
+        "description": "Where appended key events went.",
+        "required": [
+          "seqs"
+        ],
+        "properties": {
+          "seqs": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Each event's position in the space's key log, in the order given."
+          }
+        }
+      },
+      "Link": {
+        "type": "object",
+        "description": "A link request with the steps taken.",
+        "required": [
+          "id",
+          "public",
+          "commitment",
+          "created_ms",
+          "expires_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "16 bytes of hex."
+          },
+          "public": {
+            "type": "string",
+            "description": "The new device's public key: 32 bytes of hex."
+          },
+          "commitment": {
+            "type": "string",
+            "description": "The commitment to the new device's nonce: 32 bytes of hex."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was opened (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "challenge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The trusted device's nonce (32 bytes of hex), `null` until set."
+          },
+          "reveal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's nonce (32 bytes of hex), `null` until set."
+          },
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The trusted device's answer (hex), `null` until set."
+          }
+        }
+      },
+      "LinkAnswer": {
+        "type": "object",
+        "description": "The trusted device's answer to a link request.",
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Hex of the answer, checked against the account's identity and the request's transcript."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LinkList": {
+        "type": "object",
+        "description": "The account's open link requests.",
+        "required": [
+          "links"
+        ],
+        "properties": {
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LinkSummary"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
+      "LinkNonce": {
+        "type": "object",
+        "description": "A link step's nonce.",
+        "required": [
+          "nonce"
+        ],
+        "properties": {
+          "nonce": {
+            "type": "string",
+            "description": "32 bytes of hex."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LinkOpen": {
+        "type": "object",
+        "description": "A new device's request to be linked.",
+        "required": [
+          "id",
+          "public",
+          "commitment"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The request's id: 16 bytes of hex, chosen by the new device."
+          },
+          "public": {
+            "type": "string",
+            "description": "The new device's public key: 32 bytes of hex."
+          },
+          "commitment": {
+            "type": "string",
+            "description": "The commitment to the new device's nonce: 32 bytes of hex."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LinkOpened": {
+        "type": "object",
+        "description": "A link request just opened.",
+        "required": [
+          "expires_ms"
+        ],
+        "properties": {
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the request lapses (Unix milliseconds)."
+          }
+        }
+      },
+      "LinkSummary": {
+        "type": "object",
+        "description": "An open link request, as listed.",
+        "required": [
+          "id",
+          "public",
+          "created_ms",
+          "expires_ms",
+          "challenged"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "16 bytes of hex."
+          },
+          "public": {
+            "type": "string",
+            "description": "The new device's public key: 32 bytes of hex."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was opened (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "challenged": {
+            "type": "boolean",
+            "description": "Whether a trusted device set its challenge."
           }
         }
       },
@@ -1983,6 +6500,75 @@
         },
         "additionalProperties": false
       },
+      "NewApiKey": {
+        "type": "object",
+        "description": "A new API key.",
+        "required": [
+          "tenant",
+          "subject",
+          "name"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The account, by the subject it signs in with (a service can have an account of its own)."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer of that subject; needed only when the tenant trusts several."
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device the key signs in as; a new random one when left out."
+          },
+          "name": {
+            "type": "string",
+            "description": "A name for people to tell keys apart (1 to 255 bytes)."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "The key only reads."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the key stops working (Unix milliseconds); never when left out."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewPrivateSpace": {
+        "type": "object",
+        "description": "A new private space.",
+        "required": [
+          "id",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The space id (a UUID the device chose)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The space's kind, from the schema."
+          }
+        },
+        "additionalProperties": false
+      },
       "NewSpace": {
         "type": "object",
         "description": "A new space.",
@@ -2034,6 +6620,65 @@
         },
         "additionalProperties": false
       },
+      "NewSupportRequest": {
+        "type": "object",
+        "description": "A request for support access to an account.",
+        "required": [
+          "tenant",
+          "subject",
+          "operator",
+          "reason"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The account, by the subject it signs in with."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer of that subject; needed only when the tenant trusts several."
+          },
+          "operator": {
+            "type": "string",
+            "description": "Who acts for the user, as the user will see it (1 to 255 bytes)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, as the user will see it (1 to 1024 bytes)."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Read-only access (the default) or read and write.",
+            "default": true
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long access lasts once approved, in seconds (3600 by default, 60 to 86400).",
+            "minimum": 0
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the request waits for the user, in seconds (86400 by default, 60 to 604800).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "NotifyQueued": {
         "type": "object",
         "description": "A notification queued for delivery.",
@@ -2053,6 +6698,360 @@
             "minimum": 0
           }
         }
+      },
+      "OAuthError": {
+        "type": "object",
+        "description": "An OAuth error (RFC 6749 §5.2).",
+        "required": [
+          "error",
+          "error_description"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The error code (`invalid_grant`, …)."
+          },
+          "error_description": {
+            "type": "string",
+            "description": "What went wrong, for a person."
+          }
+        }
+      },
+      "PasskeyList": {
+        "type": "object",
+        "description": "The credentials holding a passkey wrap.",
+        "required": [
+          "passkeys"
+        ],
+        "properties": {
+          "passkeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Each a credential ref: hex of 32 bytes."
+          }
+        }
+      },
+      "PasskeyWrapOut": {
+        "type": "object",
+        "description": "A passkey wrap.",
+        "required": [
+          "wrap"
+        ],
+        "properties": {
+          "wrap": {
+            "type": "string",
+            "description": "Hex of the postcard `PasskeyWrap`."
+          }
+        }
+      },
+      "PasskeyWrapSet": {
+        "type": "object",
+        "description": "A passkey wrap.",
+        "required": [
+          "wrap"
+        ],
+        "properties": {
+          "wrap": {
+            "type": "string",
+            "description": "Hex of a postcard `PasskeyWrap` for the credential in the path."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PrivateSpaceDelete": {
+        "type": "object",
+        "description": "An admin's signed `Delete` entry.",
+        "required": [
+          "entry"
+        ],
+        "properties": {
+          "entry": {
+            "type": "string",
+            "description": "Hex of a postcard `KeyPayload`: the log's next entry, a `Delete`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PrivateSpaceDeleted": {
+        "type": "object",
+        "description": "A private space just deleted.",
+        "required": [
+          "members"
+        ],
+        "properties": {
+          "members": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many members it had.",
+            "minimum": 0
+          }
+        }
+      },
+      "RecoveryAsk": {
+        "type": "object",
+        "description": "A recovery ask with the steps taken.",
+        "required": [
+          "id",
+          "owner",
+          "contact",
+          "public",
+          "commitment",
+          "created_ms",
+          "expires_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "16 bytes of hex."
+          },
+          "owner": {
+            "type": "string",
+            "description": "The owner's account id (UUID)."
+          },
+          "contact": {
+            "type": "string",
+            "description": "The contact's account id (UUID)."
+          },
+          "public": {
+            "type": "string",
+            "description": "The owner's new device's public key: 32 bytes of hex."
+          },
+          "commitment": {
+            "type": "string",
+            "description": "The commitment to the owner's nonce: 32 bytes of hex."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was opened (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "challenge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The contact's nonce (32 bytes of hex), `null` until set."
+          },
+          "reveal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner's nonce (32 bytes of hex), `null` until set."
+          },
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The contact's answer (hex), `null` until set."
+          },
+          "contacts": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For the contact only: hex of the owner's signed contact set, to open its share."
+          }
+        }
+      },
+      "RecoveryAskAnswer": {
+        "type": "object",
+        "description": "The contact's answer to a recovery ask.",
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Hex of the answer, checked against the contact's identity and the ask's transcript."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RecoveryAskList": {
+        "type": "object",
+        "description": "The open recovery asks the caller is in.",
+        "required": [
+          "asks"
+        ],
+        "properties": {
+          "asks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecoveryAskSummary"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
+      "RecoveryAskNonce": {
+        "type": "object",
+        "description": "A recovery ask step's nonce.",
+        "required": [
+          "nonce"
+        ],
+        "properties": {
+          "nonce": {
+            "type": "string",
+            "description": "32 bytes of hex."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RecoveryAskOpen": {
+        "type": "object",
+        "description": "An owner's new device asking a contact for its share.",
+        "required": [
+          "id",
+          "contact",
+          "public",
+          "commitment"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The ask's id: 16 bytes of hex, chosen by the new device."
+          },
+          "contact": {
+            "type": "string",
+            "description": "The contact's identity: 32 bytes of hex."
+          },
+          "public": {
+            "type": "string",
+            "description": "The new device's public key: 32 bytes of hex."
+          },
+          "commitment": {
+            "type": "string",
+            "description": "The commitment to the new device's nonce: 32 bytes of hex."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RecoveryAskOpened": {
+        "type": "object",
+        "description": "A recovery ask just opened.",
+        "required": [
+          "expires_ms"
+        ],
+        "properties": {
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the ask lapses (Unix milliseconds)."
+          }
+        }
+      },
+      "RecoveryAskSummary": {
+        "type": "object",
+        "description": "An open recovery ask, as listed.",
+        "required": [
+          "id",
+          "side",
+          "owner",
+          "contact",
+          "created_ms",
+          "expires_ms",
+          "challenged",
+          "answered"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "16 bytes of hex."
+          },
+          "side": {
+            "type": "string",
+            "description": "The caller's side: `owner` or `contact`."
+          },
+          "owner": {
+            "type": "string",
+            "description": "The owner's account id (UUID)."
+          },
+          "contact": {
+            "type": "string",
+            "description": "The contact's account id (UUID)."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was opened (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "challenged": {
+            "type": "boolean",
+            "description": "Whether the contact set its challenge."
+          },
+          "answered": {
+            "type": "boolean",
+            "description": "Whether the contact answered."
+          }
+        }
+      },
+      "RecoveryContacts": {
+        "type": "object",
+        "description": "The caller's recovery contact set.",
+        "required": [
+          "contacts"
+        ],
+        "properties": {
+          "contacts": {
+            "type": "string",
+            "description": "Hex of the signed contact set."
+          }
+        }
+      },
+      "RecoveryContactsSet": {
+        "type": "object",
+        "description": "The caller's recovery contact set.",
+        "required": [
+          "contacts"
+        ],
+        "properties": {
+          "contacts": {
+            "type": "string",
+            "description": "Hex of the contact set, signed by the account's identity."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RecoveryEnvelopeOut": {
+        "type": "object",
+        "description": "The caller's recovery envelope for a method.",
+        "required": [
+          "envelope"
+        ],
+        "properties": {
+          "envelope": {
+            "type": "string",
+            "description": "Hex of the envelope."
+          }
+        }
+      },
+      "RecoveryEnvelopeSet": {
+        "type": "object",
+        "description": "A recovery envelope.",
+        "required": [
+          "envelope"
+        ],
+        "properties": {
+          "envelope": {
+            "type": "string",
+            "description": "Hex of the envelope: the account root key sealed under a secret the server never sees, signed by the\naccount."
+          }
+        },
+        "additionalProperties": false
       },
       "SeriesAppend": {
         "type": "object",
@@ -2250,6 +7249,78 @@
           }
         }
       },
+      "SessionExchange": {
+        "type": "object",
+        "description": "An ID token to exchange for a server session.",
+        "required": [
+          "id_token"
+        ],
+        "properties": {
+          "id_token": {
+            "type": "string",
+            "description": "The ID token from one of the tenant's trusted issuers, checked like any sync token (never a session's own\naccess token)."
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device (a UUID) to bind the session to; a device the issuer names wins over it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SessionRefresh": {
+        "type": "object",
+        "description": "A session's refresh token.",
+        "required": [
+          "refresh_token"
+        ],
+        "properties": {
+          "refresh_token": {
+            "type": "string",
+            "description": "The refresh token from the last exchange or refresh."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SessionTokens": {
+        "type": "object",
+        "description": "A session's tokens.",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "refresh_token",
+          "refresh_expires_in"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "What the device sends to sync and the HTTP APIs as `Authorization: Bearer …`."
+          },
+          "token_type": {
+            "type": "string",
+            "description": "Always `Bearer`."
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until the access token expires.",
+            "minimum": 0
+          },
+          "refresh_token": {
+            "type": "string",
+            "description": "What `/v1/auth/refresh` and `/v1/auth/logout` take; keep it secret."
+          },
+          "refresh_expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until the refresh token expires.",
+            "minimum": 0
+          }
+        }
+      },
       "Space": {
         "type": "object",
         "description": "A space, as the admin API shows it.",
@@ -2440,6 +7511,194 @@
           }
         },
         "additionalProperties": false
+      },
+      "SupportAccessToken": {
+        "type": "object",
+        "description": "Support access, as RFC 8693 §2.2.1 issues it.",
+        "required": [
+          "access_token",
+          "issued_token_type",
+          "token_type",
+          "expires_in",
+          "scope",
+          "device"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "The access token (`tss_…`): a bearer credential, on sync and over HTTP."
+          },
+          "issued_token_type": {
+            "type": "string",
+            "description": "`urn:ietf:params:oauth:token-type:access_token`."
+          },
+          "token_type": {
+            "type": "string",
+            "description": "`Bearer`."
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until the approved window ends."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`read`, or `read write`."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device the token signs in as (UUID)."
+          }
+        }
+      },
+      "SupportRequestCreated": {
+        "type": "object",
+        "description": "A support request just made, with its request token.",
+        "required": [
+          "id",
+          "account",
+          "device",
+          "operator",
+          "reason",
+          "read_only",
+          "status",
+          "created_ms",
+          "expires_ms",
+          "decided_ms",
+          "ends_ms",
+          "used_ms",
+          "request_token"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The request's id (32 hex digits)."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account it is for (UUID)."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device support access signs in as (UUID)."
+          },
+          "operator": {
+            "type": "string",
+            "description": "Who acts for the user."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Whether access only reads."
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `lapsed` (never decided in time), `active`, `ended`, `denied` or `revoked`."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was asked (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses unless decided (Unix milliseconds)."
+          },
+          "decided_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the user decided (Unix milliseconds); `null` until then."
+          },
+          "ends_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When approved access ends (Unix milliseconds); `null` unless approved."
+          },
+          "used_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When support access last signed in (Unix milliseconds, to the minute); `null` before."
+          },
+          "request_token": {
+            "type": "string",
+            "description": "The request token (`tsr_…`), shown only this once: `POST /v1/admin/support/token` exchanges it."
+          }
+        }
+      },
+      "SupportTokenExchange": {
+        "type": "object",
+        "description": "RFC 8693 §2.1's request, form-encoded.",
+        "properties": {
+          "grant_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`urn:ietf:params:oauth:grant-type:token-exchange`."
+          },
+          "subject_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request token (`tsr_…`)."
+          },
+          "subject_token_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`urn:teisync:params:oauth:token-type:support-request`."
+          },
+          "requested_token_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`urn:ietf:params:oauth:token-type:access_token` when given."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When given, what the user approved: `read`, or `read write`."
+          },
+          "actor_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Refused: the operator is named when the request is made."
+          },
+          "resource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Refused: the token is for this server only."
+          },
+          "audience": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Refused: the token is for this server only."
+          }
+        }
       },
       "TrashPurge": {
         "type": "object",
