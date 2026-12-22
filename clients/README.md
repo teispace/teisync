@@ -13,15 +13,18 @@ generators pinned here, runs each one's smoke test against a running server, and
 | TypeScript | `openapi-typescript` 7.13.0 (types) and `openapi-fetch` 0.17.0 (a typed `fetch`), `typescript/package-lock.json` | `typescript/smoke.ts` |
 | Python | `openapi-python-client` 0.30.0, `python/requirements.txt` | `python/smoke.py` |
 
-Each smoke test makes a space with an admin as its first member, adds a writer, lists both, and checks that a bad id
-is refused with 400.
+Each smoke test, with the server's admin token, makes a space with an admin as its first member, adds a writer, lists
+both, and checks that a bad id is refused with 400. With the tenant's own admin token (`[[admin.tenant]]`), it makes
+a pull feed of that tenant before the space, leases the events the space made and acknowledges them, and checks that
+the token is refused (403) on another tenant.
 
 ## Generating them yourself
 
 ```sh
 cargo build -p teisync-server
-export TEISYNC_URL=http://127.0.0.1:18080 TEISYNC_ADMIN_TOKEN=a-smoke-test-admin-token-long-enough-1234 \
-  TEISYNC_TENANT=0193a1b2-0000-7000-8000-000000000001
+export TEISYNC_URL=http://127.0.0.1:18080 TEISYNC_TENANT=0193a1b2-0000-7000-8000-000000000001 \
+  TEISYNC_ADMIN_TOKEN=a-smoke-test-admin-token-long-enough-1234 \
+  TEISYNC_TENANT_ADMIN_TOKEN=a-smoke-test-tenant-own-admin-token-5678
 clients/serve.sh target/debug/teisync-server     # a throwaway server on SQLite; kill the process it names after
 
 cd clients/typescript && npm ci && npm run generate && npm run check && npm run smoke && cd ../..
@@ -56,6 +59,9 @@ from teisync_client.api.admin_spaces import list_members
 client = AuthenticatedClient(base_url="http://127.0.0.1:8080", token=token)
 page = list_members.sync(space, client=client, tenant=tenant)
 ```
+
+The Python generator leaves out the answer of `GET /v1/admin/spaces/{space}/export` (JSON lines or a zip, media
+types it doesn't read): call it with the httpx client underneath (`client.get_httpx_client()`) and stream the body.
 
 Other languages (Go, Java, Kotlin, .NET, PHP, Ruby): run a generator of your choice on `docs/openapi.json`, for
 example [openapi-generator](https://openapi-generator.tech). It needs Java, and its OpenAPI 3.1 support is partial, so

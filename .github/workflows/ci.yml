@@ -218,6 +218,7 @@ jobs:
     env:
       TEISYNC_URL: http://127.0.0.1:18080
       TEISYNC_ADMIN_TOKEN: a-smoke-test-admin-token-long-enough-1234
+      TEISYNC_TENANT_ADMIN_TOKEN: a-smoke-test-tenant-own-admin-token-5678
       TEISYNC_TENANT: 0193a1b2-0000-7000-8000-000000000001
     steps:
       - uses: actions/checkout@v4
