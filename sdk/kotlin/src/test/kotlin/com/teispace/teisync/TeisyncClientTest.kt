@@ -559,6 +559,10 @@ class TeisyncClientTest {
             assertEquals(16, personal.size())
             assertFalse(personal == account)
             assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
+            // Leaving with one's records (#156) needs another space, and an account the server has named.
+            assertInvalid { client.leaveWith(space, space, 0) }
+            assertInvalid { client.leaveWith(space, newSpace(), 0) }
+            assertInvalid { client.leaveWith(space, newSpace(), -1) }
         }
     }
 

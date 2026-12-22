@@ -38,6 +38,9 @@ impl Client {
     /// The account must be known: in readable and server spaces after the first connection, in private ones from
     /// [`crate::Config::account`].
     pub async fn leave_with(&self, from: SpaceId, to: SpaceId, timeout: Duration) -> Result<LeftWith, Error> {
+        if from == to {
+            return Err(crate::StoreError::Invalid("a move goes to another space".into()).into());
+        }
         let private = self.read(|s| s.space_is_private(from))?;
         let me = if private {
             self.own_identity()?
@@ -62,32 +65,18 @@ impl Client {
             }
             tokio::time::sleep_until(deadline.min(now + POLL)).await;
         }
+        // Without private spaces built in, no space here is private.
+        #[cfg(feature = "private")]
         if out.pending == 0 && private {
-            self.leave_private(from).await?;
+            self.leave(from).await?;
             out.left = true;
         }
         Ok(out)
     }
 
     /// This account's identity, the author of its writes in private spaces.
-    #[cfg(feature = "private")]
     fn own_identity(&self) -> Result<Author, Error> {
         Ok(Author::Identity(self.account_card()?.identity().0))
-    }
-
-    #[cfg(not(feature = "private"))]
-    fn own_identity(&self) -> Result<Author, Error> {
-        Err(Error::NotConfigured("private spaces need the `private` feature"))
-    }
-
-    #[cfg(feature = "private")]
-    async fn leave_private(&self, space: SpaceId) -> Result<(), Error> {
-        self.leave(space).await
-    }
-
-    #[cfg(not(feature = "private"))]
-    async fn leave_private(&self, _space: SpaceId) -> Result<(), Error> {
-        Err(Error::NotConfigured("private spaces need the `private` feature"))
     }
 }
 

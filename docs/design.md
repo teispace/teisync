@@ -1502,6 +1502,15 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     account ids aren't attested there. The sealed header names the device already, so the server learns nothing.
   - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
     identity) and in export lines; the read API and the server's exports show account ids.
+  - **Leaving with one's records** (`Client::leave_with`, C ABI 330). A device operation, not a wire op:
+    - It moves the live records of `from` whose `created_by` is this account to `to`, at most 200 records per
+      change. Each becomes a create with the same id and its values as merged (other members' edits included), and a
+      `Move` tombstone in `from` names `to` (§4.6).
+    - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
+    - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
+      on the next one without writing anything twice.
+    - It then waits for the server to take both spaces' changes and leaves `from` when it is private. A readable
+      space's membership belongs to the app's backend.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -2675,3 +2684,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
 | 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |
 | 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space when they first log its change (`space_authors`, all three backends) and refuse another account's change under a device id bound to someone else in the tenant, an erased account's or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |
+| 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; idempotent; a private space is left once the server has every move. A device operation, no wire op | A member leaving with their own records (#156) |
