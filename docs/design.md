@@ -2668,6 +2668,18 @@ Frozen items are settled now. Additive ones land in the phase shown.
       text, limit)` (and `search_snippets`) returns record ids best first (BM25): every word must match, the last as a
       prefix while typing; FTS5 syntax in the text is taken as words. It never asks the server, so it works offline and
       in private spaces. C ABI 350 (350 to 359 are search's);
+    - Nepali and Hindi (#185 part 2): next to the fields the index holds each word's search key
+      (`teisync_schema::search`, filled by the SQL function `teisync_search_keys` the store registers; safe Rust, no
+      custom FTS5 tokenizer, so any linked SQLite works and the server can make the same keys): a loose phonetic
+      spelling in ASCII made the same way from Devanagari and Latin letters (aspirates, retroflex and dental,
+      sibilants, v/w/b, nukta letters folded; anusvara, chandrabindu and a nasal before a consonant dropped; the
+      vowel a left out and the others folded to `i` and `u`, so vowel length and matras don't matter; doubled letters
+      once). "काठमाडौं" and "kathmandu" key to `ktmdu`, "नमस्ते" and "namaste" to `nmsti`, "हिन्दी" and "hindi" to
+      `hidi`. Keys bridge scripts and don't loosen Latin text: the index keeps the keys of Devanagari and of Latin
+      words apart (`kd`, `kl`); a word typed in Latin letters is matched as written or by the keys of Devanagari
+      words, one typed in Devanagari by the keys of both, so "cat" never finds "act". Other scripts are matched as
+      written. BM25 weighs the keys half, so the script typed ranks first. Keys are versioned: a device rebuilds its
+      index when they change;
     - server: Postgres full-text search by default, with tantivy for self-hosts and Meilisearch as an option.
 - **B7 and H:**
   - **Operations:**
@@ -2816,3 +2828,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1: clients for the HTTP API are generated from `docs/openapi.json` in CI with pinned generators (TypeScript: `openapi-typescript` and `openapi-fetch`; Python: `openapi-python-client`), smoke-tested against a running server and uploaded as artefacts, not committed (`clients/`). Connect/gRPC from `teisync.admin.v1` protos is deferred: JSON over HTTP reaches every language and the description gives generators the shapes; revisit when a backend needs a server stream or gRPC interop | Generated clients for backends, without a second API surface to keep equal (#196) |
 | 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
+| 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |

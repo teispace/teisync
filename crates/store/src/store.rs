@@ -85,6 +85,7 @@ impl Store {
 
     fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
+        crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?

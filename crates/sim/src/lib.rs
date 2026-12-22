@@ -1870,7 +1870,8 @@ impl Sim {
     }
 
     /// Every device's search indexes hold exactly the live records of their collection, with the text the table
-    /// holds (#185): the triggers kept them in step through every write, apply, snapshot, eviction and drop.
+    /// holds and its search keys (#185): the triggers kept them in step through every write, apply, snapshot,
+    /// eviction and drop.
     fn check_search(&self) -> R<()> {
         for (i, d) in self.devs.iter().enumerate() {
             // What each indexed column holds: text as is, a set's items joined.
@@ -1880,8 +1881,10 @@ impl Sim {
                 let sql = format!(
                     "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
                      (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
-                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {} AND f.c1 IS {})",
-                    cols[0], cols[1]
+                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {a} AND f.c1 IS {b} \
+                      AND f.kd IS teisync_search_keys('d', {a}, {b}) AND f.kl IS teisync_search_keys('l', {a}, {b}))",
+                    a = cols[0],
+                    b = cols[1]
                 );
                 let row = d.store.query(&sql, &[]).map_err(|e| format!("dev{i}: {e}"))?;
                 let n = |k: usize| row.first().and_then(|r| r.get(k)).cloned().unwrap_or_default();
