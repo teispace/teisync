@@ -232,7 +232,7 @@ tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
-file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"], max_bytes = 26214400, types = ["image/*", "application/pdf"] }  # upload policy (§9)
+file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"], max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # upload policy and retention (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
@@ -2236,6 +2236,22 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   sealed record puts a file in, so a device that names a looser field than the record's gets that field's limits,
   never more than the schema allows anywhere; and `types` bind the type a device declares, not the bytes. Tightening
   a policy needs care in schema evolution (`field_file_policy_tightened`).
+- **Retention** (per blob field): `retain = "24h"` (a whole number of `s`, `m`, `h` or `d`; stories 24 h, chat
+  media a year). The commit gives the space's hold an expiry from the server's own schema (a hold already held
+  keeps its own; one released and committed again gets a new one), stored with the hold (`blobs.expires_ms`) and
+  scheduling the file's collection at that time (a later time already set wins: an upload's expiry, so objects
+  another device is still uploading stay; a short retention's bytes may so outlive it by up to
+  `upload_expiry_hours`). A hold past its retention, not yet collected, counts as released: committing the file
+  again takes it back with a new expiry. Past it the file can't be read through that space (`410`, kind
+  `not_found`; `404` once collected), and garbage collection forgets the hold (`file.removed`) and, once no space
+  holds the file, deletes its objects; until then it still counts for quotas.
+  The record keeps its reference: the app shows the file as expired (a fetch fails with `not_found`), since the
+  server can't rewrite a sealed record and a device clearing the field would race its other devices. A download
+  answers `expires_at_ms` (the latest expiry among the holds the caller reads the file through; absent when one
+  keeps it), and the device drops its cached copy then (`_ts_blob_expiry`; the transfer worker wakes for it, and a
+  fetch checks first); files written to a path the app chose are the app's. A field without `retain` keeps files
+  until released; an upload that names no field (or a sealed upload of a field without a policy, which names none)
+  gets no retention, so retention is as honest as the device that names the field.
 - **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
   local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
@@ -2832,6 +2848,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §9: upload policies per blob field (#176 part 1): `max_bytes` and `types`, checked on the device (`attach_field`, `Error::File`) and by the files API (`field`, `media_type` and `forms` on upload requests, `field` and `media_type` on commits; `413`/`415`); upload URLs bind size and `Content-Type` (S3 POST policies for devices that send forms, `[files] upload = "put"` and R2 endpoints get PUTs; the `fs` store's signed `t`); the commit checks stored bytes and deletes those no field could take; requests without a known field get the schema's loosest policy; `_ts_blob.field`, `_ts_blob.media_type`; C ABI `AttachRequest`/`AttachPathRequest` `collection` (6) and `field` (7) | Direct uploads need size and type limits enforced by the store, not only the app |
 | 2026-12-22 | §8.1: the HTTP API (admin and device routes) is described in OpenAPI 3.1, generated from the handlers (`docs/openapi.json`, `teisync-server openapi`); tests fail when a route has no description, when the committed file is stale, or when a running server answers outside it | Backends in any language call the admin API (#196) |
 | 2026-12-22 | §8.1: clients for the HTTP API are generated from `docs/openapi.json` in CI with pinned generators (TypeScript: `openapi-typescript` and `openapi-fetch`; Python: `openapi-python-client`), smoke-tested against a running server and uploaded as artefacts, not committed (`clients/`). Connect/gRPC from `teisync.admin.v1` protos is deferred: JSON over HTTP reaches every language and the description gives generators the shapes; revisit when a backend needs a server stream or gRPC interop | Generated clients for backends, without a second API surface to keep equal (#196) |
+| 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |

@@ -1912,6 +1912,9 @@ pub struct BlobHolder {
     /// When the space released it (Unix ms); `None` while held. A released file still counts for reads until its
     /// grace period ends, and no longer counts for quotas.
     pub released_ms: Option<i64>,
+    /// When the hold ends by its field's retention (Unix ms); `None` to keep it until released. Past it the file
+    /// can't be read through this space, and garbage collection forgets the hold.
+    pub expires_ms: Option<i64>,
 }
 
 /// A file whose objects may need deleting: uploaded and never committed, or released by its last space.

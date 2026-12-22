@@ -1,22 +1,25 @@
 A blob field's upload policy: a tighter one needs care (apps on the old schema upload files the server now
-refuses), a looser one is compatible.
+refuses), a looser one is compatible; a new retention applies to new commits.
 === old
 version = 1
 [collections.post]
 id = 1
-fields = { photo = { tag = 1, type = "blob", max_bytes = 1000, types = ["image/*"] }, clip = { tag = 2, type = "blob", max_bytes = 1000 } }
+fields = { photo = { tag = 1, type = "blob", max_bytes = 1000, types = ["image/*"] }, clip = { tag = 2, type = "blob", max_bytes = 1000 }, story = { tag = 3, type = "blob", retain = "24h" } }
 === new
 version = 2
 [collections.post]
 id = 1
-fields = { photo = { tag = 1, type = "blob", max_bytes = 2000, types = ["image/*", "video/*"] }, clip = { tag = 2, type = "blob", max_bytes = 500, types = ["video/mp4"] } }
+fields = { photo = { tag = 1, type = "blob", max_bytes = 2000, types = ["image/*", "video/*"] }, clip = { tag = 2, type = "blob", max_bytes = 500, types = ["video/mp4"] }, story = { tag = 3, type = "blob", retain = "48h" } }
 === report
-schema 1 -> 2: 0 breaking, 1 needing care, 1 compatible
+schema 1 -> 2: 0 breaking, 1 needing care, 2 compatible
 
 needs care [field_file_policy_tightened] post.clip: file policy max_bytes 1000 -> 500, types [] -> [video/mp4]
   The server refuses files past the new limits as soon as it runs this schema: apps on the old schema check the old ones, so their uploads of such files fail until they update. Files already stored stay.
 
 compatible [field_file_policy_loosened] post.photo: file policy max_bytes 1000 -> 2000, types [image/*] -> [image/*, video/*]
+
+compatible [field_retain_changed] post.story: retain 86400000ms -> 172800000ms
+  The server sets a file's expiry from its own schema when the file is committed: files committed before keep theirs, new commits take the new one.
 
 rollout:
 1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.

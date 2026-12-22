@@ -118,6 +118,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
+    blob_retention(&*store).await;
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
@@ -904,10 +905,10 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     let blob = [7u8; 16];
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), vec![]);
     let a = AccountId::new_random();
-    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap());
-    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap(), "already held");
-    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, vec![]).await.unwrap());
-    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![]).await.unwrap(), "already held");
+    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, None, vec![]).await.unwrap());
     let mut want = vec![s, s2];
     want.sort_unstable();
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
@@ -930,10 +931,10 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     let f = feed("files");
     let (a, b) = (AccountId::new_random(), AccountId::new_random());
     let (blob, solo) = ([0x31u8; 16], [0x32u8; 16]);
-    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![ev(&f, None, 1)]).await.unwrap());
-    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![ev(&f, None, 2)]).await.unwrap());
-    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, vec![ev(&f, None, 3)]).await.unwrap());
-    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, None, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, None, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, None, vec![]).await.unwrap());
     assert_eq!(payloads(&pending(store, &f).await), vec![1, 3], "only attaches that added a hold report");
     let holders = store.blob_holders(t, blob).await.unwrap();
     assert_eq!(holders.len(), 2);
@@ -954,7 +955,7 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     assert_eq!(store.blob_spaces(t, blob).await.unwrap().len(), 2, "readable until purged");
 
     // Taking it back counts it again, for the new committer.
-    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, None, vec![]).await.unwrap());
     assert_eq!(store.account_blob_bytes(t, b).await.unwrap(), 100, "one file, counted once");
     assert!(store.blob_release(t, s, blob, NOW_MS + 10, due, vec![]).await.unwrap());
     assert!(store.blob_release(t, s2, blob, NOW_MS + 20, due, vec![]).await.unwrap());
@@ -994,6 +995,64 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     assert_eq!(store.account_file_quota(TenantId::new_random(), a).await.unwrap(), None);
     store.set_account_file_quota(t, a, None).await.unwrap();
     assert_eq!(store.account_file_quota(t, a).await.unwrap(), None);
+}
+
+/// Holds with a retention (design §9): the expiry is kept, schedules the file's collection at the earliest time,
+/// and ends the hold once passed; a hold taken again gets the new one, a hold already held keeps its own.
+pub async fn blob_retention<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let f = feed("retention");
+    let a = AccountId::new_random();
+    let (brief, kept) = ([0x41u8; 16], [0x42u8; 16]);
+    let day = 86_400_000;
+    let mine = |due: &[crate::BlobGcDue]| due.iter().filter(|d| d.tenant == t).map(|d| d.blob).collect::<Vec<_>>();
+    // An upload request scheduled the file for its upload expiry, earlier than the retention: the later wins.
+    assert!(store.blob_attach(t, s, brief, 10, a, NOW_MS, Some(NOW_MS + day), vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, brief, 10, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS, None, vec![]).await.unwrap());
+    let holders = store.blob_holders(t, brief).await.unwrap();
+    assert_eq!(holders.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    assert_eq!(holders.iter().find(|h| h.space == s2).unwrap().expires_ms, None);
+    assert_eq!(store.blob_holders(t, kept).await.unwrap()[0].expires_ms, None);
+    // Committing again doesn't move it.
+    assert!(!store.blob_attach(t, s, brief, 10, a, NOW_MS + 5, Some(NOW_MS + 3 * day), vec![]).await.unwrap());
+    let held = store.blob_holders(t, brief).await.unwrap();
+    assert_eq!(held.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    store.blob_gc_schedule(t, brief, NOW_MS + 1_000).await.unwrap();
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + day - 1, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    let leased = store.blob_gc_lease(NOW_MS + day, 60_000, 1000).await.unwrap();
+    assert_eq!(mine(&leased), vec![brief], "due at the retention, not the earlier upload expiry");
+
+    // Expiring respects the time and the hold: too early, a hold without retention, then the one that ended.
+    assert!(!store.blob_expire(t, s, brief, NOW_MS + day - 1, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(!store.blob_expire(t, s2, brief, NOW_MS + 10 * day, vec![]).await.unwrap(), "kept until released");
+    assert!(!store.blob_expire(t, s, kept, NOW_MS + 10 * day, vec![]).await.unwrap());
+    assert!(store.blob_expire(t, s, brief, NOW_MS + day, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(!store.blob_expire(t, s, brief, NOW_MS + day, vec![ev(&f, None, 4)]).await.unwrap(), "once");
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3]);
+    assert_eq!(store.blob_spaces(t, brief).await.unwrap(), vec![s2]);
+    store.blob_gc_done(t, brief, NOW_MS + day + 60_000).await.unwrap();
+
+    // A hold whose retention ended, not yet collected, is taken back by a new commit with the new retention.
+    assert!(store.blob_attach(t, s2, kept, 5, a, NOW_MS, Some(NOW_MS + day), vec![]).await.unwrap());
+    let back = store.blob_attach(t, s2, kept, 5, a, NOW_MS + day, Some(NOW_MS + 3 * day), vec![ev(&f, None, 5)]);
+    assert!(back.await.unwrap(), "expired: held again");
+    let h = store.blob_holders(t, kept).await.unwrap();
+    assert_eq!(h.iter().find(|h| h.space == s2).unwrap().expires_ms, Some(NOW_MS + 3 * day));
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3, 5]);
+
+    // Released, then committed again: the new retention.
+    assert!(store.blob_release(t, s, kept, NOW_MS, NOW_MS + 30 * day, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS + 1, Some(NOW_MS + 7 * day), vec![]).await.unwrap());
+    let h = store.blob_holders(t, kept).await.unwrap();
+    let h = h.iter().find(|h| h.space == s).unwrap();
+    assert_eq!((h.released_ms, h.expires_ms), (None, Some(NOW_MS + 7 * day)));
+    // The release's later collection time stands: the hold's expiry is looked at then.
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 7 * day, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 30 * day, 1, 1000).await.unwrap()), vec![kept]);
 }
 
 /// Device keys: the identity is pinned at the first device, keys don't change, revoked devices stay out.
@@ -2932,7 +2991,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     }
     let (shared, own) = ([1u8; 16], [2u8; 16]);
     for (space, blob, size) in [(s, shared, 10), (k, shared, 10), (s, own, 20)] {
-        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, vec![]).await.unwrap();
+        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, None, vec![]).await.unwrap();
     }
     store.window_put(t, "feed", "", s, &[rec], NOW_MS).await.unwrap();
     let batch =
@@ -3353,7 +3412,7 @@ pub async fn account_erase_removes_the_account<S: SyncStore>(store: &S) {
     let shared = new_space(SpaceMode::Readable, vec![owner]);
     let s = shared.id;
     store.create_space(t, shared).await.unwrap();
-    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, vec![]).await.unwrap();
+    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, None, vec![]).await.unwrap();
     let rec = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) };
     store.window_put(t, "mine", "acct-a", s, &[rec], NOW_MS).await.unwrap();
     store.window_put(t, "mine", "acct-other", s, &[rec], NOW_MS).await.unwrap();

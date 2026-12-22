@@ -74,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0035_api_keys.sql"),
     include_str!("0036_support_requests.sql"),
     include_str!("0037_space_authors.sql"),
+    include_str!("0038_blob_retention.sql"),
     include_str!("0039_record_search.sql"),
 ];
 
@@ -821,37 +822,47 @@ impl SyncStore for SqliteStore {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
-            let prior: Option<Option<i64>> = tx
-                .prepare_cached("SELECT released_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3")
+            let prior: Option<(Option<i64>, Option<i64>)> = tx
+                .prepare_cached(
+                    "SELECT released_ms, expires_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
+                )
                 .db()?
-                .query_row(params![t.as_bytes(), blob, s.as_bytes()], |r| r.get(0))
+                .query_row(params![t.as_bytes(), blob, s.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
                 .db()?;
+            // A hold whose retention ended is gone for reads: committing again takes it back, as a released one.
+            let still_held = |(released, expires): (Option<i64>, Option<i64>)| {
+                released.is_none() && expires.is_none_or(|at| at > now_ms)
+            };
             let added = match prior {
-                Some(None) => false,
-                Some(Some(_)) => {
+                Some(p) if still_held(p) => false,
+                Some(_) => {
                     tx.execute(
-                        "UPDATE blobs SET released_ms = NULL, account_id = ?4
+                        "UPDATE blobs SET released_ms = NULL, account_id = ?4, expires_ms = ?5
                          WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
-                        params![t.as_bytes(), blob, s.as_bytes(), a.as_bytes()],
+                        params![t.as_bytes(), blob, s.as_bytes(), a.as_bytes(), expires_ms],
                     )
                     .db()?;
                     true
                 }
                 None => {
                     tx.execute(
-                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![t.as_bytes(), blob, s.as_bytes(), size as i64, now_ms, a.as_bytes()],
+                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![t.as_bytes(), blob, s.as_bytes(), size as i64, now_ms, a.as_bytes(), expires_ms],
                     )
                     .db()?;
                     true
                 }
             };
+            if added && let Some(at) = expires_ms {
+                gc_schedule(&tx, t, blob, at)?;
+            }
             if added {
                 let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head)?;
@@ -893,24 +904,25 @@ impl SyncStore for SqliteStore {
 
     async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
         call(&self.reader, move |conn| {
-            type Raw = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
+            type Raw = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>);
             let raw: Vec<Raw> = conn
                 .prepare_cached(
-                    "SELECT space_id, size, account_id, released_ms FROM blobs
+                    "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
                      WHERE tenant_id = ?1 AND blob_id = ?2 ORDER BY space_id",
                 )
                 .db()?
-                .query_map(params![t.as_bytes(), blob], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map(params![t.as_bytes(), blob], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
             raw.into_iter()
-                .map(|(s, size, a, released_ms)| {
+                .map(|(s, size, a, released_ms, expires_ms)| {
                     Ok(BlobHolder {
                         space: id(&s, SpaceId::from_slice, "space id")?,
                         size: size as u64,
                         account: a.map(|a| id(&a, AccountId::from_slice, "account id")).transpose()?,
                         released_ms,
+                        expires_ms,
                     })
                 })
                 .collect()
@@ -933,6 +945,33 @@ impl SyncStore for SqliteStore {
                     "DELETE FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3
                      AND released_ms IS NOT NULL AND released_ms <= ?4",
                     params![t.as_bytes(), blob, s.as_bytes(), released_before],
+                )
+                .db()?;
+            if n > 0 {
+                let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head)?;
+            }
+            tx.commit().db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx
+                .execute(
+                    "DELETE FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3
+                     AND expires_ms IS NOT NULL AND expires_ms <= ?4",
+                    params![t.as_bytes(), blob, s.as_bytes(), now_ms],
                 )
                 .db()?;
             if n > 0 {

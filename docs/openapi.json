@@ -984,6 +984,16 @@
               }
             }
           },
+          "410": {
+            "description": "The file's retention ended (`kind: not_found`, download)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "413": {
             "description": "An object, or the file, is larger than the field allows (JSON), or the body is over the server's limit (text)",
             "content": {
@@ -11797,6 +11807,15 @@
               "$ref": "#/components/schemas/FileObjectUrl"
             },
             "description": "In the order asked."
+          },
+          "expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Downloads: when the file stops being readable by its field's retention (Unix milliseconds), the latest\namong the holds the caller reads it through; absent when one of them keeps it. Devices drop copies then.",
+            "minimum": 0
           }
         }
       },
