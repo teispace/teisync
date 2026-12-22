@@ -1862,8 +1862,13 @@ from **events**, so it can notify, index, moderate, count and audit.
   delivery is **at least once**, and receivers de-duplicate by `id`. A feed with `format = "cloudevents"` posts a
   [CloudEvents 1.0](https://cloudevents.io) batch instead (`application/cloudevents-batch+json`, an array): each
   element has `specversion` `1.0`, the event's `id`, `type` `teisync.<kind>`, `source` `/teisync/tenants/<tenant>`,
-  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. The
-  headers and signatures are the same.
+  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. For
+  receivers that don't take batches (Knative, Eventarc), `format = "cloudevents_structured"` posts one such event
+  per request (`application/cloudevents+json`) and `"cloudevents_binary"` one per request in binary mode: the
+  attributes as `ce-specversion`, `ce-id`, `ce-source`, `ce-type`, `ce-subject` and `ce-time` headers and the
+  teisync event as the `application/json` body. The signatures cover the body, which holds every value the `ce-*`
+  headers repeat: verify, then read the body. The headers and signatures are the same; one event per post costs a
+  request per event, so these modes suit modest volumes.
 - **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
   at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
   and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
@@ -2673,3 +2678,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
 | 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
+| 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |

@@ -185,7 +185,8 @@ listen = "0.0.0.0:9464"
 # values = ["task"]                        # collections whose field values the events carry ("*": all), readable spaces only
 # max_pending = 100000
 # on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
-# format = "teisync"                       # or "cloudevents": each post a CloudEvents 1.0 batch
+# format = "teisync"                       # or "cloudevents": each post a CloudEvents 1.0 batch; or one event
+#                                          # per post: "cloudevents_structured" or "cloudevents_binary" (ce-* headers)
 
 # Push notifications (design §14.2 B6). Members ask the server to notify a space (POST /v1/spaces/{space}/notify);
 # the app's backend may too (POST /v1/admin/spaces/{space}/notify). Payloads are sealed on the device and opened by

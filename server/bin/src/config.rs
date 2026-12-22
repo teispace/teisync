@@ -371,7 +371,8 @@ pub(crate) struct FeedConfig {
     pub max_pending: Option<u64>,
     #[serde(default)]
     pub on_full: teisync_server_core::OnFull,
-    /// Webhooks: `teisync` (default, `{"events": [...]}`) or `cloudevents` (a CloudEvents 1.0 batch).
+    /// Webhooks: `teisync` (default, `{"events": [...]}`), `cloudevents` (a CloudEvents 1.0 batch), or one
+    /// CloudEvent per post: `cloudevents_structured` or `cloudevents_binary`.
     #[serde(default)]
     pub format: teisync_server_core::Format,
     /// Webhooks: a secret that signs beside `secret` while it is listed, so a receiver can move to the new one (a

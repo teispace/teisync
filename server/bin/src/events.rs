@@ -376,8 +376,9 @@ impl<S: SyncStore> Worker<S> {
             if feed.spec.kind != FeedKind::Webhook {
                 return;
             }
-            // After a failure, one event at a time until the receiver takes one again.
-            let limit = if failures > 0 { 1 } else { self.s.batch };
+            // After a failure, one event at a time until the receiver takes one again; always one in a format that
+            // posts one.
+            let limit = if failures > 0 || feed.spec.format.one_per_post() { 1 } else { self.s.batch };
             let leased = match self.store.outbox_lease(&id, self.now(), lease_ms, limit).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -443,12 +444,34 @@ impl<S: SyncStore> Worker<S> {
         let (Some(url), false) = (&feed.spec.url, secrets.is_empty()) else {
             return Err(fail("the feed has no url or secret".into()));
         };
-        let (body, content_type) = if feed.spec.format == Format::Cloudevents {
-            let list: Vec<_> = events.iter().map(cloud_event).collect();
-            (serde_json::to_vec(&list), "application/cloudevents-batch+json")
-        } else {
-            let list: Vec<_> = events.iter().map(|e| render(e, false)).collect();
-            (serde_json::to_vec(&json!({ "events": list })), "application/json")
+        // Binary mode: the CloudEvent's attributes as headers (the signed body holds the same values).
+        let mut ce_headers = Vec::new();
+        let (body, content_type) = match (feed.spec.format, events) {
+            (Format::Cloudevents, _) => {
+                let list: Vec<_> = events.iter().map(cloud_event).collect();
+                (serde_json::to_vec(&list), "application/cloudevents-batch+json")
+            }
+            (Format::CloudeventsStructured, [one]) => {
+                (serde_json::to_vec(&cloud_event(one)), "application/cloudevents+json")
+            }
+            (Format::CloudeventsBinary, [one]) => {
+                let ce = cloud_event(one);
+                if let Some(attrs) = ce.as_object() {
+                    for (k, v) in attrs.iter().filter(|(k, _)| !matches!(k.as_str(), "data" | "datacontenttype")) {
+                        if let Some(v) = v.as_str() {
+                            ce_headers.push((format!("ce-{k}"), v.to_owned()));
+                        }
+                    }
+                }
+                (serde_json::to_vec(&render(one, false)), "application/json")
+            }
+            (Format::CloudeventsStructured | Format::CloudeventsBinary, _) => {
+                return Err(fail("a one-event format got several events".into()));
+            }
+            _ => {
+                let list: Vec<_> = events.iter().map(|e| render(e, false)).collect();
+                (serde_json::to_vec(&json!({ "events": list })), "application/json")
+            }
         };
         let body = body.map_err(|e| fail(e.to_string()))?;
         let t = self.clock.now_ms() / 1000;
@@ -462,6 +485,9 @@ impl<S: SyncStore> Worker<S> {
             .header(WEBHOOK_TIMESTAMP, t.to_string())
             .header(WEBHOOK_SIGNATURE, standard_sign(&secrets, &id, t, &body))
             .header(FEED, &feed.id.0);
+        for (name, value) in &ce_headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
         if feed.spec.teisync_signature {
             req = req.header(SIGNATURE, sign(secrets[0].as_bytes(), t, &body));
         }
