@@ -53,9 +53,12 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin)
 }
 
-#[derive(Deserialize)]
+/// A space's limits, replacing what it had; leaving both out removes them.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SpaceLimitsPut)]
 pub(crate) struct LimitsIn {
+    /// The tenant (UUID text).
     tenant: String,
     /// The most bytes of changes the space may store.
     #[serde(default)]
@@ -65,13 +68,30 @@ pub(crate) struct LimitsIn {
     records: BTreeMap<String, u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct LimitsQuery {
+    /// The tenant (UUID text).
     tenant: String,
 }
 
+/// Sets a space's limits.
+///
 /// `PUT /v1/admin/spaces/{space}/limits`: replaces the space's limits (see the module docs).
+#[utoipa::path(
+    put,
+    path = "/v1/admin/spaces/{space}/limits",
+    operation_id = "setSpaceLimits",
+    tag = "admin-spaces",
+    params(("space" = String, Path, description = "The space id (UUID)")),
+    request_body = LimitsIn,
+    responses(
+        (status = 204, description = "Set"),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn set_limits<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -112,7 +132,21 @@ async fn set_limits<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads a space's limits and the bytes it stores.
+///
 /// `GET /v1/admin/spaces/{space}/limits?tenant=…`: `{"bytes", "records", "stored_bytes"}`.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/limits",
+    operation_id = "getSpaceLimits",
+    tag = "admin-spaces",
+    params(("space" = String, Path, description = "The space id (UUID)"), LimitsQuery),
+    responses(
+        (status = 200, description = "The limits and what the space stores", body = SpaceLimitsOut),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn get_limits<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -138,6 +172,19 @@ async fn get_limits<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let records = by_name(a.gw.server.schema().map(|s| &**s), &limits.records);
     Json(serde_json::json!({ "bytes": limits.bytes, "records": records, "stored_bytes": info.bytes })).into_response()
+}
+
+/// A space's limits, and what it stores.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_limits` writes it with `json!`
+#[schema(as = SpaceLimits)]
+struct SpaceLimitsOut {
+    /// The most bytes of changes the space may store; `null`: no limit.
+    bytes: Option<u64>,
+    /// The most live records per table collection, by name (by id for one the schema doesn't know).
+    records: BTreeMap<String, u64>,
+    /// The bytes of changes the space stores.
+    stored_bytes: u64,
 }
 
 /// Table collections by id from `records` by name: 400 for a name that isn't one, or without a schema.
@@ -173,9 +220,12 @@ pub(crate) fn usage_json(schema: Option<&Schema>, u: &AccountUsage) -> serde_jso
     serde_json::json!({ "bytes": u.bytes, "spaces": u.spaces, "records": by_name(schema, &u.records) })
 }
 
-#[derive(Deserialize)]
+/// An account's limits, replacing what it had; leaving all out removes them.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = AccountLimitsPut)]
 pub(crate) struct AccountLimitsIn {
+    /// The tenant (UUID text).
     tenant: String,
     /// The most bytes of changes the account's spaces may store together.
     #[serde(default)]
@@ -188,7 +238,19 @@ pub(crate) struct AccountLimitsIn {
     records: BTreeMap<String, u64>,
 }
 
+/// Sets an account's limits.
+///
 /// `PUT /v1/admin/accounts/{account}/limits`: replaces the account's limits (see the module docs).
+#[utoipa::path(
+    put,
+    path = "/v1/admin/accounts/{account}/limits",
+    operation_id = "setAccountLimits",
+    tag = "admin-accounts",
+    params(("account" = String, Path, description = "The account id (UUID)")),
+    request_body = AccountLimitsIn,
+    responses((status = 204, description = "Set")),
+    security(("admin" = [])),
+)]
 async fn set_account_limits<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(account): Path<String>,
@@ -216,8 +278,19 @@ async fn set_account_limits<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads an account's limits and what its spaces hold.
+///
 /// `GET /v1/admin/accounts/{account}/limits?tenant=…`: `{"bytes", "spaces", "records", "used": {"bytes", "spaces",
 /// "records"}}`.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/accounts/{account}/limits",
+    operation_id = "getAccountLimits",
+    tag = "admin-accounts",
+    params(("account" = String, Path, description = "The account id (UUID)"), LimitsQuery),
+    responses((status = 200, description = "The limits and what the account's spaces hold", body = AccountLimitsOut)),
+    security(("admin" = [])),
+)]
 async fn get_account_limits<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(account): Path<String>,
@@ -250,13 +323,56 @@ async fn get_account_limits<S: SyncStore, A: Authenticator, B: Bus>(
     .into_response()
 }
 
-#[derive(Deserialize)]
+/// What an account's spaces hold together.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `usage_json` writes it with `json!`
+#[schema(as = AccountUsage)]
+struct AccountUsageOut {
+    /// Bytes of changes its spaces store.
+    bytes: u64,
+    /// Spaces that count toward it.
+    spaces: u64,
+    /// Live records per table collection across its readable and server spaces, by name.
+    records: BTreeMap<String, u64>,
+}
+
+/// An account's limits, and what its spaces hold.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_account_limits` writes it with `json!`
+#[schema(as = AccountLimits)]
+pub(crate) struct AccountLimitsOut {
+    /// The most bytes of changes its spaces may store together; `null`: no limit.
+    bytes: Option<u64>,
+    /// The most spaces a device may make that count toward it; `null`: no limit.
+    spaces: Option<u64>,
+    /// The most live records per table collection across its spaces, by name.
+    records: BTreeMap<String, u64>,
+    /// What its spaces hold.
+    used: AccountUsageOut,
+}
+
+/// The tenant a call acts in.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = UsageRebuild)]
 pub(crate) struct TenantIn {
+    /// The tenant (UUID text).
     tenant: String,
 }
 
+/// Counts what an account's spaces hold again.
+///
 /// `POST /v1/admin/accounts/{account}/usage/rebuild`: counts what the account's spaces hold again and answers it.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/accounts/{account}/usage/rebuild",
+    operation_id = "rebuildAccountUsage",
+    tag = "admin-accounts",
+    params(("account" = String, Path, description = "The account id (UUID)")),
+    request_body = TenantIn,
+    responses((status = 200, description = "What its spaces hold, counted again", body = AccountUsageOut)),
+    security(("admin" = [])),
+)]
 async fn rebuild_usage<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(account): Path<String>,
@@ -282,15 +398,34 @@ async fn rebuild_usage<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
-#[derive(Deserialize)]
+/// The account a space counts toward.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SpaceAccountPut)]
 pub(crate) struct SpaceAccountIn {
+    /// The tenant (UUID text).
     tenant: String,
     /// The account the space counts toward from now on; `null` for none.
     account: Option<String>,
 }
 
+/// Makes a space count toward another account.
+///
 /// `PUT /v1/admin/spaces/{space}/account`: `{"previous"}`, the account the space counted toward before.
+#[utoipa::path(
+    put,
+    path = "/v1/admin/spaces/{space}/account",
+    operation_id = "setSpaceAccount",
+    tag = "admin-spaces",
+    params(("space" = String, Path, description = "The space id (UUID)")),
+    request_body = SpaceAccountIn,
+    responses(
+        (status = 200, description = "Moved; the account it counted toward before", body = SpaceAccountMoved),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "The new account's limit is reached", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn set_space_account<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -318,7 +453,15 @@ async fn set_space_account<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// The account a space counted toward before.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `set_space_account` writes it with `json!`
+struct SpaceAccountMoved {
+    /// The account it counted toward before; `null`: none.
+    previous: Option<String>,
+}
+
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(set_limits, get_limits, set_space_account, set_account_limits, get_account_limits, rebuild_usage))]
 pub(crate) struct Doc;
