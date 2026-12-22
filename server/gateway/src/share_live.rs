@@ -191,9 +191,13 @@ impl Followers {
     }
 }
 
-#[derive(Deserialize)]
+/// A request to follow a share link's live part.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ShareFollow)]
 struct FollowIn {
+    /// `SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`, 32 bytes, hex: only someone who opened the link
+    /// computes it.
     proof: String,
 }
 
@@ -202,7 +206,34 @@ fn sse(event: &str, data: &serde_json::Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
 }
 
-/// `POST /v1/shares/{tenant}/{id}/live`.
+/// Follows a share link's live part, as server-sent events.
+///
+/// `POST /v1/shares/{tenant}/{id}/live`: its holders follow an ephemeral channel of the link's space without an
+/// account, for as long as the link stands. The answer is a stream of server-sent events (`text/event-stream`),
+/// read with `fetch`: `live` `{"channel", "expires_ms"}` first; `message` `{"device": "<hex16>", "account":
+/// "<hex16>", "seq": "<decimal>", "ttl_ms": n, "payload": "<base64>"}` for each copy, sealed as the sender sealed it;
+/// `end` `{"reason"}` last: `revoked`, `expired`, `gone` or `restart` (this node is shutting down; follow again). A
+/// comment every 15 s keeps proxies from closing a quiet stream. 404 as for an open, 403 for a wrong proof, 429
+/// past the link's rate or past 32 streams of one link or 10,000 on the node. Anyone holding the link may call it,
+/// without an account; answers are `Cache-Control: no-store` and allow any origin.
+#[utoipa::path(
+    post,
+    path = "/v1/shares/{tenant}/{id}/live",
+    operation_id = "followShare",
+    tag = "shares",
+    params(
+        ("tenant" = String, Path, description = "The tenant, from the link"),
+        ("id" = String, Path, description = "The link's id: 16 bytes, hex"),
+    ),
+    request_body = FollowIn,
+    responses(
+        (status = 200, description = "Server-sent events: `live`, then `message`s, then `end`", body = String, content_type = "text/event-stream"),
+        (status = 403, description = "A wrong proof", body = crate::openapi::Error),
+        (status = 404, description = "No such share link, or it has no live part", body = crate::openapi::Error),
+        (status = 429, description = "Over the link's or the tenant's rate, or too many follow the link", body = crate::openapi::Error),
+    ),
+    security(()),
+)]
 pub(crate) async fn follow<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((tenant, id)): Path<(String, String)>,
@@ -353,6 +384,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Stream<S, A, B> {
         }
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(follow))]
+pub(crate) struct Doc;
 
 #[cfg(test)]
 mod tests {

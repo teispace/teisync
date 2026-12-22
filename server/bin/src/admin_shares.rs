@@ -32,9 +32,11 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct TenantQuery {
+    /// The tenant the space is in (UUID).
     tenant: String,
 }
 
@@ -51,7 +53,21 @@ fn now_ms() -> i64 {
     i64::try_from(crate::admin::now_ms()).unwrap_or(i64::MAX)
 }
 
-/// `GET /v1/admin/spaces/{space}/shares?tenant=…`: the space's live share links.
+/// Lists a space's share links.
+///
+/// `GET /v1/admin/spaces/{space}/shares?tenant=…`: the space's live share links, oldest first, as members list them.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/shares",
+    operation_id = "adminListShares",
+    tag = "admin-spaces",
+    params(("space" = String, Path, description = "The space id (UUID)"), TenantQuery),
+    responses(
+        (status = 200, description = "The live share links", body = ShareLinksOut),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -77,7 +93,59 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
-/// `DELETE /v1/admin/spaces/{space}/shares/{id}?tenant=…`: revokes a share link.
+/// A space's live share links.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = AdminShareLinks)]
+struct ShareLinksOut {
+    /// Oldest first.
+    shares: Vec<ShareLinkOut>,
+}
+
+/// A share link as lists show it (`teisync_gateway::shares_json`): never what it holds.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `teisync_gateway::shares_json` writes it with `json!`
+#[schema(as = AdminShareLink)]
+struct ShareLinkOut {
+    /// The link's id (32 hex digits).
+    id: String,
+    /// The account that made it.
+    created_by: String,
+    /// When it was made (Unix milliseconds).
+    created_ms: i64,
+    /// When it stops opening (Unix milliseconds).
+    expires_ms: i64,
+    /// The most times it opens; `null` for no limit.
+    #[schema(required = true)]
+    max_opens: Option<u32>,
+    /// How many times it has opened.
+    opens: u32,
+    /// Whether it asks for a PIN.
+    pin: bool,
+    /// Whether too many wrong PINs have locked it.
+    locked: bool,
+}
+
+/// Revokes a share link.
+///
+/// `DELETE /v1/admin/spaces/{space}/shares/{id}?tenant=…`: the link and its body are deleted, the next open is a
+/// 404, and streams following its live part end at once. Audited (`share.revoke`).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/spaces/{space}/shares/{id}",
+    operation_id = "adminRevokeShare",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("id" = String, Path, description = "The share link's id (32 hex digits)"),
+        TenantQuery,
+    ),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "No such share link", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path((space, id)): Path<(String, String)>,
@@ -105,3 +173,8 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => store_fail(&e),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(list, revoke))]
+pub(crate) struct Doc;

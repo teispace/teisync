@@ -78,14 +78,17 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
     res
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct InspectQuery {
+    /// The tenant (UUID text).
     tenant: String,
     /// The account id.
     account: Option<String>,
     /// Or the subject it signs in with, and its issuer when the tenant trusts several.
     subject: Option<String>,
+    /// The issuer `subject` is from; needed only when the tenant trusts several.
     issuer: Option<String>,
     /// Only this device.
     device: Option<String>,
@@ -104,7 +107,23 @@ struct Held {
     key_head: Option<u64>,
 }
 
-/// `GET /v1/admin/inspect`: see the module docs.
+/// Inspects why an account's devices do or don't sync.
+///
+/// `GET /v1/admin/inspect`: see the module docs. The account's devices with the checklist per device, its open
+/// connections on every node that answered, its spaces, recent refusals, limits, timers, API keys and support
+/// requests: ids, states, counts and times, never a private value. Audited as `inspect.account`.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/inspect",
+    operation_id = "inspectAccount",
+    tag = "admin-ops",
+    params(InspectQuery),
+    responses(
+        (status = 200, description = "What the server knows of the account's sync", body = Inspection),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn inspect<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Query(q): Query<InspectQuery>,
@@ -198,6 +217,144 @@ async fn inspect<S: SyncStore, A: Authenticator, B: Bus>(
     let detail = json!({ "device": only.map(|d| d.to_string()), "nodes_answered": gathered.views.len() });
     a.audit(rid, Some(tenant), "inspect.account", account, detail).await;
     Ok(Json(out).into_response())
+}
+
+/// A step of a device's checklist.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `check` writes it with `json!`
+struct InspectCheck {
+    /// `registered`, `not_revoked`, `connected`, `spaces`, `caught_up`, `pushes`, `rate_limit`, `refusals` or
+    /// `push_notifications`.
+    step: String,
+    /// `ok`, `warn` or `fail`.
+    status: String,
+    /// A code for why.
+    cause: String,
+    /// A line for a person.
+    detail: String,
+}
+
+/// A push target of a device, with its last result: never its token.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `push_rows` writes it with `json!`
+struct InspectPushTarget {
+    /// The target's name on the device.
+    id: String,
+    /// `apns`, `fcm`, `webpush`, …
+    platform: String,
+    /// The target's kind; `null` for one deleted after its push service said it was gone.
+    kind: Option<String>,
+    /// When it was last set (Unix milliseconds); `null` for a deleted one.
+    updated_ms: Option<i64>,
+    /// Whether it was deleted after its push service said it was gone.
+    removed: bool,
+    /// The last push's result on any node that answered.
+    last_result: Option<String>,
+    /// When that result came (Unix milliseconds).
+    last_result_ms: Option<u64>,
+    /// When a push last went out to it (Unix milliseconds).
+    last_sent_ms: Option<u64>,
+}
+
+/// A device of the account, and its checklist.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `inspect` writes it with `json!`
+struct InspectDevice {
+    /// The device id.
+    device: String,
+    /// When it registered its key (Unix milliseconds); `null` when it never did.
+    registered_ms: Option<i64>,
+    /// When it was removed (Unix milliseconds).
+    revoked_ms: Option<i64>,
+    /// Whether it has an open sync connection on a node that answered.
+    connected: bool,
+    /// What the nodes last knew of it: `device`, `connected_ms`, `closed_ms`, `close_reason`, `schema`, `positions`.
+    #[schema(value_type = Option<Object>)]
+    last_seen: serde_json::Value,
+    /// Its push targets.
+    push_targets: Vec<InspectPushTarget>,
+    /// The checklist, in order.
+    checks: Vec<InspectCheck>,
+}
+
+/// A space the account is, was, or is asked to be in.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `held_json` writes it with `json!`
+struct InspectSpace {
+    /// The space id.
+    space: String,
+    /// Its kind.
+    kind: String,
+    /// `private`, `readable` or `server`.
+    mode: String,
+    /// `active`, `read_only`, `frozen`, `archived` or `deleting`.
+    status: String,
+    /// Its parent.
+    parent: Option<String>,
+    /// The account's role there.
+    role: u16,
+    /// The account's membership state.
+    state: String,
+    /// When the membership ends (Unix milliseconds).
+    expires_ms: Option<i64>,
+    /// The space's log head.
+    head: u64,
+    /// Where its log starts (compacted below).
+    floor: u64,
+    /// Its key log's head (private spaces).
+    key_head: Option<u64>,
+}
+
+/// How many nodes there are and how many answered in time.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `inspect` writes it with `json!`
+struct InspectNodes {
+    /// Nodes known to be up.
+    up: u64,
+    /// Nodes that answered.
+    answered: u64,
+}
+
+/// What the server knows of an account's sync (design §14.2 B7).
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `inspect` writes it with `json!`
+struct Inspection {
+    /// The tenant.
+    tenant: String,
+    /// The account.
+    account: String,
+    /// When this was gathered (Unix milliseconds).
+    at_ms: u64,
+    /// The node that answered.
+    node: String,
+    /// The nodes asked.
+    nodes: InspectNodes,
+    /// Every device anyone knows of (or the one asked for).
+    devices: Vec<InspectDevice>,
+    /// Open sync connections on every node that answered: `node`, `id`, `device`, `since_ms`, `last_in_ms`,
+    /// `last_out_ms`, `read_only`, `schema`, `spaces`, `positions`, `subscriptions`.
+    #[schema(value_type = Vec<Object>)]
+    connections: Vec<serde_json::Value>,
+    /// The spaces.
+    spaces: Vec<InspectSpace>,
+    /// Whether `spaces` stopped at 500.
+    spaces_truncated: bool,
+    /// Recent refusals, oldest last seen first: `what`, `op`, `kind`, `device`, `space`, `message`,
+    /// `retry_after_ms`, `count`, `first_ms`, `last_ms`.
+    #[schema(value_type = Vec<Object>)]
+    events: Vec<serde_json::Value>,
+    /// The account's limits and use.
+    limits: crate::admin_limits::AccountLimitsOut,
+    /// Its scheduled notifications: `name`, `space`, `due_ms`, `silence_ms`, `created_ms`, `heard_ms`, `on_channel`.
+    #[schema(value_type = Vec<Object>)]
+    timers: Vec<serde_json::Value>,
+    /// Its API keys: `id`, `device`, `name`, `read_only`, `created_ms`, `expires_ms`, `ended_ms`, `live`.
+    #[schema(value_type = Vec<Object>)]
+    api_keys: Vec<serde_json::Value>,
+    /// Its support requests (state only): `id`, `device`, `operator`, `state`, `read_only`, `created_ms`,
+    /// `expires_ms`, `decided_ms`, `ends_ms`, `used_ms`.
+    #[schema(value_type = Vec<Object>)]
+    support: Vec<serde_json::Value>,
 }
 
 /// A device's push targets with the last result of each, and the targets deleted after a push service said they
@@ -589,3 +746,8 @@ impl DeviceFacts<'_> {
 fn kind(e: &EventView) -> &str {
     e.kind.as_deref().unwrap_or("unknown")
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(inspect))]
+pub(crate) struct Doc;

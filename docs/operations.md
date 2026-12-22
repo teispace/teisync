@@ -62,6 +62,9 @@ curl -fsS https://<TEISYNC_DOMAIN>/readyz
 - **The app's backend on the same machine** (Teiride's NestJS) calls the admin API on `http://127.0.0.1:8080`
   (published on loopback only), or on `http://teisync:8080` from a container on the same compose network. Point
   `[[events.feeds]] url` at it. To serve it through the same Caddy, uncomment the second site in the Caddyfile.
+  The HTTP API, admin and device routes alike, is described in OpenAPI 3.1 in `docs/openapi.json`
+  (`teisync-server openapi` prints the description of the binary at hand); generate the backend's client from it
+  (`clients/README.md`: CI builds TypeScript and Python clients and tests them against a running server).
 - **Files** (`store = "fs"`): the `files` volume is mounted on `[files] dir` (`/var/lib/teisync/files`). The image
   creates that directory owned by its user (65532), and a new volume takes that owner, so uploads work. Bind-mount a
   host directory instead only after `chown -R 65532:65532` on it. `public_url` must be the public `https://` name:
