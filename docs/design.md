@@ -1801,7 +1801,9 @@ from **events**, so it can notify, index, moderate, count and audit.
   nothing new.
 - **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
   storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
-  space kinds, spaces (ids; up to 100) and collections. A space or space-kind filter leaves out events about no space. Each feed gets its own row per event it takes, with its own delivery state
+  space kinds, spaces (ids; up to 100) and collections. A space or space-kind filter leaves out events about no space.
+  A definition with a newer field doesn't parse on an older server, which skips that feed: upgrade every node before
+  using one. Each feed gets its own row per event it takes, with its own delivery state
   (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
 - **Content.** Each event is JSON: a unique `id` (UUIDv7, the same across feeds; consumers de-duplicate by it),
   `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
@@ -1890,9 +1892,10 @@ from **events**, so it can notify, index, moderate, count and audit.
   {name}/discard {"events": [pos, …]}` (or `{"all": true}`) deletes them. **Replay** (webhook and pull feeds alike):
   `POST {name}/replay {"after"?, "until"?, "since_ms"?, "limit"?}` makes the feed's delivered events and dead letters
   positioned after `after`, up to `until` and created at or after `since_ms` (an event's `at_ms`) pending again, with
-  no attempts, in position order: at most `limit` (10,000) and never more than the feed's free room (`max_pending`
-  less what is pending; a full feed answers 409), so a replay can't drop new events or hold up writes; `next` says
-  where to go on. Only what retention still keeps can be replayed. A webhook receiver knows its events' `at_ms`;
+  no attempts, in position order: at most `limit` (10,000) and no more than the feed's free room (`max_pending`
+  less what is pending, as last counted; a full feed answers 409), so a replay doesn't drop new events or hold up
+  writes; `next` says where to go on. A replayed event isn't due while a later event of its space is out (leased, or
+  waiting for a retry), so one space's events still never go to two consumers at once. Only what retention still keeps can be replayed. A webhook receiver knows its events' `at_ms`;
   positions show in the admin listing and the pull API (webhook posts leave them out: they count the whole server's
   events). Each space's events are still delivered in position order, so a replayed one goes before that space's
   later pending ones. Feed changes, redeliveries, discards and replays are in the audit log (without secrets); reads

@@ -164,12 +164,20 @@ fn body_or_default<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> Res
     serde_json::from_slice(body).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))
 }
 
+/// A position from a request: storage keeps them as signed 64-bit integers.
+fn position(p: u64) -> Result<OutboxPos, Response> {
+    if i64::try_from(p).is_err() {
+        return Err(fail(StatusCode::BAD_REQUEST, "no such position"));
+    }
+    Ok(OutboxPos(p))
+}
+
 /// Positions from a request, at most [`MAX_EVENTS`].
 fn positions(events: &[u64]) -> Result<Vec<OutboxPos>, Response> {
     if events.len() > MAX_EVENTS as usize {
         return Err(fail(StatusCode::BAD_REQUEST, "at most 1000 events per request"));
     }
-    Ok(events.iter().copied().map(OutboxPos).collect())
+    events.iter().map(|p| position(*p)).collect()
 }
 
 /// A Standard Webhooks secret: `whsec_` and 32 random bytes in base64, which any of that standard's libraries takes
@@ -583,11 +591,16 @@ async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
     let result = async {
         a.guard(&headers)?;
         let body: ReplayIn = body_or_default(&body)?;
-        let (id, spec) = a.feed_of(&name, false).await?;
-        if body.until.is_some_and(|u| u <= body.after.unwrap_or(0)) {
+        let after = position(body.after.unwrap_or(0))?;
+        let until = body.until.map(position).transpose()?;
+        if until.is_some_and(|u| u <= after) {
             return Err(fail(StatusCode::BAD_REQUEST, "until must come after after"));
         }
+        // One replay at a time on this node, so two don't both take the same room.
+        let _change = FEED_CHANGES.lock().await;
+        let (id, spec) = a.feed_of(&name, false).await?;
         // Never past the feed's room: a replay mustn't fill a feed, which would drop new events or block writes.
+        // (Writes meanwhile, or a replay on another node, can still go over it, as the backlog count itself lags.)
         let stats = a.store.outbox_stats().await.map_err(|e| store_fail(&e))?;
         let pending = stats.iter().find(|s| s.feed == id).map_or(0, |s| s.pending);
         let max = spec.max_pending.unwrap_or(a.gw.server.events().limits().max_pending);
@@ -597,17 +610,13 @@ async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
         }
         let asked = body.limit.unwrap_or(MAX_REPLAY).clamp(1, MAX_REPLAY);
         let limit = u32::try_from(room).unwrap_or(u32::MAX).min(asked);
-        let pick = OutboxPick {
-            delivered: true,
-            events: None,
-            after: OutboxPos(body.after.unwrap_or(0)),
-            until: body.until.map(OutboxPos),
-            since_ms: body.since_ms,
-            limit,
-        };
+        let pick = OutboxPick { delivered: true, events: None, after, until, since_ms: body.since_ms, limit };
         let queued = a.store.outbox_redo(&id, &pick, now_ms() as i64).await.map_err(|e| store_fail(&e))?;
-        // More may follow: replay again from `next`.
-        let next = (queued.len() == limit as usize).then(|| queued.last().map(|p| p.0)).flatten();
+        // More may follow: replay again from `next` (none once the page reached `until`).
+        let next = queued
+            .last()
+            .filter(|last| queued.len() == limit as usize && until.is_none_or(|u| **last < u))
+            .map(|p| p.0);
         let detail = json!({
             "after": body.after, "until": body.until, "since_ms": body.since_ms, "events": queued.len(), "next": next,
         });

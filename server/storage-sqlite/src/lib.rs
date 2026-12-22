@@ -3599,8 +3599,12 @@ impl SyncStore for SqliteStore {
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
             for id in &ids {
+                // Not due while a later event of its space is out (leased, or waiting for a retry): one space's
+                // events never go to two consumers at once.
                 tx.prepare_cached(
-                    "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?2, done_ms = NULL WHERE id = ?1",
+                    "UPDATE outbox SET state = 0, attempts = 0, done_ms = NULL, next_ms = max(?2, coalesce((
+                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = outbox.feed AND p.tenant_id = outbox.tenant_id
+                         AND p.space_id = outbox.space_id AND p.state = 0), ?2)) WHERE id = ?1",
                 )
                 .db()?
                 .execute(params![id, now_ms])

@@ -3894,7 +3894,7 @@ impl SyncStore for MyStore {
         }
         let listed = pick.events.as_deref().map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
         let select = format!(
-            "SELECT id FROM outbox WHERE feed = ? AND (state = 2 OR (? AND state = 1)) AND id > ?
+            "SELECT id, tenant_id, space_id FROM outbox WHERE feed = ? AND (state = 2 OR (? AND state = 1)) AND id > ?
                AND (? IS NULL OR id <= ?) AND (? IS NULL OR created_ms >= ?){listed} ORDER BY id LIMIT ? FOR UPDATE"
         );
         let until = pick.until.map(|u| u.0 as i64);
@@ -3910,22 +3910,38 @@ impl SyncStore for MyStore {
                 Value::from(pick.since_ms),
                 int(pick.limit),
             ];
-            let ids: Vec<i64> = tx.exec(select.as_str(), p).await.my()?;
-            if !ids.is_empty() {
-                let marks = vec!["?"; ids.len()].join(",");
-                let mut p = vec![int(now_ms)];
-                p.extend(ids.iter().map(|i| int(*i)));
-                tx.exec_drop(
-                    format!(
-                        "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE id IN ({marks})"
-                    ),
-                    p,
-                )
-                .await
-                .my()?;
+            let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = tx.exec(select.as_str(), p).await.my()?;
+            // Per space: not due while a later event of it is out (leased, or waiting for a retry), so one space's
+            // events never go to two consumers at once.
+            let mut by_space: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), Vec<i64>> = std::collections::BTreeMap::new();
+            for (id, t, s) in &rows {
+                by_space.entry((t.clone(), s.clone())).or_default().push(*id);
+            }
+            for ((t, s), ids) in by_space {
+                let held: Option<Option<i64>> = tx
+                    .exec_first(
+                        "SELECT MAX(next_ms) FROM outbox WHERE feed = ? AND tenant_id = ? AND space_id = ? AND state = 0",
+                        (feed.0.as_str(), t, s),
+                    )
+                    .await
+                    .my()?;
+                let due = held.flatten().map_or(now_ms, |h| h.max(now_ms));
+                for chunk in ids.chunks(CHUNK) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    let mut p = vec![int(due)];
+                    p.extend(chunk.iter().map(|i| int(*i)));
+                    tx.exec_drop(
+                        format!(
+                            "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE id IN ({marks})"
+                        ),
+                        p,
+                    )
+                    .await
+                    .my()?;
+                }
             }
             tx.commit().await.my()?;
-            Ok(ids.into_iter().map(|i| OutboxPos(i as u64)).collect())
+            Ok(rows.into_iter().map(|(i, _, _)| OutboxPos(i as u64)).collect())
         })
         .await
     }

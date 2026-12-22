@@ -2249,15 +2249,21 @@ pub async fn outbox_redo_and_discard<S: SyncStore>(store: &S) {
     cross.events = Some(vec![theirs]);
     assert_eq!(redo(cross).await, vec![]);
 
-    // A replayed event goes before the later pending ones of its space.
+    // A replayed event waits while a later event of its space is out (never two of one space at once), then goes
+    // first.
     let b = CommitBatch {
         entries: vec![BatchEntry::Accept(change(d, 3, vec![]))],
         outbox: vec![ev(&f, Some(0), 5)],
         ..CommitBatch::default()
     };
     commit(store, t, s, b).await.unwrap();
+    assert_eq!(payloads(&store.outbox_lease(&f, NOW_MS + 2000, 1000, 100).await.unwrap()), vec![5]);
     assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[0]), None, 10)).await, vec![pos[0]]);
-    assert_eq!(deliver(2).await, vec![1, 5]);
+    assert_eq!(store.outbox_lease(&f, NOW_MS + 2999, 1000, 100).await.unwrap(), vec![], "5 is still out");
+    let both = store.outbox_lease(&f, NOW_MS + 3000, 1000, 100).await.unwrap();
+    assert_eq!(payloads(&both), vec![1, 5]);
+    let p: Vec<OutboxPos> = both.iter().map(|e| e.pos).collect();
+    assert_eq!(store.outbox_ack(&f, &p, NOW_MS + 3000).await.unwrap(), 2);
 
     // Dead letters are discarded, listed or all; delivered ones and other feeds' are left alone.
     let leased = {

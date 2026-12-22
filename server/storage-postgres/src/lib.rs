@@ -3862,7 +3862,11 @@ impl SyncStore for PgStore {
             let client = self.client().await?;
             let rows = client
                 .query(
-                    "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE id IN (
+                    // Not due while a later event of its space is out (leased, or waiting for a retry): one space's
+                    // events never go to two consumers at once.
+                    "UPDATE outbox o SET state = 0, attempts = 0, done_ms = NULL, next_ms = GREATEST($2, (
+                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = o.feed AND p.tenant_id = o.tenant_id
+                         AND p.space_id = o.space_id AND p.state = 0)) WHERE id IN (
                        SELECT id FROM outbox WHERE feed = $1 AND (state = 2 OR ($3 AND state = 1)) AND id > $4
                          AND ($5::bigint IS NULL OR id <= $5) AND ($6::bigint IS NULL OR created_ms >= $6)
                          AND ($7::bigint[] IS NULL OR id = ANY($7)) ORDER BY id LIMIT $8 FOR UPDATE)
