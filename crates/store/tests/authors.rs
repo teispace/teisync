@@ -15,6 +15,13 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" } }
+[collections.ride]
+id = 2
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 3
+kind = "append"
+parent = "ride"
 "#;
 
 struct TestClock(AtomicU64);
@@ -64,7 +71,12 @@ fn readable_spaces_name_authors_from_the_server() {
     let row = b.get(space, "note", note).unwrap().unwrap();
     assert_eq!((row.created_by, row.updated_by), (None, Some(Author::Account(bob))));
     assert_eq!(b.unknown_authors().unwrap(), vec![(space, vec![a.device_id()])]);
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let h = heard.clone();
+    b.on_change(move |t| h.lock().unwrap().push(t.clone()));
     b.set_authors(space, &[(a.device_id(), alice)], &[a.device_id()]).unwrap();
+    let tags = heard.lock().unwrap().pop().expect("listeners hear the names");
+    assert!(tags.records.values().any(|ids| ids.contains(&note)), "{tags:?}");
     let row = b.list(space, "note", false).unwrap().remove(0);
     assert_eq!((row.created_by, row.updated_by), (Some(Author::Account(alice)), Some(Author::Account(bob))));
     assert_eq!(b.author(space, a.device_id()).unwrap(), Some(Author::Account(alice)));
@@ -76,6 +88,16 @@ fn readable_spaces_name_authors_from_the_server() {
     a.set_authors(space, &[], &[b.device_id()]).unwrap();
     assert_eq!(a.unknown_authors().unwrap(), vec![]);
     assert_eq!(a.get(space, "note", note).unwrap().unwrap().updated_by, None);
+    let mut out = Vec::new();
+    a.export_lines(space, &mut out, &mut |_| serde_json::Value::Null).unwrap();
+    let line: serde_json::Value = serde_json::from_slice(out.split(|c| *c == b'\n').next().unwrap()).unwrap();
+    assert_eq!(line.get("updated_by"), None, "an unknown author is left out");
+    // Until it writes again: the server may know it by then.
+    b.write(space, |w| w.set("note", note, "body", "again")).unwrap();
+    deliver(&mut b, &mut a, space, 3);
+    assert_eq!(a.unknown_authors().unwrap(), vec![(space, vec![b.device_id()])]);
+    a.set_authors(space, &[(b.device_id(), bob)], &[b.device_id()]).unwrap();
+    assert_eq!(a.get(space, "note", note).unwrap().unwrap().updated_by, Some(Author::Account(bob)));
 
     // Exports carry the names it knows.
     let mut out = Vec::new();
@@ -85,10 +107,6 @@ fn readable_spaces_name_authors_from_the_server() {
         (line["created_by"].as_str(), line["updated_by"].as_str()),
         (Some(&*alice.to_string()), Some(&*bob.to_string()))
     );
-    let mut out = Vec::new();
-    a.export_lines(space, &mut out, &mut |_| serde_json::Value::Null).unwrap();
-    let line: serde_json::Value = serde_json::from_slice(out.split(|c| *c == b'\n').next().unwrap()).unwrap();
-    assert_eq!(line.get("updated_by"), None, "an unknown author is left out");
 }
 
 #[test]

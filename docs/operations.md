@@ -123,8 +123,14 @@ follow the unit's comments for the key and for ports below 1024.
    `PUT /v1/admin/accounts/{account}/limits`, and per-account file quotas through
    `PUT /v1/admin/accounts/{account}/quota`. If an account's totals ever drift (a database restored in part),
    `POST /v1/admin/accounts/{account}/usage/rebuild` counts them again.
-7. **Events** for your backend: one `[[events.feeds]]` per consumer; verify the `teisync-signature` header, reject
-   stale timestamps and de-duplicate by event `id`.
+7. **Events** for your backend: one `[[events.feeds]]` per consumer; verify each post with a Standard Webhooks
+   library (`webhook-id`, `webhook-timestamp`, `webhook-signature`; it rejects stale timestamps) and de-duplicate by
+   event `id`. The older `teisync-signature` header is deprecated: once the receiver uses the library, set
+   `teisync_signature = false`. To rotate a config feed's secret, set the new one as `secret`, the old one as
+   `old_secret` (both sign each post's `webhook-signature`), restart, move the receiver to the new secret, then
+   remove `old_secret`. Upgrade every node before rotating or turning the older header off: older servers skip a
+   feed whose definition has these fields;
+   a feed from the admin API rotates with `POST /v1/admin/events/feeds/{name}/rotate` (design §8.5).
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
    push its edits through the log (90 by default). Devices offline longer catch up from records and, for kv
    collections with `log = "latest"`, the change each key keeps. A schema with a series collection or a kv
@@ -183,7 +189,7 @@ ones out rather than empty. Every key of the file is in `deploy/teisync.example.
 | `TEISYNC_FRANKING_SECRET` | `[franking]` secret when neither `secret` nor `secret_env` is given | Secret; 32 to 256 bytes |
 | `TEISYNC_OPENBAO_TOKEN` | The OpenBao token (`[field_keys] store = "openbao"`), instead of `token_file` | Secret. teisync doesn't renew it: use a periodic token, or an agent writing `token_file` |
 | `TEISYNC_FIELD_MASTER_KEY` | `[field_keys] master_key` (`store = "local"`) | Secret; 32 bytes as base64. Keep a copy apart from the server: without it nothing encrypted can be read |
-| Any name a `secret_env` gives | `[[events.feeds]] secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET` and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
+| Any name a `secret_env` gives | `[[events.feeds]] secret_env` and `old_secret_env`, `[notify.relay] secret_env`, `[franking] secret_env` | Secrets. The examples use `TEISYNC_WEBHOOK_SECRET`, `TEISYNC_WEBHOOK_OLD_SECRET` (during a rotation) and `TEISYNC_PUSH_RELAY_SECRET`; a name that is unset stops the start |
 | Any name a `key_env` or `credentials_env` gives | `[notify.apns] key_env` (the `.p8` provider key, PEM), `[notify.fcm] credentials_env` (the service account's JSON key), `[notify.webpush] key_env` (the VAPID key, P-256 PEM) | Secrets. The examples use `TEISYNC_APNS_KEY`, `TEISYNC_FCM_CREDENTIALS` and `TEISYNC_VAPID_KEY`; give the `_file` form or the `_env` one, not both; a name that is unset stops the start. Changing the VAPID key ends every Web Push subscription made with the old one |
 | `TEISYNC_ALLOW_DEV_SECRETS` | `1` allows a tenant's `hs256_dev_secret` | Development and CI only; never in production |
 | `RUST_LOG` | `[log] level` | A `tracing` filter (`info`, `info,teisync_gateway=debug`) |

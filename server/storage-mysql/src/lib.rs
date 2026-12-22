@@ -2987,6 +2987,14 @@ impl SyncStore for MyStore {
             .await
             .my()?;
             n += tx.affected_rows();
+            // Its devices stay bound, to no account, so no other account takes their ids.
+            tx.exec_drop(
+                "UPDATE space_authors SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
+                (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
             if n > 0 {
                 insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
             }
@@ -3426,8 +3434,8 @@ impl SyncStore for MyStore {
         let rows: Vec<Row> = c
             .exec(
                 "SELECT device_id, account_id FROM space_authors
-                 WHERE tenant_id = ? AND space_id = ? AND device_id > ? ORDER BY device_id LIMIT ?",
-                (b(t.as_bytes()), b(s.as_bytes()), after, limit),
+                 WHERE tenant_id = ? AND space_id = ? AND device_id > ? AND account_id <> ? ORDER BY device_id LIMIT ?",
+                (b(t.as_bytes()), b(s.as_bytes()), after, b(AccountId::nil().as_bytes()), limit),
             )
             .await
             .my()?;
@@ -3441,7 +3449,7 @@ impl SyncStore for MyStore {
         devices: &[DeviceId],
     ) -> Result<Vec<SpaceAuthor>, StoreError> {
         let mut c = self.conn().await?;
-        authors_of(&mut c, t, s, devices).await
+        Ok(authors_of(&mut c, t, s, devices).await?.into_iter().filter(|a| a.account != AccountId::nil()).collect())
     }
 
     async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
@@ -4910,6 +4918,19 @@ impl SpaceWrite for MyWrite {
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         authors_of(self.tx()?, t, s, devices).await
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        let t = self.tenant;
+        let row = self
+            .tx()?
+            .exec_first::<Row, _, _>(
+                "SELECT account_id FROM space_authors WHERE tenant_id = ? AND device_id = ? LIMIT 1",
+                (b(t.as_bytes()), b(device.as_bytes())),
+            )
+            .await
+            .my()?;
+        row.map(|r| Columns::id(&r, 0, AccountId::from_slice, "account id")).transpose()
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {

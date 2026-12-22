@@ -1,0 +1,60 @@
+# git-cliff: CHANGELOG.md from the Conventional Commits on main (docs/releasing.md).
+#
+#   git cliff --tag v0.2.0 -o CHANGELOG.md     # what scripts/release.sh prepare runs
+#   git cliff --unreleased                     # what the next release will say
+#
+# Pull requests are squash-merged, so each commit on main is one PR with its title as the subject.
+
+[changelog]
+header = """
+# Changelog
+
+Every teisync package (the crates, the server and its image, the Swift and Kotlin SDKs) shares one version. This
+file is generated from the commit history by `scripts/release.sh prepare` (git-cliff, `cliff.toml`): don't edit it
+by hand. The release process, the support policy and the protocol compatibility matrix are in
+[docs/releasing.md](docs/releasing.md).
+
+"""
+body = """
+{% if version -%}
+## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else -%}
+## Unreleased
+{% endif -%}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim | upper_first }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{% if commit.breaking %}**breaking:** {% endif %}{{ commit.message }}\
+{% endfor %}
+{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+split_commits = false
+protect_breaking_commits = true
+# "(#332)" at the end of a squash-merged subject becomes a link to the pull request.
+commit_preprocessors = [
+  { pattern = '\(#([0-9]+)\)', replace = "([#${1}](https://github.com/teispace/teisync/pull/${1}))" },
+]
+# The <!-- n --> prefixes order the sections; the template strips them.
+commit_parsers = [
+  { message = "^chore\\(release\\)", skip = true },
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^fix", group = "<!-- 1 -->Fixes" },
+  { message = "^perf", group = "<!-- 2 -->Performance" },
+  { message = "^(security|sec)", group = "<!-- 3 -->Security" },
+  { message = "^revert", group = "<!-- 4 -->Reverted" },
+  { message = "^refactor", group = "<!-- 5 -->Refactoring" },
+  { message = "^docs", group = "<!-- 6 -->Documentation" },
+  { message = "^(ci|build)", group = "<!-- 7 -->Build and CI" },
+  { message = "^test", group = "<!-- 8 -->Tests" },
+  { message = "^(chore|style)", group = "<!-- 9 -->Other" },
+]
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+"
+# Release candidates fold into the release that follows them.
+ignore_tags = "-rc\\.|-alpha|-beta"
+topo_order = false
+sort_commits = "oldest"

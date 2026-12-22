@@ -2941,6 +2941,14 @@ impl SyncStore for PgStore {
                 .await
                 .pg()?;
             n += tx.execute("DELETE FROM space_invites WHERE tenant_id = $1 AND claimed_by = $2", &key).await.pg()?;
+            // Its devices stay bound, to no account, so no other account takes their ids.
+            n += tx
+                .execute(
+                    "UPDATE space_authors SET account_id = $3 WHERE tenant_id = $1 AND account_id = $2",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&AccountId::nil().as_bytes()[..]],
+                )
+                .await
+                .pg()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
             }
@@ -3347,8 +3355,9 @@ impl SyncStore for PgStore {
         let rows = client
             .query(
                 "SELECT device_id, account_id FROM space_authors
-                 WHERE tenant_id = $1 AND space_id = $2 AND device_id > $3 ORDER BY device_id LIMIT $4",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &after, &i64::from(limit)],
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id > $3 AND account_id <> $5
+                 ORDER BY device_id LIMIT $4",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &after, &i64::from(limit), &&AccountId::nil().as_bytes()[..]],
             )
             .await
             .pg()?;
@@ -3366,8 +3375,8 @@ impl SyncStore for PgStore {
         let rows = client
             .query(
                 "SELECT device_id, account_id FROM space_authors
-                 WHERE tenant_id = $1 AND space_id = $2 AND device_id = ANY($3)",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids],
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id = ANY($3) AND account_id <> $4",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids, &&AccountId::nil().as_bytes()[..]],
             )
             .await
             .pg()?;
@@ -4850,6 +4859,17 @@ impl SpaceWrite for PgWrite {
             .pg()?;
         let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
         rows.iter().map(space_author).collect()
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, _) = self.key();
+        let stmt = c
+            .prepare_cached("SELECT account_id FROM space_authors WHERE tenant_id = $1 AND device_id = $2 LIMIT 1")
+            .await
+            .pg()?;
+        let row = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&device.as_bytes()[..]]).await.pg()?;
+        row.map(|r| r.id(0, AccountId::from_slice, "account id")).transpose()
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {

@@ -56,7 +56,7 @@ pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
-pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
+pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OldSecret, OnFull, SpaceRef};
 pub use export::{ExportCounts, ExportLines};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
@@ -758,11 +758,12 @@ impl<S: SyncStore> Server<S> {
         let known: HashMap<ChangeId, KnownOutcome> =
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
         let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
+        let wrote_here = last.contains_key(&session.device);
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
         let mut verdicts =
             self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing);
-        let unbound = authored(&mut w, session, &mut verdicts).await?;
+        let unbound = self.authored(&mut w, session, wrote_here, &mut verdicts).await?;
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
         let limits = w.limits().await?;
@@ -803,7 +804,9 @@ impl<S: SyncStore> Server<S> {
             let streams = self.streams_for(&info);
             (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &accepted, &streams).await?;
         }
-        if unbound && verdicts.iter().any(|v| matches!(v, Verdict::Accept(_))) {
+        // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
+        // binding wrote there before the server kept authors.
+        if unbound && !batch.entries.is_empty() {
             batch.authors.push(SpaceAuthor { device: session.device, account: session.account });
         }
         let buckets = rules::touched(&batch.buckets);
@@ -847,6 +850,53 @@ impl<S: SyncStore> Server<S> {
         let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
         let reply = Incoming::PushResult { space, results };
         Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head, buckets, rules, limited })))
+    }
+
+    /// Checks that the session's device writes for the session's account in the space being written (design §14.1,
+    /// G1). A record's authors come from its stamps' devices, so another account writing under the device's id would
+    /// write as it: every change it would accept is refused instead when the device writes for another account here
+    /// or in any other space of the tenant (an erased one's included), and so are changes from the server's own
+    /// device id, which writes for no account. Returns whether the commit binds the device to the account: a device
+    /// that wrote here before the server kept authors is bound only when its registered certificate says it is the
+    /// account's; otherwise it stays unbound and its records name no author.
+    async fn authored<W: SpaceWrite>(
+        &self,
+        w: &mut W,
+        session: &Session,
+        wrote_here: bool,
+        verdicts: &mut [Verdict],
+    ) -> Result<bool, CoreError> {
+        let refuse = |verdicts: &mut [Verdict]| {
+            for v in verdicts.iter_mut() {
+                if matches!(v, Verdict::Accept(_)) {
+                    *v = Verdict::Refuse(
+                        ErrorKind::Forbidden,
+                        "this device writes for another account in this space".into(),
+                    );
+                }
+            }
+        };
+        if session.device == server_device(session.tenant) {
+            refuse(verdicts);
+            return Ok(false);
+        }
+        match w.authors(&[session.device]).await?.first().map(|a| a.account) {
+            Some(a) if a == session.account => return Ok(false),
+            Some(_) => {
+                refuse(verdicts);
+                return Ok(false);
+            }
+            None => {}
+        }
+        if w.device_account(session.device).await?.is_some_and(|a| a != session.account) {
+            refuse(verdicts);
+            return Ok(false);
+        }
+        if !wrote_here {
+            return Ok(true);
+        }
+        let registered = self.store.device(session.tenant, session.account, session.device).await?;
+        Ok(registered.is_some_and(|d| d.revoked_ms.is_none()))
     }
 
     /// The answer to a push into a space that takes no writes: every change it doesn't know is refused for now.
@@ -1667,27 +1717,6 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
 /// The window key for one account's own list (a personal feed).
 pub fn account_key(account: AccountId) -> String {
     format!("account:{account}")
-}
-
-/// Checks that the session's device writes for the session's account in the space being written (design §14.1, G1):
-/// the account the space first took a change of the device's from. A record's authors come from its stamps'
-/// devices, so another account writing under the device's id would write as it; every change it would accept is
-/// refused instead, and so are changes from the server's own device id, which writes for no account. Returns whether
-/// the device has no account in the space yet (the commit binds it).
-async fn authored<W: SpaceWrite>(w: &mut W, session: &Session, verdicts: &mut [Verdict]) -> Result<bool, CoreError> {
-    let bound = w.authors(&[session.device]).await?.first().map(|a| a.account);
-    if session.device == server_device(session.tenant) || bound.is_some_and(|a| a != session.account) {
-        for v in verdicts.iter_mut() {
-            if matches!(v, Verdict::Accept(_)) {
-                *v = Verdict::Refuse(
-                    ErrorKind::Forbidden,
-                    "this device writes for another account in this space".into(),
-                );
-            }
-        }
-        return Ok(false);
-    }
-    Ok(bound.is_none())
 }
 
 /// The device id the server writes as in `tenant`: the first 16 bytes of

@@ -53,8 +53,9 @@ pub(crate) async fn refresh(http: &Http, store: &Weak<Mutex<Store>>) -> Result<u
     for (space, asked) in unknown {
         let list = match list(http, space).await {
             Ok(l) => l,
-            // The account can't read the space (any more): nothing to name there; its data goes with it.
-            Err(Error::Server { status: 403 | 404, .. }) => Vec::new(),
+            // The account can't read the space (any more), for now or for good: nothing to name there. Its data goes
+            // when the account's spaces say so; until then it's asked about again after the next change.
+            Err(Error::Server { status: 403 | 404, .. }) => continue,
             Err(e) => return Err(e),
         };
         let wanted: Vec<(DeviceId, AccountId)> = list.into_iter().filter(|(d, _)| asked.contains(d)).collect();
