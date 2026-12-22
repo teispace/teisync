@@ -223,6 +223,27 @@ listen = "0.0.0.0:9464"
 # [notify.relay]
 # url = "https://api.example.com/teisync/push"
 # secret_env = "TEISYNC_PUSH_RELAY_SECRET"   # or secret = "..." (16 to 256 bytes)
+# A tenant's own push credentials, when the server hosts several apps (one entry per tenant, a configured
+# [[tenants]] id). Its apns, fcm, webpush and relay tables have the same keys as the server's above; for each
+# platform the tenant's own sender is used when it gives one, the server's otherwise, and then, as above, the
+# relay takes what no sender does (the tenant's relay, else the server's). The server may give no sender of its
+# own when every tenant has an entry with one.
+# poll_ms, timeout_secs and max_attempts stay server-wide; the APNs alert text may be the tenant's own.
+# [[notify.tenant]]
+# id = "0193a1b2-0000-7000-8000-000000000002"
+# placeholder = "New message"                # optional; with the tenant's APNs key or the server's
+# [notify.tenant.apns]
+# team_id = "FGHIJ67890"
+# key_id = "KEY7654321"
+# key_env = "TEISYNC_APNS_KEY_APP2"
+# [notify.tenant.fcm]
+# credentials_env = "TEISYNC_FCM_CREDENTIALS_APP2"
+# [notify.tenant.webpush]                    # its VAPID public key is logged at start with the tenant's id
+# subject = "mailto:ops@app2.example.com"
+# key_env = "TEISYNC_VAPID_KEY_APP2"
+# [notify.tenant.relay]
+# url = "https://api.app2.example.com/teisync/push"
+# secret_env = "TEISYNC_PUSH_RELAY_SECRET_APP2"
 
 [retention]
 # How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the

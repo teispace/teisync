@@ -1,0 +1,111 @@
+name: reproducible
+
+# Builds the server twice, on two runners that share nothing (no cache, different checkout paths), from the same
+# commit and the same pinned base images, as the release workflow builds it, and compares the results byte for byte:
+# the binary, the release archive, and the image's layers and config (docs/supply-chain.md, "Reproducible builds").
+on:
+  # Weekly, so a change in a base image or the toolchain that breaks reproducibility shows up between releases.
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "rust-toolchain.toml"
+      - ".github/workflows/reproducible.yml"
+
+concurrency:
+  group: reproducible-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  # The base images by digest, resolved once so both builds use the same ones.
+  inputs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      rust-image: ${{ steps.pin.outputs.rust-image }}
+      runtime-image: ${{ steps.pin.outputs.runtime-image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: pin
+        run: |
+          for arg in RUST_IMAGE RUNTIME_IMAGE; do
+            ref="$(sed -n "s/^ARG $arg=//p" Dockerfile)"
+            digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)"
+            [[ "$digest" == sha256:* ]] || { echo "::error::no digest for $ref"; exit 1; }
+            echo "$(tr '_A-Z' '-a-z' <<<"$arg")=$ref@$digest" | tee -a "$GITHUB_OUTPUT"
+          done
+
+  build:
+    needs: inputs
+    strategy:
+      matrix:
+        copy: [first, second]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      RUST_IMAGE: ${{ needs.inputs.outputs.rust-image }}
+      RUNTIME_IMAGE: ${{ needs.inputs.outputs.runtime-image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+      - name: Build as the release does
+        working-directory: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          docker buildx create --use --name "repro-${{ matrix.copy }}" --driver docker-container
+          docker buildx build --target bin --build-arg SOURCE_DATE_EPOCH --build-arg RUST_IMAGE \
+            --build-arg RUNTIME_IMAGE --output type=local,dest=out .
+          mkdir -p a/teisync-server-linux-amd64
+          cp out/teisync-server a/teisync-server-linux-amd64/
+          tar -C a --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            -cf - teisync-server-linux-amd64 | gzip -n -9 >server.tar.gz
+          docker buildx build --platform linux/amd64 --build-arg SOURCE_DATE_EPOCH --build-arg RUST_IMAGE \
+            --build-arg RUNTIME_IMAGE --provenance=false \
+            --output "type=oci,dest=image.tar,rewrite-timestamp=true" .
+          # Digests of everything in the image: the index, the manifest, the config and every layer.
+          mkdir image && tar -C image -xf image.tar
+          {
+            sha256sum out/teisync-server server.tar.gz
+            echo "index $(sha256sum image/index.json | cut -d' ' -f1)"
+            (cd image/blobs/sha256 && sha256sum -- * | sed 's/^/blob /')
+          } | tee "$RUNNER_TEMP/digests.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-${{ matrix.copy }}
+          path: ${{ runner.temp }}/digests.txt
+          retention-days: 7
+      # The binaries themselves, to look inside with diffoscope when `compare` finds a difference.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: server-${{ matrix.copy }}
+          path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}/out/teisync-server
+          retention-days: 3
+
+  compare:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digests-*
+      - run: |
+          if diff -u digests-first/digests.txt digests-second/digests.txt; then
+            echo "The server binary, its archive and the image are byte for byte the same in both builds." \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::the two builds differ (above); docs/supply-chain.md says how to look inside"
+            exit 1
+          fi

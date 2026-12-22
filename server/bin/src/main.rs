@@ -359,7 +359,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
     if let Some(n) = &config.notify {
-        notify::start(store.clone(), clock.clone(), server.events().clone(), n)?;
+        notify::start(store.clone(), clock.clone(), server.events().clone(), n, &config.tenant_ids()?)?;
         scheduled::start(server.clone(), clock.clone(), std::time::Duration::from_millis(n.poll_ms));
         if config.metrics.listen.is_some() {
             notify::sample(store.clone(), clock.clone());
