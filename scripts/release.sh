@@ -41,6 +41,11 @@ check() {
     grep -v -F "version = \"$version\"" || true)"
   [[ -z "$bad" ]] || die "[workspace.dependencies] entries not at $version: $bad"
 
+  # The Helm chart runs the image of the same version.
+  bad="$(grep -E '^(version|appVersion): ' deploy/helm/teisync/Chart.yaml | tr -d '"' |
+    grep -v -E "^(version|appVersion): $version\$" || true)"
+  [[ -z "$bad" ]] || die "deploy/helm/teisync/Chart.yaml not at $version: $bad"
+
   # `publish = false` shows as an empty list; null means any registry.
   bad="$(jq -r '.packages[] | select(.publish != [])
     | select((.description // "") == "" or (.license // "") == "" or (.repository // "") == "") | .name' <<<"$meta")"
@@ -98,6 +103,14 @@ prepare() {
   current="$(workspace_version)"
   if [[ "$version" != "$current" ]]; then
     cargo release version "$version" --execute --no-confirm
+  fi
+  sed -i.bak -E "s/^version: .*/version: $version/; s/^appVersion: .*/appVersion: \"$version\"/" deploy/helm/teisync/Chart.yaml
+  rm deploy/helm/teisync/Chart.yaml.bak
+  # The plain manifests carry the version too; CI fails the release PR until they're rendered again.
+  if command -v helm >/dev/null; then
+    deploy/kubernetes/render.sh
+  else
+    echo "no helm here: run deploy/kubernetes/render.sh before pushing" >&2
   fi
   git cliff --tag "v$version" --output CHANGELOG.md
   check

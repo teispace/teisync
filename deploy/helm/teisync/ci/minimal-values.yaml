@@ -1,0 +1,8 @@
+# The least that installs: one tenant, everything else the chart's defaults.
+existingSecret: teisync
+config:
+  tenants:
+    - id: 0193a1b2-0000-7000-8000-000000000001
+      issuer: https://auth.example.com
+      audiences: [teisync]
+      jwks_url: https://auth.example.com/.well-known/jwks.json

@@ -15,12 +15,13 @@ Every package shares one version, the `[workspace.package] version` in `Cargo.to
 | The server image | GitHub Container Registry | `ghcr.io/teispace/teisync-server` |
 | The Swift SDK | the `teispace/teisync-swift` repository (SwiftPM), its XCFramework attached to the GitHub release | `Teisync` |
 | The Kotlin SDK | Maven Central | `com.teispace:teisync` |
+| The Helm chart | the repository (`deploy/helm/teisync`; not published) | `teisync`, `version` and `appVersion` |
 
 The Swift and Kotlin builds read the same version (`sdk/scripts/version.sh`), so a tag can't ship two numbers.
 Three crates stay off crates.io (`publish = false`): `teisync-bench` and `teisync-sim` are test tooling, and
 `teisync-jni` ships inside the Android AAR. `scripts/release.sh check` lists the rest and fails if a published crate
-depends on an unpublished one, lacks a description, licence or repository, or isn't at the workspace version. CI
-runs it on every pull request (the `release-check` job), with `cargo package` for every published crate.
+depends on an unpublished one, lacks a description, licence or repository, or isn't at the workspace version, and
+if the Helm chart's `version` or `appVersion` isn't either. CI runs it on every pull request (the `release-check` job), with `cargo package` for every published crate.
 
 Versions follow [Semantic Versioning](https://semver.org) as Cargo reads it: while teisync is `0.x`, a minor bump
 (`0.2.0` to `0.3.0`) may break things and a patch (`0.2.0` to `0.2.1`) may not. Release candidates are
@@ -58,7 +59,9 @@ Needs [cargo-release](https://github.com/crate-ci/cargo-release) and git-cliff
 1. **Prepare**: `scripts/release.sh prepare 0.2.0`.
    - It branches `release/v0.2.0` from `origin/main`.
    - It sets the version (`cargo release version`: the workspace version and every `teisync-*` requirement in
-     `[workspace.dependencies]`) and updates `Cargo.lock`.
+     `[workspace.dependencies]`) and updates `Cargo.lock`, sets the Helm chart's `version` and `appVersion`, and
+     renders `deploy/kubernetes/teisync.yaml` again (with `helm` installed; otherwise run
+     `deploy/kubernetes/render.sh` before pushing).
    - It regenerates `CHANGELOG.md` with a `0.2.0` section, runs `check`, and commits
      `chore(release): v0.2.0`.
 2. **Review**: push the branch and open its pull request, titled exactly `chore(release): v0.2.0` (the script
