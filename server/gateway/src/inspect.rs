@@ -58,6 +58,9 @@ pub struct NodeView {
     pub events: Vec<EventView>,
     /// The last result of each push target this node sent to.
     pub targets: Vec<TargetResult>,
+    /// Positions and older events were left out to fit the bus.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// An open sync connection.
@@ -463,7 +466,7 @@ impl Inspect {
         let events = log.map(|l| l.events.iter().cloned().collect()).unwrap_or_default();
         let mut targets: Vec<TargetResult> = log.map(|l| l.targets.values().cloned().collect()).unwrap_or_default();
         targets.sort_by(|a, b| (&a.device, &a.target).cmp(&(&b.device, &b.target)));
-        NodeView { node, connections, devices, events, targets }
+        NodeView { node, connections, devices, events, targets, truncated: false }
     }
 
     /// What every node knows of `account`: this node's view, and the answers of the others that come within `wait`.
@@ -699,7 +702,7 @@ pub fn listen_inspect<S: SyncStore, A: Authenticator, B: Bus>(
                 else {
                     continue;
                 };
-                let Ok(view) = serde_json::to_vec(&gw.inspect.view(tenant, account)) else { continue };
+                let Some(view) = fit(gw.inspect.view(tenant, account)) else { continue };
                 for piece in pieces(gw.inspect.node, &view) {
                     let ev = BusEvent { topic: reply_topic(ask), seq: Seq::ZERO, payload: Some(piece) };
                     if gw.bus.publish(ev).await.is_err() {
@@ -707,9 +710,41 @@ pub fn listen_inspect<S: SyncStore, A: Authenticator, B: Bus>(
                     }
                 }
             }
-            return;
+            // The bus ended the subscription (a reconnect): subscribe again, since the node still says it is up.
+            warn!("inspector: the bus ended this node's request subscription; subscribing again");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
+}
+
+/// A view as JSON that fits the bus's [`MAX_PIECES`]: without positions, then with fewer events, if it must.
+fn fit(mut view: NodeView) -> Option<Vec<u8>> {
+    let room = PIECE * MAX_PIECES;
+    let json = serde_json::to_vec(&view).ok()?;
+    if json.len() <= room {
+        return Some(json);
+    }
+    view.truncated = true;
+    view.devices.iter_mut().for_each(|d| d.positions.clear());
+    view.connections.iter_mut().for_each(|c| {
+        c.positions.clear();
+        c.spaces.clear();
+        c.subscriptions.iter_mut().for_each(|s| s.buckets.clear());
+    });
+    loop {
+        let json = serde_json::to_vec(&view).ok()?;
+        if json.len() <= room {
+            return Some(json);
+        }
+        if view.events.is_empty() && view.targets.is_empty() {
+            return None;
+        }
+        let keep = view.events.len() / 2;
+        view.events.drain(..view.events.len() - keep);
+        if keep == 0 {
+            view.targets.clear();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +822,24 @@ mod tests {
             whole.extend_from_slice(body);
         }
         assert_eq!(whole, view);
+    }
+
+    #[test]
+    fn a_view_too_large_for_the_bus_drops_positions_first() {
+        let ins = Inspect::new(Arc::new(SystemClock));
+        let (t, a, _, _) = ids();
+        let spaces: Vec<SpaceId> = (0..MAX_SPACES as u64).map(SpaceId::new_v7).collect();
+        let cursors: Vec<(SpaceId, Seq)> = spaces.iter().map(|s| (*s, Seq(1))).collect();
+        for _ in 0..10 {
+            let _cell = ins.opened((t, a, DeviceId::new_random()), false, 1, &spaces, &cursors);
+        }
+        let view = ins.view(t, a);
+        assert!(serde_json::to_vec(&view).unwrap().len() > PIECE * MAX_PIECES);
+        let json = fit(view).unwrap();
+        assert!(json.len() <= PIECE * MAX_PIECES);
+        let back: NodeView = serde_json::from_slice(&json).unwrap();
+        assert!(back.truncated);
+        assert_eq!(back.connections.len(), 10, "the connections stay");
     }
 
     #[tokio::test]

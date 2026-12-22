@@ -291,7 +291,12 @@ struct Conn {
     cell: Option<Arc<inspect::ConnCell>>,
     /// The request being answered, for the inspector.
     op: &'static str,
+    /// The error being sent is a routine end of the connection, not a refusal for the inspector.
+    quiet: bool,
 }
+
+/// Close reasons that end a connection in the normal course (the device reconnects), not refusals.
+const ROUTINE_CLOSES: [&str; 5] = ["idle", "expired", "renew", "reauth", "devices"];
 
 impl Conn {
     /// Sends messages; `false` when the device is gone.
@@ -375,6 +380,9 @@ impl Conn {
 
     /// Tells the inspector, when the account is known.
     fn happened(&self, h: &inspect::Happened) {
+        if self.quiet {
+            return;
+        }
         if let Some((tenant, account, device)) = self.who {
             self.ins.happened(tenant, account, device, h);
         }
@@ -388,11 +396,7 @@ impl Conn {
                     c.served(*space, changes.last().map_or(*after, |(s, _)| *s));
                 }
             }
-            Incoming::Poke { space, seq } => {
-                if let Some(c) = &self.cell {
-                    c.served(*space, *seq);
-                }
-            }
+            // Not a poke: it only tells the device to pull, which is what a stuck device doesn't do.
             Incoming::PushResult { space, results } => {
                 for (_, o) in results {
                     if let PushOutcome::Rejected { kind, message, retryable } = o {
@@ -422,6 +426,8 @@ impl Conn {
     /// Sends a last error and ends the connection for `reason`; always `false`.
     async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
         self.reason = reason;
+        // A routine end is no refusal: the inspector keeps it only as the close reason.
+        self.quiet = ROUTINE_CLOSES.contains(&reason);
         self.error(kind, message).await;
         false
     }
@@ -597,6 +603,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             who: None,
             cell: None,
             op: "hello",
+            quiet: false,
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -851,6 +858,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let wait = lo
             + std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), next_id()) % (hi - lo);
         conn.reason = "shutdown";
+        conn.quiet = true;
         conn.reply_error(ErrorKind::Retry, "the server is restarting; connect again", None, wait).await;
     }
 

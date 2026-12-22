@@ -158,22 +158,7 @@ async fn inspect<S: SyncStore, A: Authenticator, B: Bus>(
         .map(|id| {
             let reg = registered.iter().find(|d| d.device.to_string() == *id);
             let conns: Vec<&&teisync_gateway::ConnView> = connections.iter().filter(|c| c.device == *id).collect();
-            let push: Vec<Value> = targets
-                .iter()
-                .filter(|t| t.device.to_string() == *id)
-                .map(|t| {
-                    let r = results.get(&(id.clone(), t.id.clone()));
-                    json!({
-                        "id": t.id,
-                        "platform": t.platform,
-                        "kind": t.kind,
-                        "updated_ms": t.updated_ms,
-                        "last_result": r.map(|r| r.result.clone()),
-                        "last_result_ms": r.map(|r| r.at_ms),
-                        "last_sent_ms": r.and_then(|r| r.sent_ms),
-                    })
-                })
-                .collect();
+            let push = push_rows(id, &targets, &results);
             let dev_events: Vec<&EventView> = events.iter().filter(|e| e.device.as_deref() == Some(id)).collect();
             let device = DeviceFacts {
                 registered: reg.map(|r| (r.created_ms, r.revoked_ms)),
@@ -213,6 +198,49 @@ async fn inspect<S: SyncStore, A: Authenticator, B: Bus>(
     let detail = json!({ "device": only.map(|d| d.to_string()), "nodes_answered": gathered.views.len() });
     a.audit(rid, Some(tenant), "inspect.account", account, detail).await;
     Ok(Json(out).into_response())
+}
+
+/// A device's push targets with the last result of each, and the targets deleted after a push service said they
+/// were gone. Platform, kind, names, results and times only: never a token.
+fn push_rows(
+    id: &str,
+    targets: &[teisync_storage::PushTarget],
+    results: &HashMap<(String, String), &teisync_gateway::TargetResult>,
+) -> Vec<Value> {
+    let mut push: Vec<Value> = targets
+        .iter()
+        .filter(|t| t.device.to_string() == *id)
+        .map(|t| {
+            let r = results.get(&(id.to_owned(), t.id.clone()));
+            json!({
+                "id": t.id,
+                "platform": t.platform,
+                "kind": t.kind,
+                "updated_ms": t.updated_ms,
+                "removed": false,
+                "last_result": r.map(|r| r.result.clone()),
+                "last_result_ms": r.map(|r| r.at_ms),
+                "last_sent_ms": r.and_then(|r| r.sent_ms),
+            })
+        })
+        .collect();
+    // Targets a push service said are gone were deleted: their last result is the news.
+    let stored = |r: &&teisync_gateway::TargetResult| {
+        targets.iter().any(|t| t.device.to_string() == r.device && t.id == r.target)
+    };
+    push.extend(results.values().filter(|r| r.device == *id && !stored(r)).map(|r| {
+        json!({
+            "id": r.target,
+            "platform": r.platform,
+            "kind": null,
+            "updated_ms": null,
+            "removed": true,
+            "last_result": r.result,
+            "last_result_ms": r.at_ms,
+            "last_sent_ms": r.sent_ms,
+        })
+    }));
+    push
 }
 
 /// A space as the account holds it.
@@ -430,13 +458,14 @@ impl DeviceFacts<'_> {
         } else {
             check("connected", "fail", "not_connected", "no connection since the nodes started")
         });
-        // 3. In its spaces.
-        let out_of: Vec<String> = self
-            .held
-            .iter()
-            .filter(|h| matches!(h.member.state, MemberState::Removed | MemberState::Left | MemberState::Banned))
-            .map(|h| format!("{} ({})", h.info.id, state_name(h.member.state)))
-            .collect();
+        // 3. In its spaces: taken out of one the device still holds fails; one it left on its own is no fault.
+        let at = self.positions();
+        let taken_out = |h: &&Held| matches!(h.member.state, MemberState::Removed | MemberState::Banned);
+        let (held_out, other_out): (Vec<&Held>, Vec<&Held>) =
+            self.held.iter().filter(taken_out).partition(|h| at.contains_key(&h.info.id.to_string()));
+        let name = |h: &&Held| format!("{} ({})", h.info.id, state_name(h.member.state));
+        let out_of: Vec<String> = held_out.iter().map(name).collect();
+        let was_in: Vec<String> = other_out.iter().map(name).collect();
         let stopped: Vec<String> = self
             .held
             .iter()
@@ -447,12 +476,13 @@ impl DeviceFacts<'_> {
             check("spaces", "fail", "removed_from_space", format!("no longer a member of {}", out_of.join(", ")))
         } else if !stopped.is_empty() {
             check("spaces", "warn", "space_not_active", format!("takes no writes: {}", stopped.join(", ")))
+        } else if !was_in.is_empty() {
+            check("spaces", "warn", "removed_from_space", format!("taken out of {}", was_in.join(", ")))
         } else {
             let n = self.held.iter().filter(|h| h.member.state == MemberState::Active).count();
             check("spaces", "ok", "member", format!("an active member of {n} space(s)"))
         });
         // 4. Caught up.
-        let at = self.positions();
         let mut behind = Vec::new();
         let mut unknown = 0;
         for h in self.held.iter().filter(|h| h.member.state == MemberState::Active) {
@@ -531,14 +561,17 @@ impl DeviceFacts<'_> {
         } else {
             check("refusals", "ok", "none", "no refusal lately")
         });
-        // 8. Push notifications reach it.
+        // 8. Push notifications reach it: a target that takes them, else why none does.
         let results: Vec<&str> = self.push.iter().filter_map(|t| t["last_result"].as_str()).collect();
-        out.push(if self.push.is_empty() {
-            check("push_notifications", "warn", "no_push_targets", "no push target registered")
+        let current: Vec<&Value> = self.push.iter().filter(|t| t["removed"] != true).collect();
+        out.push(if current.iter().any(|t| t["last_result"] == "sent") {
+            check("push_notifications", "ok", "reaching", format!("last results: {}", results.join(", ")))
         } else if results.iter().any(|r| *r == "failed" || *r == "gone") {
             check("push_notifications", "fail", "push_failing", format!("last results: {}", results.join(", ")))
         } else if results.contains(&"retry") {
             check("push_notifications", "warn", "push_retrying", format!("last results: {}", results.join(", ")))
+        } else if current.is_empty() {
+            check("push_notifications", "warn", "no_push_targets", "no push target registered")
         } else if results.is_empty() {
             check(
                 "push_notifications",

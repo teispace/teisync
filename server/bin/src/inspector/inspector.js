@@ -105,12 +105,15 @@ function section(title, count, body, open) {
 
 function readFragment() {
   const p = new URLSearchParams(location.hash.slice(1));
-  for (const f of FIELDS) if (p.has(f)) $(f).value = p.get(f);
+  for (const f of SHARED) if (p.has(f)) $(f).value = p.get(f);
 }
+
+// Only opaque ids: a subject is often an email, which must not reach the browser's history.
+const SHARED = ["tenant", "account", "device"];
 
 function writeFragment(q) {
   const p = new URLSearchParams();
-  for (const f of FIELDS) if (q[f]) p.set(f, q[f]);
+  for (const f of SHARED) if (q[f]) p.set(f, q[f]);
   history.replaceState(null, "", location.pathname + location.search + "#" + p.toString());
 }
 
